@@ -188,6 +188,7 @@ func (o *Orchestrator) joinStart(
 	opts createOptions,
 	waitForStart func(context.Context) (sandbox.Sandbox, error),
 	mayRetry bool,
+	mayRecontend bool,
 ) (sbx sandbox.Sandbox, apiErr *api.APIError, retry bool) {
 	// A connect rides the start in flight with its size and count ignored,
 	// unless it demands a cold boot, which is refused below.
@@ -237,6 +238,25 @@ func (o *Orchestrator) joinStart(
 
 	sbx, err := waitForStart(ctx)
 	if err != nil {
+		// The leader gave up only because its own context was cancelled, not
+		// because the start failed. If our own context is still alive and we
+		// have re-contend budget, become the new leader (or join whoever won)
+		// rather than adopting the leader's cut.
+		if errors.Is(err, sandbox.ErrReservationLeaderLeft) {
+			if ctx.Err() == nil && mayRecontend {
+				logger.L().Info(ctx, "start reservation leader left before completing, re-contending", logger.WithSandboxID(sandboxID))
+
+				return sandbox.Sandbox{}, nil, true
+			}
+
+			return sandbox.Sandbox{}, &api.APIError{
+				Code:      http.StatusServiceUnavailable,
+				ClientMsg: "Sandbox start was interrupted, please retry",
+				Err:       err,
+				Retryable: apierrors.CanRetry,
+			}, false
+		}
+
 		logger.L().Warn(ctx, "Error waiting for sandbox to start", zap.Error(err), logger.WithSandboxID(sandboxID))
 
 		apiErr, ok := errors.AsType[*api.APIError](err)
