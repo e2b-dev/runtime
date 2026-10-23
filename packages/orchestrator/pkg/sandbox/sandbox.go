@@ -1478,7 +1478,7 @@ func (f *Factory) CreateSandbox(
 	if err != nil {
 		return nil, err
 	}
-	defer releaseCgroupFD(ctx, cgroupHandle, runtime.SandboxID)
+	defer releaseCgroupFD(ctx, cgroupHandle, runtime.SandboxID, runtime.TeamID)
 	cgroupRemovalRegistered := false
 	defer cleanupIfNotRegistered(ctx, &e, &cgroupRemovalRegistered, cgroupHandle.Remove)
 
@@ -2093,7 +2093,7 @@ func (f *Factory) ResumeSandbox(
 	if cgroupErr != nil {
 		return nil, cgroupErr
 	}
-	defer releaseCgroupFD(ctx, cgroupHandle, runtime.SandboxID)
+	defer releaseCgroupFD(ctx, cgroupHandle, runtime.SandboxID, runtime.TeamID)
 	cgroupRemovalRegistered := false
 	defer cleanupIfNotRegistered(ctx, &e, &cgroupRemovalRegistered, cgroupHandle.Remove)
 
@@ -5552,7 +5552,7 @@ func (f *Factory) getNetworkSlot(
 	lifecycleID string,
 ) (*utils.Promise[*network.Slot], *handover, network.ReleaseNotify) {
 	notify := f.Sandboxes.NetworkRelease(runtime.SandboxID, lifecycleID)
-	promise, release := getNetworkSlot(ctx, f.networkPool, cleanup, config.Network, notify, runtime.SandboxType.EgressClass(), runtime.SandboxID)
+	promise, release := getNetworkSlot(ctx, f.networkPool, cleanup, config.Network, notify, runtime.SandboxType.EgressClass(), runtime.SandboxID, runtime.TeamID)
 
 	return promise, release, notify
 }
@@ -5568,6 +5568,7 @@ func getNetworkSlot(
 	networkReleased network.ReleaseNotify,
 	egressClass sandboxtypes.EgressClass,
 	sandboxID string,
+	teamID string,
 ) (*utils.Promise[*network.Slot], *handover) {
 	release := newHandover(nil)
 
@@ -5579,7 +5580,7 @@ func getNetworkSlot(
 		if err != nil {
 			return nil, fmt.Errorf("failed to get network slot: %w", err)
 		}
-		slot.AssignSandbox(sandboxID)
+		slot.AssignSandbox(sandboxID, teamID)
 
 		release.set(returnNetworkSlot(networkPool, slot, networkReleased))
 		cleanup.Add(ctx, release.run)
@@ -5806,10 +5807,11 @@ func (s *Sandbox) envdInitLoop() envdInitLoop {
 	return envdInitLoopLegacy
 }
 
-func releaseCgroupFD(ctx context.Context, cgroupHandle *cgroup.CgroupHandle, sandboxID string) {
+func releaseCgroupFD(ctx context.Context, cgroupHandle *cgroup.CgroupHandle, sandboxID, teamID string) {
 	if releaseErr := cgroupHandle.ReleaseCgroupFD(); releaseErr != nil {
 		logger.L().Warn(ctx, "failed to release cgroup directory FD",
 			logger.WithSandboxID(sandboxID),
+			logger.WithTeamID(teamID),
 			zap.Error(releaseErr))
 	}
 }
