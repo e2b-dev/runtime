@@ -149,7 +149,7 @@ func (s SandboxesService) Kill(ctx context.Context, teamID uuid.UUID, sandboxID 
 		return asError(ctx, apiErr)
 	}
 
-	return asError(ctx, s.store.killSandbox(ctx, teamID, sandboxID))
+	return asError(ctx, s.store.killSandbox(ctx, teamID, sandboxID, "", ""))
 }
 
 func (s SandboxesService) Pause(ctx context.Context, teamID uuid.UUID, sandboxID string) error {

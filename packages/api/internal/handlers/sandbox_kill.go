@@ -46,7 +46,7 @@ func (a *APIStore) DeleteSandboxesSandboxID(
 	c *gin.Context,
 	sandboxID string,
 ) {
-	if apiErr := a.killSandbox(c.Request.Context(), auth.MustGetTeamID(c), sandboxID); apiErr != nil {
+	if apiErr := a.killSandbox(c.Request.Context(), auth.MustGetTeamID(c), sandboxID, c.ClientIP(), c.Request.UserAgent()); apiErr != nil {
 		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
 
 		return
@@ -58,7 +58,7 @@ func (a *APIStore) DeleteSandboxesSandboxID(
 // killSandbox kills the team's sandbox and deletes its snapshot, answering as
 // DELETE /sandboxes/{sandboxID} does. A nil error means it was killed or
 // removed.
-func (a *APIStore) killSandbox(ctx context.Context, teamID uuid.UUID, sandboxID string) *api.APIError {
+func (a *APIStore) killSandbox(ctx context.Context, teamID uuid.UUID, sandboxID, requesterIP, userAgent string) *api.APIError {
 	sandboxID, err := utils.ShortID(sandboxID)
 	if err != nil {
 		return &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Invalid sandbox ID", Err: err}
@@ -75,6 +75,8 @@ func (a *APIStore) killSandbox(ctx context.Context, teamID uuid.UUID, sandboxID 
 		WaitForLifecycleHold: true,
 		Action:               sandbox.StateActionKill,
 		Reason:               sandbox.KillReasonRequest,
+		RequesterIP:          requesterIP,
+		UserAgent:            userAgent,
 	})
 	switch {
 	case err == nil:
