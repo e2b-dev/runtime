@@ -57,7 +57,7 @@ func handler(p *pool.ProxyPool, getDestination func(r *http.Request) (*pool.Dest
 				o.observe(ctx, ProbeCanceled)
 			}
 			l.Debug(ctx, "request ended before it was routed", zap.String("host", r.Host))
-			p.RecordOutcome(ctx, pool.OutcomeClientClosed)
+			p.RecordOutcome(ctx, pool.OutcomeClientClosed, "")
 			cors.Error(w, "Request ended before it was routed", http.StatusRequestTimeout)
 
 			return
@@ -143,7 +143,7 @@ func handler(p *pool.ProxyPool, getDestination func(r *http.Request) (*pool.Dest
 			// outcome metric exists to show; the other sandbox errors are the
 			// upstream's own answer and are not an unreachable-node symptom.
 			if _, ok := sandboxErr.(*SandboxNotFoundError); ok {
-				p.RecordOutcome(ctx, pool.OutcomeSandboxNotFound)
+				p.RecordOutcome(ctx, pool.OutcomeSandboxNotFound, "")
 			}
 
 			if err := writeSandboxError(w, r, sandboxErr); err != nil {
@@ -156,7 +156,7 @@ func handler(p *pool.ProxyPool, getDestination func(r *http.Request) (*pool.Dest
 
 		if err != nil {
 			l.Error(ctx, "failed to route request", zap.Error(err), zap.String("host", r.Host))
-			p.RecordOutcome(ctx, pool.OutcomeRoutingFailed)
+			p.RecordOutcome(ctx, pool.OutcomeRoutingFailed, "")
 			cors.Error(w, fmt.Sprintf("Unexpected error when routing request: %s", err), http.StatusInternalServerError)
 
 			return
@@ -197,7 +197,7 @@ func handler(p *pool.ProxyPool, getDestination func(r *http.Request) (*pool.Dest
 			if uploading {
 				closeUnreadBody(w)
 			}
-			p.RecordOutcome(ctx, pool.OutcomeUpstreamUnreachable)
+			p.RecordOutcome(ctx, pool.OutcomeUpstreamUnreachable, d.Node)
 			cors.Error(w, "Failed to route request to sandbox", http.StatusBadGateway)
 
 			return
@@ -243,7 +243,7 @@ func handler(p *pool.ProxyPool, getDestination func(r *http.Request) (*pool.Dest
 					connLimitConfig.OnConnectionBlocked(ctx)
 				}
 
-				p.RecordOutcome(ctx, pool.OutcomeTooManyConnections)
+				p.RecordOutcome(ctx, pool.OutcomeTooManyConnections, d.Node)
 
 				// The sandbox is reachable, but the proxy is refusing to dial it,
 				// so the proxy is the only party that can answer this preflight.
