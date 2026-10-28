@@ -236,9 +236,20 @@ func NewClientProxy(meterProvider metric.MeterProvider, serviceName string, port
 		return nil, nil, fmt.Errorf("error registering client proxy probe metric (%s): %w", telemetry.ClientProxyProbeCounterName, err)
 	}
 
-	proxyOptions := []reverseproxy.Option{reverseproxy.WithProbe(func(ctx context.Context, answer reverseproxy.ProbeAnswer) {
-		probes.Add(ctx, 1, metric.WithAttributes(attribute.String("answer", string(answer))))
-	})}
+	outcomeCounter, err := telemetry.GetCounter(meter, telemetry.ClientProxyRequestOutcomeCounterName)
+	if err != nil {
+		return nil, nil, fmt.Errorf("error registering client proxy request outcome metric (%s): %w", telemetry.ClientProxyRequestOutcomeCounterName, err)
+	}
+	recordOutcome := func(ctx context.Context, outcome pool.RequestOutcome) {
+		outcomeCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", string(outcome))))
+	}
+
+	proxyOptions := []reverseproxy.Option{
+		reverseproxy.WithProbe(func(ctx context.Context, answer reverseproxy.ProbeAnswer) {
+			probes.Add(ctx, 1, metric.WithAttributes(attribute.String("answer", string(answer))))
+		}),
+		reverseproxy.WithOutcomeRecorder(recordOutcome),
+	}
 	if o.routerHop != nil {
 		proxyOptions = append(proxyOptions, reverseproxy.WithTransportWrap(func(key string, base *http.Transport) *http.Transport {
 			if key == RouterConnectionKey {
