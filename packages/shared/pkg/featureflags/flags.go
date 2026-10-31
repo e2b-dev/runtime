@@ -707,7 +707,7 @@ var (
 	ResumeOriginNodeRemapFlag = NewBoolFlag("resume-origin-node-remap", false)
 
 	// BuildEnsureFreeDiskSpace grows the rootfs after build steps and before finalize.
-	BuildEnsureFreeDiskSpace = NewBoolFlag("build-ensure-free-disk-space", false)
+	BuildEnsureFreeDiskSpace = NewBoolFlag("build-ensure-free-disk-space", envBoolOr("BUILD_ENSURE_FREE_DISK_SPACE", false))
 
 	// BuildLayerMemfileDedupFlag gates the 4 KiB memfile dedup of a build layer whose
 	// guest profile asks for it, whatever memfile-diff-dedup's "enabled" says.
