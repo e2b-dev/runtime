@@ -540,11 +540,11 @@ A caller that deletes a cluster's projects before the cluster first lists them w
 assigned to the cluster however it was assigned, leaving out deleted teams, and records the deletion
 with `PUT /unstable/management/clusters/{clusterID}/deletion` before deleting any of them. That
 request has the cluster service record the deletion, returns a conflict while deletion
-protection is on, and succeeds for an absent cluster and on repeat. A cluster delete returns
-HTTP 409 while the cluster service holds a live claim or a recorded project assignment, even
-if no live team references the cluster locally. The reference must be cleared before deletion
-can succeed. If the cluster service is unavailable, both the deletion request and the cluster
-delete return HTTP 503 with `Should-Retry: true`. Once deletion is recorded, protection stays off.
+protection is on, and succeeds for an absent cluster and on repeat. Cluster deletion returns
+HTTP 409 if the regional API finds a live team referencing the cluster or if the cluster service
+still holds a live project claim for it. If the cluster service is unavailable, both the deletion
+request and the cluster delete return HTTP 503 with `Should-Retry: true`. Once deletion is
+recorded, protection stays off.
 A project already admitted to this cluster may finish creation during the drain; its claim prevents final
 removal. A new remote team must have a live claim on the requested cluster. The API checks
 this with `CheckProjectCreation` while holding the per-cluster advisory lock in the database.
