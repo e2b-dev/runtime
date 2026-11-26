@@ -104,7 +104,7 @@ func TestSandboxFork_RejectsNonPositiveTimeout(t *testing.T) {
 			ginCtx.Request.Header.Set("Content-Type", "application/json")
 			auth.SetTeamInfoForTest(t, ginCtx, minimalTeamInfo())
 
-			store.PostSandboxesSandboxIDFork(ginCtx, "abc123")
+			store.PostSandboxesSandboxIDFork(ginCtx, "abc123", api.PostSandboxesSandboxIDForkParams{})
 
 			assertBadRequestTimeout(t, recorder)
 		})
