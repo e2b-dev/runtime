@@ -195,65 +195,6 @@ func (q *Queries) AdminListTemplateAliases(ctx context.Context, templateIds []st
 	return items, nil
 }
 
-const adminSearchTemplateAliases = `-- name: AdminSearchTemplateAliases :many
-SELECT
-    e.id AS template_id,
-    e.public,
-    t.id AS team_id,
-    t.name AS team_name,
-    t.email AS team_email
-FROM public.active_envs AS e
-JOIN public.teams AS t ON t.id = e.team_id
-WHERE
-    (e.id = $1 OR e.id IN (SELECT ea.env_id FROM public.env_aliases AS ea WHERE ea.alias = $1))
-    AND e.id > $2
-ORDER BY e.id
-LIMIT $3::int
-`
-
-type AdminSearchTemplateAliasesParams struct {
-	Search       string
-	CursorID     string
-	LimitPlusOne int32
-}
-
-type AdminSearchTemplateAliasesRow struct {
-	TemplateID string
-	Public     bool
-	TeamID     uuid.UUID
-	TeamName   string
-	TeamEmail  string
-}
-
-// Templates whose ID equals @search, or that own an alias equal to @search in
-// any namespace, with their owning team, paginated by template ID. Deleted
-// templates are left out: deleting a template releases its aliases.
-func (q *Queries) AdminSearchTemplateAliases(ctx context.Context, arg AdminSearchTemplateAliasesParams) ([]AdminSearchTemplateAliasesRow, error) {
-	rows, err := q.db.Query(ctx, adminSearchTemplateAliases, arg.Search, arg.CursorID, arg.LimitPlusOne)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []AdminSearchTemplateAliasesRow
-	for rows.Next() {
-		var i AdminSearchTemplateAliasesRow
-		if err := rows.Scan(
-			&i.TemplateID,
-			&i.Public,
-			&i.TeamID,
-			&i.TeamName,
-			&i.TeamEmail,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const adminUpdateDefaultTemplateDescription = `-- name: AdminUpdateDefaultTemplateDescription :one
 UPDATE public.env_defaults
 SET description = $1

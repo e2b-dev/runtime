@@ -2578,27 +2578,6 @@ components:
           type: boolean
           description: Whether building the template under another name replaces the alias
 
-    AdminTemplateAliases:
-      required:
-        - templateID
-        - public
-        - team
-        - aliases
-      properties:
-        templateID:
-          type: string
-          description: Identifier of the template
-        public:
-          type: boolean
-          description: Whether the template is public
-        team:
-          $ref: "#/components/schemas/AdminTemplateTeam"
-        aliases:
-          type: array
-          description: All aliases of the template, those without a namespace first
-          items:
-            $ref: "#/components/schemas/AdminTemplateAlias"
-
     AdminTemplateAliasResolveRequest:
       required:
         - namespace
@@ -8790,44 +8769,6 @@ paths:
           $ref: "#/components/responses/503"
 
   /unstable/admin/templates/aliases:
-    get:
-      summary: Search template aliases as admin
-      description: >
-        Finds the templates whose ID equals `search`, or that own an alias equal to `search` in any
-        namespace, with their owning team and all their aliases. Deleted templates are left out.
-        Results are ordered by template ID; the next page's token is returned in `X-Next-Token`.
-      tags: [admin]
-      security:
-        - AdminApiKeyAuth: []
-        - AdminJWTAuth: []
-      parameters:
-        - name: search
-          in: query
-          required: true
-          description: Exact template ID or alias
-          schema:
-            type: string
-            minLength: 1
-        - $ref: "#/components/parameters/paginationNextToken"
-        - $ref: "#/components/parameters/paginationLimit"
-      responses:
-        "200":
-          description: Successfully returned the matching templates
-          headers:
-            X-Next-Token:
-              $ref: "#/components/headers/XNextToken"
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/AdminTemplateAliases"
-        "400":
-          $ref: "#/components/responses/400"
-        "401":
-          $ref: "#/components/responses/401"
-        "500":
-          $ref: "#/components/responses/500"
     post:
       summary: Add a template alias without a namespace as admin
       description: >

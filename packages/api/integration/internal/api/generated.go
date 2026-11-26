@@ -1062,19 +1062,6 @@ type AdminTemplateAliasResolveResponse struct {
 	Results []AdminTemplateAliasResolution `json:"results"`
 }
 
-// AdminTemplateAliases defines model for AdminTemplateAliases.
-type AdminTemplateAliases struct {
-	// Aliases All aliases of the template, those without a namespace first
-	Aliases []AdminTemplateAlias `json:"aliases"`
-
-	// Public Whether the template is public
-	Public bool              `json:"public"`
-	Team   AdminTemplateTeam `json:"team"`
-
-	// TemplateID Identifier of the template
-	TemplateID string `json:"templateID"`
-}
-
 // AdminTemplateLookup defines model for AdminTemplateLookup.
 type AdminTemplateLookup struct {
 	// Aliases The template's aliases, those without a namespace first, then by namespace and alias
@@ -3826,18 +3813,6 @@ type GetUnstableAdminSandboxesSandboxIDBuildsParams struct {
 	Offset *int32 `form:"offset,omitempty" json:"offset,omitempty"`
 }
 
-// GetUnstableAdminTemplatesAliasesParams defines parameters for GetUnstableAdminTemplatesAliases.
-type GetUnstableAdminTemplatesAliasesParams struct {
-	// Search Exact template ID or alias
-	Search string `form:"search" json:"search"`
-
-	// NextToken Cursor to start the list from
-	NextToken *PaginationNextToken `form:"nextToken,omitempty" json:"nextToken,omitempty"`
-
-	// Limit Maximum number of items to return per page
-	Limit *PaginationLimit `form:"limit,omitempty" json:"limit,omitempty"`
-}
-
 // GetUnstableAdminTemplatesLookupParams defines parameters for GetUnstableAdminTemplatesLookup.
 type GetUnstableAdminTemplatesLookupParams struct {
 	// Query Build ID, template ID, or template name
@@ -5510,13 +5485,6 @@ type ClientInterface interface {
 	//
 	// Corresponds with PUT /unstable/admin/teams/{teamID}/scheduling-labels (the `PutUnstableAdminTeamsTeamIDSchedulingLabels` operationId).
 	PutUnstableAdminTeamsTeamIDSchedulingLabels(ctx context.Context, teamID openapi_types.UUID, body PutUnstableAdminTeamsTeamIDSchedulingLabelsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// GetUnstableAdminTemplatesAliases Search template aliases as admin
-	//
-	// Finds the templates whose ID equals `search`, or that own an alias equal to `search` in any namespace, with their owning team and all their aliases. Deleted templates are left out. Results are ordered by template ID; the next page's token is returned in `X-Next-Token`.
-	//
-	// Corresponds with GET /unstable/admin/templates/aliases (the `GetUnstableAdminTemplatesAliases` operationId).
-	GetUnstableAdminTemplatesAliases(ctx context.Context, params *GetUnstableAdminTemplatesAliasesParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// PostUnstableAdminTemplatesAliasesWithBody Add a template alias without a namespace as admin
 	//
@@ -7926,23 +7894,6 @@ func (c *Client) PutUnstableAdminTeamsTeamIDSchedulingLabelsWithBody(ctx context
 // Corresponds with PUT /unstable/admin/teams/{teamID}/scheduling-labels (the `PutUnstableAdminTeamsTeamIDSchedulingLabels` operationId).
 func (c *Client) PutUnstableAdminTeamsTeamIDSchedulingLabels(ctx context.Context, teamID openapi_types.UUID, body PutUnstableAdminTeamsTeamIDSchedulingLabelsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewPutUnstableAdminTeamsTeamIDSchedulingLabelsRequest(c.Server, teamID, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-// GetUnstableAdminTemplatesAliases Search template aliases as admin
-//
-// Finds the templates whose ID equals `search`, or that own an alias equal to `search` in any namespace, with their owning team and all their aliases. Deleted templates are left out. Results are ordered by template ID; the next page's token is returned in `X-Next-Token`.
-//
-// Corresponds with GET /unstable/admin/templates/aliases (the `GetUnstableAdminTemplatesAliases` operationId).
-func (c *Client) GetUnstableAdminTemplatesAliases(ctx context.Context, params *GetUnstableAdminTemplatesAliasesParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewGetUnstableAdminTemplatesAliasesRequest(c.Server, params)
 	if err != nil {
 		return nil, err
 	}
@@ -13291,80 +13242,6 @@ func NewPutUnstableAdminTeamsTeamIDSchedulingLabelsRequestWithBody(server string
 	return req, nil
 }
 
-// NewGetUnstableAdminTemplatesAliasesRequest constructs an http.Request for the GetUnstableAdminTemplatesAliases method
-func NewGetUnstableAdminTemplatesAliasesRequest(server string, params *GetUnstableAdminTemplatesAliasesParams) (*http.Request, error) {
-	var err error
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/unstable/admin/templates/aliases")
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	if params != nil {
-		// queryValues collects non-styled parameters (passthrough, JSON)
-		// that are safe to round-trip through url.Values.Encode().
-		queryValues := queryURL.Query()
-		// rawQueryFragments collects pre-encoded query fragments from
-		// styled parameters, preserving literal commas as delimiters
-		// per the OpenAPI spec (e.g. "color=blue,black,brown").
-		var rawQueryFragments []string
-
-		if queryFrag, err := runtime.StyleParamWithOptions("form", true, "search", params.Search, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
-			return nil, err
-		} else {
-			for _, qp := range strings.Split(queryFrag, "&") {
-				rawQueryFragments = append(rawQueryFragments, qp)
-			}
-		}
-
-		if params.NextToken != nil {
-
-			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "nextToken", *params.NextToken, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
-				return nil, err
-			} else {
-				for _, qp := range strings.Split(queryFrag, "&") {
-					rawQueryFragments = append(rawQueryFragments, qp)
-				}
-			}
-
-		}
-
-		if params.Limit != nil {
-
-			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "limit", *params.Limit, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "integer", Format: "int32"}); err != nil {
-				return nil, err
-			} else {
-				for _, qp := range strings.Split(queryFrag, "&") {
-					rawQueryFragments = append(rawQueryFragments, qp)
-				}
-			}
-
-		}
-
-		if encoded := queryValues.Encode(); encoded != "" {
-			rawQueryFragments = append(rawQueryFragments, encoded)
-		}
-		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
-	}
-
-	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-
-	return req, nil
-}
-
 // NewPostUnstableAdminTemplatesAliasesRequest calls the generic PostUnstableAdminTemplatesAliases builder with application/json body
 func NewPostUnstableAdminTemplatesAliasesRequest(server string, body PostUnstableAdminTemplatesAliasesJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -16368,15 +16245,6 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with PUT /unstable/admin/teams/{teamID}/scheduling-labels (the `PutUnstableAdminTeamsTeamIDSchedulingLabels` operationId).
 	PutUnstableAdminTeamsTeamIDSchedulingLabelsWithResponse(ctx context.Context, teamID openapi_types.UUID, body PutUnstableAdminTeamsTeamIDSchedulingLabelsJSONRequestBody, reqEditors ...RequestEditorFn) (*PutUnstableAdminTeamsTeamIDSchedulingLabelsResponse, error)
-
-	// GetUnstableAdminTemplatesAliasesWithResponse Search template aliases as admin
-	//
-	// Finds the templates whose ID equals `search`, or that own an alias equal to `search` in any namespace, with their owning team and all their aliases. Deleted templates are left out. Results are ordered by template ID; the next page's token is returned in `X-Next-Token`.
-	//
-	// Returns a wrapper object for the known response body format(s).
-	//
-	// Corresponds with GET /unstable/admin/templates/aliases (the `GetUnstableAdminTemplatesAliases` operationId).
-	GetUnstableAdminTemplatesAliasesWithResponse(ctx context.Context, params *GetUnstableAdminTemplatesAliasesParams, reqEditors ...RequestEditorFn) (*GetUnstableAdminTemplatesAliasesResponse, error)
 
 	// PostUnstableAdminTemplatesAliasesWithBodyWithResponse Add a template alias without a namespace as admin
 	//
@@ -23694,75 +23562,6 @@ func (r PutUnstableAdminTeamsTeamIDSchedulingLabelsResponse) ContentType() strin
 	return ""
 }
 
-// GetUnstableAdminTemplatesAliasesResponse200Headers the declared response headers of an HTTP 200 response for GetUnstableAdminTemplatesAliases
-type GetUnstableAdminTemplatesAliasesResponse200Headers struct {
-	XNextToken *string
-}
-
-type GetUnstableAdminTemplatesAliasesResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	// JSON200 the response for an HTTP 200 `application/json` response
-	JSON200 *[]AdminTemplateAliases
-	// JSON400 the response for an HTTP 400 `application/json` response
-	JSON400 *N400
-	// JSON401 the response for an HTTP 401 `application/json` response
-	JSON401 *N401
-	// JSON500 the response for an HTTP 500 `application/json` response
-	JSON500 *N500
-	// Headers200 the parsed response headers for an HTTP 200 response
-	Headers200 *GetUnstableAdminTemplatesAliasesResponse200Headers
-}
-
-// GetJSON200 returns the response for an HTTP 200 `application/json` response
-func (r GetUnstableAdminTemplatesAliasesResponse) GetJSON200() *[]AdminTemplateAliases {
-	return r.JSON200
-}
-
-// GetJSON400 returns the response for an HTTP 400 `application/json` response
-func (r GetUnstableAdminTemplatesAliasesResponse) GetJSON400() *N400 {
-	return r.JSON400
-}
-
-// GetJSON401 returns the response for an HTTP 401 `application/json` response
-func (r GetUnstableAdminTemplatesAliasesResponse) GetJSON401() *N401 {
-	return r.JSON401
-}
-
-// GetJSON500 returns the response for an HTTP 500 `application/json` response
-func (r GetUnstableAdminTemplatesAliasesResponse) GetJSON500() *N500 {
-	return r.JSON500
-}
-
-// GetBody returns the raw response body bytes
-func (r GetUnstableAdminTemplatesAliasesResponse) GetBody() []byte {
-	return r.Body
-}
-
-// Status returns HTTPResponse.Status
-func (r GetUnstableAdminTemplatesAliasesResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r GetUnstableAdminTemplatesAliasesResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r GetUnstableAdminTemplatesAliasesResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
 type PostUnstableAdminTemplatesAliasesResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -28655,21 +28454,6 @@ func (c *ClientWithResponses) PutUnstableAdminTeamsTeamIDSchedulingLabelsWithRes
 		return nil, err
 	}
 	return ParsePutUnstableAdminTeamsTeamIDSchedulingLabelsResponse(rsp)
-}
-
-// GetUnstableAdminTemplatesAliasesWithResponse Search template aliases as admin
-//
-// Finds the templates whose ID equals `search`, or that own an alias equal to `search` in any namespace, with their owning team and all their aliases. Deleted templates are left out. Results are ordered by template ID; the next page's token is returned in `X-Next-Token`.
-//
-// Returns a wrapper object for the known response body format(s).
-//
-// Corresponds with GET /unstable/admin/templates/aliases (the `GetUnstableAdminTemplatesAliases` operationId).
-func (c *ClientWithResponses) GetUnstableAdminTemplatesAliasesWithResponse(ctx context.Context, params *GetUnstableAdminTemplatesAliasesParams, reqEditors ...RequestEditorFn) (*GetUnstableAdminTemplatesAliasesResponse, error) {
-	rsp, err := c.GetUnstableAdminTemplatesAliases(ctx, params, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseGetUnstableAdminTemplatesAliasesResponse(rsp)
 }
 
 // PostUnstableAdminTemplatesAliasesWithBodyWithResponse Add a template alias without a namespace as admin
@@ -35652,66 +35436,6 @@ func ParsePutUnstableAdminTeamsTeamIDSchedulingLabelsResponse(rsp *http.Response
 			headers.RetryAfter = &value
 		}
 		response.Headers429 = &headers
-	}
-
-	return response, nil
-}
-
-// ParseGetUnstableAdminTemplatesAliasesResponse parses an HTTP response from a GetUnstableAdminTemplatesAliasesWithResponse call
-func ParseGetUnstableAdminTemplatesAliasesResponse(rsp *http.Response) (*GetUnstableAdminTemplatesAliasesResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &GetUnstableAdminTemplatesAliasesResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest []AdminTemplateAliases
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
-		var dest N400
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON400 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest N401
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
-		var dest N500
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON500 = &dest
-
-	}
-
-	switch {
-	case rsp.StatusCode == 200:
-		var headers GetUnstableAdminTemplatesAliasesResponse200Headers
-		if values := rsp.Header.Values("X-Next-Token"); len(values) > 0 {
-			var value string
-			if err := runtime.BindStyledParameterWithOptions("simple", "X-Next-Token", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
-				return nil, err
-			}
-			headers.XNextToken = &value
-		}
-		response.Headers200 = &headers
 	}
 
 	return response, nil
