@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.0 (2026-11-27)
+
+
+### Features
+
+* **envd:** let the host turn off localhost port forwarding (c96fee1)
+
+
+### Bug Fixes
+
+* **deps:** update module connectrpc.com/authn to v0.2.0 (06c2e1e)
+* **deps:** update module github.com/grafana/loki/v3 to v3.7.10 (61aa1d6)
+
 ## 0.11.1 (2026-11-23)
 
 
