@@ -1,6 +1,7 @@
 // Package cpus brings the guest's online CPU set to a requested count by writing
 // /sys/devices/system/cpu/cpuN/online. The guest boots with maxcpus= below the vCPU
 // count Firecracker created, so the extra CPUs are possible but offline until asked for.
+// A CPU goes offline only after its interrupts have left it; see interruptPlacer.
 package cpus
 
 import (
@@ -68,6 +69,7 @@ func WithTargetFile(path string) Option {
 type manager struct {
 	logger     zerolog.Logger
 	sys        cpuSysfs
+	interrupts interruptPlacer
 	children   *reaper.Registry
 	targetFile string
 	retryBase  time.Duration
@@ -98,6 +100,7 @@ func New(logger zerolog.Logger, children *reaper.Registry, opts ...Option) Manag
 	m := &manager{
 		logger:     logger,
 		sys:        kernelCPUSysfs{dir: sysfsCPUDir, children: children},
+		interrupts: newKernelInterruptPlacer(children),
 		children:   children,
 		targetFile: defaultTargetFile,
 		retryBase:  defaultRetryBase,
@@ -185,6 +188,11 @@ func (m *manager) run(ctx context.Context) {
 	m.writeStarted.Store(nil)
 
 	for {
+		// envd starts during the template build, so the pins are in every snapshot.
+		// Each change writes them again.
+		if err := m.interrupts.pinFixedInterrupts(); err != nil {
+			m.logger.Warn().Err(err).Msg("cpus: cannot pin interrupts to CPU0")
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -253,12 +261,16 @@ func (m *manager) backoff(attempt int) time.Duration {
 // Every write is checked against the online mask afterwards: the kernel reports success
 // for a no-op write, and taking that at face value would redo the same CPU forever.
 // It reports how many CPUs it changed, also when it fails part way.
+//
+// A CPU whose interrupts do not leave it stays online and fails the run. After a grow
+// the movable interrupts are spread over the online CPUs.
 func (m *manager) reconcile(ctx context.Context) (changed int, err error) {
 	possible, err := m.sys.Possible()
 	if err != nil {
 		return 0, err
 	}
 
+	grew := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return changed, err
@@ -276,6 +288,11 @@ func (m *manager) reconcile(ctx context.Context) (changed int, err error) {
 		var cpu int
 		switch {
 		case len(online) == target:
+			if grew {
+				if err := m.interrupts.placeMovableInterrupts(online); err != nil {
+					m.logger.Warn().Err(err).Msg("cpus: cannot spread interrupts over the online CPUs")
+				}
+			}
 			if changed > 0 {
 				m.logger.Info().Int("online", len(online)).Int("possible", len(possible)).Int("changed", changed).
 					Msg("cpus: online set matches target")
@@ -293,6 +310,11 @@ func (m *manager) reconcile(ctx context.Context) (changed int, err error) {
 			}
 		}
 
+		if !up {
+			if err := m.interrupts.moveInterruptsOff(ctx, cpu, online[:target]); err != nil {
+				return changed, fmt.Errorf("cpu%d stays online: %w", cpu, err)
+			}
+		}
 		if err := m.write(cpu, up); err != nil {
 			return changed, err
 		}
@@ -303,6 +325,7 @@ func (m *manager) reconcile(ctx context.Context) (changed int, err error) {
 			return changed, fmt.Errorf("cpu%d: write reported success but the online mask did not change", cpu)
 		}
 		changed++
+		grew = grew || up
 	}
 }
 

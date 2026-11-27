@@ -134,6 +134,7 @@ func newTestManager(t *testing.T, sys *fakeCPUSysfs) *manager {
 	m, ok := New(zerolog.Nop(), &reaper.Registry{}, WithTargetFile(filepath.Join(t.TempDir(), "cpu-target"))).(*manager)
 	require.True(t, ok)
 	m.sys = sys
+	m.interrupts = testInterruptPlacer(newFakeInterrupts())
 	m.retryBase, m.retryCap, m.maxStalled = 10*time.Millisecond, 40*time.Millisecond, 4
 
 	return m

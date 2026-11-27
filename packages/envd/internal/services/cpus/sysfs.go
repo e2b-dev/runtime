@@ -92,7 +92,11 @@ func (k kernelCPUSysfs) SetOnline(cpu int, online bool) error {
 }
 
 func (k kernelCPUSysfs) readMask(name string) ([]int, error) {
-	f, err := os.Open(filepath.Join(k.dir, name))
+	return readMaskFile(filepath.Join(k.dir, name))
+}
+
+func readMaskFile(path string) ([]int, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +107,7 @@ func (k kernelCPUSysfs) readMask(name string) ([]int, error) {
 		return nil, err
 	}
 	if len(b) > maxMaskBytes {
-		return nil, fmt.Errorf("%s: longer than %d bytes", name, maxMaskBytes)
+		return nil, fmt.Errorf("%s: longer than %d bytes", path, maxMaskBytes)
 	}
 
 	return parseMask(strings.TrimSpace(string(b)))
