@@ -109,6 +109,15 @@ func (c *Client) Prefault(offset int64) (bool, error) {
 	return reply.Installed, err
 }
 
+// InstallMissing installs the missing pages of a byte range through the
+// child's InstallMissing path and returns the bytes it installed.
+func (c *Client) InstallMissing(offset, size int64) (int64, error) {
+	var reply InstallMissingReply
+	err := c.rpc.Call("Paging.InstallMissing", &InstallMissingArgs{Offset: offset, Size: size}, &reply)
+
+	return reply.Installed, err
+}
+
 // PageState returns the tracker state of one page without draining workers.
 func (c *Client) PageState(offset int64) (uint8, error) {
 	var reply PageStateReply

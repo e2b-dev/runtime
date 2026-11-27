@@ -478,6 +478,7 @@ func (s *Sandbox) takeForReboot(ctx context.Context) (*handedOver, error) {
 		releaseRootfs:      releaseRootfs,
 		releasePlane:       releasePlane,
 		executionStartedAt: s.GetExecutionStartedAt(),
+		localParent:        s.localParent.Load(),
 	}
 	if v := s.offlineEnvdVersion.Load(); v != nil {
 		h.envdVersion = *v

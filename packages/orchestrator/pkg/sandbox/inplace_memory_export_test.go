@@ -239,6 +239,63 @@ func TestApplyInPlaceExportUnion_ExcludesFreedPages(t *testing.T) {
 		"the advanced baseline drops the freed page")
 }
 
+// A sandbox with a node-local parent exports every page of it on every
+// pause, whether or not the guest touched it, unless the guest freed it: the
+// snapshot then refers to no page of the parent.
+func TestApplyInPlaceExportUnion_CarriesTheNodeLocalParent(t *testing.T) {
+	t.Parallel()
+
+	s := &Sandbox{}
+	parentPages := roaring.New()
+	parentPages.AddMany([]uint32{0, 1, 2}) // the parent's pages, installed by the fold
+	s.memSealMu.Lock()
+	s.localParentPages = parentPages
+	s.memSealMu.Unlock()
+
+	dirty := roaring.New()
+	dirty.AddMany([]uint32{2, 5}) // the guest rewrote page 2 and wrote page 5
+	empty := roaring.New()
+	empty.Add(1) // and freed page 1
+	meta := header.NewDiffMetadata(int64(header.PageSize), dirty, empty)
+
+	s.applyInPlaceExportUnion(meta, false)
+
+	require.ElementsMatch(t, []uint32{0, 2, 5}, meta.Dirty.ToArray(), "untouched and rewritten pages of the parent are exported")
+	require.ElementsMatch(t, []uint32{1}, meta.Empty.ToArray(), "the freed page stays zero")
+}
+
+// The fold reaches exactly the blocks the node-local parent maps: not its
+// ancestors', not zero ranges.
+func TestBuildBlocks(t *testing.T) {
+	t.Parallel()
+
+	parent, ancestor := uuid.New(), uuid.New()
+	blockSize := uint64(header.PageSize)
+	h, err := header.NewHeader(&header.Metadata{Version: header.MetadataVersionV5, BlockSize: blockSize, Size: 8 * blockSize, Generation: 2, BuildId: parent}, []header.BuildMap{
+		{Offset: 0, Length: 2 * blockSize, BuildId: ancestor},
+		{Offset: 2 * blockSize, Length: 3 * blockSize, BuildId: parent},
+		{Offset: 5 * blockSize, Length: blockSize, BuildId: uuid.Nil},
+		{Offset: 6 * blockSize, Length: blockSize, BuildId: parent, BuildStorageOffset: 3 * blockSize},
+		{Offset: 7 * blockSize, Length: blockSize, BuildId: ancestor, BuildStorageOffset: 2 * blockSize},
+	})
+	require.NoError(t, err)
+
+	require.Equal(t, []uint32{2, 3, 4, 6}, buildBlocks(h, parent).ToArray())
+
+	// Dedup leaves 4 KiB mappings under 2 MiB blocks: a block the parent
+	// covers only in part is still the parent's.
+	hugepage := uint64(header.HugepageSize)
+	pageSize := uint64(header.PageSize)
+	h, err = header.NewHeader(&header.Metadata{Version: header.MetadataVersionV5, BlockSize: hugepage, Size: 2 * hugepage, Generation: 2, BuildId: parent}, []header.BuildMap{
+		{Offset: 0, Length: pageSize, BuildId: ancestor},
+		{Offset: pageSize, Length: pageSize, BuildId: parent},
+		{Offset: 2 * pageSize, Length: 2*hugepage - 2*pageSize, BuildId: ancestor, BuildStorageOffset: pageSize},
+	})
+	require.NoError(t, err)
+
+	require.Equal(t, []uint32{0}, buildBlocks(h, parent).ToArray())
+}
+
 // TestRunFPRResume pins the resume retry/fence choreography without a live
 // FC process (deps-injected, like pollFphDone): the inline attempt, the
 // detached retry, the generation fence that makes a stale retry abandon

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -319,6 +320,20 @@ func (p *Paging) Prefault(args *testharness.PrefaultArgs, reply *testharness.Pre
 	reply.Installed = installed
 
 	return nil
+}
+
+func (p *Paging) InstallMissing(args *testharness.InstallMissingArgs, reply *testharness.InstallMissingReply) error {
+	p.state.mu.Lock()
+	uffd := p.state.uffd
+	p.state.mu.Unlock()
+	if uffd == nil {
+		return errors.New("Paging.InstallMissing called before Lifecycle.Bootstrap")
+	}
+
+	installed, err := uffd.InstallMissing(context.Background(), slices.Values([]block.Range{{Start: args.Offset, Size: args.Size}}))
+	reply.Installed = installed
+
+	return err
 }
 
 func (p *Paging) PageState(args *testharness.PageStateArgs, reply *testharness.PageStateReply) error {

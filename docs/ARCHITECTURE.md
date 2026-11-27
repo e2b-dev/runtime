@@ -1175,7 +1175,19 @@ sequenceDiagram
   admitted and not yet on disk, with the headroom the `pause-admission-disk-headroom-mib`
   flag names left free. The check is off by default; the flag's fallback reads the
   `PAUSE_ADMISSION_DISK_HEADROOM_MIB` environment variable, which is how E2B Embed turns it
-  on. Caller cancellation cannot
+  on. A sandbox restored from a layer only its node holds, a node-local parent, first copies
+  that parent's RAM pages and disk blocks into itself while the guest runs, so the snapshot
+  restores without it. Where the fold meets what any snapshot meets, it answers as that snapshot
+  does. Before it copies, whatever the headroom flag says, it checks that the filesystem can take
+  the parent blocks it still has to copy, with the flag's headroom left free when the flag is on;
+  a short disk is refused as the pause disk check refuses it, and a pause's own disk check runs
+  after the fold. A snapshot that waits for another one's fold is held like one that waits for a
+  checkpoint. A fold that does not finish refuses the snapshot retryably and the next request
+  continues it. A pause kills the sandbox, and a checkpoint answers that it cannot be persisted,
+  when the fold cannot succeed, such as one whose parent's local data is unreadable, or when its
+  own retries have copied nothing for `node-local-parent-fold-grace-milliseconds` (ten minutes by
+  default, negative for never).
+  Snapshot uploads refuse a header that still maps the parent. Caller cancellation cannot
   abandon the snapshot or its RPC result; terminal build-status writes have a separate detached
   ten-second budget. Snapshot uploads and sandbox teardown retain their separate background
   lifetimes. Shutdown drains pauses still in flight — after the HTTP and gRPC drains, before the

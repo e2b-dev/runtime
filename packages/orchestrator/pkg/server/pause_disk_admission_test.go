@@ -245,6 +245,37 @@ func TestAdmitPauseDisk_UnreadableFreeSpaceAdmits(t *testing.T) {
 	reservation.Release()
 }
 
+// A fold's parent blocks are held against the build filesystem while the fold
+// runs, with the flag's check off, and a filesystem that cannot take them
+// refuses the fold. With the flag on, its headroom stays free. An unreadable
+// free space does not refuse.
+func TestReserveFoldDisk(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	isShort := func(err error) bool {
+		_, short := errors.AsType[*buildDiskShortError](err)
+
+		return short
+	}
+
+	s := diskAdmissionTestServer(t, -1, 10<<20)
+	release, err := s.reserveFoldDisk(ctx, 6<<20)
+	require.NoError(t, err)
+	_, err = s.reserveFoldDisk(ctx, 6<<20)
+	require.True(t, isShort(err), "the fold in progress holds its blocks: %v", err)
+	release()
+	assert.Zero(t, s.buildDisk.reserved.Load())
+
+	_, err = diskAdmissionTestServer(t, 5, 10<<20).reserveFoldDisk(ctx, 6<<20)
+	require.True(t, isShort(err), "the flag's 5 MiB of headroom stay free: %v", err)
+
+	s.buildDisk.available = func() (int64, error) { return 0, errors.New("statfs failed") }
+	release, err = s.reserveFoldDisk(ctx, 100<<20)
+	require.NoError(t, err)
+	release()
+}
+
 func TestStorageSharesDisk(t *testing.T) {
 	t.Parallel()
 

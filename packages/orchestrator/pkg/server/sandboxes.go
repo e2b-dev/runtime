@@ -29,6 +29,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/envdbin"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
@@ -98,9 +99,16 @@ const (
 
 	killReasonUnknown = "unknown"
 	// killReasonSealFailed: the pause-path kill of a sandbox that can never be
-	// validly persisted again — a latched in-place seal failure, or a parent
+	// validly persisted again — a latched in-place seal failure or a parent
 	// memfile dedup that failed for good.
 	killReasonSealFailed = "seal_failed"
+	// killReasonFoldFailed: the pause-path kill of a sandbox whose node-local
+	// parent can never be folded, so no snapshot of it can be taken.
+	killReasonFoldFailed = "fold_failed"
+	// killReasonFoldGraceExpired: the pause-path kill of a sandbox whose
+	// retried fold made no progress for longer than its grace
+	// (featureflags.NodeLocalParentFoldGraceMs).
+	killReasonFoldGraceExpired = "fold_grace_expired"
 	// killReasonResumeFailed: the in-place resume after a checkpoint failed
 	// and the orchestrator tore the stuck-paused VM down (ErrSandboxLost).
 	// Accurate for BOTH teardown sites even when the chain started with a
@@ -1799,7 +1807,7 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 	// The wait for a reboot ends shortly before the caller's deadline: a boot
 	// still running then is a retryable refusal the API restores the record
 	// on, not an expired RPC.
-	awaitCtx, cancelAwait := s.pauseRebootWaitCtx(ctx)
+	awaitCtx, cancelAwait := s.pauseWaitCtx(ctx)
 	sbx, ok, waitedForBoot, awaitErr := s.sandboxFactory.Sandboxes.AwaitBootWaited(awaitCtx, in.GetSandboxId())
 	cancelAwait()
 	if awaitErr != nil {
@@ -1863,6 +1871,7 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 	// Flag-gated admission pre-flight: refuse retryably BEFORE any destructive
 	// step while the parent memfile header is still deduplicating.
 	var latchedErr error
+	killReason := killReasonSealFailed
 	if graceMs := s.featureFlags.IntFlag(ctx, featureflags.PauseAdmissionGraceMs); graceMs >= 0 {
 		outcome, waited, admitErr := sbx.AwaitSnapshotAdmission(ctx, time.Duration(graceMs)*time.Millisecond, !filesystemOnly)
 		s.recordPauseAdmission(ctx, sbx.Runtime.TeamID, "pause", outcome, waited)
@@ -1910,8 +1919,25 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 		envdUnresponsive = unresponsive
 	}
 
-	var diskReservation *pauseDiskReservation
 	if persistable {
+		refusal, foldErr := s.foldBeforeSnapshot(ctx, sbx, !filesystemOnly, "pause")
+		if refusal != nil {
+			return nil, refusal
+		}
+		// Permanent: killed below like a latched seal failure.
+		latchedErr = foldErr
+		switch {
+		case errors.Is(foldErr, errFoldGraceExpired):
+			killReason = killReasonFoldGraceExpired
+		case foldErr != nil:
+			killReason = killReasonFoldFailed
+		}
+	}
+
+	// After the fold: its blocks are in the writable cache, which the
+	// estimate counts once for the export and free space already leaves out.
+	var diskReservation *pauseDiskReservation
+	if persistable && latchedErr == nil {
 		reservation, refuseErr := s.admitPauseDisk(ctx, sbx, filesystemOnly)
 		if refuseErr != nil {
 			return nil, refuseErr
@@ -1944,8 +1970,9 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 	sbxlogger.E(sbx).Info(ctx, "Pausing sandbox")
 
 	// A latched in-place seal failure — or a parent memfile dedup that failed
-	// for good, found by the pre-flight — means this sandbox can never be
-	// validly persisted again. Kill it promptly and name the cause: refusing would NOT
+	// for good, found by the pre-flight, or a fold of a node-local parent
+	// that failed for good or outlasted its grace — means this sandbox can
+	// never be validly persisted again. Kill it promptly and name the cause: refusing would NOT
 	// preserve it — the API pause chain has already deleted the routing entry
 	// and removes the store record regardless of this RPC's result, so a
 	// refused pause leaves a live VM that the orphan reconciler kills ~20s
@@ -1969,7 +1996,7 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 		// the event stream shows the sandbox start and then simply go silent
 		// (MarkStopping above hides it from the orphan reconciler, so nothing
 		// downstream fills the gap).
-		s.emitSandboxKilled(ctx, sbx, killReasonSealFailed)
+		s.emitSandboxKilled(ctx, sbx, killReason)
 
 		return nil, status.Errorf(codes.Internal, "sandbox '%s' cannot be persisted, killing it: %s", in.GetSandboxId(), persistErr)
 	}
@@ -2252,6 +2279,17 @@ func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpo
 
 			return nil, status.Errorf(codes.FailedPrecondition, "sandbox '%s' cannot be persisted: %s", in.GetSandboxId(), admitErr)
 		}
+	}
+
+	// Before the start gate, so a long fold holds no start slot.
+	refusal, foldErr := s.foldBeforeSnapshot(ctx, sbx, !fsOnly, "checkpoint")
+	if refusal != nil {
+		return nil, refusal
+	}
+	if foldErr != nil {
+		sbxlogger.E(sbx).Warn(ctx, "Refusing checkpoint: sandbox cannot be persisted", zap.Error(foldErr))
+
+		return nil, status.Errorf(codes.FailedPrecondition, "sandbox '%s' cannot be persisted: %s", in.GetSandboxId(), foldErr)
 	}
 
 	// Acquire the starting semaphore before resuming, same as Create/Pause.
@@ -4253,10 +4291,10 @@ func (s *Server) pauseHasCaptureBudget(ctx context.Context) bool {
 	return time.Until(deadline) >= budget
 }
 
-// pauseRebootWaitCtx bounds a pause's wait for a reboot in place to the
-// caller's deadline less the time its answer needs; without a deadline the
-// wait is the boot's own.
-func (s *Server) pauseRebootWaitCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+// pauseWaitCtx bounds what a pause waits for before it commits, a reboot in
+// place or a fold, to the caller's deadline less the time its answer needs;
+// without a deadline the wait is the operation's own.
+func (s *Server) pauseWaitCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		return ctx, func() {}
@@ -4292,4 +4330,116 @@ func (s *Server) pauseHeldElsewhere(sandboxID string) error {
 
 		return nil
 	}
+}
+
+// foldBeforeSnapshot folds a sandbox's node-local parent while the guest
+// still runs, before a pause or checkpoint (rpc) commits. Where the fold
+// meets what a snapshot without one already meets, it answers as that
+// snapshot does. refusal is a retryable answer: the sandbox still depends on
+// its previous node, another snapshot is folding it (held like a checkpoint
+// in progress), the node is short of disk for the fold (refused as the pause
+// disk check refuses), the fold did not finish, or it left too little time
+// for the capture. A retry continues the fold where it stopped. err is a
+// fold that cannot succeed (permanentFoldError), or one whose own retries
+// copied nothing for longer than NodeLocalParentFoldGraceMs
+// (errFoldGraceExpired). Pause then kills the sandbox as one it cannot
+// persist, and Checkpoint answers that it cannot be persisted.
+func (s *Server) foldBeforeSnapshot(ctx context.Context, sbx *sandbox.Sandbox, withMemory bool, rpc string) (refusal, err error) {
+	if _, ok := sbx.NodeLocalParent(); !ok {
+		return nil, nil
+	}
+
+	arrived := time.Now()
+	foldCtx, cancel := s.pauseWaitCtx(ctx)
+	defer cancel()
+	folded, err := sbx.FoldNodeLocalParent(foldCtx, withMemory, s.reserveFoldDisk)
+	id := sbx.Runtime.SandboxID
+	code := codes.ResourceExhausted
+	if rpc == "checkpoint" {
+		code = codes.FailedPrecondition
+	}
+	refuse := func(outcome sandbox.SnapshotAdmissionOutcome, message string, fields ...zap.Field) error {
+		s.recordPauseAdmission(ctx, sbx.Runtime.TeamID, rpc, outcome, 0)
+		sbxlogger.I(sbx).Warn(ctx, "Refusing the snapshot: "+message, append(fields, zap.String("rpc", rpc), zap.Error(err))...)
+
+		return checkpointInProgressStatus(code, "sandbox '%s' is still preparing its snapshot, please retry", id).Err()
+	}
+	short, diskShort := errors.AsType[*buildDiskShortError](err)
+	switch {
+	case err == nil && folded && !s.pauseHasCaptureBudget(ctx):
+		return refuse(sandbox.SnapshotAdmissionFoldPending, "the node-local parent fold left too little time for the capture"), nil
+	case err == nil:
+		return nil, nil
+	case errors.Is(err, sandbox.ErrSourceDependent):
+		s.recordPauseAdmission(ctx, sbx.Runtime.TeamID, rpc, sandbox.SnapshotAdmissionSourceDependent, 0)
+		sbxlogger.I(sbx).Info(ctx, "Refusing the snapshot: the sandbox still reads its previous node", zap.String("rpc", rpc))
+
+		return checkpointInProgressStatus(code, "sandbox '%s' is being migrated, please retry", id).Err(), nil
+	case ctx.Err() != nil:
+		return status.FromContextError(ctx.Err()).Err(), nil
+	// A node condition, as for any snapshot: the node does not hold it
+	// against the sandbox's grace.
+	case diskShort:
+		return s.refuseDiskShort(ctx, sbx, rpc, short), nil
+	// Another snapshot holds the fold, as a checkpoint holds a sandbox: its
+	// progress is not this request's, so the wait starts no episode.
+	case errors.Is(err, sandbox.ErrFoldInProgress):
+		return refuse(sandbox.SnapshotAdmissionFoldPending, "another snapshot is folding the node-local parent"), nil
+	// A guest that powered off during a fold with memory is captured
+	// disk-only on the retry, whatever stopped the memory fold. A disk-only
+	// fold has nothing to drop: its permanent error stays permanent.
+	case permanentFoldError(err) && (!withMemory || !sbx.GuestPoweredOff()):
+		s.recordPauseAdmission(ctx, sbx.Runtime.TeamID, rpc, sandbox.SnapshotAdmissionFoldFailed, 0)
+
+		return nil, fmt.Errorf("fold the node-local parent: %w", err)
+	default:
+		// The episode is told by when the retry arrived: a fold cut by its
+		// deadline is refused long after.
+		pendingFor := time.Since(sbx.RecordFoldRefusal(arrived, time.Now()))
+		graceMs := s.featureFlags.IntFlag(ctx, featureflags.NodeLocalParentFoldGraceMs)
+		if graceMs >= 0 && pendingFor >= time.Duration(graceMs)*time.Millisecond {
+			s.recordPauseAdmission(ctx, sbx.Runtime.TeamID, rpc, sandbox.SnapshotAdmissionFoldGraceExpired, 0)
+
+			return nil, fmt.Errorf("%w for %s: %w", errFoldGraceExpired, pendingFor.Round(time.Second), err)
+		}
+
+		return refuse(sandbox.SnapshotAdmissionFoldPending, "folding the node-local parent did not finish", zap.Duration("fold_pending_for", pendingFor)), nil
+	}
+}
+
+// reserveFoldDisk holds bytes, the parent blocks a fold still copies into the
+// writable cache, against the filesystem holding that cache, which every
+// shipped layout keeps on the build directory's. It holds them while the fold
+// runs (reserveBuildDisk); free space counts them once written. A filesystem
+// that cannot take them refuses the fold with a *buildDiskShortError: the
+// blocks stay in the cache, so a fold that filled the disk would keep it
+// full. An unreadable free space does not stop the fold, as in
+// admitPauseDisk.
+func (s *Server) reserveFoldDisk(ctx context.Context, bytes int64) (func(), error) {
+	reservation, err := s.reserveBuildDisk(ctx, bytes)
+	if _, short := errors.AsType[*buildDiskShortError](err); short {
+		return nil, err
+	}
+
+	return reservation.Release, nil
+}
+
+// errFoldGraceExpired ends a fold whose retries copied nothing for longer
+// than its grace.
+var errFoldGraceExpired = errors.New("folding the node-local parent has made no progress")
+
+// permanentFoldError reports whether no retry of a failed fold can succeed:
+// the sandbox cannot fold, an earlier seal failed for good, a layer it reads
+// is gone from storage, or reading the parent's own data faulted, as a bad
+// sector under its local file does. A fault in the writable cache (a full
+// disk), a deadline, a reset connection, memory pressure and every other
+// failure can pass, so they are retried.
+func permanentFoldError(err error) bool {
+	_, fault := errors.AsType[*block.MemoryFaultError](err)
+	_, backing := errors.AsType[*block.CacheBackingError](err)
+
+	return errors.Is(err, sandbox.ErrNodeLocalParentUnsupported) ||
+		errors.Is(err, build.ErrDeferredSealFailed) ||
+		errors.Is(err, storage.ErrObjectNotExist) ||
+		fault && !backing
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net"
 	"os"
 	"sync"
@@ -131,6 +132,17 @@ func (u *Uffd) Prefault(ctx context.Context, offset int64, data []byte) (install
 	}
 
 	return handler.Prefault(ctx, offset, data)
+}
+
+// InstallMissing installs the pages of ranges the guest does not have from
+// the memory source (userfaultfd.Userfaultfd.InstallMissing).
+func (u *Uffd) InstallMissing(ctx context.Context, ranges iter.Seq[block.Range]) (int64, error) {
+	handler, err := u.handler.WaitWithContext(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get uffd: %w", err)
+	}
+
+	return handler.InstallMissing(ctx, ranges)
 }
 
 func (u *Uffd) Start(ctx context.Context) error {

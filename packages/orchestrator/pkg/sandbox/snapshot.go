@@ -64,6 +64,10 @@ type Snapshot struct {
 	// MemorySnapshot.BlockSize.)
 	RootfsBlockSize uint64
 
+	// nodeLocalParent is the node-local parent the pause folded, which no
+	// header of the snapshot may map to: only this node holds it.
+	nodeLocalParent uuid.UUID
+
 	cleanup *Cleanup
 }
 

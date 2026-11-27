@@ -10,6 +10,8 @@ import (
 	"os"
 	"sync/atomic"
 
+	"github.com/RoaringBitmap/roaring/v2"
+
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
@@ -165,6 +167,49 @@ func (o *Overlay) FoldSealing() (*Cache, error) {
 	}
 
 	return o.ReleaseSealing(), nil
+}
+
+// FillMissingFromBase copies each block of blocks (block indexes at the
+// overlay's block size) from the base device into the writable cache where
+// the cache does not hold it yet, so the cache no longer depends on the base
+// for them, and returns about how many bytes it copied. A block the guest
+// wrote or zeroed keeps its content, also when the write races the copy. It
+// refuses while a cache is sealing: the copied base blocks would shadow the
+// sealing cache's newer ones. A cache page the disk cannot back fails it with
+// a CacheBackingError.
+func (o *Overlay) FillMissingFromBase(ctx context.Context, blocks *roaring.Bitmap) (int64, error) {
+	if o.sealing.Load() != nil {
+		return 0, errors.New("a previous cache is still sealing")
+	}
+
+	cache := o.cache.Load()
+	var filled int64
+	err := RunFaultSafe(ctx, func() error {
+		var err error
+		filled, err = cache.fillMissing(blocks, func(p []byte, off int64) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			_, err := o.device.ReadAt(ctx, p, off)
+
+			return err
+		})
+
+		return err
+	})
+
+	return filled, cache.backingError(err)
+}
+
+// UncachedBlocks counts the blocks of blocks the writable cache holds
+// nothing for: those FillMissingFromBase would still copy.
+func (o *Overlay) UncachedBlocks(blocks *roaring.Bitmap) (uint64, error) {
+	meta, err := o.cache.Load().DiffMetadata()
+	if err != nil {
+		return 0, err
+	}
+
+	return blocks.GetCardinality() - blocks.AndCardinality(roaring.Or(meta.Dirty, meta.Empty)), nil
 }
 
 // CacheSize reports what the writable cache and, while one is sealing, the

@@ -668,6 +668,14 @@ type Sandbox struct {
 	// pause, yet the base template does not hold its content. Guarded by
 	// memSealMu.
 	inPlaceExportedDirty *roaring.Bitmap
+	// localParentPages are the memory pages of the node-local parent,
+	// installed by FoldNodeLocalParent: every
+	// memory export carries them unless the guest freed them. Guarded by
+	// memSealMu.
+	localParentPages *roaring.Bitmap
+	// localParent is the layer the sandbox was restored from when only this
+	// node holds it, if any (SetNodeLocalParent).
+	localParent atomic.Pointer[nodeLocalParent]
 
 	// fprPauseGen counts free-page-reporting pauses on this sandbox. A
 	// detached FPR-resume retry loop captures the generation it belongs to
@@ -675,7 +683,7 @@ type Sandbox struct {
 	// late resume cannot undo the newer window's pause.
 	fprPauseGen atomic.Uint64
 
-	// memSealMu guards memSealDone and inPlaceExportedDirty.
+	// memSealMu guards memSealDone, inPlaceExportedDirty and localParentPages.
 	memSealMu sync.Mutex
 	// memSealDone is resolved when the most recent in-place background CoW
 	// memory capture of this sandbox has completed (see waitForMemorySeal).
@@ -1299,6 +1307,9 @@ type handedOver struct {
 	// started; the network admission treats a started execution as one it
 	// already placed.
 	executionStartedAt time.Time
+	// localParent is the node-local parent under the overlay, which the
+	// next lifecycle's snapshots must still fold; nil when there is none.
+	localParent *nodeLocalParent
 }
 
 type CreateOption func(*createOptions)
@@ -1605,6 +1616,9 @@ func (f *Factory) CreateSandbox(
 	}
 	if h := createOpts.handedOver; h != nil && !h.executionStartedAt.IsZero() {
 		sbx.SetExecutionStartedAt(h.executionStartedAt)
+	}
+	if h := createOpts.handedOver; h != nil && h.localParent != nil {
+		sbx.localParent.Store(h.localParent)
 	}
 
 	sbx.updateAdmission.initialize()
@@ -3243,6 +3257,14 @@ func (s *Sandbox) Pause(
 		return nil, fmt.Errorf("previous memory capture did not complete: %w", err)
 	}
 
+	// Fold a node-local parent before anything freezes, so a failure
+	// leaves the sandbox running. The server's pause and checkpoint handlers
+	// fold earlier, before they commit and with their disk check, which makes
+	// this a no-op for them.
+	if _, err := s.FoldNodeLocalParent(ctx, !pauseOpts.filesystemSnapshot, nil); err != nil {
+		return nil, err
+	}
+
 	// Stop a post-checkpoint envd re-init before anything freezes the guest, so a held one
 	// writes nothing after the pre-pause freeze. Here, after the waits above and before
 	// anything is torn down, so a Pause that fails on the waits has not cancelled it.
@@ -3657,6 +3679,8 @@ func (s *Sandbox) Pause(
 		startMemSeal(context.WithoutCancel(ctx))
 	}
 
+	localParent, _ := s.NodeLocalParent()
+
 	return &Snapshot{
 		MemoryExportDeferred: memExportDeferred,
 		Snapfile:             snapfile,
@@ -3670,6 +3694,8 @@ func (s *Sandbox) Pause(
 		RootfsBlockSize:      originalRootfs.Header().Metadata.BlockSize,
 
 		BuildID: buildID,
+
+		nodeLocalParent: localParent,
 
 		cleanup: cleanup,
 	}, nil
@@ -3735,14 +3761,9 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	// unreadable on a cold or cross-node resume. DurableHeader waits for the
 	// deduped header if a provisional swap is still pending; devices without one
 	// return their current header immediately.
-	memfileHeader := originalMemfile.Header()
-	if dh, ok := originalMemfile.(interface {
-		DurableHeader(ctx context.Context) (*header.Header, error)
-	}); ok {
-		memfileHeader, err = dh.DurableHeader(ctx)
-		if err != nil {
-			return MemorySnapshot{}, nil, fmt.Errorf("failed to resolve durable memfile header: %w", err)
-		}
+	memfileHeader, err := durableHeader(ctx, originalMemfile)
+	if err != nil {
+		return MemorySnapshot{}, nil, fmt.Errorf("failed to resolve durable memfile header: %w", err)
 	}
 
 	// Dirty-source selection: a sandbox resumed with use_sync_wp can derive
@@ -3973,6 +3994,11 @@ func (s *Sandbox) applyInPlaceExportUnion(meta *header.DiffMetadata, advanceBase
 		// Disjoint by construction now; enforced anyway because downstream
 		// MergeMappings lets EMPTY win on overlap.
 		meta.Empty.AndNot(meta.Dirty)
+	}
+	if s.localParentPages != nil {
+		parentPages := s.localParentPages.Clone()
+		parentPages.AndNot(meta.Empty)
+		meta.Dirty.Or(parentPages)
 	}
 	if advanceBaseline {
 		s.inPlaceExportedDirty = meta.Dirty.Clone()
@@ -4372,6 +4398,11 @@ func (s *Sandbox) MemoryPrefetchData(ctx context.Context) (block.PrefetchData, e
 // deduplicated whatever the flag's "enabled" says, behind
 // build-layer-memfile-dedup, and keeps its raw diff when the dedup fails.
 func (s *Sandbox) memfileDedup(ctx context.Context, useCase SnapshotUseCase) (block.DedupOptions, bool) {
+	// Dedup maps a page equal to the parent's back to the parent's layer,
+	// which for a sandbox with a node-local parent may be that parent.
+	if _, ok := s.NodeLocalParent(); ok {
+		return block.DedupOptions{}, false
+	}
 	ld := sandboxLDContext(s.Runtime, s.Config)
 	cfg := s.featureFlags.JSONFlag(ctx, featureflags.MemfileDiffDedupFlag, ld).AsValueMap()
 	layer := useCase == SnapshotUseCaseBuild &&
@@ -5007,6 +5038,19 @@ const (
 	// the memory snapshot was taken anyway, recorded as taken over an
 	// unresponsive agent; counted apart from the refusals.
 	SnapshotAdmissionEnvdUnhealthyProceeded SnapshotAdmissionOutcome = "envd_unhealthy_proceeded"
+	// SnapshotAdmissionSourceDependent: the sandbox still reads its
+	// node-local parent from the node it came from; refused retryably.
+	SnapshotAdmissionSourceDependent SnapshotAdmissionOutcome = "source_dependent"
+	// SnapshotAdmissionFoldPending: folding the node-local parent did not
+	// finish, or left too little time for the capture; refused retryably.
+	SnapshotAdmissionFoldPending SnapshotAdmissionOutcome = "fold_pending"
+	// SnapshotAdmissionFoldFailed: the node-local parent can never be
+	// folded; not retryable.
+	SnapshotAdmissionFoldFailed SnapshotAdmissionOutcome = "fold_failed"
+	// SnapshotAdmissionFoldGraceExpired: retries of the fold made no progress
+	// for longer than node-local-parent-fold-grace-milliseconds; not
+	// retryable.
+	SnapshotAdmissionFoldGraceExpired SnapshotAdmissionOutcome = "fold_grace_expired"
 )
 
 // rootfsCacheSizer is the optional capability of a rootfs provider to report

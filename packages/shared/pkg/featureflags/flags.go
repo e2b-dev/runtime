@@ -1043,6 +1043,17 @@ var (
 	// a constant and the flag is retired with it.
 	AutoPauseEnvdGraceMs = NewIntFlag("auto-pause-envd-grace-milliseconds", 120000)
 
+	// NodeLocalParentFoldGraceMs is how long a node refuses, retryably, the
+	// snapshots of a sandbox whose node-local parent fold makes no progress,
+	// before it treats the sandbox as one it can never persist: a pause then
+	// kills it. The grace runs from the first refusal of an episode of
+	// retries, each arriving within 30 s of the previous refusal, in which
+	// the fold ran and copied nothing. A node short of disk for the fold and
+	// a wait for another snapshot's fold do not count. Sign
+	// convention as AutoPauseOverstayBudgetMs: negative never, 0 at the first
+	// refusal, positive the grace.
+	NodeLocalParentFoldGraceMs = NewIntFlag("node-local-parent-fold-grace-milliseconds", 600000)
+
 	// MaxConcurrentSnapshotUpserts limits concurrent UpsertSnapshot calls (pause + snapshot template paths).
 	// 0 or negative disables throttling (unlimited concurrency).
 	MaxConcurrentSnapshotUpserts = NewIntFlag("max-concurrent-snapshot-upserts", 0)
