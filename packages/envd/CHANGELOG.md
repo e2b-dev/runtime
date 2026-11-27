@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.1 (2026-11-27)
+
+
+### Bug Fixes
+
+* **envd:** move interrupts off a CPU before it goes offline (2026403)
+
 ## 0.12.0 (2026-11-27)
 
 
