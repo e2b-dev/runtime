@@ -6,9 +6,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httptrace"
 	"net/url"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,7 +53,7 @@ func TestPoolReusesClientAcrossInsecureSkipTLSVerify(t *testing.T) {
 			require.NotNil(t, client)
 
 			assert.Same(t, client, p.Get(t.Context(), testDestination("lifecycle", !tt.first)))
-			assert.Equal(t, tt.first, client.transport.TLSClientConfig != nil)
+			assert.Equal(t, tt.first, client.transport.TLSClientConfig.InsecureSkipVerify)
 		})
 	}
 }
@@ -66,8 +68,83 @@ func TestPoolBuildsOneClientPerConnectionKey(t *testing.T) {
 
 	assert.NotSame(t, first, second)
 	assert.Equal(t, 2, p.Size())
-	assert.NotNil(t, first.transport.TLSClientConfig)
-	assert.Nil(t, second.transport.TLSClientConfig)
+	assert.True(t, first.transport.TLSClientConfig.InsecureSkipVerify)
+	assert.False(t, second.transport.TLSClientConfig.InsecureSkipVerify)
+}
+
+// Without keep-alive every request dials again, so only a kept session spares
+// the second connection a full handshake. The test server's certificate is
+// self-signed, so the destination skips verification; a verified session is
+// kept the same way and checked against the server's name again on resume.
+func TestPoolResumesTLSSessionOnNewConnection(t *testing.T) {
+	t.Parallel()
+
+	resumed := make(chan bool, 2)
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		resumed <- r.TLS.DidResume
+	}))
+	upstream.StartTLS()
+	t.Cleanup(upstream.Close)
+
+	p := New(4, 1, time.Second, true)
+	d := testDestination("tls", true)
+	var err error
+	d.Url, err = url.Parse(upstream.URL)
+	require.NoError(t, err)
+	client := p.Get(t.Context(), d)
+
+	for range 2 {
+		ctx, release, err := client.Acquire(t.Context())
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		client.ServeHTTP(w, httptest.NewRequestWithContext(WithDestination(ctx, d), http.MethodGet, "/", nil))
+		release()
+		require.Equal(t, http.StatusOK, w.Code)
+	}
+
+	assert.False(t, <-resumed, "the first connection has no session to resume")
+	assert.True(t, <-resumed, "the second connection resumes the first one's session")
+	assert.EqualValues(t, 2, p.TotalConnections())
+}
+
+// Copying a response must not cost a fresh buffer each time. The measurement
+// covers the whole exchange, the upstream server's side included, so it stays
+// under one copy buffer only while that buffer is reused.
+//
+//nolint:paralleltest // TotalAlloc is process-wide, so a concurrent test's allocations land in the measurement.
+func TestProxyClientReusesCopyBuffers(t *testing.T) {
+	body := strings.Repeat("x", 1<<10)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(upstream.Close)
+
+	p := New(4, 1, time.Second, false)
+	d := testDestination("plain", false)
+	var err error
+	d.Url, err = url.Parse(upstream.URL)
+	require.NoError(t, err)
+	client := p.Get(t.Context(), d)
+
+	serve := func() {
+		ctx, release, err := client.Acquire(t.Context())
+		require.NoError(t, err)
+		defer release()
+		w := httptest.NewRecorder()
+		client.ServeHTTP(w, httptest.NewRequestWithContext(WithDestination(ctx, d), http.MethodGet, "/", nil))
+		require.Equal(t, body, w.Body.String())
+	}
+	serve() // dials, so the measured requests reuse the connection
+
+	const responses = 200
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range responses {
+		serve()
+	}
+	runtime.ReadMemStats(&after)
+
+	assert.Less(t, (after.TotalAlloc-before.TotalAlloc)/responses, uint64(copyBufferSize))
 }
 
 // The wrap decorates the transport once per key, with that key, and the
