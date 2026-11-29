@@ -5,23 +5,21 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/grafana/loki/v3/pkg/loghttp"
-	"github.com/grafana/loki/v3/pkg/logproto"
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs"
 )
 
-func ResponseMapper(ctx context.Context, res *loghttp.QueryResponse, offset int32, direction logproto.Direction) ([]logs.LogEntry, error) {
+func ResponseMapper(ctx context.Context, res *QueryResponse, offset int32, direction logs.Direction) ([]logs.LogEntry, error) {
 	logsCrawled := int32(0)
 	logEntries := make([]logs.LogEntry, 0)
 
-	if res.Data.Result.Type() != loghttp.ResultTypeStream {
-		return nil, fmt.Errorf("unexpected value type received from loki query fetch: %s", res.Data.Result.Type())
+	if res.ResultType != ResultTypeStreams {
+		return nil, fmt.Errorf("unexpected value type received from loki query fetch: %s", res.ResultType)
 	}
 
-	for _, stream := range res.Data.Result.(loghttp.Streams) {
+	for _, stream := range res.Streams {
 		for _, entry := range stream.Entries {
 			fields, err := logs.FlatJsonLogLineParser(entry.Line)
 			if err != nil {
@@ -61,7 +59,7 @@ func ResponseMapper(ctx context.Context, res *loghttp.QueryResponse, offset int3
 
 	// Sort logs by timestamp (they are returned by the time they arrived in Loki)
 	slices.SortFunc(logEntries, func(a, b logs.LogEntry) int {
-		if direction == logproto.BACKWARD {
+		if direction == logs.DirectionBackward {
 			return b.Timestamp.Compare(a.Timestamp)
 		}
 

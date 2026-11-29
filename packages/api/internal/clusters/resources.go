@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/grafana/loki/v3/pkg/logproto"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -95,16 +94,16 @@ func logDirectionToTemplateManagerDirection(direction api.LogsDirection) templat
 	}
 }
 
-func apiLogDirectionToLokiProtoDirection(direction *api.LogsDirection) logproto.Direction {
+func apiLogDirectionToLogsDirection(direction *api.LogsDirection) logs.Direction {
 	if direction == nil {
-		return logproto.FORWARD
+		return logs.DirectionForward
 	}
 
 	if *direction == api.LogsDirectionBackward {
-		return logproto.BACKWARD
+		return logs.DirectionBackward
 	}
 
-	return logproto.FORWARD
+	return logs.DirectionForward
 }
 
 func apiLogDirectionToEdgeSandboxLogsDirection(direction *api.LogsDirection) *edgeapi.V1SandboxLogsParamsDirection {

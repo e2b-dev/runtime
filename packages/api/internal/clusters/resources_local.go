@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/grafana/loki/v3/pkg/logproto"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -227,7 +226,7 @@ func (l *LocalClusterResourceProvider) GetSandboxLogs(ctx context.Context, teamI
 	case l.queryLogsProvider == nil:
 		err = errNoLogStore
 	default:
-		raw, err = l.queryLogsProvider.QuerySandboxLogs(ctx, teamID, sandboxID, start, end, limit, apiLogDirectionToLokiProtoDirection(qDirection), level, search)
+		raw, err = l.queryLogsProvider.QuerySandboxLogs(ctx, teamID, sandboxID, start, end, limit, apiLogDirectionToLogsDirection(qDirection), level, search)
 	}
 	if err != nil {
 		return api.SandboxLogs{}, &api.APIError{
@@ -276,7 +275,7 @@ func (l *LocalClusterResourceProvider) GetBuildLogs(
 	if l.readFromClickhouse(ctx) {
 		persistentFetcher = l.logsFromClickhouse(ctx, teamID, templateID, buildID, start, end, int(limit), offset, level, apiLogDirectionToSandboxLogsSortOrder(&direction))
 	} else {
-		persistentFetcher = l.logsFromLocalLoki(ctx, templateID, buildID, start, end, int(limit), offset, level, apiLogDirectionToLokiProtoDirection(&direction))
+		persistentFetcher = l.logsFromLocalLoki(ctx, templateID, buildID, start, end, int(limit), offset, level, apiLogDirectionToLogsDirection(&direction))
 	}
 
 	return getBuildLogsWithSources(ctx, l.instances, nodeID, templateID, buildID, offset, limit, level, cursor, direction, source, persistentFetcher)
@@ -299,7 +298,7 @@ func (l *LocalClusterResourceProvider) logsFromClickhouse(ctx context.Context, t
 	}
 }
 
-func (l *LocalClusterResourceProvider) logsFromLocalLoki(ctx context.Context, templateID string, buildID string, start time.Time, end time.Time, limit int, offset int32, level *logs.LogLevel, direction logproto.Direction) logSourceFunc {
+func (l *LocalClusterResourceProvider) logsFromLocalLoki(ctx context.Context, templateID string, buildID string, start time.Time, end time.Time, limit int, offset int32, level *logs.LogLevel, direction logs.Direction) logSourceFunc {
 	return func() ([]logs.LogEntry, *api.APIError) {
 		if l.queryLogsProvider == nil {
 			return nil, &api.APIError{
