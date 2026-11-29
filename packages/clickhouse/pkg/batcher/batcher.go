@@ -80,6 +80,11 @@ type Batcher[T any] struct {
 	// while the queue is less than half full. Nil disables retries.
 	ShouldRetry func(error) bool
 
+	// FailureReason names why a batch's last BatcherFunc call failed. The name
+	// becomes the "reason" attribute of the failure metrics, so it must come
+	// from a small fixed set. Nil leaves the attribute out.
+	FailureReason func(error) string
+
 	// Synchronization primitives.
 	mu      sync.RWMutex
 	ch      chan T
@@ -126,19 +131,25 @@ type BatcherOptions struct {
 	// ShouldRetry reports whether a failed BatcherFunc call may run again on
 	// the same batch. Nil disables retries.
 	ShouldRetry func(error) bool
+
+	// FailureReason names why a batch's last BatcherFunc call failed, as the
+	// "reason" attribute of the failure metrics. It must return one of a small
+	// fixed set of names. Nil leaves the attribute out.
+	FailureReason func(error) string
 }
 
 // NewBatcher creates a new Batcher with the given parameters.
 func NewBatcher[T any](fn BatcherFunc[T], cfg BatcherOptions) (*Batcher[T], error) {
 	b := &Batcher[T]{
-		Func:         fn,
-		flags:        cfg.FeatureFlags,
-		name:         cfg.Name,
-		MaxBatchSize: cfg.MaxBatchSize,
-		MaxDelay:     cfg.MaxDelay,
-		QueueSize:    cfg.QueueSize,
-		ErrorHandler: cfg.ErrorHandler,
-		ShouldRetry:  cfg.ShouldRetry,
+		Func:          fn,
+		flags:         cfg.FeatureFlags,
+		name:          cfg.Name,
+		MaxBatchSize:  cfg.MaxBatchSize,
+		MaxDelay:      cfg.MaxDelay,
+		QueueSize:     cfg.QueueSize,
+		ErrorHandler:  cfg.ErrorHandler,
+		ShouldRetry:   cfg.ShouldRetry,
+		FailureReason: cfg.FailureReason,
 
 		attrs: metric.WithAttributeSet(attribute.NewSet(attribute.String("batcher", cfg.Name))),
 	}
@@ -264,14 +275,19 @@ func (b *Batcher[T]) processBatches(ctx context.Context) {
 
 		mFlushWaitDuration.Record(ctx, time.Since(batchStartTime).Milliseconds(), b.attrs)
 		start := time.Now()
-		result := "success"
+		outcome := []attribute.KeyValue{attribute.String("result", "success")}
 		if err := b.call(ctx, batch); err != nil {
-			result = "error"
-			mItemsFailed.Add(ctx, int64(len(batch)), b.attrs)
+			outcome[0] = attribute.String("result", "error")
+			var reason []attribute.KeyValue
+			if b.FailureReason != nil {
+				reason = append(reason, attribute.String("reason", b.FailureReason(err)))
+			}
+			outcome = append(outcome, reason...)
+			mItemsFailed.Add(ctx, int64(len(batch)), b.attrs, metric.WithAttributes(reason...))
 			b.ErrorHandler(err)
 		}
 
-		mFlushes.Add(ctx, 1, b.attrs, metric.WithAttributes(attribute.String("result", result)))
+		mFlushes.Add(ctx, 1, b.attrs, metric.WithAttributes(outcome...))
 		mFlushBatchSize.Record(ctx, int64(len(batch)), b.attrs)
 		mFlushDuration.Record(ctx, time.Since(start).Milliseconds(), b.attrs)
 		mQueueLen.Record(ctx, int64(len(b.ch)), b.attrs)

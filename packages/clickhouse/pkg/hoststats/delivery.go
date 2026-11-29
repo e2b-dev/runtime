@@ -92,6 +92,9 @@ func NewClickhouseHostStatsDelivery(
 	if opts.ShouldRetry == nil {
 		opts.ShouldRetry = chconfig.IsRetryableInsertError
 	}
+	if opts.FailureReason == nil {
+		opts.FailureReason = chconfig.InsertFailureReason
+	}
 
 	delivery := &ClickhouseDelivery{conn: conn, ff: featureFlags, batcherName: opts.Name}
 
