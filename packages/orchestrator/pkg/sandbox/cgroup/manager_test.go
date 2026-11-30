@@ -4,6 +4,7 @@ package cgroup
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func requireWritableCgroup(t *testing.T) {
@@ -425,6 +427,53 @@ burst_usec 0`
 	assert.Equal(t, uint64(23456789), stats.CPUSystemUsec, "CPUSystemUsec parsing")
 	assert.Equal(t, uint64(536870912), stats.MemoryUsageBytes, "MemoryUsageBytes parsing")
 	assert.Equal(t, uint64(0), stats.MemoryPeakBytes, "MemoryPeakBytes should be 0 without peak FD")
+}
+
+// peakFile stands in for a memory.peak FD: reads give the peak, and writes
+// fail with writeErr when it is set.
+type peakFile struct {
+	*strings.Reader
+
+	writeErr error
+	writes   int
+}
+
+func (f *peakFile) Write(p []byte) (int, error) {
+	f.writes++
+	if f.writeErr != nil {
+		return 0, f.writeErr
+	}
+
+	return len(p), nil
+}
+
+// A kernel without the reset (before Linux 6.12) answers EINVAL: the peak is
+// still returned, and later samples no longer try the write. Any other write
+// error leaves the reset to be tried again.
+func TestReadAndResetMemoryPeakStopsOnceTheKernelRefuses(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		writeErr   error
+		wantWrites int
+	}{
+		"reset accepted": {wantWrites: 3},
+		"kernel refuses": {writeErr: &fs.PathError{Op: "write", Path: "memory.peak", Err: unix.EINVAL}, wantWrites: 1},
+		"other error":    {writeErr: &fs.PathError{Op: "write", Path: "memory.peak", Err: unix.EBADF}, wantWrites: 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			mgr := &managerImpl{}
+			f := &peakFile{Reader: strings.NewReader("4096\n"), writeErr: tc.writeErr}
+			for range 3 {
+				peak, err := mgr.readAndResetMemoryPeak(t.Context(), f)
+				require.NoError(t, err)
+				assert.Equal(t, uint64(4096), peak)
+			}
+			assert.Equal(t, tc.wantWrites, f.writes, "reset writes")
+		})
+	}
 }
 
 func TestCgroupHandlePeakReset(t *testing.T) {
