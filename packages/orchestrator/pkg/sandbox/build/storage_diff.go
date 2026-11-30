@@ -311,6 +311,26 @@ func openFromLoadedHeader(
 	return upstream, size, ft, path, nil
 }
 
+// ProbeStored asks storage for the attributes of buildID's data, at the
+// object the build's own stored header names, as a read does when the
+// header it reads through cannot say which. It reads that header and no
+// data.
+func ProbeStored(ctx context.Context, persistence storage.StorageProvider, buildID uuid.UUID, fileType DiffType) error {
+	loaded, _, err := header.LoadHeader(ctx, persistence, storage.Paths{BuildID: buildID.String()}.HeaderFile(string(fileType)))
+	if err != nil {
+		return fmt.Errorf("load header for build %s: %w", buildID, err)
+	}
+	upstream, _, _, path, err := openFromLoadedHeader(ctx, persistence, loaded, fileType)
+	if err != nil {
+		return err
+	}
+	if _, err := upstream.Size(ctx); err != nil {
+		return fmt.Errorf("stored data of build %s at %s: %w", buildID, path, err)
+	}
+
+	return nil
+}
+
 func storageObjectType(diffType DiffType) (storage.SeekableObjectType, bool) {
 	switch diffType {
 	case Memfile:

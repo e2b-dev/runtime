@@ -455,6 +455,9 @@ var (
 	// PeerToPeerAsyncCheckpointFlag makes Checkpoint upload fire-and-forget instead
 	// of synchronous. Only safe to enable after PeerToPeerChunkTransferFlag is ON.
 	PeerToPeerAsyncCheckpointFlag = NewBoolFlag("peer-to-peer-async-checkpoint", false)
+	// MigrationCheckpointTransferMiBps limits all outgoing post-copy RAM and
+	// disk payloads on each source worker. A nonpositive value uses the default.
+	MigrationCheckpointTransferMiBps = NewIntFlag("migration-checkpoint-transfer-mibps", 200)
 
 	// DeferRootfsExportFlag moves the rootfs diff seal (the reflink, which forces a
 	// synchronous host->NVMe writeback) off the pause critical path. On the

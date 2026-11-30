@@ -593,7 +593,9 @@ gRPC services on :5008 (`pkg/server/`, `pkg/service/`, `pkg/template/server/`, `
 - **ChunkService / VolumeService** — peer-to-peer template chunk serving; persistent volumes.
   A chunk read of a build the node holds as a migration checkpoint is served from that
   checkpoint, which the node captured to its own disk and never uploads. Like every chunk
-  read, it is admitted by the shared port's listener alone.
+  read, it is admitted by the shared port's listener alone. One limit,
+  `migration-checkpoint-transfer-mibps`, covers every checkpoint byte the node sends, and
+  guest-demand reads go before background copying.
   `ConfirmCheckpointCopied` records that the destination holds every byte. The node deletes
   the checkpoint when it is released, after the reads in flight end.
 

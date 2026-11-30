@@ -44,6 +44,9 @@ message ReadAtBuildSeekableRequest {
   string name = 2;
   int64 offset = 3;
   int64 length = 4;
+  // background marks a read of a migration checkpoint no guest waits on,
+  // which the peer may delay under its bandwidth limit for such reads.
+  bool background = 5;
 }
 
 message ReadAtBuildSeekableResponse {

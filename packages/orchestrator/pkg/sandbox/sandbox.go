@@ -3762,7 +3762,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	// unreadable on a cold or cross-node resume. DurableHeader waits for the
 	// deduped header if a provisional swap is still pending; devices without one
 	// return their current header immediately.
-	memfileHeader, err := durableHeader(ctx, originalMemfile)
+	memfileHeader, err := DurableHeader(ctx, originalMemfile)
 	if err != nil {
 		return MemorySnapshot{}, nil, fmt.Errorf("failed to resolve durable memfile header: %w", err)
 	}

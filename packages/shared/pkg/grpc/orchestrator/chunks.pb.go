@@ -283,11 +283,14 @@ func (x *GetBuildFileExistsResponse) GetAvailability() *PeerAvailability {
 }
 
 type ReadAtBuildSeekableRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	BuildId       string                 `protobuf:"bytes,1,opt,name=build_id,json=buildId,proto3" json:"build_id,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	Offset        int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
-	Length        int64                  `protobuf:"varint,4,opt,name=length,proto3" json:"length,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	BuildId string                 `protobuf:"bytes,1,opt,name=build_id,json=buildId,proto3" json:"build_id,omitempty"`
+	Name    string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Offset  int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
+	Length  int64                  `protobuf:"varint,4,opt,name=length,proto3" json:"length,omitempty"`
+	// background marks a read of a migration checkpoint no guest waits on,
+	// which the peer may delay under its bandwidth limit for such reads.
+	Background    bool `protobuf:"varint,5,opt,name=background,proto3" json:"background,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -348,6 +351,13 @@ func (x *ReadAtBuildSeekableRequest) GetLength() int64 {
 		return x.Length
 	}
 	return 0
+}
+
+func (x *ReadAtBuildSeekableRequest) GetBackground() bool {
+	if x != nil {
+		return x.Background
+	}
+	return false
 }
 
 type ReadAtBuildSeekableResponse struct {
@@ -624,12 +634,15 @@ const file_chunks_proto_rawDesc = "" +
 	"\bbuild_id\x18\x01 \x01(\tR\abuildId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\"S\n" +
 	"\x1aGetBuildFileExistsResponse\x125\n" +
-	"\favailability\x18\x01 \x01(\v2\x11.PeerAvailabilityR\favailability\"{\n" +
+	"\favailability\x18\x01 \x01(\v2\x11.PeerAvailabilityR\favailability\"\x9b\x01\n" +
 	"\x1aReadAtBuildSeekableRequest\x12\x19\n" +
 	"\bbuild_id\x18\x01 \x01(\tR\abuildId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n" +
 	"\x06offset\x18\x03 \x01(\x03R\x06offset\x12\x16\n" +
-	"\x06length\x18\x04 \x01(\x03R\x06length\"h\n" +
+	"\x06length\x18\x04 \x01(\x03R\x06length\x12\x1e\n" +
+	"\n" +
+	"background\x18\x05 \x01(\bR\n" +
+	"background\"h\n" +
 	"\x1bReadAtBuildSeekableResponse\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\x125\n" +
 	"\favailability\x18\x02 \x01(\v2\x11.PeerAvailabilityR\favailability\"D\n" +

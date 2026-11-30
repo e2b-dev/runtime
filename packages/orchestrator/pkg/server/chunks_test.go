@@ -5,8 +5,13 @@ package server
 import (
 	"bytes"
 	"context"
+	"os"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
+	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -15,6 +20,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/peerserver"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	orchestratormocks "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator/mocks"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
@@ -77,6 +83,7 @@ func TestReadAtBuildSeekable_RejectsNegativeRange(t *testing.T) {
 func TestCheckpointIsServedByItsBuild(t *testing.T) {
 	t.Parallel()
 	s, checkpoint, _ := checkpointServer(t)
+	s.featureFlags, s.checkpointBandwidth = admissionFlagClient(t, nil), newCheckpointBandwidth()
 	disk := bytes.Repeat([]byte("disk"), peerserver.CheckpointPayloadMessageSize/2)
 	checkpoint.offer.files.Rootfs = &payloadDiff{data: disk}
 
@@ -101,4 +108,26 @@ func TestCheckpointIsServedByItsBuild(t *testing.T) {
 
 	_, _, ok := s.checkpointRead("build-2")
 	assert.False(t, ok, "another build is a read of the template cache")
+}
+
+// A checkpoint's blobs count against the same budget as its payload ranges.
+func TestCheckpointBlobsShareTheBandwidth(t *testing.T) {
+	t.Parallel()
+	data := ldtestdata.DataSource()
+	data.Update(data.Flag(featureflags.MigrationCheckpointTransferMiBps.Key()).ValueForAll(ldvalue.Int(1)))
+	flags, err := featureflags.NewClientWithDatasource(data)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = flags.Close(t.Context()) })
+	synctest.Test(t, func(t *testing.T) {
+		s, checkpoint, _ := checkpointServer(t)
+		s.featureFlags = flags
+		s.checkpointBandwidth = newCheckpointBandwidth()
+		require.NoError(t, os.WriteFile(checkpoint.offer.files.Snapfile.Path(), make([]byte, 2*checkpointSendQuantum), 0o600))
+
+		stream := &chunkStream[*orchestrator.GetBuildBlobResponse]{t: t}
+		start := time.Now()
+		require.NoError(t, s.GetBuildBlob(&orchestrator.GetBuildBlobRequest{BuildId: "build-1", Name: storage.SnapfileName}, stream))
+		assert.Equal(t, time.Second/16, time.Since(start), "the second quantum waits for the budget")
+		assert.Len(t, stream.data, 2*checkpointSendQuantum)
+	})
 }

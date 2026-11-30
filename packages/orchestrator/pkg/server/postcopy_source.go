@@ -9,16 +9,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/peerserver"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	"github.com/e2b-dev/infra/packages/shared/pkg/limit"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
@@ -26,13 +31,23 @@ const (
 	// receiptRetention is how long a released checkpoint still answers a
 	// repeated confirmation from its target, which retries a lost reply.
 	receiptRetention = time.Hour
+	// originCheckTimeout bounds the storage calls that prove a capture's
+	// parents durable, and originCheckParallel how many run at once: one
+	// attribute read per parent build and file.
+	originCheckTimeout  = 30 * time.Second
+	originCheckParallel = 16
 	// checkpointPeerKeyTTL is how long the routing entry that tells the
 	// target where the checkpoint is lasts. The target reads it once, at the
 	// restore, which follows the capture within the operation's deadline.
 	checkpointPeerKeyTTL = time.Hour
 )
 
-var errCheckpointNotHeld = errors.New("this node holds no such migration checkpoint")
+var (
+	errCheckpointNotHeld = errors.New("this node holds no such migration checkpoint")
+	// errLayerNotDurable refuses a capture whose checkpoint would refer to a
+	// layer only a node holds: the target could lose it with that node.
+	errLayerNotDurable = errors.New("the sandbox reads a layer that no storage holds")
+)
 
 // checkpointReceipt is what the target reported about the checkpoint.
 type checkpointReceipt uint8
@@ -225,13 +240,19 @@ func (c *PostCopyCheckpoint) Release(ctx context.Context) error {
 // CapturePostCopy snapshots the memory and rootfs of sbx into buildID, as
 // CaptureRetained does, for the migration's target. The checkpoint stays in
 // this node's own files, outside the template cache, and nothing uploads
-// it: chunk reads of buildID are served from it until Release.
+// it: chunk reads of buildID are served from it until Release. Before the
+// guest pauses it refuses, with the guest untouched, a sandbox whose
+// checkpoint would refer to a layer no storage holds, since the target would
+// depend on the node holding it.
 func (s *Server) CapturePostCopy(ctx context.Context, sbx *sandbox.Sandbox, buildID string) (*PostCopyCheckpoint, error) {
 	if !sbx.MigrationInFlight() {
 		return nil, errCaptureNotMigrating
 	}
 	ctx = featureflags.AddToContext(ctx, sandboxFlagContexts(sbx)...)
 	if err := s.admitRetainedCapture(ctx, sbx); err != nil {
+		return nil, guestRuns(err)
+	}
+	if err := s.checkLayersDurable(ctx, sbx); err != nil {
 		return nil, guestRuns(err)
 	}
 	diskReservation, err := s.admitPauseDisk(ctx, sbx, false)
@@ -345,6 +366,93 @@ func (s *Server) offerCheckpoint(ctx context.Context, snapshot *sandbox.Snapshot
 	return &PostCopyCheckpoint{offer: offer, offers: s.checkpointOffers, peers: s.peerRegistry}, nil
 }
 
+// checkLayersDurable checks, before the source freezes, that storage holds
+// every parent the checkpoint will refer to. The sandbox's node-local parent
+// is left out: the capture's admission has folded it into the sandbox, so
+// the checkpoint carries its bytes and does not refer to it.
+func (s *Server) checkLayersDurable(ctx context.Context, sbx *sandbox.Sandbox) error {
+	localParent, _ := sbx.NodeLocalParent()
+	memfile, err := sbx.Template.Memfile(ctx)
+	if err != nil {
+		return err
+	}
+	rootfs, err := sbx.Template.Rootfs(ctx)
+	if err != nil {
+		return err
+	}
+	memfileHeader, err := sandbox.DurableHeader(ctx, memfile)
+	if err != nil {
+		return err
+	}
+	rootfsHeader, err := sandbox.DurableHeader(ctx, rootfs)
+	if err != nil {
+		return err
+	}
+
+	return s.checkDurableParents(ctx, localParent, memfileHeader, rootfsHeader)
+}
+
+// checkDurableParents asks the unwrapped storage provider for every build
+// the headers map, other than own: a local cache or another peer may have a
+// layer that the destination could never fetch later. A build storage does
+// not hold fails with errLayerNotDurable. Any other failure of the check is
+// reported as the check's own, not as a missing layer.
+func (s *Server) checkDurableParents(ctx context.Context, own uuid.UUID, memfile, rootfs *header.Header) error {
+	ctx, cancel := context.WithTimeout(ctx, originCheckTimeout)
+	defer cancel()
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(originCheckParallel)
+	for _, layer := range []struct {
+		header   *header.Header
+		fileType build.DiffType
+	}{{memfile, build.Memfile}, {rootfs, build.Rootfs}} {
+		seen := map[uuid.UUID]bool{uuid.Nil: true, own: true}
+		for _, m := range layer.header.Mapping.All() {
+			if seen[m.BuildId] || m.Length == 0 {
+				continue
+			}
+
+			seen[m.BuildId] = true
+			fileType := layer.fileType
+			entry := layer.header.Builds[m.BuildId]
+			g.Go(func() error {
+				err := s.probeDurableParent(ctx, m.BuildId, fileType, entry)
+				switch {
+				case err == nil:
+					return nil
+				case storage.Outcome(err) == storage.OutcomeNotFound:
+					return fmt.Errorf("%w: build %s %s", errLayerNotDurable, m.BuildId, fileType)
+				default:
+					return fmt.Errorf("check that storage holds build %s %s: %w", m.BuildId, fileType, err)
+				}
+			})
+		}
+	}
+
+	return g.Wait()
+}
+
+// probeDurableParent asks storage for the attributes of a parent's data, at
+// the object a read of the parent would open. entry is what the sandbox's
+// header says of the parent, and is zero when it says nothing, as a header
+// a peer served before the parent's upload landed.
+//
+// A zero entry stands for uncompressed data. When storage holds none, the
+// parent's own stored header names the object, as in build.File's reads:
+// older releases wrote zero entries for compressed parents too. A stored
+// header alone proves nothing, since an upload can write it before the data.
+func (s *Server) probeDurableParent(ctx context.Context, buildID uuid.UUID, fileType build.DiffType, entry header.BuildData) error {
+	object, err := s.persistence.OpenSeekable(ctx, storage.Paths{BuildID: buildID.String()}.DataFile(string(fileType), entry.FrameData.CompressionType()))
+	if err == nil {
+		_, err = object.Size(ctx)
+	}
+	if entry != (header.BuildData{}) || storage.Outcome(err) != storage.OutcomeNotFound {
+		return err
+	}
+
+	return build.ProbeStored(ctx, s.persistence, buildID, fileType)
+}
+
 // checkpointRead admits a read of the checkpoint of buildID, when this node
 // holds one and has not withdrawn it. Any other read goes on as a read of
 // the template cache.
@@ -375,4 +483,34 @@ func (s *Server) ConfirmCheckpointCopied(ctx context.Context, req *orchestrator.
 		logger.WithBuildID(req.GetBuildId()), zap.Bool("execution_stopped", req.GetExecutionStopped()))
 
 	return &orchestrator.ConfirmCheckpointCopiedResponse{}, nil
+}
+
+// checkpointSendQuantum is the most bytes one grant of the source's
+// bandwidth covers: one checkpoint payload message.
+const checkpointSendQuantum = peerserver.CheckpointPayloadMessageSize
+
+// The classes of the source's checkpoint bandwidth. A guest waits on a
+// demand read, so demand goes first; nothing waits on a background one.
+const (
+	checkpointDemand = iota
+	checkpointBackground
+)
+
+// newCheckpointBandwidth is the byte budget every post-copy stream on this
+// source shares. While both classes wait, demand gets four quanta for each
+// background quantum: background must still make progress, because a guest
+// can join a fetch that began as one.
+func newCheckpointBandwidth() *limit.ByteRate {
+	return limit.NewByteRate(featureflags.MigrationCheckpointTransferMiBps.Fallback()<<20, checkpointSendQuantum, 4, 1)
+}
+
+// checkpointTransferLimit is the source's budget for all its post-copy
+// streams, in bytes per second.
+func (s *Server) checkpointTransferLimit(ctx context.Context) int {
+	mibps := s.featureFlags.IntFlag(ctx, featureflags.MigrationCheckpointTransferMiBps)
+	if mibps <= 0 {
+		mibps = featureflags.MigrationCheckpointTransferMiBps.Fallback()
+	}
+
+	return mibps << 20
 }

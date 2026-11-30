@@ -25,6 +25,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	"github.com/e2b-dev/infra/packages/shared/pkg/limit"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	catalog "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-catalog"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
@@ -127,8 +128,9 @@ type Server struct {
 	detachedCheckpoints   map[string]*detachedCheckpoint
 
 	// checkpointOffers are the migration checkpoints this node holds for their
-	// targets.
-	checkpointOffers *checkpointOffers
+	// targets, and checkpointBandwidth bounds checkpoint reads.
+	checkpointOffers    *checkpointOffers
+	checkpointBandwidth *limit.ByteRate
 
 	// shutdownCtx ends when the server begins to shut down.
 	shutdownCtx context.Context //nolint:containedctx // the detached checkpoints watch it with context.AfterFunc
@@ -184,7 +186,8 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 
 		detachedCheckpoints: map[string]*detachedCheckpoint{},
 
-		checkpointOffers: newCheckpointOffers(),
+		checkpointOffers:    newCheckpointOffers(),
+		checkpointBandwidth: newCheckpointBandwidth(),
 
 		buildDisk: newBuildDisk(cfg.Config.DefaultCacheDir, cfg.TemplateStorage),
 	}

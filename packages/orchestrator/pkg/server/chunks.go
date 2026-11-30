@@ -5,14 +5,18 @@ package server
 import (
 	"context"
 	"errors"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/peerserver"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 var (
@@ -204,7 +208,9 @@ func (s *Server) GetBuildBlob(req *orchestrator.GetBuildBlobRequest, stream orch
 			return toGRPCError(err)
 		}
 
-		return checkpointStreamError(src.Stream(ctx, &blobStreamSender{stream}))
+		sender := s.checkpointSender(ctx, req.GetName(), false, (&blobStreamSender{stream}).Send)
+
+		return checkpointStreamError(src.Stream(ctx, sender))
 	}
 
 	if s.uploadedBuilds.Get(req.GetBuildId()) != nil {
@@ -234,14 +240,62 @@ func (s *Server) GetBuildBlob(req *orchestrator.GetBuildBlobRequest, stream orch
 	return nil
 }
 
-// readCheckpointSeekable streams exclusively from a held migration checkpoint.
+var checkpointSendBytes = utils.Must(harvestMeter.Int64Counter("orchestrator.migration.checkpoint.sent_bytes",
+	metric.WithDescription("Post-copy checkpoint bytes sent by the source, including retransmission"),
+	metric.WithUnit("By")))
+
+// checkpointSendWait shows what the source's limit costs a read: a guest
+// waits on the demand ones.
+var checkpointSendWait = utils.Must(harvestMeter.Float64Histogram("orchestrator.migration.checkpoint.send_wait",
+	metric.WithDescription("Time a post-copy checkpoint message waited for the source's bandwidth budget, by background"),
+	metric.WithUnit("ms")))
+
+// checkpointSendFunc is a peerserver.Sender of a checkpoint file's bytes.
+type checkpointSendFunc func(data []byte) error
+
+func (f checkpointSendFunc) Send(data []byte) error { return f(data) }
+
+// checkpointSender sends a checkpoint file's bytes through send under the
+// source's bandwidth limit, one quantum at a time, for the stream of ctx. It
+// reads the limit once, as the stream starts.
+func (s *Server) checkpointSender(ctx context.Context, name string, background bool, send func([]byte) error) checkpointSendFunc {
+	s.checkpointBandwidth.SetBytesPerSecond(s.checkpointTransferLimit(ctx))
+	class := checkpointDemand
+	if background {
+		class = checkpointBackground
+	}
+	attrs := metric.WithAttributes(attribute.String(storage.AttrFileType, name), attribute.Bool("background", background))
+	waitAttrs := metric.WithAttributes(attribute.Bool("background", background))
+
+	return func(data []byte) error {
+		for len(data) > 0 {
+			n := min(len(data), checkpointSendQuantum)
+			waitStart := time.Now()
+			if err := s.checkpointBandwidth.Wait(ctx, class, n); err != nil {
+				return err
+			}
+			checkpointSendWait.Record(ctx, float64(time.Since(waitStart).Microseconds())/1000, waitAttrs)
+			if err := send(data[:n:n]); err != nil {
+				return err
+			}
+			checkpointSendBytes.Add(ctx, int64(n), attrs)
+			data = data[n:]
+		}
+
+		return nil
+	}
+}
+
+// readCheckpointSeekable streams exclusively from a held migration checkpoint
+// under this source worker's rate budget.
 func (s *Server) readCheckpointSeekable(ctx context.Context, offer *checkpointOffer, req *orchestrator.ReadAtBuildSeekableRequest, stream orchestrator.ChunkService_ReadAtBuildSeekableServer) error {
 	src, err := offer.files.Seekable(req.GetName())
 	if err != nil {
 		return toGRPCError(err)
 	}
+	sender := s.checkpointSender(ctx, req.GetName(), req.GetBackground(), (&seekableStreamSender{stream}).Send)
 
-	return checkpointStreamError(src.Stream(ctx, req.GetOffset(), req.GetLength(), &seekableStreamSender{stream}))
+	return checkpointStreamError(src.Stream(ctx, req.GetOffset(), req.GetLength(), sender))
 }
 
 // checkpointStreamError answers a failed checkpoint stream with a status,

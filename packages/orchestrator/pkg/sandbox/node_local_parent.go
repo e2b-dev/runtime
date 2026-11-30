@@ -282,7 +282,7 @@ func (s *Sandbox) foldNodeLocalParentMemory(ctx context.Context, parent *nodeLoc
 	}
 	// The pages the snapshot's header will still map to the parent: it is
 	// built from the durable header, never a provisional one.
-	h, err := durableHeader(ctx, memfile)
+	h, err := DurableHeader(ctx, memfile)
 	if err != nil {
 		return nil, err
 	}
@@ -311,9 +311,9 @@ func (p *nodeLocalParent) recordFold(ctx context.Context, sw *telemetry.Stopwatc
 	sw.Success(ctx, bytes)
 }
 
-// durableHeader is the header a snapshot of device parents off: the durable
+// DurableHeader is the header a snapshot of device parents off: the durable
 // one, waiting for it while a provisional header serves.
-func durableHeader(ctx context.Context, device block.ReadonlyDevice) (*header.Header, error) {
+func DurableHeader(ctx context.Context, device block.ReadonlyDevice) (*header.Header, error) {
 	if dh, ok := device.(interface {
 		DurableHeader(ctx context.Context) (*header.Header, error)
 	}); ok {
