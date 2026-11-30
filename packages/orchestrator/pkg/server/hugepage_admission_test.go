@@ -189,6 +189,7 @@ func TestAdmitHugePagesRefusal(t *testing.T) {
 	assert.Equal(t, codes.FailedPrecondition, st.Code())
 	assert.Equal(t, "this node cannot allocate 4096 MiB of guest memory in hugepages", st.Message(), "the API forwards this text: no pool counters")
 	assert.False(t, hasCreateRefusalDetail(st), "another node may have the pages")
+	assert.False(t, isRetryableHugePageRefusal(err), "a restore does not wait for pages nothing is returning")
 
 	stopping := drainTestSandbox(t, "lifecycle-stopping")
 	stopping.Config.HugePages = true
@@ -199,6 +200,7 @@ func TestAdmitHugePagesRefusal(t *testing.T) {
 	st = status.Convert(err)
 	assert.Equal(t, codes.ResourceExhausted, st.Code(), "the stopping sandbox's pages are on their way back")
 	assert.False(t, hasCreateRefusalDetail(st))
+	assert.True(t, isRetryableHugePageRefusal(err), "a restore that can wait recognises the refusal")
 
 	plain := drainTestSandbox(t, "lifecycle-plain")
 	plain.Runtime.SandboxID = "sandbox-3"

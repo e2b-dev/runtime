@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"sync/atomic"
 	"testing"
@@ -380,4 +381,77 @@ func TestCheckpointCopyWaitsForBothLocalPayloads(t *testing.T) {
 		assertBytes(ram, ramBytes)
 		assertBytes(disk, diskBytes) // Every allowed peer read already ran.
 	})
+}
+
+func TestRestoreWaitsForCapacityUntilItsDeadline(t *testing.T) {
+	t.Parallel()
+	short := error(&buildDiskShortError{})
+	for name, tc := range map[string]struct {
+		failure  error // of every attempt in the first three seconds
+		timeout  time.Duration
+		cancel   time.Duration
+		attempts int
+		wantErr  error
+	}{
+		// Attempts at 0, 0.1, 0.3, 0.7, 1.5 and 3.1 s.
+		"a shortage that passes":        {failure: short, timeout: 10 * time.Second, attempts: 6},
+		"a shortage that outlasts it":   {failure: short, timeout: 350 * time.Millisecond, attempts: 3, wantErr: context.DeadlineExceeded},
+		"an attempt that is cancelled":  {failure: short, timeout: time.Second, cancel: 50 * time.Millisecond, attempts: 1, wantErr: context.Canceled},
+		"a failure that is no shortage": {failure: unix.EACCES, timeout: time.Second, attempts: 1, wantErr: unix.EACCES},
+		"a context with no deadline":    {failure: short, attempts: 1, wantErr: short},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.timeout > 0 {
+					ctx, cancel = context.WithTimeout(ctx, tc.timeout)
+					defer cancel()
+				}
+				if tc.cancel > 0 {
+					time.AfterFunc(tc.cancel, cancel)
+				}
+				restored, attempts, freeAt := &postCopyRestore{}, 0, time.Now().Add(3*time.Second)
+				got, err := waitForCapacity(ctx, isCheckpointAllocationShortage, func() (*postCopyRestore, error) {
+					attempts++
+					if time.Now().Before(freeAt) {
+						return nil, tc.failure
+					}
+
+					return restored, nil
+				})
+				assert.Equal(t, tc.attempts, attempts)
+				if tc.wantErr == nil {
+					require.NoError(t, err)
+					require.Same(t, restored, got)
+
+					return
+				}
+				require.ErrorIs(t, err, tc.wantErr)
+				require.ErrorIs(t, err, tc.failure, "the error names what the node was short of")
+			})
+		})
+	}
+}
+
+func TestCapacityShortages(t *testing.T) {
+	t.Parallel()
+	hugePages := retryableHugePageError{status.Error(codes.ResourceExhausted, "a sandbox is still stopping")}
+	for name, tc := range map[string]struct {
+		err             error
+		disk, hugePages bool
+	}{
+		"a refused disk reservation":           {err: fmt.Errorf("reserve: %w", &buildDiskShortError{}), disk: true},
+		"a write to a full disk":               {err: fmt.Errorf("fallocate: %w", unix.ENOSPC), disk: true},
+		"hugepages a stopping sandbox returns": {err: fmt.Errorf("restore: %w", hugePages), hugePages: true},
+		"another refusal with the same code":   {err: status.Error(codes.ResourceExhausted, "a different start constraint")},
+		"another write failure":                {err: fmt.Errorf("fallocate: %w", unix.EACCES)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.disk, isCheckpointAllocationShortage(tc.err))
+			assert.Equal(t, tc.hugePages, isRetryableHugePageRefusal(tc.err))
+		})
+	}
 }

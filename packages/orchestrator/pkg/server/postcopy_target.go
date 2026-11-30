@@ -40,8 +40,8 @@ const (
 	// copyChunkSize is what the background copy fetches at once: one chunk
 	// of an uncompressed payload, the unit a guest's read fetches too.
 	copyChunkSize = storage.MemoryChunkSize
-	// copyRetryMax caps the wait between retries for a missing chunk or
-	// delivery of a confirmation.
+	// copyRetryMax caps the wait between retries for capacity, a missing
+	// chunk, or delivery of a confirmation.
 	copyRetryMax = 5 * time.Second
 )
 
@@ -166,7 +166,9 @@ func (s *Server) RestorePostCopy(ctx context.Context, api *orchestrator.SandboxC
 	// As restorePaused does for its template: the flags that choose the
 	// provider and the disk headroom see the sandbox and its team.
 	ctx = featureflags.AddToContext(ctx, startFlagContexts(api)...)
-	r, err := s.installCheckpoint(ctx, id)
+	r, err := waitForCapacity(ctx, isCheckpointAllocationShortage, func() (*postCopyRestore, error) {
+		return s.installCheckpoint(ctx, id)
+	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrPostCopyNotRestored, err)
 	}
@@ -181,7 +183,9 @@ func (s *Server) RestorePostCopy(ctx context.Context, api *orchestrator.SandboxC
 
 		return r.template, meta, profile, release, nil
 	}
-	sbx, err := s.restorePaused(ctx, api, buildID, lifecycleID, startedAt, endAt, pin)
+	sbx, err := waitForCapacity(ctx, isRetryableHugePageRefusal, func() (*sandbox.Sandbox, error) {
+		return s.restorePaused(ctx, api, buildID, lifecycleID, startedAt, endAt, pin)
+	})
 	if err != nil {
 		// restorePaused released the template, or never pinned it.
 		if r.close(ctx) == restoreInstalled {
@@ -193,6 +197,43 @@ func (s *Server) RestorePostCopy(ctx context.Context, api *orchestrator.SandboxC
 	r.complete = sbx.SetNodeLocalParent(id)
 
 	return sbx, r.start, nil
+}
+
+// waitForCapacity runs attempt again while it fails for a shortage, until
+// ctx's deadline. The source's guest stays paused meanwhile, so it waits only
+// for what is expected to free up, and never under a context without a
+// deadline. Both shortages are found before the restore receives the
+// template, so a repeated attempt starts from the same place.
+func waitForCapacity[T any](ctx context.Context, shortage func(error) bool, attempt func() (T, error)) (T, error) {
+	_, bounded := ctx.Deadline()
+	backoff := retry.Backoff{Initial: 100 * time.Millisecond, Max: copyRetryMax, Multiplier: 2}
+	for {
+		value, err := attempt()
+		if !bounded || !shortage(err) {
+			return value, err
+		}
+		logger.L().Warn(ctx, "post-copy restore waits for capacity on this node", zap.Error(err))
+		if !sleepCtx(ctx, backoff.Next()) {
+			return value, errors.Join(err, ctx.Err())
+		}
+	}
+}
+
+// isCheckpointAllocationShortage reports a build filesystem too full for the
+// checkpoint: refused by the reservation, or by a write.
+func isCheckpointAllocationShortage(err error) bool {
+	_, short := errors.AsType[*buildDiskShortError](err)
+
+	return short || errors.Is(err, unix.ENOSPC)
+}
+
+// isRetryableHugePageRefusal reports the hugepage refusal that clears on
+// this node. A pool that cannot back the guest with nothing stopping is not
+// waited for: the attempt fails, and the source's guest runs again.
+func isRetryableHugePageRefusal(err error) bool {
+	_, retryable := errors.AsType[retryableHugePageError](err)
+
+	return retryable
 }
 
 // installCheckpoint reads and allocates the checkpoint, and returns it ready
