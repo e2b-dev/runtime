@@ -57,6 +57,13 @@ func isCacheClosed(err error) bool {
 }
 
 func (o *Overlay) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	// A rootfs request can span many blocks. Use one deadline across them
+	// while the disk's node-local diff is still fetched from its source.
+	if NodeLocalDiffPending(o.device) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, NodeLocalReadTimeout)
+		defer cancel()
+	}
 	// Snapshot both cache pointers once so a concurrent SwapCache/collapse can't
 	// change the layering mid-read.
 	cache := o.cache.Load()

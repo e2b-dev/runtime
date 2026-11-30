@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/stretchr/testify/require"
@@ -359,6 +360,47 @@ func TestOverlayFillMissingFromBase(t *testing.T) {
 	require.NoError(t, err)
 	_, err = o.FillMissingFromBase(t.Context(), blocks)
 	require.Error(t, err, "a sealing cache would be shadowed by the filled blocks")
+}
+
+// deadlineDevice represents the node-local base reads reached by one NBD command.
+type deadlineDevice struct {
+	*fakeOriginalDevice
+
+	pending   bool
+	deadlines []time.Time
+}
+
+func (d *deadlineDevice) NodeLocalDiffPending() bool { return d.pending }
+func (d *deadlineDevice) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	deadline, _ := ctx.Deadline()
+	d.deadlines = append(d.deadlines, deadline)
+
+	return d.fakeOriginalDevice.ReadAt(ctx, p, off)
+}
+
+func TestNodeLocalOverlayReadSharesDeadlineAcrossBlocks(t *testing.T) {
+	t.Parallel()
+	const size = 4 * header.PageSize
+	data := fill(size, 0xA5)
+	device := &deadlineDevice{fakeOriginalDevice: &fakeOriginalDevice{data: data}, pending: true}
+	cache, err := NewCache(size, header.PageSize, t.TempDir()+"/cache", false)
+	require.NoError(t, err)
+	overlay := NewOverlay(device, cache)
+	t.Cleanup(func() { require.NoError(t, overlay.Close()) })
+	got := make([]byte, size)
+	before := time.Now()
+	_, err = overlay.ReadAt(t.Context(), got, 0)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+	require.Len(t, device.deadlines, 4)
+	require.False(t, device.deadlines[0].Before(before.Add(NodeLocalReadTimeout)))
+	for _, deadline := range device.deadlines {
+		require.Equal(t, device.deadlines[0], deadline)
+	}
+	device.pending = false
+	_, err = overlay.ReadAt(t.Context(), got, 0)
+	require.NoError(t, err)
+	require.True(t, device.deadlines[4].IsZero(), "ordinary reads after independence use the original context")
 }
 
 type faultingDevice struct {

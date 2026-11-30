@@ -53,6 +53,23 @@ type CachePeeker interface {
 	IsCached(ctx context.Context, off, length int64) bool
 }
 
+// NodeLocalDevice is a device that can read a node-local diff: the diff of a
+// build no storage holds, whose ranges are fetched from the one peer that has
+// them until all are on this node.
+type NodeLocalDevice interface {
+	// NodeLocalDiffPending reports whether any range is still fetched
+	// from that peer.
+	NodeLocalDiffPending() bool
+}
+
+// NodeLocalDiffPending reports whether device reads a node-local diff that
+// is still fetched from its peer. A device with none does not.
+func NodeLocalDiffPending(device ReadonlyDevice) bool {
+	nodeLocal, ok := device.(NodeLocalDevice)
+
+	return ok && nodeLocal.NodeLocalDiffPending()
+}
+
 // DiffSource is what the diff/upload layer reads from. *Cache satisfies it
 // directly; *MemfdCache wraps *Cache, waits for the background copy to complete
 // and then delegates to *Cache.

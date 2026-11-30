@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	blockmetrics "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block/metrics"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
@@ -692,6 +693,125 @@ func TestStorageDiff_StaleZeroEntryRecoversAfterPeerTransition(t *testing.T) {
 		Return(compressedSeekable, nil).Once()
 
 	require.Equal(t, payload[:readLen], runRead(t, bHeader, provider))
+}
+
+// A file's node-local diff serves the reads of its own build from outside the
+// shared store, and stays pending until it is finished. Once it is closed
+// nothing creates it again, so a read ends with its context where a read of
+// an evicted store diff would retry.
+func TestNodeLocalDiffServesItsBuildOutsideTheStore(t *testing.T) {
+	t.Parallel()
+
+	const payloadSize = 256 * 1024
+	aID := uuid.New()
+	payload := bytes.Repeat([]byte("node-local-diff-"), payloadSize/len("node-local-diff-")+1)[:payloadSize]
+	h := buildHeader(t, aID, payloadSize, aID)
+	h.SetBuild(aID, header.BuildData{Size: payloadSize})
+
+	seekable := storage.NewMockSeekable(t)
+	seekable.EXPECT().
+		OpenRangeReader(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, off, length int64, _ *storage.FrameTable) (storage.RangeReader, storage.Source, error) {
+			end := min(off+length, int64(len(payload)))
+
+			return storage.NewRangeReader(io.NopCloser(bytes.NewReader(payload[off:end]))), storage.SourcePeer, nil
+		})
+	provider := storage.NewMockStorageProvider(t)
+	provider.EXPECT().
+		OpenSeekable(mock.Anything, storage.Paths{BuildID: aID.String()}.DataFile(storage.MemfileName, storage.CompressionNone)).
+		Return(seekable, nil).Once()
+
+	store, err := NewDiffStore(cfg.Config{}, &featureflags.Client{}, t.TempDir(), time.Hour, time.Minute)
+	require.NoError(t, err)
+	m, err := blockmetrics.NewMetrics(noop.NewMeterProvider())
+	require.NoError(t, err)
+	f := NewFile(h, store, Memfile, provider, m)
+
+	require.False(t, f.NodeLocalDiffPending())
+	_, err = f.CreateNodeLocalDiff(t.Context())
+	require.NoError(t, err)
+	require.True(t, f.NodeLocalDiffPending())
+
+	buf := make([]byte, testBlockSize)
+	_, err = f.ReadAt(t.Context(), buf, 0)
+	require.NoError(t, err)
+	require.Equal(t, payload[:testBlockSize], buf)
+	_, stored := store.Lookup(GetDiffStoreKey(aID.String(), Memfile))
+	require.False(t, stored, "the node-local diff is not in the evictable store")
+	f.FinishNodeLocalDiff()
+	require.False(t, f.NodeLocalDiffPending())
+
+	require.NoError(t, f.CloseNodeLocalDiff())
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() {
+		_, err := f.ReadAt(ctx, buf, 0)
+		ended <- err
+	}()
+	select {
+	case err := <-ended:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "a read over the closed node-local diff did not end with its context")
+	}
+}
+
+// deadlineDiff is a node-local diff that records the deadline of each read.
+type deadlineDiff struct {
+	NoDiff
+
+	deadlines []time.Time
+}
+
+func (d *deadlineDiff) ReadAt(ctx context.Context, p []byte, _ int64, _ *storage.FrameTable) (int, error) {
+	deadline, _ := ctx.Deadline()
+	d.deadlines = append(d.deadlines, deadline)
+
+	return len(p), nil
+}
+
+func (d *deadlineDiff) Slice(ctx context.Context, _, length int64, _ *storage.FrameTable) ([]byte, error) {
+	deadline, _ := ctx.Deadline()
+	d.deadlines = append(d.deadlines, deadline)
+
+	return make([]byte, length), nil
+}
+
+// While a file's node-local diff is still fetched from its source, each read
+// and slice of the file, a RAM fault included, carries the node-local read
+// deadline. Once the diff is finished they carry the caller's context alone.
+func TestPendingNodeLocalReadsCarryADeadline(t *testing.T) {
+	t.Parallel()
+
+	aID := uuid.New()
+	store, err := NewDiffStore(cfg.Config{}, &featureflags.Client{}, t.TempDir(), time.Hour, time.Minute)
+	require.NoError(t, err)
+	m, err := blockmetrics.NewMetrics(noop.NewMeterProvider())
+	require.NoError(t, err)
+	f := NewFile(buildHeader(t, aID, testBlockSize, aID), store, Memfile, storage.NewMockStorageProvider(t), m)
+	diff := &deadlineDiff{}
+	f.nodeLocal, f.nodeLocalBuild = diff, aID
+	f.nodeLocalPending.Store(true)
+
+	before := time.Now()
+	_, err = f.ReadAt(t.Context(), make([]byte, testBlockSize), 0)
+	require.NoError(t, err)
+	_, err = f.Slice(t.Context(), 0, testBlockSize)
+	require.NoError(t, err)
+	require.Len(t, diff.deadlines, 2)
+	for _, deadline := range diff.deadlines {
+		require.WithinDuration(t, before.Add(block.NodeLocalReadTimeout), deadline, time.Second)
+	}
+
+	f.FinishNodeLocalDiff()
+	_, err = f.ReadAt(t.Context(), make([]byte, testBlockSize), 0)
+	require.NoError(t, err)
+	_, err = f.Slice(t.Context(), 0, testBlockSize)
+	require.NoError(t, err)
+	require.Len(t, diff.deadlines, 4)
+	require.True(t, diff.deadlines[2].IsZero())
+	require.True(t, diff.deadlines[3].IsZero())
 }
 
 // loadHeaderThroughStorage round-trips h via LoadHeader so the deserialize plus

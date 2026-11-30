@@ -25,6 +25,10 @@ const (
 	// defaultFetchTimeout is the maximum time a single 4MB chunk fetch may take.
 	// Acts as a safety net: if the upstream hangs, the goroutine won't live forever.
 	defaultFetchTimeout = 60 * time.Second
+
+	// NodeLocalReadTimeout bounds one guest read, which can span multiple
+	// chunks and must leave margin below the kernel's 90s NBD timeout.
+	NodeLocalReadTimeout = 55 * time.Second
 )
 
 type Chunker struct {
@@ -43,6 +47,7 @@ type Chunker struct {
 	fetchSessions []*fetchSession
 
 	readAhead readAhead
+	nodeLocal bool
 }
 
 func NewChunker(
@@ -71,6 +76,11 @@ func NewChunker(
 
 	return c, nil
 }
+
+// UseNodeLocalRanges marks the chunker as fetching a node-local diff: one
+// background scanner copies it, so general read-ahead is off. Call before
+// publishing the chunker to any readers.
+func (c *Chunker) UseNodeLocalRanges() { c.nodeLocal = true }
 
 // ReadAt and Slice take {upstream, ft} as a paired snapshot from the caller.
 // The caller is responsible for keeping them consistent.
@@ -147,16 +157,20 @@ func (c *Chunker) Slice(ctx context.Context, off, length int64, upstream storage
 }
 
 // getOrCreateSession returns a fetch session for the chunk at [off, off+length),
-// or (nil, true) if the data is already fully cached. With skipReadAhead it
-// does not join a read-ahead fetch.
-func (c *Chunker) getOrCreateSession(ctx context.Context, off, length int64, upstream storage.RangeOpener, ft *storage.FrameTable, skipReadAhead bool) (_ *fetchSession, cached bool) {
+// or (nil, true) if the data is already fully cached. On retry it skips read-ahead and failed node-local background fetches.
+func (c *Chunker) getOrCreateSession(ctx context.Context, off, length int64, upstream storage.RangeOpener, ft *storage.FrameTable, skipSpeculative bool) (_ *fetchSession, cached bool) {
 	c.fetchMu.Lock()
 	defer c.fetchMu.Unlock()
 
 	for _, s := range c.fetchSessions {
-		if s.contains(off, length) && (!skipReadAhead || !s.readAhead) {
-			return s, false
+		if !s.contains(off, length) || (skipSpeculative && (s.readAhead || (s.promote != nil && s.err() != nil))) {
+			continue
 		}
+		if s.promote != nil && !storage.IsBackgroundRead(ctx) {
+			s.promote()
+		}
+
+		return s, false
 	}
 
 	// Re-check cache under fetchMu. A fetch can finish (marking blocks
@@ -168,6 +182,9 @@ func (c *Chunker) getOrCreateSession(ctx context.Context, off, length int64, ups
 	}
 
 	s := newFetchSession(off, length, c.cache)
+	if c.nodeLocal && storage.IsBackgroundRead(ctx) {
+		ctx, s.promote = storage.WithBackgroundRead(ctx)
+	}
 	c.fetchSessions = append(c.fetchSessions, s)
 
 	// Detach from the caller's cancel signal so the shared fetch goroutine
@@ -184,14 +201,11 @@ func (c *Chunker) getOrCreateSession(ctx context.Context, off, length int64, ups
 // after dedup; waiting only on the start block leaves the tail unfetched).
 func (c *Chunker) fetch(ctx context.Context, off, length int64, upstream storage.RangeOpener, ft *storage.FrameTable) (storage.Source, error) {
 	start := time.Now()
-	src, readAheadFailed, err := c.fetchOnce(ctx, off, length, upstream, ft, false)
-	if readAheadFailed && ctx.Err() == nil {
-		// The read waited on a fetch started ahead of it, and that fetch
-		// failed. A read must not fail because of read-ahead, so fetch the
-		// chunk for this read, as it would have without read-ahead, with a
-		// fetch of its own rather than another read-ahead one. The wait and
-		// the retry share one fetch timeout, so the read still answers before
-		// the NBD request timeout.
+	src, speculativeFailed, err := c.fetchOnce(ctx, off, length, upstream, ft, false)
+	if speculativeFailed && ctx.Err() == nil {
+		// Another reader may have started this fetch long before a demand
+		// arrived. If that fetch fails, retry with the demand's remaining
+		// budget, leaving the same outer request deadline in effect.
 		retryCtx, cancel := context.WithDeadline(ctx, start.Add(c.fetchTimeout))
 		defer cancel()
 		src, _, err = c.fetchOnce(retryCtx, off, length, upstream, ft, true)
@@ -200,9 +214,9 @@ func (c *Chunker) fetch(ctx context.Context, off, length int64, upstream storage
 	return src, err
 }
 
-// fetchOnce is fetch without the retry; readAheadFailed reports that the
-// error came from a failed read-ahead fetch the read waited on.
-func (c *Chunker) fetchOnce(ctx context.Context, off, length int64, upstream storage.RangeOpener, ft *storage.FrameTable, skipReadAhead bool) (_ storage.Source, readAheadFailed bool, _ error) {
+// fetchOnce reports whether the error came from work that began before a
+// demand waited on it.
+func (c *Chunker) fetchOnce(ctx context.Context, off, length int64, upstream storage.RangeOpener, ft *storage.FrameTable, skipSpeculative bool) (_ storage.Source, speculativeFailed bool, _ error) {
 	// (upstream, ft) is a per-call snapshot, so this read can be served by a
 	// session created before a peer→storage switch and framed on a different
 	// geometry (4MB uncompressed peer chunks vs smaller compressed frames).
@@ -213,7 +227,7 @@ func (c *Chunker) fetchOnce(ctx context.Context, off, length int64, upstream sto
 		return storage.UnknownSource, false, fmt.Errorf("failed to locate chunk for offset %d: %w", off, err)
 	}
 
-	session, justGotCached := c.getOrCreateSession(ctx, chunkOff, chunkLen, upstream, ft, skipReadAhead)
+	session, justGotCached := c.getOrCreateSession(ctx, chunkOff, chunkLen, upstream, ft, skipSpeculative)
 	if justGotCached {
 		return storage.SourceMmap, false, nil
 	}
@@ -235,7 +249,7 @@ func (c *Chunker) fetchOnce(ctx context.Context, off, length int64, upstream sto
 			break // tail belongs to the caller's next chunk fetch.
 		}
 		if err := session.registerAndWait(ctx, b); err != nil {
-			return session.Source(), session.readAhead, err
+			return session.Source(), session.readAhead || (session.promote != nil && !storage.IsBackgroundRead(ctx)), err
 		}
 	}
 
@@ -409,7 +423,7 @@ func (c *Chunker) progressiveFetch(ctx context.Context, s *fetchSession, mmapSli
 		}
 		totalRead += int64(n)
 
-		if n > 0 && !ft.IsCompressed() {
+		if n > 0 && !ft.IsCompressed() && (!c.nodeLocal || totalRead < s.chunkLen) {
 			// Dirty marking is deferred to runFetch after the full chunk is fetched.
 			// With coarse dirty granularity, marking here would expose partially-written data.
 			//
@@ -417,6 +431,13 @@ func (c *Chunker) progressiveFetch(ctx context.Context, s *fetchSession, mmapSli
 			// once the footer is consumed on Close. Releasing waiters here
 			// would hand out bytes that a later CRC failure proves corrupt, so
 			// their release is deferred to setDone after verification.
+			// A node-local uncompressed stream releases its earlier blocks too,
+			// but not the last one: its bytes come from the one peer that
+			// holds them, and the chunk is whole only once that stream has
+			// ended cleanly and the chunk is marked cached. A reader of the
+			// whole chunk, as the background copy is, then succeeds only
+			// for a chunk that is held locally, and sees the error of one
+			// that is not.
 			s.advance(totalRead)
 		}
 

@@ -11,6 +11,8 @@ import (
 	"math/rand/v2"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
@@ -691,4 +693,173 @@ func TestChunker_CorruptCompressedFrameNotServedOrCached(t *testing.T) {
 	slice, err := chunker.Slice(t.Context(), lastOff, testBlockSize, file, ft)
 	require.NoError(t, err)
 	require.Equal(t, data[lastOff:], slice)
+}
+
+type nodeLocalSeekableProbe struct {
+	storage.RangeOpener
+
+	fetchContext chan context.Context
+}
+
+func (s nodeLocalSeekableProbe) OpenRangeReader(ctx context.Context, off, length int64, ft *storage.FrameTable) (storage.RangeReader, storage.Source, error) {
+	s.fetchContext <- ctx
+
+	return s.RangeOpener.OpenRangeReader(ctx, off, length, ft)
+}
+
+func TestNodeLocalChunkDemandJoinsBackgroundFetch(t *testing.T) {
+	t.Parallel()
+	data := makeTestData(testFileSize)
+	advance := make(chan struct{})
+	upstream := &fakeSeekable{data: data, ctrl: &testControl{advance: advance}}
+	opened := make(chan context.Context, 2)
+	probe := nodeLocalSeekableProbe{RangeOpener: upstream, fetchContext: opened}
+	chunker := newTestChunker(t, int64(len(data)))
+	chunker.UseNodeLocalRanges()
+	t.Cleanup(func() { _ = chunker.Close() })
+	t.Cleanup(func() {
+		select {
+		case <-advance:
+		default:
+			close(advance)
+		}
+	})
+
+	ctx, _ := storage.WithBackgroundRead(t.Context())
+	first := make(chan error, 1)
+	go func() {
+		_, err := chunker.Slice(ctx, 0, int64(len(data)), probe, nil)
+		first <- err
+	}()
+	remote := <-opened
+	require.True(t, storage.IsBackgroundRead(remote))
+	short, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	demand := make(chan error, 1)
+	go func() {
+		_, err := chunker.Slice(short, int64(len(data))-testBlockSize, testBlockSize, probe, nil)
+		demand <- err
+	}()
+	require.Eventually(t, func() bool { return !storage.IsBackgroundRead(remote) }, time.Second, time.Millisecond)
+	cancel()
+	require.ErrorIs(t, <-demand, context.Canceled, "leaving the read does not cancel its shared transfer")
+	close(advance)
+	require.NoError(t, <-first)
+	require.EqualValues(t, 1, upstream.fetchCount.Load())
+	got, err := chunker.Slice(t.Context(), 0, int64(len(data)), probe, nil)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+}
+
+// endFailingOpener serves every byte of a range and then fails the end of
+// its stream.
+type endFailingOpener struct {
+	data []byte
+	err  error
+}
+
+func (o endFailingOpener) OpenRangeReader(_ context.Context, off, length int64, _ *storage.FrameTable) (storage.RangeReader, storage.Source, error) {
+	return endFailingReader{Reader: bytes.NewReader(o.data[off : off+length]), err: o.err}, storage.SourcePeer, nil
+}
+
+type endFailingReader struct {
+	io.Reader
+
+	err error
+}
+
+func (r endFailingReader) Close(context.Context) (*storage.ReadStats, error) { return nil, r.err }
+
+// A node-local chunk is whole only once its stream has ended cleanly. When the
+// end fails after every byte arrived, a read of the last block fails with
+// it, so a reader of the whole chunk never takes the chunk for held locally.
+// An ordinary chunk hands out its last block with its bytes, as before.
+func TestNodeLocalChunkLastBlockWaitsForTheStreamsEnd(t *testing.T) {
+	t.Parallel()
+	data := makeTestData(testFileSize)
+	last := int64(len(data)) - testBlockSize
+	ended := errors.New("the stream ended without its status")
+	for name, nodeLocal := range map[string]bool{"node-local": true, "ordinary": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newTestChunker(t, int64(len(data)))
+			if nodeLocal {
+				c.UseNodeLocalRanges()
+			}
+			defer c.Close()
+
+			got, err := c.Slice(t.Context(), last, testBlockSize, endFailingOpener{data: data, err: ended}, nil)
+			if nodeLocal {
+				require.ErrorIs(t, err, ended)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, data[last:], got)
+			}
+			require.False(t, c.IsCached(t.Context(), 0, int64(len(data))), "a chunk whose stream did not end cleanly is not held locally")
+		})
+	}
+}
+
+type expiringBackgroundProbe struct {
+	storage.RangeOpener
+
+	first, second chan struct{}
+	delay         time.Duration
+	opened        atomic.Int32
+}
+
+func (s *expiringBackgroundProbe) OpenRangeReader(ctx context.Context, off, length int64, ft *storage.FrameTable) (storage.RangeReader, storage.Source, error) {
+	if s.opened.Add(1) == 1 {
+		close(s.first)
+		<-ctx.Done()
+
+		return nil, storage.SourcePeer, ctx.Err()
+	}
+	close(s.second)
+	time.Sleep(s.delay)
+
+	return s.RangeOpener.OpenRangeReader(ctx, off, length, ft)
+}
+
+func TestNodeLocalDemandBudgetSurvivesAnExpiringBackgroundFetch(t *testing.T) {
+	t.Parallel()
+	for name, retryDelay := range map[string]time.Duration{"recovers": 5 * time.Millisecond, "original_deadline_expires": 45 * time.Millisecond} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				data := makeTestData(testFileSize)
+				upstream := &expiringBackgroundProbe{RangeOpener: &fakeSeekable{data: data}, first: make(chan struct{}), second: make(chan struct{}), delay: retryDelay}
+				c := newTestChunker(t, int64(len(data)))
+				c.UseNodeLocalRanges()
+				c.fetchTimeout = 60 * time.Millisecond
+				defer c.Close()
+
+				bg, _ := storage.WithBackgroundRead(t.Context())
+				old := make(chan error, 1)
+				go func() {
+					_, err := c.Slice(bg, 0, int64(len(data)), upstream, nil)
+					old <- err
+				}()
+				<-upstream.first
+				time.Sleep(45 * time.Millisecond)
+				ctx, cancel := context.WithTimeout(t.Context(), 55*time.Millisecond)
+				defer cancel()
+				start := time.Now()
+				got, err := c.Slice(ctx, 0, testBlockSize, upstream, nil)
+				require.ErrorIs(t, <-old, context.DeadlineExceeded)
+				<-upstream.second
+				require.EqualValues(t, 2, upstream.opened.Load())
+				if name == "recovers" {
+					require.NoError(t, err)
+					require.Equal(t, data[:testBlockSize], got)
+				} else {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Equal(t, 55*time.Millisecond, time.Since(start))
+					// The shared fetch still owns the mmap until its own timer or completion.
+					time.Sleep(10 * time.Millisecond)
+					synctest.Wait()
+				}
+			})
+		})
+	}
 }

@@ -2193,7 +2193,7 @@ func (f *Factory) ResumeSandbox(
 		// trace runs first and last-cycle follows it (a barrier), keeping the
 		// large last-cycle fetch off the resume-critical path.
 		source := f.featureFlags.StringFlag(ctx, featureflags.ResumePrefetchSourceFlag, sandboxLDContext(runtime, config))
-		useInit, useLastCycle := selectResumePrefetch(source)
+		useInit, useLastCycle := selectResumePrefetch(source, block.NodeLocalDiffPending(memfile))
 
 		var initMapping *metadata.MemoryPrefetchMapping
 		if useInit && meta.Prefetch != nil {

@@ -142,7 +142,7 @@ func TestSelectResumePrefetch(t *testing.T) {
 		{"garbage", true, false}, // unknown -> init (default)
 	}
 	for _, c := range cases {
-		i, f := selectResumePrefetch(c.source)
+		i, f := selectResumePrefetch(c.source, false)
 		assert.Equalf(t, c.init, i, "useInit for source %q", c.source)
 		assert.Equalf(t, c.lastCycle, f, "useLastCycle for source %q", c.source)
 	}
@@ -221,4 +221,14 @@ func TestBuildDiffMemoryPrefetchMappingUnalignedEntry(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, []uint64{0, 1}, got.Indices, "the tail block of a cross-boundary entry must not be dropped")
 	assert.Equal(t, int64(8192), got.BlockSize)
+}
+
+func TestResumePrefetchKeepsNodeLocalRAMOutOfLastCycle(t *testing.T) {
+	t.Parallel()
+	init, last := selectResumePrefetch(resumePrefetchBoth, true)
+	require.True(t, init)
+	require.False(t, last)
+	init, last = selectResumePrefetch(resumePrefetchLastCycle, true)
+	require.False(t, init)
+	require.False(t, last)
 }

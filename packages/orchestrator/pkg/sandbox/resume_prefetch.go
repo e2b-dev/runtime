@@ -24,14 +24,14 @@ const (
 // traces the resume prefetcher replays. "init" (and any unknown value) keeps
 // today's behavior — replay only the build-time/harvested init trace — so the
 // default is a no-op-equivalent.
-func selectResumePrefetch(source string) (useInit, useLastCycle bool) {
+func selectResumePrefetch(source string, nodeLocalPending bool) (useInit, useLastCycle bool) {
 	switch source {
 	case resumePrefetchOff:
 		return false, false
 	case resumePrefetchLastCycle:
-		return false, true
+		return false, !nodeLocalPending
 	case resumePrefetchBoth:
-		return true, true
+		return true, !nodeLocalPending
 	default: // resumePrefetchInit and any unrecognized value
 		return true, false
 	}
