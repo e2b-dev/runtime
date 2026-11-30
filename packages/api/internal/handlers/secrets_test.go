@@ -17,6 +17,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -34,11 +36,13 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
+	"github.com/e2b-dev/infra/packages/api/internal/clusters"
 	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	sharedauth "github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	clustersgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/clusters/management"
 	managementv1 "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 )
@@ -266,6 +270,86 @@ func newSecretsRequest(t *testing.T, method, target, body string) (*gin.Context,
 	})
 
 	return ginCtx, recorder, teamID
+}
+
+func TestRegionalSecretStoreDoesNotRequireClusterDiscovery(t *testing.T) {
+	t.Parallel()
+	regional := &fakeSecretsBackend{secret: backendSecret()}
+	store := newSecretsStore(t, startSecretsBackend(t, regional), true)
+	ctx, recorder, _ := newSecretsRequest(t, http.MethodPost, "/secrets", `{"name":"token","value":"fixture"}`)
+	team, ok := sharedauth.GetTeamInfo(ctx)
+	require.True(t, ok)
+	team.ClusterID = new(uuid.Nil)
+	store.PostSecrets(ctx, api.PostSecretsParams{})
+	require.Equal(t, http.StatusCreated, recorder.Code)
+	require.Equal(t, 1, regional.callCount())
+}
+
+func TestPostSecretsUsesAuthenticatedProjectsCluster(t *testing.T) {
+	t.Parallel()
+	regional := &fakeSecretsBackend{secret: backendSecret()}
+	customer := &fakeSecretsBackend{secret: backendSecret()}
+	t.Cleanup(func() { require.Equal(t, 1, customer.callCount(), "only the matching route may receive the secret") })
+	regionalClient := startSecretsBackend(t, regional)
+	cluster := clusters.NewTestSecretStoreCluster(clusters.Record{ID: uuid.New(), Endpoint: "edge", EndpointTls: true, SecretStoreToken: "key"}, startSecretsBackend(t, customer))
+
+	for _, tc := range []struct {
+		name            string
+		clusterID       uuid.UUID
+		endpoint, token string
+		code            int
+	}{
+		{"assigned cluster", cluster.ID, "edge", "key", http.StatusCreated},
+		{"stale endpoint", cluster.ID, "replacement", "key", http.StatusServiceUnavailable},
+		{"stale signing key", cluster.ID, "edge", "rotated", http.StatusServiceUnavailable},
+		{"unavailable cluster", uuid.New(), "edge", "key", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := newSecretsStore(t, regionalClient, true)
+			registry, service := newClusterServiceStore(t)
+			store.clusterService = registry.clusterService
+			store.clusters = clusters.NewTestPool(cluster)
+			service.EXPECT().GetCluster(mock.Anything, mock.Anything).Return(clustersgrpc.GetClusterResponse_builder{Cluster: clustersgrpc.Cluster_builder{SecretStoreEnabled: true, EndpointTls: true, Endpoint: tc.endpoint, SecretStoreToken: tc.token}.Build()}.Build(), nil)
+			ctx, recorder, _ := newSecretsRequest(t, http.MethodPost, "/secrets", `{"name":"token","value":"fixture"}`)
+			team, ok := sharedauth.GetTeamInfo(ctx)
+			require.True(t, ok)
+			team.ClusterID = &tc.clusterID
+			store.PostSecrets(ctx, api.PostSecretsParams{})
+			assert.Equal(t, tc.code, recorder.Code)
+			assert.Zero(t, regional.callCount())
+		})
+	}
+}
+
+func TestPostSecretsRemoteClusterRequiresEnabledStoreAndTLS(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		enabled, tls bool
+		message      string
+	}{
+		{"disabled store on TLS cluster", false, true, "Enable Secret Store in cluster Settings"},
+		{"enabled store without TLS", true, false, secretsUnavailableMessage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			regional := &fakeSecretsBackend{secret: backendSecret()}
+			store := newSecretsStore(t, startSecretsBackend(t, regional), true)
+			registry, service := newClusterServiceStore(t)
+			store.clusterService = registry.clusterService
+			record := clustersgrpc.Cluster_builder{SecretStoreEnabled: tc.enabled, EndpointTls: tc.tls}.Build()
+			service.EXPECT().GetCluster(mock.Anything, mock.Anything).Return(clustersgrpc.GetClusterResponse_builder{Cluster: record}.Build(), nil)
+			ctx, recorder, _ := newSecretsRequest(t, http.MethodPost, "/secrets", `{"name":"token","value":"fixture"}`)
+			team, ok := sharedauth.GetTeamInfo(ctx)
+			require.True(t, ok)
+			team.ClusterID = new(uuid.New())
+			store.PostSecrets(ctx, api.PostSecretsParams{})
+			require.Equal(t, http.StatusForbidden, recorder.Code)
+			assert.Contains(t, recorder.Body.String(), tc.message)
+			assert.Zero(t, regional.callCount())
+		})
+	}
 }
 
 func TestPostSecretsSendsOnlyDerivedProjectAndValue(t *testing.T) {

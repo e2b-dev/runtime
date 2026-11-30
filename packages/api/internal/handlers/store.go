@@ -46,6 +46,7 @@ import (
 	sharedclusters "github.com/e2b-dev/infra/packages/shared/pkg/clusters/discovery"
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	sharedgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc"
 	clustersgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/clusters/management"
 	placementpb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/sandbox/placement"
 	managementv1 "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
@@ -387,7 +388,7 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 		clusterService     clustersgrpc.ClusterServiceClient
 	)
 	if config.ClusterServiceGrpcAddress != "" {
-		clusterServiceConn, err = newReadinessBalancedClient(config.ClusterServiceGrpcAddress, hops.ClusterService, clustersgrpc.ClusterService_ServiceDesc.ServiceName, "cluster service")
+		clusterServiceConn, err = sharedgrpc.NewReadinessBalancedClient(config.ClusterServiceGrpcAddress, hops.ClusterService, clustersgrpc.ClusterService_ServiceDesc.ServiceName, "cluster service")
 		if err != nil {
 			logger.L().Fatal(ctx, "Initializing cluster service client", zap.Error(err))
 		}

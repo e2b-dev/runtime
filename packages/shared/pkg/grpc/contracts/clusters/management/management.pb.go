@@ -89,6 +89,8 @@ type Cluster struct {
 	xxx_hidden_DeletionRequestedAt *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=deletion_requested_at,json=deletionRequestedAt"`
 	xxx_hidden_TelemetryClientId   *string                `protobuf:"bytes,10,opt,name=telemetry_client_id,json=telemetryClientId"`
 	xxx_hidden_Etag                string                 `protobuf:"bytes,11,opt,name=etag"`
+	xxx_hidden_SecretStoreEnabled  bool                   `protobuf:"varint,12,opt,name=secret_store_enabled,json=secretStoreEnabled"`
+	xxx_hidden_SecretStoreToken    string                 `protobuf:"bytes,13,opt,name=secret_store_token,json=secretStoreToken"`
 	XXX_raceDetectHookData         protoimpl.RaceDetectHookData
 	XXX_presence                   [1]uint32
 	unknownFields                  protoimpl.UnknownFields
@@ -206,6 +208,20 @@ func (x *Cluster) GetEtag() string {
 	return ""
 }
 
+func (x *Cluster) GetSecretStoreEnabled() bool {
+	if x != nil {
+		return x.xxx_hidden_SecretStoreEnabled
+	}
+	return false
+}
+
+func (x *Cluster) GetSecretStoreToken() string {
+	if x != nil {
+		return x.xxx_hidden_SecretStoreToken
+	}
+	return ""
+}
+
 func (x *Cluster) SetClusterId(v string) {
 	x.xxx_hidden_ClusterId = v
 }
@@ -228,12 +244,12 @@ func (x *Cluster) SetToken(v string) {
 
 func (x *Cluster) SetSandboxProxyDomain(v string) {
 	x.xxx_hidden_SandboxProxyDomain = &v
-	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 5, 11)
+	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 5, 13)
 }
 
 func (x *Cluster) SetAuthOrgId(v string) {
 	x.xxx_hidden_AuthOrgId = &v
-	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 6, 11)
+	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 6, 13)
 }
 
 func (x *Cluster) SetDeletionProtection(v bool) {
@@ -246,11 +262,19 @@ func (x *Cluster) SetDeletionRequestedAt(v *timestamppb.Timestamp) {
 
 func (x *Cluster) SetTelemetryClientId(v string) {
 	x.xxx_hidden_TelemetryClientId = &v
-	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 9, 11)
+	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 9, 13)
 }
 
 func (x *Cluster) SetEtag(v string) {
 	x.xxx_hidden_Etag = v
+}
+
+func (x *Cluster) SetSecretStoreEnabled(v bool) {
+	x.xxx_hidden_SecretStoreEnabled = v
+}
+
+func (x *Cluster) SetSecretStoreToken(v string) {
+	x.xxx_hidden_SecretStoreToken = v
 }
 
 func (x *Cluster) HasSandboxProxyDomain() bool {
@@ -317,7 +341,9 @@ type Cluster_builder struct {
 	DeletionRequestedAt *timestamppb.Timestamp
 	TelemetryClientId   *string
 	// Changes whenever any stored field does.
-	Etag string
+	Etag               string
+	SecretStoreEnabled bool
+	SecretStoreToken   string
 }
 
 func (b0 Cluster_builder) Build() *Cluster {
@@ -330,20 +356,22 @@ func (b0 Cluster_builder) Build() *Cluster {
 	x.xxx_hidden_EndpointTls = b.EndpointTls
 	x.xxx_hidden_Token = b.Token
 	if b.SandboxProxyDomain != nil {
-		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 5, 11)
+		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 5, 13)
 		x.xxx_hidden_SandboxProxyDomain = b.SandboxProxyDomain
 	}
 	if b.AuthOrgId != nil {
-		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 6, 11)
+		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 6, 13)
 		x.xxx_hidden_AuthOrgId = b.AuthOrgId
 	}
 	x.xxx_hidden_DeletionProtection = b.DeletionProtection
 	x.xxx_hidden_DeletionRequestedAt = b.DeletionRequestedAt
 	if b.TelemetryClientId != nil {
-		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 9, 11)
+		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 9, 13)
 		x.xxx_hidden_TelemetryClientId = b.TelemetryClientId
 	}
 	x.xxx_hidden_Etag = b.Etag
+	x.xxx_hidden_SecretStoreEnabled = b.SecretStoreEnabled
+	x.xxx_hidden_SecretStoreToken = b.SecretStoreToken
 	return m0
 }
 
@@ -1965,7 +1993,7 @@ var File_e2b_clusters_management_v1_management_proto protoreflect.FileDescriptor
 
 const file_e2b_clusters_management_v1_management_proto_rawDesc = "" +
 	"\n" +
-	"+e2b/clusters/management/v1/management.proto\x12\x1ae2b.clusters.management.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xc7\x03\n" +
+	"+e2b/clusters/management/v1/management.proto\x12\x1ae2b.clusters.management.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xa7\x04\n" +
 	"\aCluster\x12'\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\tclusterId\x12\x12\n" +
@@ -1979,7 +2007,9 @@ const file_e2b_clusters_management_v1_management_proto_rawDesc = "" +
 	"\x15deletion_requested_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\x13deletionRequestedAt\x125\n" +
 	"\x13telemetry_client_id\x18\n" +
 	" \x01(\tB\x05\xaa\x01\x02\b\x01R\x11telemetryClientId\x12\x12\n" +
-	"\x04etag\x18\v \x01(\tR\x04etag\"\xd0\x03\n" +
+	"\x04etag\x18\v \x01(\tR\x04etag\x120\n" +
+	"\x14secret_store_enabled\x18\f \x01(\bR\x12secretStoreEnabled\x12,\n" +
+	"\x12secret_store_token\x18\r \x01(\tR\x10secretStoreToken\"\xd0\x03\n" +
 	"\x14CreateClusterRequest\x12R\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\tB3\xbaH+r)Z$00000000-0000-0000-0000-000000000000\xb0\x01\x01\xaa\x01\x02\b\x01R\tclusterId\x12\x1b\n" +

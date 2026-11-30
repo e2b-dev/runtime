@@ -3,33 +3,29 @@ package handlers
 import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"math"
 	"net/http"
 	"strings"
 	"time"
 
-	scpb "buf.build/gen/go/grpc/grpc/protocolbuffers/go/grpc/service_config"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
-	_ "google.golang.org/grpc/health" // Registers the client side of healthCheckConfig.
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
+	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	sharedgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc"
 	managementv1 "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/secretsstore"
@@ -72,53 +68,9 @@ var (
 )
 
 // newSecretsManagementClient dials the secrets store management backend; see
-// newReadinessBalancedClient.
+// sharedgrpc.NewReadinessBalancedClient.
 func newSecretsManagementClient(address string, creds credentials.TransportCredentials) (*grpc.ClientConn, error) {
-	return newReadinessBalancedClient(address, creds, secretsReadinessService, "secrets store management")
-}
-
-// newReadinessBalancedClient dials nothing: grpc.NewClient only prepares the
-// connection, so a backend that is down or not yet deployed cannot keep the API
-// from starting. The hop is private and in-cluster; it dials through creds,
-// plaintext while its mutual TLS mode is off, and carries no other credential.
-// A call that may have reached the backend is never replayed by the transport.
-// gRPC may still transparently retry a call that it knows never reached the
-// server's application code.
-//
-// address is a gRPC target used as given. A plain "host:port" goes through
-// the default DNS resolver. With a headless Service name every ready backend
-// address becomes its own connection. The client resolves again whenever a
-// connection closes, so a backend that rotates its connections by age lets it
-// find replicas added later. backend names the backend in errors.
-func newReadinessBalancedClient(address string, creds credentials.TransportCredentials, readinessService, backend string) (*grpc.ClientConn, error) {
-	// Calls are spread over every resolved backend address, and only to a
-	// backend whose readiness health service reports SERVING. A backend without
-	// the health service is still picked: gRPC treats its UNIMPLEMENTED answer
-	// as healthy. grpc-go takes a default service config only as JSON.
-	serviceConfig, err := protojson.Marshal(&scpb.ServiceConfig{
-		LoadBalancingConfig: []*scpb.LoadBalancingConfig{{Policy: &scpb.LoadBalancingConfig_RoundRobin{RoundRobin: &scpb.RoundRobinConfig{}}}},
-		HealthCheckConfig:   &scpb.ServiceConfig_HealthCheckConfig{ServiceName: wrapperspb.String(readinessService)},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("encoding the %s service config: %w", backend, err)
-	}
-
-	conn, err := grpc.NewClient(
-		address,
-		grpc.WithTransportCredentials(creds),
-		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
-		// Turns off configured retries, whatever any service config says.
-		grpc.WithDisableRetry(),
-		// Keeps this caller's balancing and readiness policy: a resolver
-		// cannot supply a service config that replaces it.
-		grpc.WithDisableServiceConfig(),
-		grpc.WithDefaultServiceConfig(string(serviceConfig)),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("creating the %s client: %w", backend, err)
-	}
-
-	return conn, nil
+	return sharedgrpc.NewReadinessBalancedClient(address, creds, secretsReadinessService, "secrets store management")
 }
 
 // PostSecrets creates a secret with its first version.
@@ -388,7 +340,42 @@ func (a *APIStore) secretsBackend(c *gin.Context) (managementv1.SecretManagement
 
 	telemetry.SetAttributes(ctx, telemetry.WithTeamID(team.ID.String()))
 
-	if a.secretsManagement == nil || !a.featureFlags.BoolFlag(ctx, featureflags.CustomerSecretsFlag) {
+	if !a.featureFlags.BoolFlag(ctx, featureflags.CustomerSecretsFlag) {
+		a.sendAPIStoreError(c, http.StatusForbidden, secretsUnavailableMessage)
+
+		return nil, "", nil, false
+	}
+	client := a.secretsManagement
+	if team.ClusterID != nil && *team.ClusterID != consts.LocalClusterID {
+		// Read the registered placement before sending any secret material.
+		// The discovery pool may still contain the pre-activation cluster.
+		lookupCtx, cancel := context.WithTimeout(ctx, secretsBackendTimeout)
+		defer cancel()
+		record, err := a.lookUpCluster(lookupCtx, team.ClusterID)
+		if err != nil || record == nil {
+			a.sendAPIStoreError(c, http.StatusServiceUnavailable, secretsBackendMessage)
+
+			return nil, "", nil, false
+		}
+		if !record.GetSecretStoreEnabled() {
+			a.sendAPIStoreError(c, http.StatusForbidden, "Enable Secret Store in cluster Settings to manage secrets for this project")
+
+			return nil, "", nil, false
+		}
+		if !record.GetEndpointTls() {
+			a.sendAPIStoreError(c, http.StatusForbidden, secretsUnavailableMessage)
+
+			return nil, "", nil, false
+		}
+		cluster, _ := a.clusters.GetClusterById(*team.ClusterID)
+		client = cluster.SecretsManagementFor(record.GetEndpoint(), record.GetEndpointTls(), record.GetSecretStoreToken())
+		if client == nil {
+			a.sendAPIStoreError(c, http.StatusServiceUnavailable, secretsBackendMessage)
+
+			return nil, "", nil, false
+		}
+	}
+	if client == nil {
 		a.sendAPIStoreError(c, http.StatusForbidden, secretsUnavailableMessage)
 
 		return nil, "", nil, false
@@ -399,7 +386,7 @@ func (a *APIStore) secretsBackend(c *gin.Context) (managementv1.SecretManagement
 	// wire, and no tenant field a client sent is consulted.
 	projectID := uuid.UUID(id.ConvertTeamIDToProjectID(team.ID)).String()
 
-	return a.secretsManagement, projectID, team, true
+	return client, projectID, team, true
 }
 
 // projectSecretsLimit is the cap the backend enforces on a create: the team's

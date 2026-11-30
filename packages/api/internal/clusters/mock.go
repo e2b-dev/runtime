@@ -6,6 +6,7 @@ import (
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/machineinfo"
 	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
@@ -31,6 +32,10 @@ func NewTestCluster(id uuid.UUID, sandboxDomain *string) *Cluster {
 		ID:            id,
 		SandboxDomain: sandboxDomain,
 	}
+}
+
+func NewTestSecretStoreCluster(record Record, client management.SecretManagementServiceClient) *Cluster {
+	return &Cluster{ID: record.ID, endpoint: record.Endpoint, endpointTLS: record.EndpointTls, secretStoreToken: record.SecretStoreToken, secretsManagement: client}
 }
 
 // NewTestSharedGRPCClient builds a client that issues its calls on conn the

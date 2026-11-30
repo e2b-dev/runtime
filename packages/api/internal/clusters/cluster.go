@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
 	"github.com/e2b-dev/infra/packages/api/internal/cfg"
@@ -20,11 +21,13 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters/edge"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	api "github.com/e2b-dev/infra/packages/shared/pkg/http/edge"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs/loki"
 	"github.com/e2b-dev/infra/packages/shared/pkg/machineinfo"
+	"github.com/e2b-dev/infra/packages/shared/pkg/secretmanagementauth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
 	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 	"github.com/e2b-dev/infra/packages/shared/pkg/synchronization"
@@ -40,12 +43,15 @@ const (
 )
 
 type Cluster struct {
-	ID            uuid.UUID
-	SandboxDomain *string
-	AuthOrgID     string
-	edgeToken     string
-	endpoint      string
-	endpointTLS   bool
+	ID                uuid.UUID
+	SandboxDomain     *string
+	AuthOrgID         string
+	secretsManagement management.SecretManagementServiceClient
+	secretsConn       *grpc.ClientConn
+	secretStoreToken  string
+	edgeToken         string
+	endpoint          string
+	endpointTLS       bool
 
 	instances       *smap.Map[*Instance]
 	synchronization *synchronization.Synchronize[servicediscovery.Instance, *Instance]
@@ -178,6 +184,16 @@ func remoteInstanceAuthorization(secret string, tls bool, sd servicediscovery.In
 	return edge.Authorization{Token: secret, TLS: tls, ServiceInstanceID: sd.WorkloadID}
 }
 
+// SecretsManagementFor returns the pooled client only while its connection
+// and signing key match the registry record read for this request.
+func (c *Cluster) SecretsManagementFor(endpoint string, tls bool, token string) management.SecretManagementServiceClient {
+	if c == nil || !tls || !c.endpointTLS || endpoint != c.endpoint || token != c.secretStoreToken {
+		return nil
+	}
+
+	return c.secretsManagement
+}
+
 func newRemoteCluster(tel *telemetry.Client, featureFlags *featureflags.Client, cluster Record) (*Cluster, error) {
 	clusterID, endpoint, endpointTLS, secret := cluster.ID, cluster.Endpoint, cluster.EndpointTls, cluster.Token
 	authOrgID := utils.FromPtr(cluster.AuthOrgID)
@@ -234,6 +250,16 @@ func newRemoteCluster(tel *telemetry.Client, featureFlags *featureflags.Client, 
 	)
 	c.edgeToken, c.endpoint, c.endpointTLS = secret, endpoint, endpointTLS
 	c.connections = connections
+	c.secretStoreToken = cluster.SecretStoreToken
+	if endpointTLS && cluster.SecretStoreToken != "" && cluster.SecretStoreToken != secret {
+		opts := append(dialOptions(tel, endpoint, true, nil), grpc.WithChainUnaryInterceptor(secretmanagementauth.Sign(cluster.SecretStoreToken)), grpc.WithDisableRetry())
+		conn, err := grpc.NewClient(endpoint, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("configure cluster secret management: %w", err)
+		}
+		c.secretsConn = conn
+		c.secretsManagement = management.NewSecretManagementServiceClient(conn)
+	}
 
 	return c, nil
 }
@@ -280,6 +306,11 @@ func (c *Cluster) Close(ctx context.Context) error {
 	// Wait for all instances to be closed
 	wg.Wait()
 
+	if c.secretsConn != nil {
+		if err := c.secretsConn.Close(); err != nil {
+			logger.L().Error(ctx, "Failed to close cluster secret management connection", zap.Error(err), logger.WithClusterID(c.ID))
+		}
+	}
 	if c.connections != nil {
 		if closeErr := c.connections.Close(); closeErr != nil {
 			logger.L().Error(ctx, "Failed to close remote cluster connections during cluster closing",

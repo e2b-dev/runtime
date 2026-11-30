@@ -36,6 +36,7 @@ type Record struct {
 	Endpoint           string
 	EndpointTls        bool
 	Token              string
+	SecretStoreToken   string
 	SandboxProxyDomain *string
 	AuthOrgID          *string
 }
@@ -221,7 +222,7 @@ func (d clustersSyncStore) SourceExists(_ context.Context, s []Record, p *Cluste
 			sameDomain := (item.SandboxProxyDomain == nil) == (p.SandboxDomain == nil) &&
 				(item.SandboxProxyDomain == nil || *item.SandboxProxyDomain == *p.SandboxDomain)
 
-			return item.ID == consts.LocalClusterID || (item.Token == p.edgeToken && item.Endpoint == p.endpoint &&
+			return item.ID == consts.LocalClusterID || (item.Token == p.edgeToken && item.SecretStoreToken == p.secretStoreToken && item.Endpoint == p.endpoint &&
 				item.EndpointTls == p.endpointTLS && sameDomain)
 		}
 	}
@@ -442,10 +443,11 @@ func assignedRemoteClusters(ctx context.Context, db *client.Client, clusterServi
 
 func recordFromCluster(id uuid.UUID, cluster *clustersgrpc.Cluster) Record {
 	record := Record{
-		ID:          id,
-		Endpoint:    cluster.GetEndpoint(),
-		EndpointTls: cluster.GetEndpointTls(),
-		Token:       cluster.GetToken(),
+		ID:               id,
+		Endpoint:         cluster.GetEndpoint(),
+		EndpointTls:      cluster.GetEndpointTls(),
+		Token:            cluster.GetToken(),
+		SecretStoreToken: cluster.GetSecretStoreToken(),
 	}
 	if cluster.HasSandboxProxyDomain() {
 		record.SandboxProxyDomain = new(cluster.GetSandboxProxyDomain())

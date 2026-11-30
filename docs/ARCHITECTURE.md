@@ -243,13 +243,16 @@ image, which E2B Embed runs on port 3001 against the API alone.
 - **Secrets**: `/secrets` is the only public surface for secret management (create, list, get,
   update, delete). The API authenticates the caller with the customer alternatives above, converts
   the authenticated team UUID to the project UUID the backend knows, checks the `customer-secrets`
-  feature flag, and forwards a metadata-only request over a unary gRPC contract
-  (`e2b.secretsstore.management.v1`) to the secrets store backend named by
-  `SECRETS_STORE_BACKEND_GRPC_ADDRESS`. No caller credential, header or client-supplied tenant
-  crosses that hop, and no response - here or in a log, a span or an error - carries a secret
-  value. What a caller stores is a runtime marker, not a resolved secret; orchestrator-ee resolves
-  a marker to a value at sandbox egress, never here. Without a configured address, or with the flag
-  off, the routes stay registered and answer 403. The handlers mark their responses
+  feature flag, and sends management calls over unary gRPC (`e2b.secretsstore.management.v1`).
+  Hosted projects on the local cluster use the regional backend configured by
+  `SECRETS_STORE_BACKEND_GRPC_ADDRESS`. For a project assigned to a remote cluster, the API reads the cluster record before sending
+  the request. Secret management returns HTTP 403 until the cluster registers its
+  installed Secret Store after apply. Once registered, the API sends calls over TLS with
+  a short-lived project assertion signed with the cluster's dedicated management credential. The edge uses mutual TLS to reach a ready management replica.
+  If placement cannot be confirmed or the activated backend is unreachable, the request fails
+  without writing to regional storage. The API derives project identity from authentication
+  and keeps secret values out of responses, logs, spans and errors. The orchestrator resolves
+  runtime markers at sandbox egress. The handlers mark their responses
   `Cache-Control: no-store`, request bodies are capped at 512 KiB, and values
   at 64 KiB. A create carries the cap on live secrets the backend enforces: `max_secrets` is one
   of the team's limits and resolves with the rest of them in the statement that loads the team (its
