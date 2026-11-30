@@ -69,6 +69,10 @@ func (f *fakeHotplug) RequestMemoryHotplug(_ context.Context, mb int64) error {
 }
 
 func (f *fakeHotplug) MemoryHotplugStatus(ctx context.Context) (fc.MemoryHotplugStatus, error) {
+	// Firecracker's client fails a call whose context has already ended before it sends anything.
+	if err := ctx.Err(); err != nil {
+		return fc.MemoryHotplugStatus{}, err
+	}
 	if f.statusHangs {
 		<-ctx.Done()
 
@@ -208,6 +212,36 @@ func TestDriveMemoryResizeShortfalls(t *testing.T) {
 			outcome, settled := s.driveMemoryResize(t.Context(), tc.r, StartTypeResume, time.Now().Add(150*time.Millisecond))
 			assert.Equal(t, tc.want, outcome)
 			assert.Equal(t, tc.settled, settled)
+		})
+	}
+}
+
+// A wait that runs out while the guest is still plugging reads as plug_timeout. The last sleep ends
+// at the deadline when the poll is longer than the time left, and a status read made then, with a
+// context already past its deadline, used to fail and turn the outcome into firecracker_unavailable.
+// A Firecracker call that fails within the wait keeps its own label.
+func TestDriveMemoryResizeRunsOutAsAPlugTimeout(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		hotplug *fakeHotplug
+		want    string
+	}{
+		"the guest is still plugging":   {hotplug: &fakeHotplug{requested: 2048, plugAfter: 1 << 30}, want: memoryResizePlugTimeout},
+		"firecracker cannot be reached": {hotplug: &fakeHotplug{statusErr: errors.New("dial unix: connection refused")}, want: memoryResizeFirecrackerUnavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				r := &memoryResize{requestedMB: 2048, statusPoll: 100 * time.Millisecond}
+				s, _ := resizeSandbox(tc.hotplug, r, "")
+				began := time.Now()
+				outcome, settled := s.driveMemoryResize(t.Context(), r, StartTypeResume, began.Add(150*time.Millisecond))
+				assert.Equal(t, tc.want, outcome)
+				assert.False(t, settled)
+				assert.Equal(t, 150*time.Millisecond, time.Since(began))
+			})
 		})
 	}
 }

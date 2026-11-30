@@ -484,6 +484,12 @@ func (s *Sandbox) driveMemoryResize(ctx context.Context, r *memoryResize, startT
 		if ctx.Err() != nil {
 			return memoryResizeAborted, true
 		}
+		// Checked after the stops, so an exit that comes with the deadline still aborts. A step taken
+		// now would call Firecracker with a context past its deadline, and that call's error would read
+		// as Firecracker failing when the wait only ran out.
+		if !time.Now().Before(until) {
+			return outcome, false
+		}
 		outcome, settled = s.memoryResizeStep(ctx, r, startType, until)
 		if settled {
 			return outcome, true
