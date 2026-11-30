@@ -42,7 +42,7 @@ x-logging: &logging
 services:
   postgres:
     logging: *logging
-    image: postgres:18.6-alpine
+    image: postgres:18.7-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
