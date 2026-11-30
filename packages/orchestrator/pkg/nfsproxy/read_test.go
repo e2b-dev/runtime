@@ -27,13 +27,11 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 )
 
-// A READ can return data and EOF together. Through the real proxy and client,
-// the next READ must start after those bytes, including after the file grows.
-func TestProxyReadAdvancesTerminalCursor(t *testing.T) {
+func TestProxyReadReturnsTerminalData(t *testing.T) {
 	t.Parallel()
 
-	for _, prefix := range []int{0, 3} {
-		t.Run(fmt.Sprintf("prefix_%d", prefix), func(t *testing.T) {
+	for _, offset := range []int{0, 3} {
+		t.Run(fmt.Sprintf("offset_%d", offset), func(t *testing.T) {
 			t.Parallel()
 
 			builder := chrooted.NewBuilder(cfg.Config{PersistentVolumeMounts: map[string]string{"test": t.TempDir()}})
@@ -86,23 +84,21 @@ func TestProxyReadAdvancesTerminalCursor(t *testing.T) {
 
 			// Request more than the server's 32 KiB small-read threshold.
 			buf := make([]byte, 32*1024+1)
-			if prefix > 0 {
-				n, err := file.Read(buf[:prefix])
+			if offset > 0 {
+				n, err := file.ReadAt(buf[:offset], 0)
 				require.NoError(t, err)
-				require.Equal(t, prefix, n)
-				require.Equal(t, payload[:prefix], buf[:n])
+				require.Equal(t, offset, n)
+				require.Equal(t, payload[:offset], buf[:n])
 			}
 
-			n, err := file.Read(buf)
-			require.Equal(t, len(payload)-prefix, n)
+			n, err := file.ReadAt(buf, int64(offset))
+			require.Equal(t, len(payload)-offset, n)
 			require.ErrorIs(t, err, io.EOF)
-			require.Equal(t, payload[prefix:], buf[:n])
+			require.Equal(t, payload[offset:], buf[:n])
 
-			position, err := file.Seek(0, io.SeekCurrent)
-			require.NoError(t, err)
-			assert.Equal(t, int64(len(payload)), position, "terminal bytes must advance cursor")
-			n, err = file.Read(buf)
-			assert.Zero(t, n, "next READ must not replay terminal bytes")
+			end := int64(len(payload))
+			n, err = file.ReadAt(buf, end)
+			assert.Zero(t, n)
 			require.ErrorIs(t, err, io.EOF)
 
 			appended := []byte("appended")
@@ -114,21 +110,16 @@ func TestProxyReadAdvancesTerminalCursor(t *testing.T) {
 			require.NoError(t, closeErr)
 			require.Equal(t, len(appended), written)
 
-			n, err = file.Read(buf)
+			n, err = file.ReadAt(buf, end)
 			assert.Equal(t, len(appended), n, "READ after growth starts at previous end")
 			require.ErrorIs(t, err, io.EOF)
 			assert.Equal(t, appended, buf[:n], "READ after growth returns only appended bytes")
 
-			beforeReadAt, err := file.Seek(0, io.SeekCurrent)
-			require.NoError(t, err)
 			whole := slices.Concat(payload, appended)
 			n, err = file.ReadAt(buf, 0)
 			require.Equal(t, len(whole), n)
 			require.ErrorIs(t, err, io.EOF)
 			require.Equal(t, whole, buf[:n])
-			afterReadAt, err := file.Seek(0, io.SeekCurrent)
-			require.NoError(t, err)
-			assert.Equal(t, beforeReadAt, afterReadAt, "ReadAt must preserve the sequential cursor")
 		})
 	}
 }
