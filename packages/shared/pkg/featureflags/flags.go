@@ -1623,6 +1623,11 @@ var (
 	// Do not seed the offline store: each writer supplies its own legacy fallback.
 	ClickhouseAsyncInsertFlag        = BoolFlag{name: "clickhouse-async-insert", fallback: true}
 	ClickhouseWaitForAsyncInsertFlag = NewBoolFlag("clickhouse-wait-for-async-insert", true)
+
+	// ClickhouseAsyncInsertBusyTimeoutMaxMsFlag sets async_insert_busy_timeout_max_ms
+	// on a named writer's inserts: the longest the server buffers them before
+	// one flush. Zero sends nothing, so the server's value applies.
+	ClickhouseAsyncInsertBusyTimeoutMaxMsFlag = NewIntFlag("clickhouse-async-insert-busy-timeout-max-ms", 0)
 )
 
 // Named under orchestrator.* (the resolver's sole caller) so it passes the
