@@ -173,13 +173,14 @@ func TestServerWithoutFilesFailsTLSHandshakes(t *testing.T) {
 	require.Error(t, result.clientErr)
 }
 
-func TestServerRefusesAResumedSessionAfterTheNameWasRemoved(t *testing.T) {
+func TestServerIssuesNoTicketAndRefusesASecondConnectionAfterTheNameWasRemoved(t *testing.T) {
 	t.Parallel()
 
 	fx := newFixture(t, serverDNS)
 	cfg := newServerConfig(t, fx, StaticMode(ModeRequired), clientID)
-	// One tls.Config for both handshakes, so the ticket the first one issues
-	// resumes the second.
+	// One tls.Config and a session cache for both handshakes: a ticket from
+	// the first would resume the second, so the second being a full
+	// handshake proves the listener issued none.
 	serverCfg := cfg.serverTLSConfig([]string{protoH2})
 	clientCfg := rawClientTLS(fx.peerLeaf(t, clientID), protoH2)
 	clientCfg.ClientSessionCache = tls.NewLRUClientSessionCache(1)
@@ -188,18 +189,20 @@ func TestServerRefusesAResumedSessionAfterTheNameWasRemoved(t *testing.T) {
 	require.NoError(t, first.serverErr)
 	require.NoError(t, first.clientErr)
 	require.False(t, first.client.DidResume)
+	_, cached := clientCfg.ClientSessionCache.Get(clientCfg.ServerName)
+	require.False(t, cached, "the first handshake left no ticket in the client's cache")
 
 	require.NoError(t, cfg.Allow.Replace([]string{strangerID}))
 
 	second := handshake(t, serverCfg, clientCfg)
-	require.True(t, second.client.DidResume, "the client resumed by ticket")
+	require.False(t, second.client.DidResume, "the listener issues no session ticket")
 	require.Error(t, second.serverErr)
 	var rejection *RejectionError
 	require.ErrorAs(t, second.serverErr, &rejection)
 	assert.Equal(t, ReasonNotAllowed, rejection.Reason)
 }
 
-func TestServerRefusesAResumedSessionAfterTheBundleWasSwapped(t *testing.T) {
+func TestServerRefusesASecondConnectionAfterTheBundleWasSwapped(t *testing.T) {
 	t.Parallel()
 
 	fx := newFixture(t, serverDNS)
@@ -217,7 +220,7 @@ func TestServerRefusesAResumedSessionAfterTheBundleWasSwapped(t *testing.T) {
 	require.NoError(t, fx.files.Reload(t.Context()))
 
 	second := handshake(t, serverCfg, clientCfg)
-	require.True(t, second.client.DidResume)
+	require.False(t, second.client.DidResume, "the listener issues no session ticket")
 	require.Error(t, second.serverErr)
 	var rejection *RejectionError
 	require.ErrorAs(t, second.serverErr, &rejection)

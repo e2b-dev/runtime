@@ -132,14 +132,18 @@ func PeerID(cert *x509.Certificate) (string, error) {
 // serverTLSConfig builds the tls.Config for one listener. nextProtos is
 // []string{"h2"} for gRPC and []string{"http/1.1"} for HTTP. Every
 // per-connection decision happens in GetConfigForClient, so the mode applied
-// is the one in force at that handshake. Session tickets stay enabled: Go
-// runs VerifyConnection on a resumed session as well, so a name removed or a
-// bundle swapped since the ticket was issued is caught there.
+// is the one in force at that handshake. The listener issues no session
+// tickets: Envoy re-validates the server leaf remembered in a resumed
+// session, and that leaf can expire while the ticket is still usable, since
+// leaves renew at half-life while a session lives on for days. A full
+// handshake per connection presents the current leaf, and VerifyConnection
+// runs on each one.
 func (c ServerConfig) serverTLSConfig(nextProtos []string) *tls.Config {
 	base := &tls.Config{
-		MinVersion:     tls.VersionTLS13,
-		NextProtos:     nextProtos,
-		GetCertificate: tlsconfig.GetCertificate(c.Files),
+		MinVersion:             tls.VersionTLS13,
+		NextProtos:             nextProtos,
+		GetCertificate:         tlsconfig.GetCertificate(c.Files),
+		SessionTicketsDisabled: true,
 	}
 	base.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 		ctx := hello.Context()
