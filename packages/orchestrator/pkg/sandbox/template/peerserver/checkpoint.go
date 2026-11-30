@@ -14,9 +14,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
-// Checkpoint is a snapshot this node serves from its own files, not from
-// its template cache: the four blobs and the two payloads of a migration
-// checkpoint.
+// Checkpoint holds the four blobs and two seekable payloads served by the
+// source worker for a migration.
 type Checkpoint struct {
 	Snapfile, Metafile          tmpl.File
 	MemfileHeader, RootfsHeader *header.Header
@@ -25,8 +24,8 @@ type Checkpoint struct {
 	Dir io.Closer
 }
 
-// Close deletes the checkpoint's files: both payloads, the snapfile and the
-// metadata, and then the directory of the two.
+// Close releases the payloads and removes the local restore files, and then
+// their directory.
 func (c *Checkpoint) Close() error {
 	var errs []error
 	for _, closer := range []io.Closer{c.Memfile, c.Rootfs, c.Snapfile, c.Metafile, c.Dir} {

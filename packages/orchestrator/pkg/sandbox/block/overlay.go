@@ -243,6 +243,21 @@ func (o *Overlay) EjectCache() (*Cache, error) {
 	return o.cache.Load(), nil
 }
 
+// CanOpenFrozenDiff reports whether all overlay changes are in the writable cache.
+func (o *Overlay) CanOpenFrozenDiff() bool {
+	return !o.cacheEjected.Load() && o.sealing.Load() == nil
+}
+
+// OpenFrozenDiff pins the complete writable cache. The caller must stop writes
+// and keep them stopped until all readers have finished and the diff is closed.
+func (o *Overlay) OpenFrozenDiff() (*FrozenRanges, *header.DiffMetadata, error) {
+	if !o.CanOpenFrozenDiff() {
+		return nil, nil, errors.New("frozen disk requires the complete writable layer")
+	}
+
+	return o.cache.Load().openFrozenDiff()
+}
+
 // ExportDiffInPlace writes the overlay's dirty blocks to `out` without detaching
 // the cache. The overlay stays usable for a sandbox that keeps running after the
 // export.

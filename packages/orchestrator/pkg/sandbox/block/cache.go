@@ -137,13 +137,17 @@ func (c *Cache) DiffMetadata() (*header.DiffMetadata, error) {
 		return nil, NewErrCacheClosed(c.filePath)
 	}
 
+	return c.diffMetadataLocked(), nil
+}
+
+func (c *Cache) diffMetadataLocked() *header.DiffMetadata {
 	if c.mmap == nil {
-		return header.NewDiffMetadata(c.blockSize, nil, nil), nil
+		return header.NewDiffMetadata(c.blockSize, nil, nil)
 	}
 
 	dirty, empty := c.tracker.Export()
 
-	return header.NewDiffMetadata(c.blockSize, dirty, empty), nil
+	return header.NewDiffMetadata(c.blockSize, dirty, empty)
 }
 
 func (c *Cache) ExportToDiff(ctx context.Context, out *os.File) (*header.DiffMetadata, error) {

@@ -592,7 +592,9 @@ gRPC services on :5008 (`pkg/server/`, `pkg/service/`, `pkg/template/server/`, `
 - **InfoService** — node identity, roles, capacity, health status (used by API node discovery).
 - **ChunkService / VolumeService** — peer-to-peer template chunk serving; persistent volumes.
   A chunk read of a build the node holds as a migration checkpoint is served from that
-  checkpoint, which the node captured to its own disk and never uploads. Like every chunk
+  checkpoint. On eligible guests the node serves changed RAM directly from the paused
+  guest's memory and changed disk blocks from its flushed NBD overlay. Other guests use
+  packed local checkpoint files. Neither capture path uploads the checkpoint. Like every chunk
   read, it is admitted by the shared port's listener alone. One limit,
   `migration-checkpoint-transfer-mibps`, covers every checkpoint byte the node sends, and
   guest-demand reads go before background copying.

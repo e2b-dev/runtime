@@ -546,10 +546,10 @@ type packedSeg struct {
 // offset resolves to the same absolute offset the deduped header would map to.
 type packedIndex []packedSeg
 
-func buildPackedIndex(pageDirty *roaring.Bitmap) packedIndex {
+func buildPackedIndex(pageDirty *roaring.Bitmap, blockSize int64) packedIndex {
 	var idx packedIndex
 	var packed int64
-	for r := range BitsetRanges(pageDirty, header.PageSize) {
+	for r := range BitsetRanges(pageDirty, blockSize) {
 		idx = append(idx, packedSeg{packedStart: packed, absStart: r.Start, length: r.Size})
 		packed += r.Size
 	}
@@ -557,11 +557,8 @@ func buildPackedIndex(pageDirty *roaring.Bitmap) packedIndex {
 	return idx
 }
 
-// translate maps [off, off+length) in packed space to an absolute memfd offset.
-// It only succeeds when the whole range lies in a single dirty run (which is
-// always the case for a single build.File read segment); otherwise the caller
-// falls back to waiting for the drained cache.
-func (idx packedIndex) translate(off, length int64) (int64, bool) {
+// seek finds the first dirty run that extends past off in packed space.
+func (idx packedIndex) seek(off int64) int {
 	lo, hi := 0, len(idx)
 	for lo < hi {
 		mid := (lo + hi) / 2
@@ -571,6 +568,16 @@ func (idx packedIndex) translate(off, length int64) (int64, bool) {
 			hi = mid
 		}
 	}
+
+	return lo
+}
+
+// translate maps [off, off+length) in packed space to an absolute memfd offset.
+// It only succeeds when the whole range lies in a single dirty run (which is
+// always the case for a single build.File read segment); otherwise the caller
+// falls back to waiting for the drained cache.
+func (idx packedIndex) translate(off, length int64) (int64, bool) {
+	lo := idx.seek(off)
 	if lo >= len(idx) {
 		return 0, false
 	}
@@ -637,7 +644,7 @@ func (d *DedupedMemfdCache) runDedup(
 	// unmapped under an in-flight reader.
 	if d.inflight {
 		d.mu.Lock()
-		d.index = buildPackedIndex(plan.pageDirty)
+		d.index = buildPackedIndex(plan.pageDirty, header.PageSize)
 		d.memfd = memfd
 		d.mu.Unlock()
 	}

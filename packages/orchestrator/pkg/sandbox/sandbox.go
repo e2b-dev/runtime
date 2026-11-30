@@ -3064,6 +3064,9 @@ type pauseOptions struct {
 	deferRootfsExport  bool
 	maintainSandbox    bool
 	retainPaused       bool
+	postCopy           bool
+	frozenAdmitted     bool
+	frozen             *frozenCheckpoint
 	envdUnresponsive   bool
 	memoryRequired     bool
 }
@@ -3118,6 +3121,19 @@ func WithMaintainSandbox() PauseOption {
 // does not set the MMDS metadata, wait for envd, or start health checks.
 func WithRetainedPause() PauseOption {
 	return func(o *pauseOptions) { o.maintainSandbox, o.retainPaused = true, true }
+}
+
+// WithPostCopyCapture retains a paused guest for a migration's target to read
+// its checkpoint from this node. A guest eligible after the pause's waits
+// serves the checkpoint from its own memory and disk overlay and writes
+// neither payload. Any other guest writes both as packed files. With
+// frozenAdmitted the caller held no disk for packed files, so a guest no
+// longer eligible fails the pause before it freezes. The caller must join all
+// readers before resuming or tearing down the source VM.
+func WithPostCopyCapture(frozenAdmitted bool) PauseOption {
+	return func(o *pauseOptions) {
+		o.maintainSandbox, o.retainPaused, o.postCopy, o.frozenAdmitted = true, true, true, frozenAdmitted
+	}
 }
 
 // WithMemoryRequired refuses the pause rather than capture only the disk: a
@@ -3226,6 +3242,7 @@ func (s *Sandbox) Pause(
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse build id: %w", err)
 	}
+	span.SetAttributes(telemetry.WithBuildID(buildID.String()))
 
 	// Serialize against a still-running background seal from a PRIOR in-place
 	// snapshot of this sandbox: its fold makes the writable COW cache a complete
@@ -3263,6 +3280,12 @@ func (s *Sandbox) Pause(
 	// this a no-op for them.
 	if _, err := s.FoldNodeLocalParent(ctx, !pauseOpts.filesystemSnapshot, nil); err != nil {
 		return nil, err
+	}
+
+	if pauseOpts.postCopy {
+		if pauseOpts.frozen, err = s.choosePostCopyCapture(ctx, span, pauseOpts.frozenAdmitted); err != nil {
+			return nil, err
+		}
 	}
 
 	// Stop a post-checkpoint envd re-init before anything freezes the guest, so a held one
@@ -3541,7 +3564,7 @@ func (s *Sandbox) Pause(
 	// invoked after the guest has resumed in place (next to startSeal).
 	var startMemSeal func(context.Context)
 	if !pauseOpts.filesystemSnapshot {
-		mem, startMemSeal, err = s.processMemorySnapshot(ctx, buildID, useCase, pauseOpts.maintainSandbox, pauseOpts.mayDeferMemoryExport(), cleanup)
+		mem, startMemSeal, err = s.processMemorySnapshot(ctx, buildID, useCase, pauseOpts, cleanup)
 		if err != nil {
 			return nil, err
 		}
@@ -3565,6 +3588,10 @@ func (s *Sandbox) Pause(
 	)
 	if err != nil {
 		return nil, fmt.Errorf("error while post processing: %w", err)
+	}
+
+	if pauseOpts.postCopy {
+		recordPostCopyCapture(ctx, span, mem.Diff, rootfsDiff)
 	}
 
 	rootfsDiffHeader := NewResolvedDiffHeader(rootfsHeader)
@@ -3751,7 +3778,8 @@ type MemorySnapshot struct {
 // On the in-place path with mayDefer and defer-memory-export enabled, the copy
 // is deferred through a CoW window instead: the returned startMemSeal (nil
 // otherwise) is invoked after ResumeInPlace and drives the background capture.
-func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, useCase SnapshotUseCase, keepMemfdOpen, mayDefer bool, cleanup *Cleanup) (MemorySnapshot, func(context.Context), error) {
+func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, useCase SnapshotUseCase, opts pauseOptions, cleanup *Cleanup) (MemorySnapshot, func(context.Context), error) {
+	keepMemfdOpen := opts.maintainSandbox
 	originalMemfile, err := s.Template.Memfile(ctx)
 	if err != nil {
 		return MemorySnapshot{}, nil, fmt.Errorf("failed to get original memfile: %w", err)
@@ -3791,7 +3819,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	// this point, so hinting needs no pause. The guest is unaffected beyond
 	// a deferred RSS reduction: its driver holds reported pages isolated
 	// until the ACK.)
-	deferOK := keepMemfdOpen && mayDefer && s.DeferredMemoryExport(ctx)
+	deferOK := keepMemfdOpen && opts.mayDeferMemoryExport() && s.DeferredMemoryExport(ctx)
 	fprPaused := false
 	if deferOK {
 		caps, fprErr := s.process.BalloonCaps(ctx)
@@ -3861,6 +3889,23 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	s.applyInPlaceExportUnion(memfileDiffMetadata, keepMemfdOpen)
 	recordSnapshotDiff(ctx, s.Runtime.TeamID, "memfile", memfileDiffMetadata, memfileHeader)
 
+	if opts.frozen != nil {
+		start := time.Now()
+		mem, err := opts.frozen.memorySnapshot(ctx, buildID, memfileHeader, memfileDiffMetadata, cleanup)
+		// Setup only, like the deferred path's sample: nothing is copied.
+		processMemoryDurationHistogram.Record(ctx, time.Since(start).Milliseconds(),
+			metric.WithAttributes(
+				attribute.Bool("in_place", true),
+				attribute.Bool("deferred", false),
+				attribute.Bool("frozen", true),
+				attribute.String("balloon_mode", s.BalloonMode()),
+				attribute.Bool("success", err == nil),
+				s.teamAttr(),
+			))
+
+		return mem, nil, err
+	}
+
 	// Deferred (CoW) memory export: install the window over the dirty set
 	// read above. EVERY setup failure falls back to the synchronous copy —
 	// not just an unsupported backend: nothing has been consumed at this
@@ -3884,6 +3929,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 					metric.WithAttributes(
 						attribute.Bool("in_place", true),
 						attribute.Bool("deferred", startMemSeal != nil),
+						attribute.Bool("frozen", false),
 						attribute.String("balloon_mode", s.BalloonMode()),
 						attribute.Bool("success", true),
 						s.teamAttr(),
@@ -4468,6 +4514,7 @@ func pauseProcessMemory(
 				// actually taken, not the flag.
 				attribute.Bool("in_place", keepMemfdOpen),
 				attribute.Bool("deferred", false),
+				attribute.Bool("frozen", false),
 				attribute.String("balloon_mode", balloonMode),
 				attribute.Bool("success", e == nil),
 				telemetry.WithTeamID(teamID),
@@ -4615,6 +4662,8 @@ func (s *Sandbox) processRootfsSnapshot(
 			metric.WithAttributes(
 				attribute.Bool("fs_only", pauseOpts.filesystemSnapshot),
 				attribute.Bool("deferred", pauseOpts.deferRootfsExport),
+				// frozen: a checkpoint served from the guest, which exports nothing.
+				attribute.Bool("frozen", pauseOpts.frozen != nil),
 				// in_place splits the cohorts: an in-place checkpoint (VM
 				// resumes after) vs a destroy-path pause / resume-fresh flow.
 				attribute.Bool("in_place", pauseOpts.maintainSandbox),
@@ -4622,6 +4671,12 @@ func (s *Sandbox) processRootfsSnapshot(
 				s.teamAttr(),
 			))
 	}()
+
+	if pauseOpts.frozen != nil {
+		diff, h, err := pauseOpts.frozen.rootfsSnapshot(ctx, buildID, originalHeader, s.Runtime.TeamID, cleanup)
+
+		return diff, h, nil, err
+	}
 
 	// In-place checkpoint: the sandbox keeps running. With deferred export, swap a
 	// fresh COW cache onto the live overlay and seal the frozen one in the

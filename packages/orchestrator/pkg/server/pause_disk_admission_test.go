@@ -189,6 +189,41 @@ func TestAdmitPauseDisk_FilesystemOnlyExcludesTheMemory(t *testing.T) {
 	reservation.Release()
 }
 
+// A frozen capture writes neither diff: it holds the snapfile allowance on a
+// disk that cannot take the packed capture, and nothing with the check off.
+func TestAdmitCaptureDisk_FrozenHoldsOnlyTheSnapfileAllowance(t *testing.T) {
+	t.Parallel()
+
+	s := diskAdmissionTestServer(t, 0, 1*testGiB)
+	sbx := diskAdmissionSandbox(t, "sbx-disk-frozen", 36, 2048)
+
+	_, err := s.admitCaptureDisk(t.Context(), sbx, false)
+	assert.Equal(t, codes.ResourceExhausted, status.Code(err), "the packed capture does not fit")
+
+	reservation, err := s.admitCaptureDisk(t.Context(), sbx, true)
+	require.NoError(t, err)
+	assert.Equal(t, pauseSnapfileAllowance, s.buildDisk.reserved.Load())
+	reservation.Release()
+	assert.Zero(t, s.buildDisk.reserved.Load())
+
+	full := diskAdmissionTestServer(t, 0, pauseSnapfileAllowance-1)
+	_, err = full.admitCaptureDisk(t.Context(), sbx, true)
+	assert.Equal(t, codes.ResourceExhausted, status.Code(err), "a disk without room for the snapfile refuses it too")
+
+	off := diskAdmissionTestServer(t, -1, 1)
+	reservation, err = off.admitCaptureDisk(t.Context(), sbx, true)
+	require.NoError(t, err)
+	assert.Zero(t, off.buildDisk.reserved.Load(), "nothing is reserved when the check is off")
+	reservation.Release()
+
+	unreadable := diskAdmissionTestServer(t, 0, 0)
+	unreadable.buildDisk.available = func() (int64, error) { return 0, errors.New("statfs: input/output error") }
+	reservation, err = unreadable.admitCaptureDisk(t.Context(), sbx, true)
+	require.NoError(t, err, "an unreadable free space admits the capture, as it does a pause")
+	assert.Zero(t, unreadable.buildDisk.reserved.Load())
+	reservation.Release()
+}
+
 // Whether template storage shares the build filesystem is asked at every
 // admission: a local provider's directory appears with its first object, so a
 // deployment that started before any upload is not stuck at "not sharing".

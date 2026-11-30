@@ -23,6 +23,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/limit"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
@@ -60,8 +61,8 @@ const (
 	receiptStopped
 )
 
-// checkpointOffer is a migration checkpoint this node holds for one target,
-// in its own files, which no storage holds. It is not in the template cache:
+// checkpointOffer is a migration checkpoint this node holds for one target.
+// Its captured files or frozen backing stay outside the template cache:
 // no cache eviction, age or pressure removes it. A chunk read of its build
 // reaches it before the cache. It keeps the node's shutdown waiting until it
 // is released.
@@ -237,13 +238,9 @@ func (c *PostCopyCheckpoint) Release(ctx context.Context) error {
 	return err
 }
 
-// CapturePostCopy snapshots the memory and rootfs of sbx into buildID, as
-// CaptureRetained does, for the migration's target. The checkpoint stays in
-// this node's own files, outside the template cache, and nothing uploads
-// it: chunk reads of buildID are served from it until Release. Before the
-// guest pauses it refuses, with the guest untouched, a sandbox whose
-// checkpoint would refer to a layer no storage holds, since the target would
-// depend on the node holding it.
+// CapturePostCopy keeps the paused guest's checkpoint on this node. Peers
+// can read it by buildID until Release. Before freezing it checks that the
+// target can read every ancestor that the checkpoint will still reference.
 func (s *Server) CapturePostCopy(ctx context.Context, sbx *sandbox.Sandbox, buildID string) (*PostCopyCheckpoint, error) {
 	if !sbx.MigrationInFlight() {
 		return nil, errCaptureNotMigrating
@@ -255,7 +252,8 @@ func (s *Server) CapturePostCopy(ctx context.Context, sbx *sandbox.Sandbox, buil
 	if err := s.checkLayersDurable(ctx, sbx); err != nil {
 		return nil, guestRuns(err)
 	}
-	diskReservation, err := s.admitPauseDisk(ctx, sbx, false)
+	frozen := sbx.FrozenCheckpointEligible(ctx)
+	diskReservation, err := s.admitCaptureDisk(ctx, sbx, frozen)
 	if err != nil {
 		return nil, guestRuns(err)
 	}
@@ -270,9 +268,8 @@ func (s *Server) CapturePostCopy(ctx context.Context, sbx *sandbox.Sandbox, buil
 		KernelVersion:      sbx.Config.FirecrackerConfig.KernelVersion,
 		FirecrackerVersion: sbx.Config.FirecrackerConfig.FirecrackerVersion,
 	})
-	// A retained pause exports synchronously, the memory as the rootfs: the
-	// files are complete and immutable once Pause returns.
-	snapshot, err := sbx.Pause(ctx, meta, sandbox.SnapshotUseCasePause, sandbox.WithRetainedPause())
+	// Retain the source until the checkpoint's readers have finished.
+	snapshot, err := sbx.Pause(ctx, meta, sandbox.SnapshotUseCasePause, sandbox.WithPostCopyCapture(frozen))
 	if err != nil {
 		return nil, guestRuns(fmt.Errorf("error snapshotting sandbox: %w", err))
 	}
@@ -286,6 +283,26 @@ func (s *Server) CapturePostCopy(ctx context.Context, sbx *sandbox.Sandbox, buil
 	diskReservation.Written()
 
 	return checkpoint, nil
+}
+
+// admitCaptureDisk is admitPauseDisk for a post-copy capture. A frozen one
+// writes neither diff, so only the snapfile allowance is held for it.
+func (s *Server) admitCaptureDisk(ctx context.Context, sbx *sandbox.Sandbox, frozen bool) (*pauseDiskReservation, error) {
+	if !frozen || s.featureFlags.IntFlag(ctx, featureflags.PauseAdmissionDiskHeadroomMiB) < 0 {
+		return s.admitPauseDisk(ctx, sbx, false)
+	}
+	reservation, err := s.reserveBuildDisk(ctx, pauseSnapfileAllowance)
+	var short *buildDiskShortError
+	switch {
+	case errors.As(err, &short):
+		return nil, s.refuseDiskShort(ctx, sbx, "pause", short)
+	case err != nil:
+		sbxlogger.I(sbx).Warn(ctx, "Cannot read the build filesystem's free space, admitting the pause", zap.Error(err))
+
+		return nil, nil
+	}
+
+	return reservation, nil
 }
 
 // checkpointFiles are the files of a retained pause's snapshot. The offer

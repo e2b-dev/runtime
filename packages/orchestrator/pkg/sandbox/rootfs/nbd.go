@@ -202,6 +202,19 @@ func (o *NBDProvider) ExportDiffInPlace(
 	return o.overlay.ExportDiffInPlace(ctx, out)
 }
 
+func (o *NBDProvider) CanOpenFrozenDiff() bool {
+	return o.overlay.CanOpenFrozenDiff()
+}
+
+// OpenFrozenDiff flushes pending NBD writes before capturing the overlay's dirty map.
+func (o *NBDProvider) OpenFrozenDiff(ctx context.Context) (*block.FrozenRanges, *header.DiffMetadata, error) {
+	if err := o.sync(ctx); err != nil {
+		return nil, nil, fmt.Errorf("flushing paused disk: %w", err)
+	}
+
+	return o.overlay.OpenFrozenDiff()
+}
+
 // SwapForBackgroundSeal flushes the NBD device (so all in-flight writes land in
 // the current cache), then swaps a fresh empty cache onto the overlay and returns
 // the previous cache. The returned cache is frozen — new guest writes go to the
