@@ -825,9 +825,13 @@ func run(config cfg.Config, opts Options) (success bool) {
 
 	peerRegistry := peerclient.NopRegistry()
 	peerResolver := peerclient.NopResolver()
+	// checkpointPeers stays nil without a registry: no peer can find a
+	// migration checkpoint this node holds, nor this node one a peer holds.
+	var checkpointPeers peerclient.Resolver
 	if nodeAddress := config.NodeAddress(); redisClient != nil && nodeAddress != nil {
 		peerRegistry = peerclient.NewRedisRegistry(redisClient, *nodeAddress)
 		peerResolver = peerclient.NewResolver(peerRegistry, *nodeAddress, peersCreds)
+		checkpointPeers = peerResolver
 	}
 
 	templateCache, err := template.NewCache(config, featureFlags, persistence, blockMetrics, peerResolver)
@@ -1167,6 +1171,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		PeerRegistry:     peerRegistry,
 		Uploads:          uploads,
 		HostMetrics:      hostMetrics,
+		CheckpointPeers:  checkpointPeers,
 	})
 	if err != nil {
 		logger.L().Fatal(ctx, "failed to create orchestrator server", zap.Error(err))

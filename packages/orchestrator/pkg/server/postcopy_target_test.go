@@ -1,0 +1,383 @@
+//go:build linux
+
+package server
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric/noop"
+	"golang.org/x/sys/unix"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
+	blockmetrics "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block/metrics"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
+	sbxtemplate "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
+	templatemocks "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/mocks"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/peerclient"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	orchestratormocks "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator/mocks"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
+)
+
+// copyDiff is a payload's diff that records what is sliced from it. It
+// fails the first Slice of each chunk in failOnce, and with hang answers
+// none until its caller leaves.
+type copyDiff struct {
+	build.NoDiff
+
+	hang     bool
+	failOnce map[int64]bool
+	slices   []int64
+	lengths  []int64
+	demand   int
+}
+
+func (d *copyDiff) Slice(ctx context.Context, off, length int64, _ *storage.FrameTable) ([]byte, error) {
+	d.slices = append(d.slices, off)
+	d.lengths = append(d.lengths, length)
+	if !storage.IsBackgroundRead(ctx) {
+		d.demand++
+	}
+	if d.hang {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+	if d.failOnce[off] {
+		delete(d.failOnce, off)
+
+		return nil, errors.New("stream broke")
+	}
+
+	return make([]byte, length), nil
+}
+
+// The copy asks for every chunk in turn, as background reads, and asks again
+// for one whose fetch failed before it moves on.
+func TestCheckpointCopyAsksAgainForAChunkThatFailed(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r := &postCopyRestore{}
+		chunk := int64(storage.MemoryChunkSize)
+		diff := &copyDiff{failOnce: map[int64]bool{2 * chunk: true}}
+		payload := checkpointPayload{name: storage.MemfileName, size: 3*chunk + 100, diff: diff}
+
+		start := time.Now()
+		require.True(t, r.copyPayload(t.Context(), payload))
+		assert.Equal(t, []int64{0, chunk, 2 * chunk, 2 * chunk, 3 * chunk}, diff.slices)
+		assert.Equal(t, 100*time.Millisecond, time.Since(start), "it waits before it asks again")
+		assert.Equal(t, []int64{chunk, chunk, chunk, chunk, 100}, diff.lengths, "the last chunk ends with the payload")
+		assert.Zero(t, diff.demand, "every copy read is a background read")
+
+		stopped, cancel := context.WithCancel(t.Context())
+		cancel()
+		untouched := &copyDiff{}
+		assert.False(t, r.copyPayload(stopped, checkpointPayload{name: storage.RootfsName, size: chunk, diff: untouched}), "a closed restore stops the copy")
+		assert.Empty(t, untouched.slices)
+	})
+}
+
+// restoreUnderTest is a restore of an empty checkpoint from source, in
+// state. Its template closes once, and never under a running copy. A close
+// that releases the slot does so after the template closed, when the
+// payloads' files are gone.
+func restoreUnderTest(t *testing.T, source orchestrator.ChunkServiceClient, state restoreState) *postCopyRestore {
+	t.Helper()
+	template := templatemocks.NewMockTemplate(t)
+	copyCtx, cancelCopy := context.WithCancel(t.Context())
+	r := &postCopyRestore{
+		server:  &Server{info: &service.ServiceInfo{}, shutdownCtx: t.Context()},
+		buildID: uuid.New(), source: source, template: template, state: state,
+		cancelCopy: cancelCopy, copyDone: make(chan struct{}), complete: func() {},
+	}
+	var copying, closed atomic.Bool
+	r.runCopy = func() {
+		copying.Store(true)
+		r.copy(copyCtx)
+		copying.Store(false)
+	}
+	r.releaseSlot = func() {
+		assert.True(t, copying.Load() || closed.Load(), "the slot was released before the payloads' files closed")
+	}
+	template.EXPECT().Close(mock.Anything).Run(func(context.Context) {
+		closed.Store(true)
+		assert.False(t, copying.Load(), "the template closed under a running copy")
+	}).Return(nil).Once()
+
+	return r
+}
+
+func TestCopiedReceiptSurvivesSandboxClose(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		remote := orchestratormocks.NewMockChunkServiceClient(t)
+		r := restoreUnderTest(t, remote, restoreServed)
+		request := &orchestrator.ConfirmCheckpointCopiedRequest{BuildId: r.buildID.String()}
+		dropReply := make(chan struct{})
+		firstAttempt := make(chan struct{})
+		remote.EXPECT().ConfirmCheckpointCopied(mock.Anything, request).
+			Run(func(ctx context.Context, _ *orchestrator.ConfirmCheckpointCopiedRequest, _ ...grpc.CallOption) {
+				close(firstAttempt)
+				select {
+				case <-dropReply:
+				case <-ctx.Done():
+				}
+			}).Return(nil, status.Error(codes.Unavailable, "reply lost")).Once()
+		remote.EXPECT().ConfirmCheckpointCopied(mock.Anything, request).
+			Return(&orchestrator.ConfirmCheckpointCopiedResponse{}, nil).Once()
+
+		r.start()
+		<-firstAttempt
+		r.close(t.Context())
+		assert.EqualValues(t, 1, r.server.info.OutstandingWork(), "the worker still owns the receipt after closing the sandbox")
+		close(dropReply)
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		assert.Zero(t, r.server.info.OutstandingWork(), "successful retry releases the worker")
+	})
+}
+
+// A restore that received the template owes the source one confirmation:
+// that it copied the checkpoint, or that its execution stopped first.
+func TestClosedRestoreTellsTheSourceOnce(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		state     restoreState
+		finishing bool // the copy holds everything, and close runs first
+		stopped   bool
+		answer    error
+		released  int
+	}{
+		"a restore that never received the template": {state: restoreInstalled},
+		"a sandbox that ended before the copy":       {state: restoreServed, stopped: true, released: 1},
+		"a sandbox that ended during the copy":       {state: restoreCopying, stopped: true, released: 1},
+		"a sandbox that ended as the copy finished":  {state: restoreCopying, finishing: true, stopped: true, released: 1},
+		"a sandbox that ended after the copy":        {state: restoreCopied, released: 1},
+		"a source that no longer holds the checkpoint is not asked again": {
+			state: restoreServed, stopped: true, released: 1, answer: status.Error(codes.FailedPrecondition, "no such checkpoint"),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				remote := orchestratormocks.NewMockChunkServiceClient(t)
+				r := restoreUnderTest(t, remote, min(tc.state, restoreServed))
+				released, inOrder := 0, r.releaseSlot
+				r.releaseSlot = func() {
+					released++
+					inOrder()
+				}
+				confirm := func(stopped bool, answer error) {
+					remote.EXPECT().ConfirmCheckpointCopied(mock.Anything, &orchestrator.ConfirmCheckpointCopiedRequest{
+						BuildId: r.buildID.String(), ExecutionStopped: stopped,
+					}).Return(&orchestrator.ConfirmCheckpointCopiedResponse{}, answer).Once()
+				}
+				if tc.stopped {
+					confirm(true, tc.answer)
+				}
+				switch {
+				case tc.finishing:
+					run, closing := r.runCopy, make(chan struct{})
+					r.runCopy = func() {
+						<-closing
+						run()
+					}
+					r.start()
+					go r.close(t.Context())
+					synctest.Wait()
+					close(closing)
+				case tc.state == restoreCopying:
+					r.payloads = []checkpointPayload{{name: storage.MemfileName, size: 1, diff: &copyDiff{hang: true}}}
+					r.start()
+					synctest.Wait()
+				case tc.state == restoreCopied:
+					confirm(false, nil)
+					r.start()
+					<-r.copyDone
+				}
+				r.close(t.Context())
+				r.close(t.Context())
+				r.start() // A copy never starts once the sandbox ended.
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				assert.Equal(t, tc.released, released)
+				assert.Zero(t, r.server.info.OutstandingWork())
+			})
+		})
+	}
+}
+
+// A restore that fails before any VM received the template leaves the slot
+// with its caller, and says so.
+func TestFailedInstallLeavesTheSlot(t *testing.T) {
+	t.Parallel()
+	for name, buildID := range map[string]string{
+		"a build ID that does not parse": "not-a-build",
+		"a node without a peer registry": uuid.NewString(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, _, err := (&Server{}).RestorePostCopy(t.Context(), &orchestrator.SandboxConfig{}, buildID, "lifecycle", time.Time{}, time.Time{}, func() {
+				assert.Fail(t, "the slot was released")
+			})
+			require.ErrorIs(t, err, ErrPostCopyNotRestored)
+		})
+	}
+}
+
+func TestReceiptDeliveryEndsWithTheWorker(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		remote := orchestratormocks.NewMockChunkServiceClient(t)
+		remote.EXPECT().ConfirmCheckpointCopied(mock.Anything, mock.Anything).Return(nil, status.Error(codes.Unavailable, "source gone"))
+		r := restoreUnderTest(t, remote, restoreServed)
+		shutdown, shutDown := context.WithCancel(t.Context())
+		defer shutDown()
+		r.server.shutdownCtx = shutdown
+
+		r.close(t.Context())
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		assert.EqualValues(t, 1, r.server.info.OutstandingWork(), "the delivery goes on while the worker runs")
+		shutDown()
+		synctest.Wait()
+		assert.Zero(t, r.server.info.OutstandingWork())
+	})
+}
+
+func TestCheckpointCopyWaitsForBothLocalPayloads(t *testing.T) {
+	t.Parallel()
+	flags, err := featureflags.NewClientWithDatasource(ldtestdata.DataSource())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = flags.Close(t.Context()) })
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		copyCtx, cancelCopy := context.WithCancel(ctx)
+		defer cancelCopy()
+
+		buildID := uuid.New()
+		peer := orchestratormocks.NewMockChunkServiceClient(t)
+		provider := peerclient.NewCheckpointProvider(copyCtx, nil, peer, buildID.String())
+		store, err := build.NewDiffStore(cfg.Config{}, flags, t.TempDir(), time.Hour, 0)
+		require.NoError(t, err)
+		metrics, err := blockmetrics.NewMetrics(noop.NewMeterProvider())
+		require.NoError(t, err)
+		complete := make(chan struct{})
+		r := &postCopyRestore{
+			server: &Server{info: &service.ServiceInfo{}, shutdownCtx: ctx}, buildID: buildID, source: peer,
+			cancelCopy: cancelCopy, copyDone: make(chan struct{}),
+			complete: func() { close(complete) }, releaseSlot: func() {}, state: restoreServed,
+		}
+		r.runCopy = func() { r.copy(copyCtx) }
+		allocate := func(fileType build.DiffType, size int64) *sbxtemplate.Storage {
+			t.Helper()
+			peer.EXPECT().GetBuildFileSize(mock.Anything, &orchestrator.GetBuildFileSizeRequest{BuildId: buildID.String(), Name: string(fileType)}).
+				Return(&orchestrator.GetBuildFileSizeResponse{TotalSize: size}, nil).Once()
+			h, err := header.NewHeader(&header.Metadata{
+				Version: header.MetadataVersionV5, BuildId: buildID, BaseBuildId: buildID,
+				Size: uint64(size), BlockSize: uint64(header.PageSize), Generation: 1,
+			}, nil)
+			require.NoError(t, err)
+			device, err := sbxtemplate.NewStorage(ctx, store, buildID.String(), fileType, h, provider, metrics)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, device.Close()) })
+			require.NoError(t, r.allocate(ctx, string(fileType), size, device))
+			path, err := r.payloads[len(r.payloads)-1].diff.CachePath(ctx)
+			require.NoError(t, err)
+			var stat unix.Stat_t
+			require.NoError(t, unix.Stat(path, &stat))
+			assert.GreaterOrEqual(t, stat.Blocks*512, size, "the payload's file is allocated whole before the guest runs")
+
+			return device
+		}
+		rangeStream := func(data []byte) orchestrator.ChunkService_ReadAtBuildSeekableClient {
+			stream := orchestratormocks.NewMockChunkService_ReadAtBuildSeekableClient(t)
+			stream.EXPECT().Recv().Return(&orchestrator.ReadAtBuildSeekableResponse{Data: data}, nil).Once()
+			stream.EXPECT().Recv().Return(nil, io.EOF).Once()
+
+			return stream
+		}
+		assertBytes := func(device *sbxtemplate.Storage, want []byte) {
+			t.Helper()
+			got := make([]byte, len(want))
+			n, err := device.ReadAt(ctx, got, 0)
+			require.NoError(t, err)
+			require.Equal(t, len(want), n)
+			assert.Equal(t, want, got)
+		}
+
+		require.NoError(t, r.allocate(ctx, storage.RootfsName, 0, nil))
+		require.Empty(t, r.payloads, "an empty payload has no diff to copy")
+		ramBytes := bytes.Repeat([]byte{0xa1}, header.PageSize)
+		diskBytes := append(bytes.Repeat([]byte{0xb2}, header.PageSize), bytes.Repeat([]byte{0xc3}, header.PageSize)...)
+		ram := allocate(build.Memfile, int64(len(ramBytes)))
+		disk := allocate(build.Rootfs, int64(len(diskBytes)))
+		peer.EXPECT().ReadAtBuildSeekable(mock.Anything, &orchestrator.ReadAtBuildSeekableRequest{
+			BuildId: buildID.String(), Name: storage.MemfileName, Length: int64(len(ramBytes)),
+		}).Return(rangeStream(ramBytes), nil).Once()
+		assertBytes(ram, ramBytes) // The guest fetched RAM before the background scan.
+
+		diskRead := &orchestrator.ReadAtBuildSeekableRequest{
+			BuildId: buildID.String(), Name: storage.RootfsName, Length: int64(len(diskBytes)), Background: true,
+		}
+		peer.EXPECT().ReadAtBuildSeekable(mock.Anything, diskRead).
+			Return(rangeStream(diskBytes[:header.PageSize]), nil).Once()
+		retry := make(chan struct{})
+		serveDisk := make(chan struct{})
+		peer.EXPECT().ReadAtBuildSeekable(mock.Anything, diskRead).
+			Run(func(ctx context.Context, _ *orchestrator.ReadAtBuildSeekableRequest, _ ...grpc.CallOption) {
+				close(retry)
+				select {
+				case <-serveDisk:
+				case <-ctx.Done():
+				}
+			}).Return(rangeStream(diskBytes), nil).Once()
+		received := make(chan struct{})
+		peer.EXPECT().ConfirmCheckpointCopied(mock.Anything, &orchestrator.ConfirmCheckpointCopiedRequest{BuildId: buildID.String()}).
+			Run(func(context.Context, *orchestrator.ConfirmCheckpointCopiedRequest, ...grpc.CallOption) {
+				close(received)
+			}).
+			Return(&orchestrator.ConfirmCheckpointCopiedResponse{}, nil).Once()
+		r.start()
+		select {
+		case <-r.copyDone:
+			require.Fail(t, "copy finished without retrying the short disk read")
+		case <-retry:
+		}
+		synctest.Wait()
+		assert.False(t, ram.NodeLocalDiffPending())
+		assert.True(t, disk.NodeLocalDiffPending(), "a short read must leave disk dependent on the source")
+		select {
+		case <-received:
+			assert.Fail(t, "source received a successful copy receipt before disk arrived")
+		default:
+		}
+		close(serveDisk)
+		<-r.copyDone
+		<-received
+		<-complete
+		assert.False(t, disk.NodeLocalDiffPending())
+		assertBytes(ram, ramBytes)
+		assertBytes(disk, diskBytes) // Every allowed peer read already ran.
+	})
+}

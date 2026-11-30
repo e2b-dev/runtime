@@ -632,25 +632,32 @@ func (s *Server) pinTemplateWithProfile(ctx context.Context, buildID string, isS
 		return nil, metadata.Template{}, nil, nil, fmt.Errorf("failed to get template snapshot data: %w", err)
 	}
 
-	// The template's own record of what it runs. The request carries the
-	// build's versions and machine size, which the database knows; the guest
-	// OS is lineage state only the template metadata carries, and its profile
-	// decides how the VMM is driven before the first request reaches
-	// Firecracker, starting with which Firecracker binary that is.
-	meta, err := template.Metadata()
+	meta, profile, err := s.templateProfile(ctx, template)
 	if err != nil {
 		release()
 
-		return nil, metadata.Template{}, nil, nil, fmt.Errorf("failed to read template metadata: %w", err)
-	}
-	profile, err := meta.ServingGuestProfile(ctx, s.featureFlags)
-	if err != nil {
-		release()
-
-		return nil, metadata.Template{}, nil, nil, fmt.Errorf("failed to resolve the guest profile: %w", err)
+		return nil, metadata.Template{}, nil, nil, err
 	}
 
 	return template, meta, profile, release, nil
+}
+
+// templateProfile is the template's own record of what it runs. The request
+// carries the build's versions and machine size, which the database knows;
+// the guest OS is lineage state only the template metadata carries, and its
+// profile decides how the VMM is driven before the first request reaches
+// Firecracker, starting with which Firecracker binary that is.
+func (s *Server) templateProfile(ctx context.Context, template sbxtemplate.Template) (metadata.Template, guest.Profile, error) {
+	meta, err := template.Metadata()
+	if err != nil {
+		return metadata.Template{}, nil, fmt.Errorf("failed to read template metadata: %w", err)
+	}
+	profile, err := meta.ServingGuestProfile(ctx, s.featureFlags)
+	if err != nil {
+		return metadata.Template{}, nil, fmt.Errorf("failed to resolve the guest profile: %w", err)
+	}
+
+	return meta, profile, nil
 }
 
 // sandboxConfigOf is the configuration a start of the sandbox api describes

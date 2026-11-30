@@ -127,9 +127,11 @@ type Server struct {
 	detachedCheckpointsMu sync.Mutex
 	detachedCheckpoints   map[string]*detachedCheckpoint
 
-	// checkpointOffers are the migration checkpoints this node holds for their
-	// targets, and checkpointBandwidth bounds checkpoint reads.
+	// checkpointOffers are the migration checkpoints this node holds for
+	// their targets; checkpointPeers finds the peer a migration checkpoint
+	// moves from; checkpointBandwidth bounds checkpoint reads.
 	checkpointOffers    *checkpointOffers
+	checkpointPeers     peerclient.Resolver
 	checkpointBandwidth *limit.ByteRate
 
 	// shutdownCtx ends when the server begins to shut down.
@@ -155,6 +157,9 @@ type ServiceConfig struct {
 	TemplateStorage storage.Spec
 	// HostMetrics reads the node's hugepage pool for the create admission.
 	HostMetrics *metrics.HostMetrics
+	// CheckpointPeers finds the peer holding a migration checkpoint, nil when
+	// this node has no peer registry.
+	CheckpointPeers peerclient.Resolver
 }
 
 func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
@@ -187,6 +192,7 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 		detachedCheckpoints: map[string]*detachedCheckpoint{},
 
 		checkpointOffers:    newCheckpointOffers(),
+		checkpointPeers:     cfg.CheckpointPeers,
 		checkpointBandwidth: newCheckpointBandwidth(),
 
 		buildDisk: newBuildDisk(cfg.Config.DefaultCacheDir, cfg.TemplateStorage),

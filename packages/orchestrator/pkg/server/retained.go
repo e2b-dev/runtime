@@ -10,7 +10,10 @@ import (
 	"time"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/guest"
+	sbxtemplate "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/peerclient"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
@@ -200,6 +203,25 @@ var errLifecycleTracked = errors.New("the lifecycle is already tracked")
 // assigned to it, and a configuration with an egress proxy passes Create's
 // gate for it.
 func (s *Server) RestorePaused(ctx context.Context, api *orchestrator.SandboxConfig, buildID, lifecycleID string, startedAt, endAt time.Time) (*sandbox.Sandbox, error) {
+	return s.restorePaused(ctx, api, buildID, lifecycleID, startedAt, endAt, func(ctx context.Context) (sbxtemplate.Template, metadata.Template, guest.Profile, func(), error) {
+		return s.pinTemplateWithProfile(ctx, buildID, true, api.GetMaxSandboxLength())
+	})
+}
+
+// templatePin returns the template a restore runs, with its metadata, its
+// guest profile and the call that releases it, as pinTemplateWithProfile
+// does. On an error it holds nothing.
+type templatePin func(ctx context.Context) (sbxtemplate.Template, metadata.Template, guest.Profile, func(), error)
+
+// restorePaused is RestorePaused from the template pin returns, which it
+// releases once the sandbox's process ended and it was cleaned up.
+func (s *Server) restorePaused(
+	ctx context.Context,
+	api *orchestrator.SandboxConfig,
+	buildID, lifecycleID string,
+	startedAt, endAt time.Time,
+	pin templatePin,
+) (*sandbox.Sandbox, error) {
 	// A second restore would replace the first VM's route and leave it with
 	// no lifecycle entry. The check and the tracking are not atomic: the
 	// caller restores once per migration and never runs two attempts at once.
@@ -220,7 +242,7 @@ func (s *Server) RestorePaused(ctx context.Context, api *orchestrator.SandboxCon
 	}
 	defer releaseHugePages()
 
-	template, meta, profile, releaseTemplate, err := s.pinTemplateWithProfile(ctx, buildID, true, api.GetMaxSandboxLength())
+	template, meta, profile, releaseTemplate, err := pin(ctx)
 	if err != nil {
 		return nil, err
 	}
