@@ -1114,6 +1114,47 @@ func TestFoldOfAPoweredOffGuest(t *testing.T) {
 	}
 }
 
+// A migration capture folds a node-local parent before it pauses the guest,
+// so a fold that fails refuses the capture with the guest still running.
+func TestRetainedCaptureFoldsANodeLocalParentBeforePausing(t *testing.T) {
+	t.Parallel()
+
+	captures := map[string]func(context.Context, *Server, *sandbox.Sandbox) error{
+		"retained": func(ctx context.Context, s *Server, sbx *sandbox.Sandbox) error {
+			_, err := s.CaptureRetained(ctx, sbx, uuid.NewString())
+
+			return err
+		},
+		"post-copy": func(ctx context.Context, s *Server, sbx *sandbox.Sandbox) error {
+			_, err := s.CapturePostCopy(ctx, sbx, uuid.NewString())
+
+			return err
+		},
+	}
+	for name, capture := range captures {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			const id = "sbx-capture-fold"
+			s := admissionTestServer(t, new(-1))
+			sbx := admissionTestSandbox(t, id, 92, utils.NewSetOnce[*header.Header]())
+			// Only what the fold reads: a capture that went on would ask the
+			// template for more and fail the mock.
+			parent := templatemocks.NewMockTemplate(t)
+			parent.EXPECT().Rootfs(mock.Anything).Return(nil, storage.ErrObjectNotExist)
+			sbx.Template = parent
+			sbx.SetNodeLocalParent(uuid.New())()
+			require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+			_, err := s.sandboxFactory.Sandboxes.BeginMigration(id, sbx.LifecycleID)
+			require.NoError(t, err)
+
+			err = capture(t.Context(), s, sbx)
+			require.ErrorIs(t, err, storage.ErrObjectNotExist)
+			require.ErrorIs(t, err, ErrCaptureGuestRunning)
+		})
+	}
+}
+
 // A fold whose retries copy nothing is refused retryably until its grace from
 // the first refusal expires, and has then failed. Every retry here hangs
 // until its deadline, 75 s into the API's 80 s pause, and the API asks again

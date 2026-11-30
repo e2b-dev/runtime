@@ -126,6 +126,10 @@ type Server struct {
 	detachedCheckpointsMu sync.Mutex
 	detachedCheckpoints   map[string]*detachedCheckpoint
 
+	// checkpointOffers are the migration checkpoints this node holds for their
+	// targets.
+	checkpointOffers *checkpointOffers
+
 	// shutdownCtx ends when the server begins to shut down.
 	shutdownCtx context.Context //nolint:containedctx // the detached checkpoints watch it with context.AfterFunc
 	shutdown    context.CancelFunc
@@ -179,6 +183,8 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 		uploads:           cfg.Uploads,
 
 		detachedCheckpoints: map[string]*detachedCheckpoint{},
+
+		checkpointOffers: newCheckpointOffers(),
 
 		buildDisk: newBuildDisk(cfg.Config.DefaultCacheDir, cfg.TemplateStorage),
 	}

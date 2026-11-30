@@ -48,6 +48,89 @@ func (_m *MockChunkServiceClient) EXPECT() *MockChunkServiceClient_Expecter {
 	return &MockChunkServiceClient_Expecter{mock: &_m.Mock}
 }
 
+// ConfirmCheckpointCopied provides a mock function for the type MockChunkServiceClient
+func (_mock *MockChunkServiceClient) ConfirmCheckpointCopied(ctx context.Context, in *orchestrator.ConfirmCheckpointCopiedRequest, opts ...grpc.CallOption) (*orchestrator.ConfirmCheckpointCopiedResponse, error) {
+	var tmpRet mock.Arguments
+	if len(opts) > 0 {
+		tmpRet = _mock.Called(ctx, in, opts)
+	} else {
+		tmpRet = _mock.Called(ctx, in)
+	}
+	ret := tmpRet
+
+	if len(ret) == 0 {
+		panic("no return value specified for ConfirmCheckpointCopied")
+	}
+
+	var r0 *orchestrator.ConfirmCheckpointCopiedResponse
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, *orchestrator.ConfirmCheckpointCopiedRequest, ...grpc.CallOption) (*orchestrator.ConfirmCheckpointCopiedResponse, error)); ok {
+		return returnFunc(ctx, in, opts...)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, *orchestrator.ConfirmCheckpointCopiedRequest, ...grpc.CallOption) *orchestrator.ConfirmCheckpointCopiedResponse); ok {
+		r0 = returnFunc(ctx, in, opts...)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*orchestrator.ConfirmCheckpointCopiedResponse)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, *orchestrator.ConfirmCheckpointCopiedRequest, ...grpc.CallOption) error); ok {
+		r1 = returnFunc(ctx, in, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockChunkServiceClient_ConfirmCheckpointCopied_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ConfirmCheckpointCopied'
+type MockChunkServiceClient_ConfirmCheckpointCopied_Call struct {
+	*mock.Call
+}
+
+// ConfirmCheckpointCopied is a helper method to define mock.On call
+//   - ctx context.Context
+//   - in *orchestrator.ConfirmCheckpointCopiedRequest
+//   - opts ...grpc.CallOption
+func (_e *MockChunkServiceClient_Expecter) ConfirmCheckpointCopied(ctx any, in any, opts ...any) *MockChunkServiceClient_ConfirmCheckpointCopied_Call {
+	return &MockChunkServiceClient_ConfirmCheckpointCopied_Call{Call: _e.mock.On("ConfirmCheckpointCopied",
+		append([]any{ctx, in}, opts...)...)}
+}
+
+func (_c *MockChunkServiceClient_ConfirmCheckpointCopied_Call) Run(run func(ctx context.Context, in *orchestrator.ConfirmCheckpointCopiedRequest, opts ...grpc.CallOption)) *MockChunkServiceClient_ConfirmCheckpointCopied_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 *orchestrator.ConfirmCheckpointCopiedRequest
+		if args[1] != nil {
+			arg1 = args[1].(*orchestrator.ConfirmCheckpointCopiedRequest)
+		}
+		var arg2 []grpc.CallOption
+		var variadicArgs []grpc.CallOption
+		if len(args) > 2 {
+			variadicArgs = args[2].([]grpc.CallOption)
+		}
+		arg2 = variadicArgs
+		run(
+			arg0,
+			arg1,
+			arg2...,
+		)
+	})
+	return _c
+}
+
+func (_c *MockChunkServiceClient_ConfirmCheckpointCopied_Call) Return(confirmCheckpointCopiedResponse *orchestrator.ConfirmCheckpointCopiedResponse, err error) *MockChunkServiceClient_ConfirmCheckpointCopied_Call {
+	_c.Call.Return(confirmCheckpointCopiedResponse, err)
+	return _c
+}
+
+func (_c *MockChunkServiceClient_ConfirmCheckpointCopied_Call) RunAndReturn(run func(ctx context.Context, in *orchestrator.ConfirmCheckpointCopiedRequest, opts ...grpc.CallOption) (*orchestrator.ConfirmCheckpointCopiedResponse, error)) *MockChunkServiceClient_ConfirmCheckpointCopied_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // GetBuildBlob provides a mock function for the type MockChunkServiceClient
 func (_mock *MockChunkServiceClient) GetBuildBlob(ctx context.Context, in *orchestrator.GetBuildBlobRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[orchestrator.GetBuildBlobResponse], error) {
 	var tmpRet mock.Arguments

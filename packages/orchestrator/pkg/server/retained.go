@@ -118,18 +118,8 @@ func (s *Server) CaptureRetained(ctx context.Context, sbx *sandbox.Sandbox, buil
 		return nil, errCaptureNotMigrating
 	}
 	ctx = featureflags.AddToContext(ctx, sandboxFlagContexts(sbx)...)
-	if err := sbx.EnsurePausable(); err != nil {
+	if err := s.admitRetainedCapture(ctx, sbx); err != nil {
 		return nil, guestRuns(err)
-	}
-	if graceMs := s.featureFlags.IntFlag(ctx, featureflags.PauseAdmissionGraceMs); graceMs >= 0 {
-		if _, _, err := sbx.AwaitSnapshotAdmission(ctx, time.Duration(graceMs)*time.Millisecond, true); err != nil {
-			return nil, guestRuns(err)
-		}
-	}
-	if healthMs := s.featureFlags.IntFlag(ctx, featureflags.PauseEnvdHealthTimeoutMs); healthMs > 0 {
-		if _, _, err := sbx.AwaitEnvdAdmission(ctx, time.Duration(healthMs)*time.Millisecond); err != nil {
-			return nil, guestRuns(err)
-		}
 	}
 	diskReservation, err := s.admitPauseDisk(ctx, sbx, false)
 	if err != nil {

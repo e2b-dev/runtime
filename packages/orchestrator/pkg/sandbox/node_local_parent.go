@@ -131,6 +131,14 @@ func (s *Sandbox) RecordFoldRefusal(arrived, now time.Time) time.Time {
 	return parent.refusedSince
 }
 
+// SourceDependent reports whether part of the sandbox's node-local parent
+// is still only on its previous node.
+func (s *Sandbox) SourceDependent() bool {
+	parent := s.localParent.Load()
+
+	return parent != nil && !parent.independent.Load()
+}
+
 // NodeLocalParentDiskBytes is an upper bound on the bytes a fold still adds
 // to the writable rootfs cache: the parent's blocks the cache does not hold,
 // so a fold cut short is not counted again.

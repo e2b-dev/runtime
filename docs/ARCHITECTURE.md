@@ -591,6 +591,11 @@ gRPC services on :5008 (`pkg/server/`, `pkg/service/`, `pkg/template/server/`, `
 - **TemplateService** — `TemplateCreate`, `TemplateBuildStatus`, `TemplateBuildDelete` (template-manager role only).
 - **InfoService** — node identity, roles, capacity, health status (used by API node discovery).
 - **ChunkService / VolumeService** — peer-to-peer template chunk serving; persistent volumes.
+  A chunk read of a build the node holds as a migration checkpoint is served from that
+  checkpoint, which the node captured to its own disk and never uploads. Like every chunk
+  read, it is admitted by the shared port's listener alone.
+  `ConfirmCheckpointCopied` records that the destination holds every byte. The node deletes
+  the checkpoint when it is released, after the reads in flight end.
 
 Process shutdown, triggered by `SIGINT`, `SIGTERM`, `SIGUSR1`, or a service failure, moves
 the node to `ShuttingDown` before draining builds and sandboxes. Like `Draining`, this excludes new

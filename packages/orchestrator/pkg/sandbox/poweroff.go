@@ -147,6 +147,7 @@ func (s *Sandbox) pausePoweredOff(ctx context.Context, m metadata.Template) (st 
 		},
 		Snapfile:           &template.NoopFile{},
 		Metafile:           metadataFileLink,
+		CacheDir:           cachePaths,
 		Metadata:           m,
 		RootfsDiff:         rootfsDiff,
 		RootfsDiffHeader:   NewResolvedDiffHeader(rootfsHeader),

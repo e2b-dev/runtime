@@ -5,6 +5,7 @@ package sandbox
 import (
 	"context"
 	"fmt"
+	"io"
 
 	"github.com/google/uuid"
 
@@ -37,6 +38,10 @@ type Snapshot struct {
 	RootfsDiffHeader *DiffHeader
 	Snapfile         template.File
 	Metafile         template.File
+	// CacheDir is the cache directory that holds Snapfile and Metafile, and
+	// closing it deletes the directory. Close does that. An owner that takes
+	// the files without calling Close closes it instead.
+	CacheDir io.Closer
 	// Metadata is what Metafile holds: the caller's metadata plus the fields
 	// Pause stamps. Later rewrites of the metafile must start from it.
 	Metadata           metadata.Template

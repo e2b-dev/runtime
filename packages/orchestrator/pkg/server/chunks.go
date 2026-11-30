@@ -52,6 +52,20 @@ func toGRPCError(err error) error {
 func (s *Server) GetBuildFileSize(ctx context.Context, req *orchestrator.GetBuildFileSizeRequest) (*orchestrator.GetBuildFileSizeResponse, error) {
 	telemetry.SetAttributes(ctx, telemetry.WithBuildID(req.GetBuildId()), attribute.String("file_name", req.GetName()))
 
+	if offer, done, ok := s.checkpointRead(req.GetBuildId()); ok {
+		defer done()
+		src, err := offer.files.Seekable(req.GetName())
+		if err != nil {
+			return nil, toGRPCError(err)
+		}
+		size, err := src.Size(ctx)
+		if err != nil {
+			return nil, toGRPCError(err)
+		}
+
+		return &orchestrator.GetBuildFileSizeResponse{TotalSize: size}, nil
+	}
+
 	if s.uploadedBuilds.Get(req.GetBuildId()) != nil {
 		telemetry.SetAttributes(ctx, attribute.Bool("uploaded", true))
 
@@ -79,6 +93,23 @@ func (s *Server) GetBuildFileSize(ctx context.Context, req *orchestrator.GetBuil
 
 func (s *Server) GetBuildFileExists(ctx context.Context, req *orchestrator.GetBuildFileExistsRequest) (*orchestrator.GetBuildFileExistsResponse, error) {
 	telemetry.SetAttributes(ctx, telemetry.WithBuildID(req.GetBuildId()), attribute.String("file_name", req.GetName()))
+
+	if offer, done, ok := s.checkpointRead(req.GetBuildId()); ok {
+		defer done()
+		src, err := offer.files.Blob(req.GetName())
+		if err != nil {
+			return nil, toGRPCError(err)
+		}
+		exists, err := src.Exists(ctx)
+		if err != nil {
+			return nil, toGRPCError(err)
+		}
+		if !exists {
+			return nil, status.Errorf(codes.NotFound, "the checkpoint holds no %q", req.GetName())
+		}
+
+		return &orchestrator.GetBuildFileExistsResponse{}, nil
+	}
 
 	if s.uploadedBuilds.Get(req.GetBuildId()) != nil {
 		telemetry.SetAttributes(ctx, attribute.Bool("uploaded", true))
@@ -125,6 +156,12 @@ func (s *Server) ReadAtBuildSeekable(req *orchestrator.ReadAtBuildSeekableReques
 		attribute.Int64("length", length),
 	)
 
+	if offer, done, ok := s.checkpointRead(req.GetBuildId()); ok {
+		defer done()
+
+		return s.readCheckpointSeekable(ctx, offer, req, stream)
+	}
+
 	if s.uploadedBuilds.Get(req.GetBuildId()) != nil {
 		telemetry.SetAttributes(ctx, attribute.Bool("uploaded", true))
 
@@ -160,6 +197,16 @@ func (s *Server) GetBuildBlob(req *orchestrator.GetBuildBlobRequest, stream orch
 		attribute.String("file_name", req.GetName()),
 	)
 
+	if offer, done, ok := s.checkpointRead(req.GetBuildId()); ok {
+		defer done()
+		src, err := offer.files.Blob(req.GetName())
+		if err != nil {
+			return toGRPCError(err)
+		}
+
+		return checkpointStreamError(src.Stream(ctx, &blobStreamSender{stream}))
+	}
+
 	if s.uploadedBuilds.Get(req.GetBuildId()) != nil {
 		telemetry.SetAttributes(ctx, attribute.Bool("uploaded", true))
 
@@ -185,4 +232,29 @@ func (s *Server) GetBuildBlob(req *orchestrator.GetBuildBlobRequest, stream orch
 	}
 
 	return nil
+}
+
+// readCheckpointSeekable streams exclusively from a held migration checkpoint.
+func (s *Server) readCheckpointSeekable(ctx context.Context, offer *checkpointOffer, req *orchestrator.ReadAtBuildSeekableRequest, stream orchestrator.ChunkService_ReadAtBuildSeekableServer) error {
+	src, err := offer.files.Seekable(req.GetName())
+	if err != nil {
+		return toGRPCError(err)
+	}
+
+	return checkpointStreamError(src.Stream(ctx, req.GetOffset(), req.GetLength(), &seekableStreamSender{stream}))
+}
+
+// checkpointStreamError answers a failed checkpoint stream with a status,
+// never with an availability flag: the checkpoint is nowhere else.
+func checkpointStreamError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return status.FromContextError(err).Err()
+	case errors.Is(err, peerserver.ErrNotAvailable):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	default:
+		return toGRPCError(err)
+	}
 }

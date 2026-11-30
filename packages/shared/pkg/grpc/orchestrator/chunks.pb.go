@@ -509,6 +509,101 @@ func (x *GetBuildBlobResponse) GetAvailability() *PeerAvailability {
 	return nil
 }
 
+// ConfirmCheckpointCopiedRequest tells the peer holding a migration
+// checkpoint that the caller holds every byte of it locally, or that the
+// caller's execution of it ended before that.
+type ConfirmCheckpointCopiedRequest struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	BuildId string                 `protobuf:"bytes,1,opt,name=build_id,json=buildId,proto3" json:"build_id,omitempty"`
+	// execution_stopped reports that the caller stopped the execution it
+	// restored from the checkpoint before it copied every byte, joined its
+	// reads and saw its VM process end: nothing will read the checkpoint for
+	// it any more.
+	ExecutionStopped bool `protobuf:"varint,2,opt,name=execution_stopped,json=executionStopped,proto3" json:"execution_stopped,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *ConfirmCheckpointCopiedRequest) Reset() {
+	*x = ConfirmCheckpointCopiedRequest{}
+	mi := &file_chunks_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConfirmCheckpointCopiedRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConfirmCheckpointCopiedRequest) ProtoMessage() {}
+
+func (x *ConfirmCheckpointCopiedRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_chunks_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConfirmCheckpointCopiedRequest.ProtoReflect.Descriptor instead.
+func (*ConfirmCheckpointCopiedRequest) Descriptor() ([]byte, []int) {
+	return file_chunks_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ConfirmCheckpointCopiedRequest) GetBuildId() string {
+	if x != nil {
+		return x.BuildId
+	}
+	return ""
+}
+
+func (x *ConfirmCheckpointCopiedRequest) GetExecutionStopped() bool {
+	if x != nil {
+		return x.ExecutionStopped
+	}
+	return false
+}
+
+type ConfirmCheckpointCopiedResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConfirmCheckpointCopiedResponse) Reset() {
+	*x = ConfirmCheckpointCopiedResponse{}
+	mi := &file_chunks_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConfirmCheckpointCopiedResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConfirmCheckpointCopiedResponse) ProtoMessage() {}
+
+func (x *ConfirmCheckpointCopiedResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_chunks_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConfirmCheckpointCopiedResponse.ProtoReflect.Descriptor instead.
+func (*ConfirmCheckpointCopiedResponse) Descriptor() ([]byte, []int) {
+	return file_chunks_proto_rawDescGZIP(), []int{10}
+}
+
 var File_chunks_proto protoreflect.FileDescriptor
 
 const file_chunks_proto_rawDesc = "" +
@@ -543,12 +638,17 @@ const file_chunks_proto_rawDesc = "" +
 	"\x04name\x18\x02 \x01(\tR\x04name\"a\n" +
 	"\x14GetBuildBlobResponse\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\x125\n" +
-	"\favailability\x18\x02 \x01(\v2\x11.PeerAvailabilityR\favailability2\xb9\x02\n" +
+	"\favailability\x18\x02 \x01(\v2\x11.PeerAvailabilityR\favailability\"h\n" +
+	"\x1eConfirmCheckpointCopiedRequest\x12\x19\n" +
+	"\bbuild_id\x18\x01 \x01(\tR\abuildId\x12+\n" +
+	"\x11execution_stopped\x18\x02 \x01(\bR\x10executionStopped\"!\n" +
+	"\x1fConfirmCheckpointCopiedResponse2\x97\x03\n" +
 	"\fChunkService\x12G\n" +
 	"\x10GetBuildFileSize\x12\x18.GetBuildFileSizeRequest\x1a\x19.GetBuildFileSizeResponse\x12M\n" +
 	"\x12GetBuildFileExists\x12\x1a.GetBuildFileExistsRequest\x1a\x1b.GetBuildFileExistsResponse\x12R\n" +
 	"\x13ReadAtBuildSeekable\x12\x1b.ReadAtBuildSeekableRequest\x1a\x1c.ReadAtBuildSeekableResponse0\x01\x12=\n" +
-	"\fGetBuildBlob\x12\x14.GetBuildBlobRequest\x1a\x15.GetBuildBlobResponse0\x01B@Z>github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestratorb\x06proto3"
+	"\fGetBuildBlob\x12\x14.GetBuildBlobRequest\x1a\x15.GetBuildBlobResponse0\x01\x12\\\n" +
+	"\x17ConfirmCheckpointCopied\x12\x1f.ConfirmCheckpointCopiedRequest\x1a .ConfirmCheckpointCopiedResponseB@Z>github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestratorb\x06proto3"
 
 var (
 	file_chunks_proto_rawDescOnce sync.Once
@@ -562,36 +662,40 @@ func file_chunks_proto_rawDescGZIP() []byte {
 	return file_chunks_proto_rawDescData
 }
 
-var file_chunks_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_chunks_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_chunks_proto_goTypes = []any{
-	(*PeerAvailability)(nil),            // 0: PeerAvailability
-	(*GetBuildFileSizeRequest)(nil),     // 1: GetBuildFileSizeRequest
-	(*GetBuildFileSizeResponse)(nil),    // 2: GetBuildFileSizeResponse
-	(*GetBuildFileExistsRequest)(nil),   // 3: GetBuildFileExistsRequest
-	(*GetBuildFileExistsResponse)(nil),  // 4: GetBuildFileExistsResponse
-	(*ReadAtBuildSeekableRequest)(nil),  // 5: ReadAtBuildSeekableRequest
-	(*ReadAtBuildSeekableResponse)(nil), // 6: ReadAtBuildSeekableResponse
-	(*GetBuildBlobRequest)(nil),         // 7: GetBuildBlobRequest
-	(*GetBuildBlobResponse)(nil),        // 8: GetBuildBlobResponse
+	(*PeerAvailability)(nil),                // 0: PeerAvailability
+	(*GetBuildFileSizeRequest)(nil),         // 1: GetBuildFileSizeRequest
+	(*GetBuildFileSizeResponse)(nil),        // 2: GetBuildFileSizeResponse
+	(*GetBuildFileExistsRequest)(nil),       // 3: GetBuildFileExistsRequest
+	(*GetBuildFileExistsResponse)(nil),      // 4: GetBuildFileExistsResponse
+	(*ReadAtBuildSeekableRequest)(nil),      // 5: ReadAtBuildSeekableRequest
+	(*ReadAtBuildSeekableResponse)(nil),     // 6: ReadAtBuildSeekableResponse
+	(*GetBuildBlobRequest)(nil),             // 7: GetBuildBlobRequest
+	(*GetBuildBlobResponse)(nil),            // 8: GetBuildBlobResponse
+	(*ConfirmCheckpointCopiedRequest)(nil),  // 9: ConfirmCheckpointCopiedRequest
+	(*ConfirmCheckpointCopiedResponse)(nil), // 10: ConfirmCheckpointCopiedResponse
 }
 var file_chunks_proto_depIdxs = []int32{
-	0, // 0: GetBuildFileSizeResponse.availability:type_name -> PeerAvailability
-	0, // 1: GetBuildFileExistsResponse.availability:type_name -> PeerAvailability
-	0, // 2: ReadAtBuildSeekableResponse.availability:type_name -> PeerAvailability
-	0, // 3: GetBuildBlobResponse.availability:type_name -> PeerAvailability
-	1, // 4: ChunkService.GetBuildFileSize:input_type -> GetBuildFileSizeRequest
-	3, // 5: ChunkService.GetBuildFileExists:input_type -> GetBuildFileExistsRequest
-	5, // 6: ChunkService.ReadAtBuildSeekable:input_type -> ReadAtBuildSeekableRequest
-	7, // 7: ChunkService.GetBuildBlob:input_type -> GetBuildBlobRequest
-	2, // 8: ChunkService.GetBuildFileSize:output_type -> GetBuildFileSizeResponse
-	4, // 9: ChunkService.GetBuildFileExists:output_type -> GetBuildFileExistsResponse
-	6, // 10: ChunkService.ReadAtBuildSeekable:output_type -> ReadAtBuildSeekableResponse
-	8, // 11: ChunkService.GetBuildBlob:output_type -> GetBuildBlobResponse
-	8, // [8:12] is the sub-list for method output_type
-	4, // [4:8] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	0,  // 0: GetBuildFileSizeResponse.availability:type_name -> PeerAvailability
+	0,  // 1: GetBuildFileExistsResponse.availability:type_name -> PeerAvailability
+	0,  // 2: ReadAtBuildSeekableResponse.availability:type_name -> PeerAvailability
+	0,  // 3: GetBuildBlobResponse.availability:type_name -> PeerAvailability
+	1,  // 4: ChunkService.GetBuildFileSize:input_type -> GetBuildFileSizeRequest
+	3,  // 5: ChunkService.GetBuildFileExists:input_type -> GetBuildFileExistsRequest
+	5,  // 6: ChunkService.ReadAtBuildSeekable:input_type -> ReadAtBuildSeekableRequest
+	7,  // 7: ChunkService.GetBuildBlob:input_type -> GetBuildBlobRequest
+	9,  // 8: ChunkService.ConfirmCheckpointCopied:input_type -> ConfirmCheckpointCopiedRequest
+	2,  // 9: ChunkService.GetBuildFileSize:output_type -> GetBuildFileSizeResponse
+	4,  // 10: ChunkService.GetBuildFileExists:output_type -> GetBuildFileExistsResponse
+	6,  // 11: ChunkService.ReadAtBuildSeekable:output_type -> ReadAtBuildSeekableResponse
+	8,  // 12: ChunkService.GetBuildBlob:output_type -> GetBuildBlobResponse
+	10, // 13: ChunkService.ConfirmCheckpointCopied:output_type -> ConfirmCheckpointCopiedResponse
+	9,  // [9:14] is the sub-list for method output_type
+	4,  // [4:9] is the sub-list for method input_type
+	4,  // [4:4] is the sub-list for extension type_name
+	4,  // [4:4] is the sub-list for extension extendee
+	0,  // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_chunks_proto_init() }
@@ -605,7 +709,7 @@ func file_chunks_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chunks_proto_rawDesc), len(file_chunks_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   9,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

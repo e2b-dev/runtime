@@ -3685,6 +3685,7 @@ func (s *Sandbox) Pause(
 		MemoryExportDeferred: memExportDeferred,
 		Snapfile:             snapfile,
 		Metafile:             metadataFileLink,
+		CacheDir:             cachePaths,
 		Metadata:             m,
 		MemorySnapshot:       mem,
 		RootfsDiff:           rootfsDiff,
