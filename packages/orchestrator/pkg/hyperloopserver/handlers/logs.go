@@ -3,12 +3,10 @@
 package handlers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"time"
@@ -154,7 +152,7 @@ func (h *APIStore) Logs(c *gin.Context) {
 			}()
 
 			shadowCtx := context.WithoutCancel(ctx)
-			if err := h.forwardLogs(shadowCtx, url, payload, route.Timeout); err != nil {
+			if err := logger.PostLog(shadowCtx, h.shadowClient, url, payload, route.Timeout); err != nil {
 				recordLogForwardWrite(shadowCtx, "shadow", "failure", "send_error")
 
 				return
@@ -163,8 +161,7 @@ func (h *APIStore) Logs(c *gin.Context) {
 		}(shadowURL, logs)
 	}
 
-	// The primary write controls the response, preserving today's behavior.
-	if err := h.forwardLogs(c.Request.Context(), route.PrimaryURL, logs, route.Timeout); err != nil {
+	if err := logger.PostLog(ctx, h.primaryClient, route.PrimaryURL, logs, route.Timeout); err != nil {
 		recordLogForwardWrite(ctx, "primary", "failure", "send_error")
 		h.sendAPIStoreError(c, http.StatusInternalServerError, "Error when forwarding sandbox logs")
 		h.logger.Error(ctx, "error when forwarding sandbox logs", zap.Error(err), logger.WithSandboxID(sbxID))
@@ -226,47 +223,6 @@ func recordLogForwardShadowInflight(ctx context.Context, delta int64) {
 	}
 
 	logForwardShadowInflight.Add(ctx, delta)
-}
-
-// forwardLogs POSTs the marshaled logs payload to url, bounded by timeout.
-func (h *APIStore) forwardLogs(ctx context.Context, url string, payload []byte, timeout time.Duration) error {
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer(payload))
-	if err != nil {
-		return fmt.Errorf("error creating request to forward sandbox logs: %w", err)
-	}
-
-	request.Header.Set("Content-Type", "application/json")
-	response, err := h.collectorClient.Do(request)
-	if err != nil {
-		return fmt.Errorf("error forwarding sandbox logs: %w", err)
-	}
-	defer response.Body.Close()
-
-	// Always drain so the transport can reuse the connection; the body itself
-	// is never surfaced in the returned error (it may echo request content).
-	drainErr := drainLogForwardResponse(response.Body)
-
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		statusErr := fmt.Errorf("error forwarding sandbox logs: unexpected HTTP status %d", response.StatusCode)
-
-		return errors.Join(statusErr, drainErr)
-	}
-
-	return drainErr
-}
-
-func drainLogForwardResponse(body io.Reader) error {
-	if _, err := io.Copy(io.Discard, body); err != nil {
-		return fmt.Errorf("error draining log forward response body: %w", err)
-	}
-
-	return nil
 }
 
 // validatePayloadSandboxID checks if the payload contains correct instanceID to prevent slow requests to contaminating the logs of other sandboxes.

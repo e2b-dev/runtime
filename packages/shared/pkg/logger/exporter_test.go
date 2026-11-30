@@ -1,6 +1,7 @@
 package logger
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,13 +12,16 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
-func TestHTTPWriterSendLogLineStatus(t *testing.T) {
+func TestPostLogStatus(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -26,6 +30,9 @@ func TestHTTPWriterSendLogLineStatus(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "success", status: http.StatusNoContent},
+		{name: "accepted", status: http.StatusAccepted},
+		{name: "unprocessable", status: http.StatusUnprocessableEntity, wantErr: true},
+		{name: "bad gateway", status: http.StatusBadGateway, wantErr: true},
 		{name: "client error", status: http.StatusBadRequest, wantErr: true},
 		{name: "server error", status: http.StatusServiceUnavailable, wantErr: true},
 		{name: "rate limited", status: http.StatusTooManyRequests, wantErr: true},
@@ -42,11 +49,11 @@ func TestHTTPWriterSendLogLineStatus(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 
-			writer := &HTTPWriter{httpClient: server.Client()}
-			err := writer.sendLogLine(t.Context(), server.URL, []byte(`{"secret":"not-in-error"}`))
+			err := PostLog(t.Context(), server.Client(), server.URL, []byte(`{"secret":"not-in-error"}`), 0)
 			if tt.wantErr {
 				require.Error(t, err)
 				require.NotContains(t, err.Error(), "not-in-error", "error contains request payload")
+				require.NotContains(t, err.Error(), "collector diagnostic")
 			} else {
 				require.NoError(t, err)
 			}
@@ -54,67 +61,35 @@ func TestHTTPWriterSendLogLineStatus(t *testing.T) {
 	}
 }
 
-// TestHTTPWriterSendLogLineRespectsContextDeadline verifies a slow/hung
-// destination (e.g. Vector under backpressure) doesn't block sendLogLine
-// forever: once the caller-supplied context deadline passes, the request is
-// aborted client-side and an error is returned promptly, regardless of
-// whether the server ever responds. This is the timeout behavior routeLogLine
-// relies on when a resolved route sets Timeout > 0.
-func TestHTTPWriterSendLogLineRespectsContextDeadline(t *testing.T) {
+func TestPostLogTimeouts(t *testing.T) {
 	t.Parallel()
 
 	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		<-release
 	}))
 	t.Cleanup(func() {
 		close(release)
 		server.Close()
 	})
 
-	writer := &HTTPWriter{httpClient: server.Client()}
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-
-	start := time.Now()
-	err := writer.sendLogLine(ctx, server.URL, []byte(`{"msg":"slow"}`))
-	elapsed := time.Since(start)
-
-	require.Error(t, err, "expected an error from a slow/hung response once the context deadline passes")
-	require.LessOrEqual(t, elapsed, 2*time.Second, "expected sendLogLine to abort promptly once the 50ms deadline passed")
-}
-
-// TestHTTPWriterSendLogLineRespectsClientTimeout is the legacy-mode
-// equivalent: when there is no per-request context deadline (route.Timeout ==
-// 0, i.e. resolve is nil or the resolved route is unconfigured), the request
-// must still be bounded by the http.Client's own Timeout, exactly as it was
-// before per-request timeouts existed.
-func TestHTTPWriterSendLogLineRespectsClientTimeout(t *testing.T) {
-	t.Parallel()
-
-	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-	}))
-	t.Cleanup(func() {
-		close(release)
-		server.Close()
-	})
-
-	writer := &HTTPWriter{httpClient: &http.Client{Timeout: 50 * time.Millisecond}}
-
-	start := time.Now()
-	err := writer.sendLogLine(t.Context(), server.URL, []byte(`{"msg":"slow"}`))
-	elapsed := time.Since(start)
-
-	require.Error(t, err, "expected an error from a slow/hung response once the client timeout passes")
-	require.LessOrEqual(t, elapsed, 2*time.Second, "expected sendLogLine to abort promptly once the 50ms client timeout passed")
+	for _, tc := range []struct {
+		name          string
+		clientTimeout time.Duration
+		routeTimeout  time.Duration
+	}{
+		{"route deadline", 10 * time.Second, 50 * time.Millisecond},
+		{"client deadline", 50 * time.Millisecond, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := &http.Client{Timeout: tc.clientTimeout}
+			start := time.Now()
+			err := PostLog(t.Context(), client, server.URL, []byte(`{}`), tc.routeTimeout)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Less(t, time.Since(start), 2*time.Second)
+		})
+	}
 }
 
 // TestHTTPWriterWaitGroupReuse tests the race condition where WaitGroup is reused
@@ -323,6 +298,197 @@ func TestHTTPWriterSequentialWrites(t *testing.T) {
 	assert.Equal(t, int32(len(logLines)), requestCount.Load())
 }
 
+func TestHTTPWriterReusesConnectionsAcrossCollectors(t *testing.T) {
+	t.Parallel()
+
+	const burst = collectorConnsPerHost
+	release := make(chan struct{}, burst)
+	stop := make(chan struct{})
+	startCollector := func() (*httptest.Server, <-chan string) {
+		peers := make(chan string, burst)
+		server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			peers <- r.RemoteAddr
+			select {
+			case <-release:
+			case <-stop:
+			}
+		}))
+		t.Cleanup(server.Close)
+
+		return server, peers
+	}
+	first, firstPeers := startCollector()
+	second, secondPeers := startCollector()
+	t.Cleanup(func() { close(stop) })
+
+	var target atomic.Pointer[httptest.Server]
+	writer := NewDynamicHTTPWriter(t.Context(), first.URL, func(context.Context) LogRoute {
+		return LogRoute{PrimaryURL: target.Load().URL}
+	})
+	writeBurst := func(server *httptest.Server, peers <-chan string) []string {
+		t.Helper()
+		target.Store(server)
+		for range burst {
+			_, err := writer.Write([]byte(`{"msg":"line"}`))
+			require.NoError(t, err)
+		}
+		var addrs []string
+		deadline := time.After(3 * time.Second)
+		for range burst {
+			select {
+			case addr := <-peers:
+				addrs = append(addrs, addr)
+			case <-deadline:
+				require.Fail(t, "collector did not receive the burst")
+			}
+		}
+		for range burst {
+			release <- struct{}{}
+		}
+		require.NoError(t, writer.Sync())
+
+		return addrs
+	}
+
+	warm := writeBurst(first, firstPeers)
+	writeBurst(second, secondPeers)
+	assert.ElementsMatch(t, warm, writeBurst(first, firstPeers))
+}
+
+func TestHTTPWriterBoundsPendingWritesWhileCollectorStalls(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	releaseAll := sync.OnceFunc(func() { close(release) })
+
+	var mu sync.Mutex
+	var inflight, maxInflight int
+	var delivered atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		inflight++
+		maxInflight = max(maxInflight, inflight)
+		mu.Unlock()
+
+		<-release
+
+		mu.Lock()
+		inflight--
+		mu.Unlock()
+		delivered.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(func() {
+		releaseAll()
+		server.Close()
+	})
+
+	writer := NewHTTPWriter(t.Context(), server.URL)
+
+	line := append(bytes.Repeat([]byte("x"), 64<<10), '\n')
+	const writes = 400
+	for range writes {
+		_, err := writer.Write(line)
+		require.NoError(t, err)
+	}
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+
+		return inflight >= maxSenders
+	}, 5*time.Second, time.Millisecond)
+	releaseAll()
+	require.NoError(t, writer.Sync())
+
+	mu.Lock()
+	assert.LessOrEqual(t, maxInflight, maxSenders)
+	mu.Unlock()
+
+	// Senders take writes off the queue while the loop above still runs, so up
+	// to maxSenders more than the queue holds can be accepted.
+	queueCapacity := int64(maxQueuedBytes / len(line))
+	assert.GreaterOrEqual(t, delivered.Load(), queueCapacity)
+	assert.LessOrEqual(t, delivered.Load(), queueCapacity+maxSenders)
+}
+
+func TestQueueOverflowCountsEachMissedDestination(t *testing.T) { //nolint:paralleltest // swaps the package counter
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	counter, err := provider.Meter("github.com/e2b-dev/infra/packages/shared/pkg/logger").Int64Counter("writes")
+	require.NoError(t, err)
+	original := logWriterWriteCount
+	logWriterWriteCount = counter
+	t.Cleanup(func() {
+		logWriterWriteCount = original
+		require.NoError(t, provider.Shutdown(t.Context()))
+	})
+
+	writer := NewDynamicHTTPWriter(t.Context(), "http://primary.invalid", func(context.Context) LogRoute {
+		return LogRoute{ShadowURLs: []string{"http://shadow.invalid/a", "http://shadow.invalid/b"}}
+	})
+	payload := bytes.Repeat([]byte{'x'}, maxQueuedBytes+1)
+	copy(payload, "a\n\n")
+	_, err = writer.Write(payload)
+	require.NoError(t, err)
+
+	var metrics metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &metrics))
+	require.Len(t, metrics.ScopeMetrics, 1)
+	require.Len(t, metrics.ScopeMetrics[0].Metrics, 1)
+	sum, ok := metrics.ScopeMetrics[0].Metrics[0].Data.(metricdata.Sum[int64])
+	require.True(t, ok)
+	drops := make(map[string]int64)
+	for _, point := range sum.DataPoints {
+		route, _ := point.Attributes.Value("route")
+		result, _ := point.Attributes.Value("result")
+		reason, _ := point.Attributes.Value("reason")
+		assert.Equal(t, "dropped", result.AsString())
+		assert.Equal(t, "saturated", reason.AsString())
+		drops[route.AsString()] = point.Value
+	}
+	assert.Equal(t, map[string]int64{"primary": 2, "shadow": 4}, drops)
+}
+
+type slowCollector struct{ delivered atomic.Int64 }
+
+func (s *slowCollector) RoundTrip(req *http.Request) (*http.Response, error) {
+	defer req.Body.Close()
+	select {
+	case <-time.After(6 * time.Second):
+		s.delivered.Add(1)
+
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	}
+}
+
+func TestHTTPWriterDrainIncludesTimedOutSyncs(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		collector := &slowCollector{}
+		writer := NewCollectorWriter(t.Context(), "http://collector.test", nil)
+		writer.primaryClient.Transport = collector
+
+		_, err := writer.Write(bytes.Repeat([]byte("build\n"), 6))
+		require.NoError(t, err)
+		for range 2 {
+			start := time.Now()
+			require.NoError(t, writer.Sync())
+			require.Equal(t, writer.primaryClient.Timeout, time.Since(start))
+		}
+
+		_, err = writer.Write([]byte("another build"))
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		require.NoError(t, writer.Drain(ctx))
+		assert.EqualValues(t, 7, collector.delivered.Load(), "shutdown must also wait for the unfinished build")
+	})
+}
+
 // TestDynamicHTTPWriterPrimaryAndShadow verifies primary + shadow fan-out.
 func TestDynamicHTTPWriterPrimaryAndShadow(t *testing.T) {
 	t.Parallel()
@@ -352,10 +518,9 @@ func TestDynamicHTTPWriterPrimaryAndShadow(t *testing.T) {
 	_, err := writer.Write([]byte(`{"level":"info","msg":"line"}` + "\n"))
 	require.NoError(t, err)
 	require.NoError(t, writer.Sync())
-	time.Sleep(100 * time.Millisecond)
 
 	assert.Equal(t, int32(1), primaryCount.Load())
-	assert.Equal(t, int32(1), shadowCount.Load())
+	require.Eventually(t, func() bool { return shadowCount.Load() == 1 }, 3*time.Second, time.Millisecond)
 }
 
 // TestDynamicHTTPWriterShadowFailureIgnored verifies a broken shadow does not
@@ -397,6 +562,52 @@ func TestDynamicHTTPWriterShadowFailureIgnored(t *testing.T) {
 	assert.Equal(t, int32(1), primaryCount.Load(), "expected 1 primary request despite shadow failure")
 }
 
+func TestHTTPWriterPrimaryDoesNotWaitForShadowOnSameHost(t *testing.T) {
+	t.Parallel()
+
+	const shadowLimit = collectorConnsPerHost + 1
+	started := make(chan struct{}, shadowLimit)
+	release := make(chan struct{})
+	delivered := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/shadow" {
+			started <- struct{}{}
+			<-release
+
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if string(body) == "probe" {
+			close(delivered)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(release) })
+
+	writer := NewDynamicHTTPWriter(t.Context(), server.URL, func(context.Context) LogRoute {
+		return LogRoute{ShadowURLs: []string{server.URL + "/shadow"}, MaxInflightShadowWrites: shadowLimit}
+	})
+	for range shadowLimit {
+		_, err := writer.Write([]byte("warm"))
+		require.NoError(t, err)
+	}
+	deadline := time.After(3 * time.Second)
+	for range shadowLimit {
+		select {
+		case <-started:
+		case <-deadline:
+			require.Fail(t, "shadow connections did not fill")
+		}
+	}
+	_, err := writer.Write([]byte("probe"))
+	require.NoError(t, err)
+	select {
+	case <-delivered:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "primary write waited for the stalled shadow")
+	}
+}
+
 // TestDynamicHTTPWriterShadowFanoutBounded verifies shadow writes are capped by
 // the resolved limit: when it is saturated by in-flight (blocked) shadow
 // requests, additional shadow writes are dropped while the primary always
@@ -431,13 +642,7 @@ func TestDynamicHTTPWriterShadowFanoutBounded(t *testing.T) {
 		}
 	}
 
-	writer := &HTTPWriter{
-		ctx:        t.Context(),
-		url:        primary.URL,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
-		resolve:    resolve,
-		wg:         &sync.WaitGroup{},
-	}
+	writer := NewDynamicHTTPWriter(t.Context(), primary.URL, resolve)
 
 	const writes = 50
 	for range writes {

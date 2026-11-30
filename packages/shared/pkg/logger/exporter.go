@@ -5,9 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log"
+	"maps"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,7 +37,14 @@ type LogRoute struct {
 // each log line, so it must be cheap and non-blocking.
 type LogRouteResolver func(ctx context.Context) LogRoute
 
-const defaultMaxInflightShadowWrites = 1024
+const (
+	defaultMaxInflightShadowWrites = 1024
+	maxSenders                     = collectorConnsPerHost
+	maxQueuedBytes                 = 16 << 20
+	maxQueuedWrites                = 8192
+)
+
+var errQueueFull = errors.New("log writer queue is full")
 
 var (
 	logWriterMeter      = otel.Meter("github.com/e2b-dev/infra/packages/shared/pkg/logger")
@@ -69,22 +77,32 @@ func mustLogWriterUpDownCounter(name, description string) metric.Int64UpDownCoun
 }
 
 type HTTPWriter struct {
-	ctx        context.Context //nolint:containedctx // todo: fix the interface so this can be removed
-	url        string
-	httpClient *http.Client
+	ctx           context.Context //nolint:containedctx // todo: fix the interface so this can be removed
+	url           string
+	primaryClient *http.Client
+	shadowClient  *http.Client
+	resolve       LogRouteResolver
 
-	// resolve, when non-nil, dynamically selects the destination(s) per write.
-	// When nil the writer always sends to url (legacy behavior).
-	resolve LogRouteResolver
-
-	// shadowInflight bounds concurrent shadow writes (best-effort, non-blocking
-	// acquire; dropped when the resolved route limit is reached).
 	shadowInflight atomic.Int64
 
-	wgLock sync.Mutex
-	wg     *sync.WaitGroup
+	mu          sync.Mutex
+	batch       *writeBatch
+	draining    map[chan struct{}]struct{}
+	queue       []pendingWrite
+	queuedBytes int
+	senders     int
 
 	routeFailures routeFailureLog
+}
+
+type pendingWrite struct {
+	payload []byte
+	batch   *writeBatch
+}
+
+type writeBatch struct {
+	pending int
+	done    chan struct{}
 }
 
 // routeFailureLogInterval is the minimum time between two stderr reports of
@@ -120,15 +138,7 @@ func (r *routeFailureLog) record(now time.Time, lines, bytes int, lastErr error)
 }
 
 func NewHTTPWriter(ctx context.Context, endpoint string) zapcore.WriteSyncer {
-	return &HTTPWriter{
-		ctx: ctx,
-		url: endpoint,
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-		},
-		wgLock: sync.Mutex{},
-		wg:     &sync.WaitGroup{},
-	}
+	return NewDynamicHTTPWriter(ctx, endpoint, nil)
 }
 
 // NewDynamicHTTPWriter builds a writer that resolves its destination(s) on each
@@ -136,162 +146,204 @@ func NewHTTPWriter(ctx context.Context, endpoint string) zapcore.WriteSyncer {
 // LaunchDarkly config is missing/invalid. If resolve is nil it behaves exactly
 // like NewHTTPWriter(ctx, endpoint).
 func NewDynamicHTTPWriter(ctx context.Context, endpoint string, resolve LogRouteResolver) zapcore.WriteSyncer {
-	return &HTTPWriter{
-		ctx: ctx,
-		url: endpoint,
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-		},
-		resolve: resolve,
+	return NewCollectorWriter(ctx, endpoint, resolve)
+}
 
-		wgLock: sync.Mutex{},
-		wg:     &sync.WaitGroup{},
+// NewCollectorWriter exposes Drain to the service that owns the writer.
+func NewCollectorWriter(ctx context.Context, endpoint string, resolve LogRouteResolver) *HTTPWriter {
+	return &HTTPWriter{
+		ctx:           ctx,
+		url:           endpoint,
+		primaryClient: &http.Client{Transport: NewCollectorTransport(), Timeout: 10 * time.Second},
+		shadowClient:  &http.Client{Transport: NewShadowCollectorTransport(), Timeout: 10 * time.Second},
+		resolve:       resolve,
+		batch:         &writeBatch{},
+		draining:      make(map[chan struct{}]struct{}),
 	}
 }
 
+// Write queues the payload for a sender and returns without waiting for it to
+// be delivered. A payload that does not fit the queue is dropped.
 func (h *HTTPWriter) Write(source []byte) (n int, err error) {
-	h.wgLock.Lock()
-	// Capture the current WaitGroup to match Add/Done calls
-	wg := h.wg
-	wg.Add(1)
-	h.wgLock.Unlock()
+	if len(source) == 0 {
+		return 0, nil
+	}
 
-	// zap is reusing the buffer, so since we're processing it in a Go routine, we need to make a copy.
-	p := make([]byte, len(source))
-	copy(p, source)
+	h.mu.Lock()
+	if len(h.queue) >= maxQueuedWrites || len(source) > maxQueuedBytes-h.queuedBytes {
+		h.mu.Unlock()
+		h.dropQueueFull(source)
 
-	// Run in a goroutine to avoid blocking the main thread
-	go func() {
-		defer wg.Done()
+		return len(source), nil
+	}
+	h.batch.pending++
+	// zap reuses source as soon as Write returns.
+	h.queue = append(h.queue, pendingWrite{payload: bytes.Clone(source), batch: h.batch})
+	h.queuedBytes += len(source)
+	if h.senders < maxSenders {
+		h.senders++
+		go h.send()
+	}
+	h.mu.Unlock()
 
-		var dropped int
-		var droppedBytes int
-		var lastErr error
-		route := func(line []byte) {
-			if err := h.routeLogLine(line); err != nil {
-				// Never log the line itself: it is customer log content.
-				dropped++
-				droppedBytes += len(line)
-				lastErr = err
-			}
-		}
-
-		start := 0
-		for i, b := range p {
-			if b == '\n' {
-				if start < i { // Ignore empty lines
-					route(p[start:i])
-				}
-				start = i + 1 // Move start to the next line
-			}
-		}
-
-		// Handle the last line if there’s no trailing newline
-		if start < len(p) {
-			route(p[start:])
-		}
-
-		if dropped > 0 {
-			if msg, ok := h.routeFailures.record(time.Now(), dropped, droppedBytes, lastErr); ok {
-				log.Print(msg)
-			}
-		}
-	}()
-
-	return len(p), nil
+	return len(source), nil
 }
 
-func (h *HTTPWriter) Sync() error {
-	h.wgLock.Lock()
-	// Capture the current WaitGroup for Wait() and replace the WaitGroup with a new one
-	// Should fix: WaitGroup is reused before previous Wait has returned
-	wg := h.wg
-	h.wg = &sync.WaitGroup{}
-	h.wgLock.Unlock()
+func (h *HTTPWriter) send() {
+	h.mu.Lock()
+	for len(h.queue) > 0 {
+		next := h.queue[0]
+		h.queue[0] = pendingWrite{}
+		h.queue = h.queue[1:]
+		h.queuedBytes -= len(next.payload)
+		h.mu.Unlock()
 
-	wg.Wait()
+		h.routeLines(next.payload)
+
+		h.mu.Lock()
+		next.batch.pending--
+		if next.batch.pending == 0 && next.batch.done != nil {
+			close(next.batch.done)
+			delete(h.draining, next.batch.done)
+		}
+	}
+	h.queue = nil
+	h.senders--
+	h.mu.Unlock()
+}
+
+func (h *HTTPWriter) routeLines(p []byte) {
+	var dropped int
+	var droppedBytes int
+	var lastErr error
+	forEachLine(p, func(line []byte) {
+		if err := h.routeLogLine(line); err != nil {
+			// Never log the line itself: it is customer log content.
+			dropped++
+			droppedBytes += len(line)
+			lastErr = err
+		}
+	})
+
+	h.reportDropped(dropped, droppedBytes, lastErr)
+}
+
+func (h *HTTPWriter) dropQueueFull(p []byte) {
+	var lines, size int
+	forEachLine(p, func(line []byte) {
+		lines++
+		size += len(line)
+	})
+	if lines == 0 {
+		return
+	}
+	recordLogWriterWrites(h.ctx, "primary", "dropped", "saturated", int64(lines))
+	if shadows := len(h.currentRoute().ShadowURLs); shadows != 0 {
+		recordLogWriterWrites(h.ctx, "shadow", "dropped", "saturated", int64(lines)*int64(shadows))
+	}
+	h.reportDropped(lines, size, errQueueFull)
+}
+
+func (h *HTTPWriter) reportDropped(lines, bytes int, lastErr error) {
+	if lines == 0 {
+		return
+	}
+	if msg, ok := h.routeFailures.record(time.Now(), lines, bytes, lastErr); ok {
+		log.Print(msg)
+	}
+}
+
+func forEachLine(p []byte, fn func(line []byte)) {
+	for line := range bytes.SplitSeq(p, []byte{'\n'}) {
+		if len(line) != 0 {
+			fn(line)
+		}
+	}
+}
+
+// A build can finish while the shared collector is still draining other builds.
+func (h *HTTPWriter) Sync() error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(h.ctx), h.primaryClient.Timeout)
+	defer cancel()
+	if err := h.Drain(ctx); err != nil {
+		log.Printf("stopped waiting for queued log writes after %s", h.primaryClient.Timeout)
+	}
 
 	return nil
 }
 
-// routeLogLine resolves the current destination(s) and sends ONE log line.
-// The primary write controls success; shadow writes are fire-and-forget and
-// never affect the returned error. When no resolver is configured it sends to
-// the legacy url (preserving today's behavior).
-func (h *HTTPWriter) routeLogLine(line []byte) error {
-	if h.resolve == nil {
-		if err := h.sendLogLine(h.ctx, h.url, line); err != nil {
-			recordLogWriterWrite(h.ctx, "primary", "failure", "send_error")
+// Drain waits for primary writes accepted before the call. Cancellation stops only this wait.
+func (h *HTTPWriter) Drain(ctx context.Context) error {
+	h.mu.Lock()
+	if h.batch.pending > 0 {
+		h.batch.done = make(chan struct{})
+		h.draining[h.batch.done] = struct{}{}
+		h.batch = &writeBatch{}
+	}
+	batches := slices.Collect(maps.Keys(h.draining))
+	h.mu.Unlock()
 
-			return err
+	for _, done := range batches {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			select {
+			case <-done:
+			default:
+				return ctx.Err()
+			}
 		}
-		recordLogWriterWrite(h.ctx, "primary", "success", "")
-
-		return nil
 	}
 
-	route := h.resolve(h.ctx)
-	primary := route.PrimaryURL
-	if primary == "" {
-		// Resolver guarantees a non-empty primary on non-disabled routes, but
-		// guard anyway to avoid a bad request.
-		primary = h.url
+	return nil
+}
+
+func (h *HTTPWriter) currentRoute() LogRoute {
+	var route LogRoute
+	if h.resolve != nil {
+		route = h.resolve(h.ctx)
+	}
+	if route.PrimaryURL == "" {
+		route.PrimaryURL = h.url
+	}
+	if route.MaxInflightShadowWrites <= 0 {
+		route.MaxInflightShadowWrites = defaultMaxInflightShadowWrites
 	}
 
-	ctx := h.ctx
-	cancel := context.CancelFunc(func() {})
-	if route.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(h.ctx, route.Timeout)
-	}
-	defer cancel()
+	return route
+}
 
-	// Fire-and-forget shadow writes: line points into the private copy made in
-	// Write, not the caller's/zap's reusable buffer, so it is safe to share with
-	// shadow goroutines without another per-shadow allocation. Shadow outcomes
-	// never influence the primary result. Concurrency is bounded by the resolved
-	// route limit; excess writes are dropped to avoid unbounded goroutine/
-	// connection growth (and to avoid a shadow log storm).
-	maxInflight := route.MaxInflightShadowWrites
-	if maxInflight <= 0 {
-		maxInflight = defaultMaxInflightShadowWrites
-	}
-	for _, shadowURL := range route.ShadowURLs {
-		if !h.tryAcquireShadow(maxInflight) {
-			// Semaphore full: drop this shadow write.
-			recordLogWriterWrite(h.ctx, "shadow", "dropped", "saturated")
+func (h *HTTPWriter) routeLogLine(line []byte) error {
+	route := h.currentRoute()
+	for _, url := range route.ShadowURLs {
+		if !h.tryAcquireShadow(route.MaxInflightShadowWrites) {
+			recordLogWriterWrites(h.ctx, "shadow", "dropped", "saturated", 1)
 
 			continue
 		}
 		recordLogWriterShadowInflight(h.ctx, 1)
 
-		go func(url string, payload []byte) {
+		go func() {
 			defer func() {
 				h.shadowInflight.Add(-1)
 				recordLogWriterShadowInflight(h.ctx, -1)
 			}()
 
-			shadowCtx := h.ctx
-			shadowCancel := context.CancelFunc(func() {})
-			if route.Timeout > 0 {
-				shadowCtx, shadowCancel = context.WithTimeout(h.ctx, route.Timeout)
-			}
-			defer shadowCancel()
-
-			if err := h.sendLogLine(shadowCtx, url, payload); err != nil {
-				recordLogWriterWrite(shadowCtx, "shadow", "failure", "send_error")
+			if err := PostLog(h.ctx, h.shadowClient, url, line, route.Timeout); err != nil {
+				recordLogWriterWrites(h.ctx, "shadow", "failure", "send_error", 1)
 
 				return
 			}
-			recordLogWriterWrite(shadowCtx, "shadow", "success", "")
-		}(shadowURL, line)
+			recordLogWriterWrites(h.ctx, "shadow", "success", "", 1)
+		}()
 	}
 
-	if err := h.sendLogLine(ctx, primary, line); err != nil {
-		recordLogWriterWrite(ctx, "primary", "failure", "send_error")
+	if err := PostLog(h.ctx, h.primaryClient, route.PrimaryURL, line, route.Timeout); err != nil {
+		recordLogWriterWrites(h.ctx, "primary", "failure", "send_error", 1)
 
 		return err
 	}
-	recordLogWriterWrite(ctx, "primary", "success", "")
+	recordLogWriterWrites(h.ctx, "primary", "success", "", 1)
 
 	return nil
 }
@@ -308,12 +360,12 @@ func (h *HTTPWriter) tryAcquireShadow(maxInflight int64) bool {
 	}
 }
 
-func recordLogWriterWrite(ctx context.Context, route, result, reason string) {
+func recordLogWriterWrites(ctx context.Context, route, result, reason string, count int64) {
 	if logWriterWriteCount == nil {
 		return
 	}
 
-	logWriterWriteCount.Add(ctx, 1, metric.WithAttributes(
+	logWriterWriteCount.Add(ctx, count, metric.WithAttributes(
 		attribute.String("route", route),
 		attribute.String("result", result),
 		attribute.String("reason", reason),
@@ -326,40 +378,4 @@ func recordLogWriterShadowInflight(ctx context.Context, delta int64) {
 	}
 
 	logWriterShadowInflight.Add(ctx, delta)
-}
-
-// sendLogLine handles sending ONE log line as an HTTP request to url.
-func (h *HTTPWriter) sendLogLine(ctx context.Context, url string, line []byte) error {
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(line))
-	if err != nil {
-		return fmt.Errorf("error sending logs: %w", err)
-	}
-
-	request.Header.Set("Content-Type", "application/json")
-
-	response, err := h.httpClient.Do(request)
-	if err != nil {
-		return fmt.Errorf("error sending logs: %w", err)
-	}
-	defer response.Body.Close()
-
-	// Always drain so the transport can reuse the connection; the body itself
-	// is never surfaced in the returned error (it may echo request content).
-	drainErr := drainResponseBody(response.Body)
-
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		statusErr := fmt.Errorf("error sending logs: unexpected HTTP status %d", response.StatusCode)
-
-		return errors.Join(statusErr, drainErr)
-	}
-
-	return drainErr
-}
-
-func drainResponseBody(body io.Reader) error {
-	if _, err := io.Copy(io.Discard, body); err != nil {
-		return fmt.Errorf("error draining response body: %w", err)
-	}
-
-	return nil
 }

@@ -713,7 +713,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		})
 	}
 
-	var closers []closer
+	var closers, logDependencies []closer
 
 	pprofServer := telemetry.NewPprofServer()
 	go func() {
@@ -723,8 +723,8 @@ func run(config cfg.Config, opts Options) (success bool) {
 			logger.L().Error(ctx, "pprof server encountered error", zap.Error(err))
 		}
 	}()
-	// Closers run in reverse order; retain diagnostics through service teardown.
-	closers = append(closers, closer{"pprof server", func(ctx context.Context) error {
+	// Keep diagnostics available through log draining.
+	logDependencies = append(logDependencies, closer{"pprof server", func(ctx context.Context) error {
 		return closePprofServer(ctx, pprofServer)
 	}})
 
@@ -737,7 +737,8 @@ func run(config cfg.Config, opts Options) (success bool) {
 	if err != nil {
 		logger.L().Fatal(ctx, "failed to create feature flags client", zap.Error(err))
 	}
-	closers = append(closers, closer{"feature flags", featureFlags.Close})
+	// Queued writes still resolve their collector through feature flags.
+	logDependencies = append(logDependencies, closer{"feature flags", featureFlags.Close})
 
 	featureFlags.RegisterContextProvider(orchestratorContextProvider(nodeID, commitSHA))
 	featureFlags.RegisterContextProvider(instanceGroupContextProvider(config.InstanceGroupName))
@@ -770,7 +771,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 	// External sandbox logger routes through LaunchDarkly (LogsWriteConfigFlag),
 	// falling back to the fixed collector address. Created here so it can use the
 	// feature flags client.
-	sbxLoggerExternal := sbxlogger.NewLogger(
+	sbxLoggerExternal, drainSandboxLogs := sbxlogger.NewLoggerWithDrain(
 		ctx,
 		tel.LogsProvider,
 		sbxlogger.SandboxLoggerConfig{
@@ -780,13 +781,6 @@ func run(config cfg.Config, opts Options) (success bool) {
 			FeatureFlags:     featureFlags,
 		},
 	)
-	defer func(l logger.Logger) {
-		err := l.Sync()
-		if syncFailed(err) {
-			log.Printf("error while shutting down sandbox logger: %v", err)
-			success = false
-		}
-	}(sbxLoggerExternal)
 	sbxlogger.SetSandboxLoggerExternal(sbxLoggerExternal)
 
 	// gcp concurrent upload limiter
@@ -1182,7 +1176,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 	}})
 
 	// template manager sandbox logger
-	tmplSbxLoggerExternal := sbxlogger.NewLogger(
+	tmplSbxLoggerExternal, drainTemplateLogs := sbxlogger.NewLoggerWithDrain(
 		ctx,
 		tel.LogsProvider,
 		sbxlogger.SandboxLoggerConfig{
@@ -1192,16 +1186,6 @@ func run(config cfg.Config, opts Options) (success bool) {
 			FeatureFlags:     featureFlags,
 		},
 	)
-	closers = append(closers, closer{
-		"template manager sandbox logger", func(context.Context) error {
-			// Sync returns EINVAL when path is /dev/stdout (for example)
-			if err := tmplSbxLoggerExternal.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) {
-				return err
-			}
-
-			return nil
-		},
-	})
 
 	// nfs proxy server
 	if len(config.PersistentVolumeMounts) > 0 {
@@ -1406,18 +1390,25 @@ func run(config cfg.Config, opts Options) (success bool) {
 		}
 	}
 
-	success = runClosers(closeCtx, closers, config.ForceStop, closersDeadline) && success
+	stopProducers := func() {
+		success = runClosers(closeCtx, closers, config.ForceStop, closersDeadline) && success
 
-	logger.L().Info(ctx, "Waiting for services to finish")
-	completed, err := waitBounded(g.Wait, closersDeadline)
-	waited = true
-	if !completed {
-		logger.L().Error(ctx, "services did not finish within the shutdown deadline", zap.Bool("forced", true))
-		success = false
-	} else if shutdownFailed(err) || servicesFailed.Load() {
-		logger.L().Error(ctx, "service group error", zap.Error(err), zap.Bool("service_failed", servicesFailed.Load()))
+		logger.L().Info(ctx, "Waiting for services to finish")
+		completed, err := waitBounded(g.Wait, closersDeadline)
+		waited = true
+		if !completed {
+			logger.L().Error(ctx, "services did not finish within the shutdown deadline", zap.Bool("forced", true))
+			success = false
+		} else if shutdownFailed(err) || servicesFailed.Load() {
+			logger.L().Error(ctx, "service group error", zap.Error(err), zap.Bool("service_failed", servicesFailed.Load()))
+			success = false
+		}
+	}
+	if err := sbxlogger.DrainAfter(closeCtx, stopProducers, drainSandboxLogs, drainTemplateLogs); err != nil {
+		logger.L().Error(ctx, "log drain did not finish", zap.Error(err))
 		success = false
 	}
+	success = runClosers(closeCtx, logDependencies, config.ForceStop, closersDeadline) && success
 
 	return success
 }

@@ -400,6 +400,8 @@ func run(opts Options) int {
 	}
 
 	var cleanupFns []func(context.Context) error
+	var logDrains []func(context.Context) error
+	var closeLogRouting func(context.Context) error
 	// closeRedis runs after every cleanup function has returned: they still
 	// use Redis while they stop.
 	var closeRedis func() error
@@ -452,8 +454,17 @@ func run(opts Options) int {
 		cwg.Wait() // this doesn't have a timeout
 		l.Info(ctx, "Cleanup operations completed", zap.Int("count", count), zap.Duration("duration", time.Since(start)))
 	}
-	cleanupOnce := &sync.Once{}
-	cleanup := func() { cleanupOnce.Do(cleanupOp) }
+	cleanup := sync.OnceFunc(func() {
+		if err := sbxlogger.DrainAfter(ctx, cleanupOp, logDrains...); err != nil {
+			l.Warn(ctx, "sandbox log drain did not finish", zap.Error(err))
+		}
+		if closeLogRouting != nil {
+			if err := closeLogRouting(ctx); err != nil {
+				exitCode.Add(1)
+				l.Error(ctx, "closing feature flags failed", zap.Error(err))
+			}
+		}
+	})
 	defer cleanup()
 
 	redisClient, err := factories.NewRedisClient(ctx, factories.RedisConfig{
@@ -473,7 +484,7 @@ func run(opts Options) int {
 	if err != nil {
 		logger.L().Fatal(ctx, "failed to create feature flags client", zap.Error(err))
 	}
-	cleanupFns = append(cleanupFns, featureFlags.Close)
+	closeLogRouting = featureFlags.Close
 
 	tlsProcess, err := mtls.NewProcess(ctx, tel.MeterProvider, featureFlags.StringReader(), l)
 	if err != nil {
@@ -496,10 +507,7 @@ func run(opts Options) int {
 		}
 	}
 
-	// External sandbox logger routes through LaunchDarkly (LogsWriteConfigFlag),
-	// falling back to the fixed collector address. Created here so it can use the
-	// feature flags client.
-	sbxLoggerExternal := sbxlogger.NewLogger(
+	sbxLoggerExternal, drainSandboxLogs := sbxlogger.NewLoggerWithDrain(
 		ctx,
 		tel.LogsProvider,
 		sbxlogger.SandboxLoggerConfig{
@@ -509,7 +517,7 @@ func run(opts Options) int {
 			FeatureFlags:     featureFlags,
 		},
 	)
-	defer sbxLoggerExternal.Sync()
+	logDrains = append(logDrains, drainSandboxLogs)
 	sbxlogger.SetSandboxLoggerExternal(sbxLoggerExternal)
 
 	// Create an instance of our handler which satisfies the generated interface
