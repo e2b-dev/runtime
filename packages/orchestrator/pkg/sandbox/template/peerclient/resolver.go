@@ -2,6 +2,7 @@ package peerclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -29,7 +30,14 @@ type Resolver interface {
 	IsActive(buildID string) bool
 	Purge(buildID string)
 	Close()
+	// Checkpoint returns a client of the peer that registered buildID, read
+	// once: the caller keeps that peer for the build from then on, whatever
+	// later happens to the registration. A build this node registered, or
+	// none did, is an error.
+	Checkpoint(ctx context.Context, buildID string) (orchestrator.ChunkServiceClient, error)
 }
+
+var errNoCheckpointPeer = errors.New("no peer registered the build")
 
 type resolveResult struct {
 	client   orchestrator.ChunkServiceClient
@@ -48,6 +56,9 @@ func (nopResolver) resolve(context.Context, string) (attribute.KeyValue, resolve
 func (nopResolver) IsActive(string) bool { return false }
 func (nopResolver) Purge(string)         {}
 func (nopResolver) Close()               {}
+func (nopResolver) Checkpoint(context.Context, string) (orchestrator.ChunkServiceClient, error) {
+	return nil, errNoCheckpointPeer
+}
 
 // peerResolver is the real implementation that looks up peers via the Registry.
 type peerResolver struct {
@@ -184,6 +195,22 @@ func (r *peerResolver) IsActive(buildID string) bool {
 	v, ok := r.uploadedBuilds.Load(buildID)
 
 	return ok && !v.(*atomic.Bool).Load()
+}
+
+func (r *peerResolver) Checkpoint(ctx context.Context, buildID string) (orchestrator.ChunkServiceClient, error) {
+	addr, found, err := r.readPeerAddress(ctx, buildID)
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("look up the peer of build %s: %w", buildID, err)
+	case !found || r.isSelfAddress(addr):
+		return nil, errNoCheckpointPeer
+	}
+	conn, err := r.getOrDialPeer(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+
+	return orchestrator.NewChunkServiceClient(conn), nil
 }
 
 func (r *peerResolver) Close() {
