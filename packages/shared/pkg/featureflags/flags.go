@@ -580,6 +580,11 @@ var (
 	// forwards again, and every orchestrator honours it, or a create from a template
 	// snapshotted with off cannot turn it back on. Placement sends off only to
 	// orchestrators that honour it. Evaluated per team.
+	//
+	// The service that stores project defaults reads this flag too, separately and
+	// with its own deployment_environment and service contexts, while serving several
+	// regions. Switch it for everyone, or target it by team only: a rule on any other
+	// context can let that service accept a default which a region's api then ignores.
 	LocalhostForwardingControlFlag = NewBoolFlag("sandbox-localhost-forwarding-control", false)
 
 	// SandboxFirewallNonDNSUDPFlag selects what the slot firewall does with
