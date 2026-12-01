@@ -98,9 +98,7 @@ func TestCheckpointCopyAsksAgainForAChunkThatFailed(t *testing.T) {
 }
 
 // restoreUnderTest is a restore of an empty checkpoint from source, in
-// state. Its template closes once, and never under a running copy. A close
-// that releases the slot does so after the template closed, when the
-// payloads' files are gone.
+// state. Its template closes once, and never under a running copy.
 func restoreUnderTest(t *testing.T, source orchestrator.ChunkServiceClient, state restoreState) *postCopyRestore {
 	t.Helper()
 	template := templatemocks.NewMockTemplate(t)
@@ -110,17 +108,13 @@ func restoreUnderTest(t *testing.T, source orchestrator.ChunkServiceClient, stat
 		buildID: uuid.New(), source: source, template: template, state: state,
 		cancelCopy: cancelCopy, copyDone: make(chan struct{}), complete: func() {},
 	}
-	var copying, closed atomic.Bool
+	var copying atomic.Bool
 	r.runCopy = func() {
 		copying.Store(true)
 		r.copy(copyCtx)
 		copying.Store(false)
 	}
-	r.releaseSlot = func() {
-		assert.True(t, copying.Load() || closed.Load(), "the slot was released before the payloads' files closed")
-	}
 	template.EXPECT().Close(mock.Anything).Run(func(context.Context) {
-		closed.Store(true)
 		assert.False(t, copying.Load(), "the template closed under a running copy")
 	}).Return(nil).Once()
 
@@ -167,15 +161,14 @@ func TestClosedRestoreTellsTheSourceOnce(t *testing.T) {
 		finishing bool // the copy holds everything, and close runs first
 		stopped   bool
 		answer    error
-		released  int
 	}{
 		"a restore that never received the template": {state: restoreInstalled},
-		"a sandbox that ended before the copy":       {state: restoreServed, stopped: true, released: 1},
-		"a sandbox that ended during the copy":       {state: restoreCopying, stopped: true, released: 1},
-		"a sandbox that ended as the copy finished":  {state: restoreCopying, finishing: true, stopped: true, released: 1},
-		"a sandbox that ended after the copy":        {state: restoreCopied, released: 1},
+		"a sandbox that ended before the copy":       {state: restoreServed, stopped: true},
+		"a sandbox that ended during the copy":       {state: restoreCopying, stopped: true},
+		"a sandbox that ended as the copy finished":  {state: restoreCopying, finishing: true, stopped: true},
+		"a sandbox that ended after the copy":        {state: restoreCopied},
 		"a source that no longer holds the checkpoint is not asked again": {
-			state: restoreServed, stopped: true, released: 1, answer: status.Error(codes.FailedPrecondition, "no such checkpoint"),
+			state: restoreServed, stopped: true, answer: status.Error(codes.FailedPrecondition, "no such checkpoint"),
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -183,11 +176,6 @@ func TestClosedRestoreTellsTheSourceOnce(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				remote := orchestratormocks.NewMockChunkServiceClient(t)
 				r := restoreUnderTest(t, remote, min(tc.state, restoreServed))
-				released, inOrder := 0, r.releaseSlot
-				r.releaseSlot = func() {
-					released++
-					inOrder()
-				}
 				confirm := func(stopped bool, answer error) {
 					remote.EXPECT().ConfirmCheckpointCopied(mock.Anything, &orchestrator.ConfirmCheckpointCopiedRequest{
 						BuildId: r.buildID.String(), ExecutionStopped: stopped,
@@ -221,16 +209,15 @@ func TestClosedRestoreTellsTheSourceOnce(t *testing.T) {
 				r.start() // A copy never starts once the sandbox ended.
 				time.Sleep(time.Minute)
 				synctest.Wait()
-				assert.Equal(t, tc.released, released)
 				assert.Zero(t, r.server.info.OutstandingWork())
 			})
 		})
 	}
 }
 
-// A restore that fails before any VM received the template leaves the slot
-// with its caller, and says so.
-func TestFailedInstallLeavesTheSlot(t *testing.T) {
+// A restore that fails before any VM received the template says so, so its
+// caller may try again.
+func TestFailedInstallIsNotRestored(t *testing.T) {
 	t.Parallel()
 	for name, buildID := range map[string]string{
 		"a build ID that does not parse": "not-a-build",
@@ -238,9 +225,7 @@ func TestFailedInstallLeavesTheSlot(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			_, _, err := (&Server{}).RestorePostCopy(t.Context(), &orchestrator.SandboxConfig{}, buildID, "lifecycle", time.Time{}, time.Time{}, func() {
-				assert.Fail(t, "the slot was released")
-			})
+			_, _, err := (&Server{}).RestorePostCopy(t.Context(), &orchestrator.SandboxConfig{}, buildID, "lifecycle", time.Time{}, time.Time{})
 			require.ErrorIs(t, err, ErrPostCopyNotRestored)
 		})
 	}
@@ -288,7 +273,7 @@ func TestCheckpointCopyWaitsForBothLocalPayloads(t *testing.T) {
 		r := &postCopyRestore{
 			server: &Server{info: &service.ServiceInfo{}, shutdownCtx: ctx}, buildID: buildID, source: peer,
 			cancelCopy: cancelCopy, copyDone: make(chan struct{}),
-			complete: func() { close(complete) }, releaseSlot: func() {}, state: restoreServed,
+			complete: func() { close(complete) }, state: restoreServed,
 		}
 		r.runCopy = func() { r.copy(copyCtx) }
 		allocate := func(fileType build.DiffType, size int64) *sbxtemplate.Storage {
@@ -461,9 +446,15 @@ func TestCheckpointDiskAdmissionHoldsNothing(t *testing.T) {
 	t.Parallel()
 	const mib = 1 << 20
 	server := &Server{featureFlags: &featureflags.Client{}, buildDisk: &buildDisk{available: func() (int64, error) { return 500 * mib, nil }}}
-	require.Error(t, server.AdmitCheckpointDisk(t.Context(), 460*mib))
+	require.ErrorIs(t, server.AdmitCheckpointDisk(t.Context(), 460*mib), ErrCheckpointDiskShort)
 	require.NoError(t, server.AdmitCheckpointDisk(t.Context(), 300*mib))
 	require.Zero(t, server.buildDisk.reserved.Load(), "an advisory estimate leaves no reservation")
+
+	// A filesystem whose free space cannot be read is no shortage.
+	unreadable := &Server{featureFlags: &featureflags.Client{}, buildDisk: &buildDisk{available: func() (int64, error) { return 0, errors.New("statfs failed") }}}
+	err := unreadable.AdmitCheckpointDisk(t.Context(), 300*mib)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrCheckpointDiskShort)
 }
 
 // The worker's receive budget follows its flag from startup and at each

@@ -72,11 +72,20 @@ var (
 // authorized operation may retry reading or allocating the checkpoint.
 var ErrPostCopyNotRestored = errors.New("the post-copy checkpoint was not installed")
 
+// ErrCheckpointDiskShort says the build filesystem's free space, less what
+// is reserved and the headroom, cannot take a checkpoint now. A filesystem
+// whose free space could not be read is another error.
+var ErrCheckpointDiskShort = errors.New("the build filesystem is short of space for the checkpoint")
+
 // AdmitCheckpointDisk refuses a checkpoint of about estimate bytes that the
-// build filesystem could not take now. It holds nothing: the restore
-// reserves the checkpoint's real size.
+// build filesystem could not take now, with ErrCheckpointDiskShort when it
+// lacks the space. It holds nothing: the restore reserves the checkpoint's
+// real size.
 func (s *Server) AdmitCheckpointDisk(ctx context.Context, estimate int64) error {
 	reservation, err := s.reserveBuildDisk(ctx, estimate+pauseSnapfileAllowance)
+	if _, short := errors.AsType[*buildDiskShortError](err); short {
+		return fmt.Errorf("%w: %w", ErrCheckpointDiskShort, err)
+	}
 	if err != nil {
 		return fmt.Errorf("the build filesystem cannot take a checkpoint: %w", err)
 	}
@@ -128,11 +137,10 @@ type postCopyRestore struct {
 	// runCopy runs the copy under its own context, which only cancelCopy
 	// ends: no request, attempt or migration deadline bounds it. complete
 	// marks the sandbox as no longer depending on its source.
-	runCopy     func()
-	cancelCopy  context.CancelFunc
-	copyDone    chan struct{}
-	complete    func()
-	releaseSlot func()
+	runCopy    func()
+	cancelCopy context.CancelFunc
+	copyDone   chan struct{}
+	complete   func()
 
 	mu    sync.Mutex
 	state restoreState
@@ -164,11 +172,9 @@ func (r *postCopyRestore) advance(from, to restoreState) bool {
 // stopped before the copy finished tells the source once its reads were
 // joined.
 //
-// releaseSlot runs once nothing copies the checkpoint any more: when the copy
-// held all of it, or when the sandbox ended first. A failure before a VM
-// received the template wraps ErrPostCopyNotRestored and leaves the slot
-// with the caller.
-func (s *Server) RestorePostCopy(ctx context.Context, api *orchestrator.SandboxConfig, buildID, lifecycleID string, startedAt, endAt time.Time, releaseSlot func()) (*sandbox.Sandbox, func(), error) {
+// A failure before a VM received the template wraps ErrPostCopyNotRestored:
+// the caller may try the restore again.
+func (s *Server) RestorePostCopy(ctx context.Context, api *orchestrator.SandboxConfig, buildID, lifecycleID string, startedAt, endAt time.Time) (*sandbox.Sandbox, func(), error) {
 	id, err := uuid.Parse(buildID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: parse build id: %w", ErrPostCopyNotRestored, err)
@@ -185,7 +191,6 @@ func (s *Server) RestorePostCopy(ctx context.Context, api *orchestrator.SandboxC
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrPostCopyNotRestored, err)
 	}
-	r.releaseSlot = releaseSlot
 	release := func() { r.close(ctx) }
 	pin := func(ctx context.Context) (sbxtemplate.Template, metadata.Template, guest.Profile, func(), error) {
 		meta, profile, err := s.templateProfile(ctx, r.template)
@@ -404,7 +409,6 @@ func (r *postCopyRestore) copy(ctx context.Context) {
 	}
 	r.confirm(ctx, false)
 	r.complete()
-	r.releaseSlot()
 }
 
 // copyPayload fetches p whole, a chunk at a time, and reports whether it did
@@ -501,7 +505,6 @@ func (r *postCopyRestore) close(ctx context.Context) restoreState {
 		logger.L().Warn(ctx, "failed to close the migration checkpoint's template", logger.WithBuildID(r.buildID.String()), zap.Error(err))
 	}
 	if found == restoreServed || found == restoreCopying {
-		r.releaseSlot()
 		r.confirm(ctx, true)
 	}
 
