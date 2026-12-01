@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,10 +22,11 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
-// fakePeer is the peer that holds build-1, seen through its client. Each
-// stream it opens follows the next entry of streams, and sends what was
-// asked once they ran out. Its payload is the memfile and every blob. As
-// a real client, it opens no range stream for a call that already ended.
+// fakePeer is the peer that holds a checkpoint, seen through its client.
+// Each stream it opens follows the next entry of streams, and sends what was
+// asked once they ran out. Its payload is the memfile, the rootfs and every
+// blob. As a real client, it opens no range stream for a call that already
+// ended.
 type fakePeer struct {
 	orchestrator.ChunkServiceClient
 
@@ -32,8 +34,10 @@ type fakePeer struct {
 	streams []fakeStream
 	// sizeHangs is how many size calls get no answer before one does.
 	sizeHangs int
-	ranges    []*orchestrator.ReadAtBuildSeekableRequest
-	blobs     int
+	// rangesMu orders the requests of concurrent reads.
+	rangesMu sync.Mutex
+	ranges   []*orchestrator.ReadAtBuildSeekableRequest
+	blobs    int
 }
 
 // fakeStream shapes one stream. With err or hang it sends cut of the bytes
@@ -119,8 +123,10 @@ func (p *fakePeer) ReadAtBuildSeekable(ctx context.Context, req *orchestrator.Re
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
+	p.rangesMu.Lock()
 	p.ranges = append(p.ranges, req)
-	if req.GetName() != storage.MemfileName {
+	p.rangesMu.Unlock()
+	if req.GetName() != storage.MemfileName && req.GetName() != storage.RootfsName {
 		return nil, status.Error(codes.InvalidArgument, "unknown file")
 	}
 
@@ -157,33 +163,48 @@ func (p *fakePeer) GetBuildFileSize(ctx context.Context, req *orchestrator.GetBu
 	return &orchestrator.GetBuildFileSizeResponse{TotalSize: int64(len(p.payload))}, nil
 }
 
-// checkpointOf returns a provider of build-1 read from peer. Its base fails
-// on any call: a checkpoint read never falls back to storage.
+// pacedAt is a node's bandwidth of bytesPerSecond.
+func pacedAt(bytesPerSecond int) *CheckpointBandwidth {
+	bandwidth := NewCheckpointBandwidth()
+	bandwidth.SetBytesPerSecond(bytesPerSecond)
+
+	return bandwidth
+}
+
+// checkpointOf returns an unpaced provider of build-1 read from peer. Its
+// base fails on any call: a checkpoint read never falls back to storage.
 func checkpointOf(t *testing.T, peer *fakePeer) *CheckpointProvider {
 	t.Helper()
 
-	return NewCheckpointProvider(t.Context(), storage.NewMockStorageProvider(t), peer, "build-1")
+	return NewCheckpointProvider(t.Context(), storage.NewMockStorageProvider(t), peer, "build-1", nil)
 }
 
-// readRange reads [off, off+length) of the memfile through the provider as
-// the chunker does: io.ReadFull, then Close.
-func readRange(ctx context.Context, t *testing.T, provider storage.StorageProvider, off, length int64) ([]byte, error) {
+// readRange reads [off, off+length) of the payload at path through the
+// provider as the chunker does: io.ReadFull, then Close.
+func readRange(ctx context.Context, t *testing.T, provider storage.StorageProvider, path string, off, length int64) ([]byte, error) {
 	t.Helper()
-	seekable, err := provider.OpenSeekable(ctx, "build-1/memfile")
+	seekable, err := provider.OpenSeekable(ctx, path)
 	require.NoError(t, err)
-	reader, source, err := seekable.OpenRangeReader(ctx, off, length, nil)
+	buf, source, err := readSeekable(ctx, seekable, off, length)
 	assert.Equal(t, storage.SourcePeer, source)
+
+	return buf, err
+}
+
+// readSeekable reads [off, off+length) of seekable as readRange does.
+func readSeekable(ctx context.Context, seekable storage.Seekable, off, length int64) ([]byte, storage.Source, error) {
+	reader, source, err := seekable.OpenRangeReader(ctx, off, length, nil)
 	if err != nil {
-		return nil, err
+		return nil, source, err
 	}
 	buf := make([]byte, length)
 	_, readErr := io.ReadFull(reader, buf)
 	_, closeErr := reader.Close(ctx)
 	if readErr != nil {
-		return nil, readErr
+		return nil, source, readErr
 	}
 
-	return buf, closeErr
+	return buf, source, closeErr
 }
 
 func checkpointPayload() []byte {
@@ -196,6 +217,8 @@ func checkpointPayload() []byte {
 }
 
 var errPeerUnavailable = status.Error(codes.Unavailable, "connection reset")
+
+const memfilePath = "build-1/" + storage.MemfileName
 
 func TestCheckpointRangeRead(t *testing.T) {
 	t.Parallel()
@@ -226,8 +249,8 @@ func TestCheckpointRangeRead(t *testing.T) {
 			streams: []fakeStream{{cut: 32 << 10, err: errPeerUnavailable}}, wantCode: codes.Unavailable,
 		},
 		"a background segment with an unsuccessful final status fails": {
-			streams: []fakeStream{{cut: checkpointBackgroundSegment, err: errPeerUnavailable}}, wantCode: codes.Unavailable,
-			length: 2 * checkpointBackgroundSegment, background: true,
+			streams: []fakeStream{{cut: checkpointSegment, err: errPeerUnavailable}}, wantCode: codes.Unavailable,
+			length: 2 * checkpointSegment, background: true,
 		},
 		"a permanent error fails": {
 			streams: []fakeStream{{cut: 5000, err: status.Error(codes.FailedPrecondition, "checkpoint released")}}, wantCode: codes.FailedPrecondition,
@@ -257,7 +280,7 @@ func TestCheckpointRangeRead(t *testing.T) {
 				ctx, _ = storage.WithBackgroundRead(ctx)
 			}
 
-			got, err := readRange(ctx, t, checkpointOf(t, peer), off, length)
+			got, err := readRange(ctx, t, checkpointOf(t, peer), memfilePath, off, length)
 			switch {
 			case tc.wantErr != nil:
 				require.ErrorIs(t, err, tc.wantErr)
@@ -288,7 +311,7 @@ func TestCheckpointProviderRoutesOnlyItsBuild(t *testing.T) {
 	peer := &fakePeer{payload: checkpointPayload()}
 	base := storage.NewMockStorageProvider(t)
 	base.EXPECT().OpenSeekable(t.Context(), "parent/memfile").Return(nil, storage.ErrObjectNotExist)
-	provider := NewCheckpointProvider(t.Context(), base, peer, "build-1")
+	provider := NewCheckpointProvider(t.Context(), base, peer, "build-1", nil)
 	_, err := provider.OpenSeekable(t.Context(), "parent/memfile")
 	require.ErrorIs(t, err, storage.ErrObjectNotExist, "another build reads through base")
 
@@ -301,10 +324,10 @@ func TestCheckpointProviderRoutesOnlyItsBuild(t *testing.T) {
 
 func TestCheckpointBackgroundRangePromotion(t *testing.T) {
 	t.Parallel()
-	cut := int64(checkpointBackgroundSegment)
+	cut := int64(checkpointSegment)
 	peer := &fakePeer{payload: checkpointPayload()}
 	size := int64(len(peer.payload))
-	seekable, err := checkpointOf(t, peer).OpenSeekable(t.Context(), "build-1/memfile")
+	seekable, err := checkpointOf(t, peer).OpenSeekable(t.Context(), memfilePath)
 	require.NoError(t, err)
 	background, promote := storage.WithBackgroundRead(t.Context())
 	reader, _, err := seekable.OpenRangeReader(background, 0, size, nil)
@@ -327,6 +350,234 @@ func TestCheckpointBackgroundRangePromotion(t *testing.T) {
 	assert.Equal(t, size-cut, peer.ranges[1].GetLength())
 }
 
+// A paced demand read asks for one segment at a time, so one grant of the
+// budget covers each request, and a broken stream resumes at the first
+// missing byte.
+func TestCheckpointPacedRangeRead(t *testing.T) {
+	t.Parallel()
+
+	const off, length = 4096, 600 << 10
+	type request struct{ offset, length int64 }
+	segments := []request{{4096, 262144}, {266240, 262144}, {528384, 90112}}
+	for name, tc := range map[string]struct {
+		streams []fakeStream
+		want    []request
+	}{
+		"one segment per request": {want: segments},
+		"a broken stream resumes for one segment": {
+			streams: []fakeStream{{cut: 5000, err: errPeerUnavailable}},
+			want:    []request{{4096, 262144}, {9096, 262144}, {271240, 262144}, {533384, 85112}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			peer := &fakePeer{payload: checkpointPayload(), streams: tc.streams}
+			provider := NewCheckpointProvider(t.Context(), storage.NewMockStorageProvider(t), peer, "build-1", pacedAt(1<<40))
+
+			got, err := readRange(t.Context(), t, provider, memfilePath, off, length)
+			require.NoError(t, err)
+			assert.Equal(t, peer.payload[off:off+length], got)
+			var asked []request
+			for _, req := range peer.ranges {
+				asked = append(asked, request{req.GetOffset(), req.GetLength()})
+				assert.False(t, req.GetBackground())
+			}
+			assert.Equal(t, tc.want, asked)
+		})
+	}
+}
+
+// Every checkpoint range a node receives shares one budget, whatever its
+// peer, build or payload, and is charged before its stream opens.
+func TestCheckpointRangesShareTheNodesBandwidth(t *testing.T) {
+	t.Parallel()
+
+	memfile, rootfs := storage.MemfileName, storage.RootfsName
+	// Like a chunk fetch's timeout, longer than one attempt and shorter
+	// than the retry budget.
+	const readTimeout = 50 * time.Second
+	for name, tc := range map[string]struct {
+		// drained is the payload of build-1 whose first segment took the
+		// whole burst, if any, and read the payload of build-2 read next.
+		drained, read  string
+		bytesPerSecond int
+		length         int64
+		streams        []fakeStream
+		ownerEnded     bool
+		// opened is how many streams the read of build-2 opened, and a
+		// failed read ends after its wait for the budget ended.
+		opened  int
+		wantErr error
+		ended   time.Duration
+	}{
+		"a disk range waits for a memory range of another peer": {
+			drained: memfile, read: rootfs, bytesPerSecond: 1, length: 4096, wantErr: context.DeadlineExceeded, ended: readTimeout,
+		},
+		"a read whose owner ended opens no stream, with the budget to spare": {
+			read: memfile, bytesPerSecond: 1 << 40, length: 4096, ownerEnded: true, wantErr: context.Canceled,
+		},
+		"a resumed stream is charged again": {
+			read: memfile, bytesPerSecond: 1, length: 200 << 10, opened: 1, wantErr: context.DeadlineExceeded, ended: readTimeout,
+			streams: []fakeStream{{cut: 5000, err: errPeerUnavailable}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				bandwidth := pacedAt(tc.bytesPerSecond)
+				if tc.drained != "" {
+					drained := NewCheckpointProvider(t.Context(), storage.NewMockStorageProvider(t), &fakePeer{payload: checkpointPayload()}, "build-1", bandwidth)
+					_, err := readRange(t.Context(), t, drained, "build-1/"+tc.drained, 0, checkpointSegment)
+					require.NoError(t, err)
+				}
+				owner, release := context.WithCancel(t.Context())
+				defer release()
+				if tc.ownerEnded {
+					release()
+				}
+				peer := &fakePeer{payload: checkpointPayload(), streams: tc.streams}
+				provider := NewCheckpointProvider(owner, storage.NewMockStorageProvider(t), peer, "build-2", bandwidth)
+				ctx, cancel := context.WithTimeout(t.Context(), readTimeout)
+				defer cancel()
+
+				start := time.Now()
+				got, err := readRange(ctx, t, provider, "build-2/"+tc.read, 4096, tc.length)
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+					assert.Equal(t, tc.ended, time.Since(start), "the wait ends with the read, not when the budget refills")
+				} else {
+					require.NoError(t, err)
+					assert.Equal(t, peer.payload[4096:4096+tc.length], got)
+				}
+				assert.Len(t, peer.ranges, tc.opened)
+			})
+		})
+	}
+}
+
+// A wait longer than one attempt keeps its place: a range that waited first
+// is granted first, though a later one joined the queue meanwhile.
+func TestCheckpointBandwidthWaitKeepsItsPlace(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		// One 4 KiB grant takes about 41 s, longer than an attempt.
+		bandwidth := pacedAt(100)
+		peer := &fakePeer{payload: checkpointPayload()}
+		provider := NewCheckpointProvider(t.Context(), storage.NewMockStorageProvider(t), peer, "build-1", bandwidth)
+		_, err := readRange(t.Context(), t, provider, memfilePath, 0, checkpointSegment)
+		require.NoError(t, err)
+		seekable, err := provider.OpenSeekable(t.Context(), memfilePath)
+		require.NoError(t, err)
+
+		// Like a chunk fetch's timeout, enough for one grant but not two.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		first := make(chan error, 1)
+		go func() {
+			_, _, err := readSeekable(ctx, seekable, 4096, 4096)
+			first <- err
+		}()
+		synctest.Wait()
+		later := make(chan error, 1)
+		go func() {
+			_, _, err := readSeekable(t.Context(), seekable, 8192, 4096)
+			later <- err
+		}()
+		require.NoError(t, <-first, "the first range kept its place in the queue")
+		require.NoError(t, <-later)
+	})
+}
+
+// Turning the budget off releases a range already waiting at the old rate,
+// at once.
+func TestCheckpointBandwidthTurnedOffReleasesWaiters(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		bandwidth := pacedAt(1)
+		peer := &fakePeer{payload: checkpointPayload()}
+		provider := NewCheckpointProvider(t.Context(), storage.NewMockStorageProvider(t), peer, "build-1", bandwidth)
+		_, err := readRange(t.Context(), t, provider, memfilePath, 0, checkpointSegment)
+		require.NoError(t, err)
+		seekable, err := provider.OpenSeekable(t.Context(), memfilePath)
+		require.NoError(t, err)
+
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := readSeekable(t.Context(), seekable, 4096, 4096)
+			done <- err
+		}()
+		synctest.Wait()
+		bandwidth.SetBytesPerSecond(0)
+		require.NoError(t, <-done)
+		assert.Zero(t, time.Since(start), "the waiting range was released, not granted at the old rate")
+	})
+}
+
+// A guest that joins a background read while it waits for the budget gets
+// its priority at the source with the stream that the grant opens.
+func TestCheckpointPromotionDuringBandwidthWait(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		peer := &fakePeer{payload: checkpointPayload()}
+		seekable, err := NewCheckpointProvider(t.Context(), storage.NewMockStorageProvider(t), peer, "build-1", pacedAt(checkpointSegment)).
+			OpenSeekable(t.Context(), memfilePath)
+		require.NoError(t, err)
+		background, promote := storage.WithBackgroundRead(t.Context())
+		reader, _, err := seekable.OpenRangeReader(background, 0, 2*checkpointSegment, nil)
+		require.NoError(t, err)
+		data := make([]byte, 2*checkpointSegment)
+		_, err = io.ReadFull(reader, data[:checkpointSegment])
+		require.NoError(t, err)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := io.ReadFull(reader, data[checkpointSegment:])
+			done <- err
+		}()
+		synctest.Wait()
+		promote()
+		require.NoError(t, <-done)
+		_, err = reader.Close(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, peer.payload[:2*checkpointSegment], data)
+		require.Len(t, peer.ranges, 2)
+		assert.True(t, peer.ranges[0].GetBackground())
+		assert.False(t, peer.ranges[1].GetBackground(), "the guest joined before the request opened")
+	})
+}
+
+// While ranges of both priorities wait for the node's budget, demand goes
+// first.
+func TestCheckpointDemandRangeGoesFirst(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		peer := &fakePeer{payload: checkpointPayload()}
+		provider := NewCheckpointProvider(t.Context(), storage.NewMockStorageProvider(t), peer, "build-1", pacedAt(checkpointSegment))
+		_, err := readRange(t.Context(), t, provider, memfilePath, 0, checkpointSegment)
+		require.NoError(t, err)
+		seekable, err := provider.OpenSeekable(t.Context(), memfilePath)
+		require.NoError(t, err)
+
+		done := make(chan error, 2)
+		read := func(ctx context.Context) {
+			go func() {
+				_, _, err := readSeekable(ctx, seekable, 0, 4096)
+				done <- err
+			}()
+		}
+		background, _ := storage.WithBackgroundRead(t.Context())
+		read(background)
+		synctest.Wait()
+		read(t.Context())
+		require.NoError(t, <-done)
+		require.NoError(t, <-done)
+		require.Len(t, peer.ranges, 3)
+		assert.False(t, peer.ranges[1].GetBackground(), "the demand range that waited less opened first")
+		assert.True(t, peer.ranges[2].GetBackground())
+	})
+}
+
 // The chunker detaches a fetch from the read that started it, so only the
 // provider's owner ends a read the sandbox no longer needs.
 func TestCheckpointReadEndsWithItsOwner(t *testing.T) {
@@ -335,8 +586,8 @@ func TestCheckpointReadEndsWithItsOwner(t *testing.T) {
 		peer := &fakePeer{payload: checkpointPayload(), streams: []fakeStream{{cut: 5000, hang: true}}}
 		owner, release := context.WithCancel(t.Context())
 		defer release()
-		seekable, err := NewCheckpointProvider(owner, storage.NewMockStorageProvider(t), peer, "build-1").
-			OpenSeekable(t.Context(), "build-1/memfile")
+		seekable, err := NewCheckpointProvider(owner, storage.NewMockStorageProvider(t), peer, "build-1", nil).
+			OpenSeekable(t.Context(), memfilePath)
 		require.NoError(t, err)
 		reader, _, err := seekable.OpenRangeReader(t.Context(), 0, 32<<10, nil)
 		require.NoError(t, err)
@@ -358,7 +609,7 @@ func TestCheckpointCallThatHangsIsTriedAgain(t *testing.T) {
 		peer := &fakePeer{payload: checkpointPayload(), sizeHangs: 1, streams: []fakeStream{{hang: true}}}
 		provider := checkpointOf(t, peer)
 		oneRetry := checkpointRetryPolicy.AttemptTimeout + checkpointRetryPolicy.InitialBackoff
-		seekable, err := provider.OpenSeekable(t.Context(), "build-1/memfile")
+		seekable, err := provider.OpenSeekable(t.Context(), memfilePath)
 		require.NoError(t, err)
 
 		start := time.Now()
@@ -368,7 +619,7 @@ func TestCheckpointCallThatHangsIsTriedAgain(t *testing.T) {
 		assert.Equal(t, oneRetry, time.Since(start))
 
 		start = time.Now()
-		got, err := readRange(t.Context(), t, provider, 4096, 8192)
+		got, err := readRange(t.Context(), t, provider, memfilePath, 4096, 8192)
 		require.NoError(t, err)
 		assert.Equal(t, peer.payload[4096:4096+8192], got)
 		assert.Len(t, peer.ranges, 2)
@@ -383,7 +634,7 @@ func TestCheckpointRetriesEndWithTheReadsDeadline(t *testing.T) {
 		peer := &fakePeer{payload: checkpointPayload(), streams: slices.Repeat([]fakeStream{{err: errPeerUnavailable}}, 100)}
 		ctx, cancel := context.WithTimeout(t.Context(), 350*time.Millisecond)
 		defer cancel()
-		_, err := readRange(ctx, t, checkpointOf(t, peer), 0, 4096)
+		_, err := readRange(ctx, t, checkpointOf(t, peer), memfilePath, 0, 4096)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.Equal(t, codes.Unavailable, status.Code(err), "the read's error names what the peer answered")
 		assert.Len(t, peer.ranges, 3, "tried at 0, 100 and 300 ms")

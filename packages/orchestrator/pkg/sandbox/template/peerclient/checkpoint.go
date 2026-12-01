@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -13,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	"github.com/e2b-dev/infra/packages/shared/pkg/limit"
 	"github.com/e2b-dev/infra/packages/shared/pkg/retry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -39,7 +42,76 @@ var (
 	checkpointReadBytes = utils.Must(meter.Int64Counter("orchestrator.migration.checkpoint.read_bytes",
 		metric.WithDescription("Bytes of migration checkpoint payloads read from the source peer"),
 		metric.WithUnit("By")))
+
+	// checkpointReceiveWait shows what the receive budget costs a range: a
+	// guest waits on the demand ones.
+	checkpointReceiveWait = utils.Must(meter.Float64Histogram("orchestrator.migration.checkpoint.receive_wait",
+		metric.WithDescription("Time a post-copy checkpoint range waited for the target's receive budget, by background"),
+		metric.WithUnit("ms")))
 )
+
+// The classes of the receive budget. A guest waits on a demand range, so
+// demand goes first. Background must still progress, because a guest can
+// join a fetch that began as one.
+const (
+	checkpointDemand = iota
+	checkpointBackground
+)
+
+// CheckpointBandwidth is the byte budget that every checkpoint payload range
+// a node receives shares, whatever its migration, peer or payload. A nil
+// budget paces nothing.
+type CheckpointBandwidth struct {
+	budget *limit.ByteRate
+	// bytesPerSecond is the budget's rate, zero while it paces nothing. A
+	// range request reads it as it opens.
+	bytesPerSecond atomic.Int64
+}
+
+// NewCheckpointBandwidth returns a budget that paces nothing until
+// SetBytesPerSecond gives it a positive rate. While both classes wait,
+// demand gets four segments for each background segment.
+func NewCheckpointBandwidth() *CheckpointBandwidth {
+	// The rate only has to be positive, because a zero rate never grants.
+	return &CheckpointBandwidth{budget: limit.NewByteRate(checkpointSegment, checkpointSegment, 4, 1)}
+}
+
+// SetBytesPerSecond changes the budget's rate and reports whether it
+// changed. A nonpositive rate turns pacing off: the range requests that
+// follow are unpaced, and those already waiting are granted at once, so
+// turning the budget off also undoes a rate set too low.
+func (b *CheckpointBandwidth) SetBytesPerSecond(bytesPerSecond int) bool {
+	if bytesPerSecond <= 0 {
+		changed := b.bytesPerSecond.Swap(0) != 0
+		b.budget.SetBytesPerSecond(math.MaxInt)
+
+		return changed
+	}
+	b.budget.SetBytesPerSecond(bytesPerSecond)
+
+	return b.bytesPerSecond.Swap(int64(bytesPerSecond)) != int64(bytesPerSecond)
+}
+
+func (b *CheckpointBandwidth) paced() bool {
+	return b != nil && b.bytesPerSecond.Load() > 0
+}
+
+// wait returns once the budget grants n bytes, at most one segment, to a
+// request of the given priority.
+func (b *CheckpointBandwidth) wait(ctx context.Context, background bool, n int64) error {
+	class := checkpointDemand
+	if background {
+		class = checkpointBackground
+	}
+	start := time.Now()
+	err := b.budget.Wait(ctx, class, int(n))
+	checkpointReceiveWait.Record(ctx, float64(time.Since(start).Microseconds())/1000, metric.WithAttributes(attribute.Bool("background", background)))
+	if err != nil {
+		return fmt.Errorf("wait for the checkpoint receive budget: %w", err)
+	}
+
+	return nil
+}
 
 var _ storage.StorageProvider = (*CheckpointProvider)(nil)
 
@@ -58,13 +130,15 @@ type CheckpointProvider struct {
 	ownerDone <-chan struct{}
 	client    orchestrator.ChunkServiceClient
 	buildID   string
+	bandwidth *CheckpointBandwidth
 }
 
 // NewCheckpointProvider reads buildID, a migration checkpoint, from the peer
 // client reaches, and anything else through base. Its reads end with owner,
-// the copy of the checkpoint to this node.
-func NewCheckpointProvider(owner context.Context, base storage.StorageProvider, client orchestrator.ChunkServiceClient, buildID string) *CheckpointProvider {
-	return &CheckpointProvider{StorageProvider: base, ownerDone: owner.Done(), client: client, buildID: buildID}
+// the copy of the checkpoint to this node, and its payload ranges share the
+// node's bandwidth, nil for none.
+func NewCheckpointProvider(owner context.Context, base storage.StorageProvider, client orchestrator.ChunkServiceClient, buildID string, bandwidth *CheckpointBandwidth) *CheckpointProvider {
+	return &CheckpointProvider{StorageProvider: base, ownerDone: owner.Done(), client: client, buildID: buildID, bandwidth: bandwidth}
 }
 
 func (p *CheckpointProvider) OpenBlob(ctx context.Context, path string) (storage.Blob, error) {
@@ -263,25 +337,47 @@ type checkpointRangeReader struct {
 	read         time.Duration
 }
 
-// checkpointBackgroundSegment is how much one stream of a background read
-// asks for. The source fixes a stream's priority as it opens, so a read a
-// guest joined takes the guest's priority only at its next stream. A
-// segment is four of the source's messages.
-const checkpointBackgroundSegment = 256 << 10
+// checkpointSegment is how much one stream of a background or paced read
+// asks for, and the most one grant of the receive budget covers. The source
+// fixes a stream's priority as it opens, so a read a guest joined takes the
+// guest's priority only at its next stream. A segment is four of the
+// source's messages.
+const checkpointSegment = 256 << 10
 
 // open starts a stream at the first undelivered byte, under the read's
-// context, and retries the first response.
+// context, and retries the first response. A paced stream is charged once
+// before it opens, under the read's context rather than an attempt's: a long
+// wait keeps its place in the budget's queue and spends none of the retries.
+// A retried open delivered no byte, so it is not charged again.
 func (r *checkpointRangeReader) open(ctx context.Context) error {
+	bandwidth := r.seekable.provider.bandwidth
+	paced := bandwidth.paced()
+	end := r.length
+	if paced || storage.IsBackgroundRead(ctx) {
+		end = min(end, r.delivered+checkpointSegment)
+	}
+	if paced {
+		if err := bandwidth.wait(ctx, storage.IsBackgroundRead(ctx), end-r.delivered); err != nil {
+			return err
+		}
+	}
+
 	return retryCheckpoint(ctx, func(callCtx context.Context) error {
+		select {
+		case <-r.seekable.provider.ownerDone:
+			// The owner ended before its watcher cancelled the read.
+			r.cancelStream()
+
+			return status.FromContextError(callCtx.Err()).Err()
+		default:
+		}
+		// A guest that joined the read during the wait gets its priority at
+		// the source with this stream.
+		background := storage.IsBackgroundRead(ctx)
 		// The call's timeout bounds only the open. The stream then lives
 		// until the reader closes or opens the next one.
 		streamCtx, cancel := context.WithCancel(ctx)
 		stopTimeout := context.AfterFunc(callCtx, cancel)
-		background := storage.IsBackgroundRead(ctx)
-		end := r.length
-		if background {
-			end = min(end, r.delivered+checkpointBackgroundSegment)
-		}
 		stream, err := r.seekable.provider.client.ReadAtBuildSeekable(streamCtx, &orchestrator.ReadAtBuildSeekableRequest{
 			BuildId: r.seekable.provider.buildID, Name: r.seekable.name,
 			Offset: r.off + r.delivered, Length: end - r.delivered, Background: background,

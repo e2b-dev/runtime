@@ -600,7 +600,9 @@ gRPC services on :5008 (`pkg/server/`, `pkg/service/`, `pkg/template/server/`, `
   packed local checkpoint files. Neither capture path uploads the checkpoint. Like every chunk
   read, it is admitted by the shared port's listener alone. One limit,
   `migration-checkpoint-transfer-mibps`, covers every checkpoint byte the node sends, and
-  guest-demand reads go before background copying.
+  guest-demand reads go before background copying. The receiving node can also pace the
+  ranges it asks for with `migration-checkpoint-receive-mibps`, shared by every incoming
+  checkpoint and off at zero.
   `ConfirmCheckpointCopied` records that the destination holds every byte. The node deletes
   the checkpoint when it is released, after the reads in flight end.
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -278,7 +279,7 @@ func TestCheckpointCopyWaitsForBothLocalPayloads(t *testing.T) {
 
 		buildID := uuid.New()
 		peer := orchestratormocks.NewMockChunkServiceClient(t)
-		provider := peerclient.NewCheckpointProvider(copyCtx, nil, peer, buildID.String())
+		provider := peerclient.NewCheckpointProvider(copyCtx, nil, peer, buildID.String(), peerclient.NewCheckpointBandwidth())
 		store, err := build.NewDiffStore(cfg.Config{}, flags, t.TempDir(), time.Hour, 0)
 		require.NoError(t, err)
 		metrics, err := blockmetrics.NewMetrics(noop.NewMeterProvider())
@@ -463,4 +464,55 @@ func TestCheckpointDiskAdmissionHoldsNothing(t *testing.T) {
 	require.Error(t, server.AdmitCheckpointDisk(t.Context(), 460*mib))
 	require.NoError(t, server.AdmitCheckpointDisk(t.Context(), 300*mib))
 	require.Zero(t, server.buildDisk.reserved.Load(), "an advisory estimate leaves no reservation")
+}
+
+// The worker's receive budget follows its flag from startup and at each
+// refresh: a paced read asks for less than its range, an unpaced one for all.
+// A value it cannot read keeps the last rate.
+func TestCheckpointReceiveBudgetFollowsItsFlag(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		source := ldtestdata.DataSource()
+		flag := source.Flag(featureflags.MigrationCheckpointReceiveMiBps.Key())
+		source.Update(flag.ValueForAll(ldvalue.Int(1)))
+		server, _ := newSandboxLimitTestServer(t, t.Context(), source)
+
+		const length = 1 << 20
+		var asked []int64
+		peer := orchestratormocks.NewMockChunkServiceClient(t)
+		peer.EXPECT().ReadAtBuildSeekable(mock.Anything, mock.Anything).RunAndReturn(
+			func(_ context.Context, req *orchestrator.ReadAtBuildSeekableRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[orchestrator.ReadAtBuildSeekableResponse], error) {
+				asked = append(asked, req.GetLength())
+				stream := orchestratormocks.NewMockChunkService_ReadAtBuildSeekableClient(t)
+				stream.EXPECT().Recv().Return(&orchestrator.ReadAtBuildSeekableResponse{Data: []byte{0}}, nil).Once()
+
+				return stream, nil
+			})
+		seekable, err := peerclient.NewCheckpointProvider(t.Context(), nil, peer, "build-1", server.checkpointReceiveBandwidth).
+			OpenSeekable(t.Context(), "build-1/"+storage.MemfileName)
+		require.NoError(t, err)
+		openRange := func() {
+			t.Helper()
+			reader, _, err := seekable.OpenRangeReader(t.Context(), 0, length, nil)
+			require.NoError(t, err)
+			_, err = reader.Close(t.Context())
+			require.NoError(t, err)
+		}
+
+		refresh := func(value ldvalue.Value) {
+			source.Update(flag.ValueForAll(value))
+			time.Sleep(nodeLimitsRefreshInterval)
+			synctest.Wait()
+		}
+
+		openRange()
+		refresh(ldvalue.String("fast"))
+		openRange()
+		refresh(ldvalue.Int(0))
+		openRange()
+		require.Len(t, asked, 3)
+		assert.Less(t, asked[0], int64(length), "the flag's budget paces the read")
+		assert.Less(t, asked[1], int64(length), "a value of the wrong type keeps the last rate")
+		assert.Equal(t, int64(length), asked[2], "the refresh turned the budget off")
+	})
 }

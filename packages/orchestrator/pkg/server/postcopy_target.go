@@ -262,7 +262,7 @@ func (s *Server) installCheckpoint(ctx context.Context, buildID uuid.UUID) (_ *p
 			cancelCopy()
 		}
 	}()
-	checkpoint := peerclient.NewCheckpointProvider(copyCtx, s.templateCache.SnapshotProvider(ctx), source, buildID.String())
+	checkpoint := peerclient.NewCheckpointProvider(copyCtx, s.templateCache.SnapshotProvider(ctx), source, buildID.String(), s.checkpointReceiveBandwidth)
 	paths := storage.Paths{BuildID: buildID.String()}
 
 	memfileHeader, memfileSize, err := readCheckpointPayload(ctx, checkpoint, paths.MemfileHeader(), paths.DataFile(storage.MemfileName, storage.CompressionNone))

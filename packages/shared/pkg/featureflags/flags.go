@@ -459,6 +459,10 @@ var (
 	// MigrationCheckpointTransferMiBps limits all outgoing post-copy RAM and
 	// disk payloads on each source worker. A nonpositive value uses the default.
 	MigrationCheckpointTransferMiBps = NewIntFlag("migration-checkpoint-transfer-mibps", 200)
+	// MigrationCheckpointReceiveMiBps limits all incoming post-copy RAM and
+	// disk payload ranges on each target worker. A nonpositive value leaves
+	// them unpaced.
+	MigrationCheckpointReceiveMiBps = NewIntFlag("migration-checkpoint-receive-mibps", 0)
 
 	// DeferRootfsExportFlag moves the rootfs diff seal (the reflink, which forces a
 	// synchronous host->NVMe writeback) off the pause critical path. On the

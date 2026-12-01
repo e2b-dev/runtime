@@ -42,12 +42,15 @@ func NewByteRate(bytesPerSecond, burst int, weights ...int) *ByteRate {
 	}
 }
 
-// SetBytesPerSecond changes the budget for the grants that follow.
+// SetBytesPerSecond changes the budget for the grants that follow,
+// including those already waiting.
 func (r *ByteRate) SetBytesPerSecond(bytesPerSecond int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if limit := rate.Limit(bytesPerSecond); r.limiter.Limit() != limit {
 		r.limiter.SetLimit(limit)
+		// A waiter sleeps for as long as the old rate needed.
+		r.notify()
 	}
 }
 
