@@ -209,7 +209,9 @@ func (s *SandboxPlacementService) GetSandboxPlacement(ctx context.Context, req *
 }
 
 func placementNode(node *nodemanager.Node) *placementpb.Node {
-	return placementpb.Node_builder{NodeId: node.ID, ServiceInstanceId: node.Metadata().ServiceInstanceID, IpAddress: node.IPAddress}.Build()
+	metadata := node.Metadata()
+
+	return placementpb.Node_builder{NodeId: node.ID, ServiceInstanceId: metadata.ServiceInstanceID, IpAddress: node.IPAddress, ServiceVersion: metadata.Version}.Build()
 }
 
 // HoldExecution takes the hold until the requested deadline, which may not

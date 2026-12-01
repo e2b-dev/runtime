@@ -209,7 +209,7 @@ func resolveRequest(hold *placementpb.ExecutionHold, action placementpb.Resoluti
 func TestPlacementMove(t *testing.T) {
 	t.Parallel()
 	h, service := localPlacementHarness(t)
-	h.source = h.node(h.source.ID, api.NodeStatusShuttingDown, nodemanager.WithServiceInstanceID(uuid.NewString()))
+	h.source = h.node(h.source.ID, api.NodeStatusShuttingDown, nodemanager.WithServiceInstanceID(uuid.NewString()), nodemanager.WithOrchestratorVersion("0.30.202612010000-abcdef12345"))
 	sbx := h.running(t)
 	var lose atomic.Bool
 	client := placementClient(t, service, mtls.Peer{ID: placementCaller, ChainVerified: true}, &lose)
@@ -218,6 +218,7 @@ func TestPlacementMove(t *testing.T) {
 	placement, err := client.GetSandboxPlacement(ctx, placementpb.GetSandboxPlacementRequest_builder{TeamId: sbx.TeamID.String(), SandboxId: sbx.SandboxID, ExpectedExecutionId: sbx.ExecutionID, ExpectedSourceNodeId: sbx.NodeID, TargetNodeId: h.target.ID}.Build())
 	require.NoError(t, err)
 	assert.Equal(t, h.source.Metadata().ServiceInstanceID, placement.GetSource().GetServiceInstanceId())
+	assert.Equal(t, "0.30.202612010000-abcdef12345", placement.GetSource().GetServiceVersion(), "the caller compares the release the node reports")
 	assert.Equal(t, h.target.IPAddress, placement.GetTarget().GetIpAddress())
 	assert.Equal(t, sbx.NetworkPlacement.GetRouterId(), placement.GetRouterId())
 	assert.True(t, placement.HasVolumesAttached(), "an API that knows the field always reports it")
