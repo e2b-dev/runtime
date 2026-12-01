@@ -35,7 +35,7 @@ func (d instancesSyncStore) SourceList(ctx context.Context) ([]servicediscovery.
 
 func (d instancesSyncStore) SourceExists(_ context.Context, s []servicediscovery.Instance, p *Instance) bool {
 	for _, item := range s {
-		if item.WorkloadID == p.workloadID {
+		if item.WorkloadID == p.WorkloadID() {
 			return true
 		}
 	}
@@ -102,7 +102,7 @@ func (d instancesSyncStore) PoolRemove(ctx context.Context, instance *Instance) 
 	// Try to gracefully close the instance
 	d.tryToCloseInstance(ctx, instance)
 
-	d.instances.Remove(instance.workloadID)
+	d.instances.Remove(instance.WorkloadID())
 }
 
 func (d instancesSyncStore) tryToCloseInstance(ctx context.Context, instance *Instance) {

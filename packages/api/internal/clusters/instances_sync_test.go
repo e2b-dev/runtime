@@ -39,8 +39,8 @@ func storeWithInstances(t *testing.T) (instancesSyncStore, *smap.Map[*Instance])
 	return instancesSyncStore{
 		clusterID: uuid.New(),
 		instances: instances,
-		instanceCreation: func(_ context.Context, item servicediscovery.Instance) (*Instance, error) {
-			return &Instance{workloadID: item.WorkloadID, NodeID: item.NodeID, LocalIPAddress: item.IPAddress}, nil
+		instanceCreation: func(ctx context.Context, item servicediscovery.Instance) (*Instance, error) {
+			return newTestInstance(ctx, uuid.Nil, item, nil, nil), nil
 		},
 	}, instances
 }
@@ -88,22 +88,6 @@ func TestInstancesSyncStore_KeepsBothInstancesSharingAMachine(t *testing.T) {
 	}
 
 	assert.Equal(t, 2, instances.Count())
-}
-
-// The projection newInstance performs, exercised directly: the sync tests reach
-// it through a stub, so a wrong facet here survives all of them.
-func TestInstanceFrom_ProjectsBothFacetsOntoThePoolEntry(t *testing.T) {
-	t.Parallel()
-
-	clusterID := uuid.New()
-	instance := instanceFrom(clusterID, servicediscovery.Instance{
-		WorkloadID: "alloc-1", NodeID: "node-a", IPAddress: "10.0.0.1", Port: 5008,
-	}, nil)
-
-	assert.Equal(t, "alloc-1", instance.workloadID, "the pool entry is identified by the process")
-	assert.Equal(t, "node-a", instance.NodeID, "and still records the machine, which builds persist")
-	assert.Equal(t, "10.0.0.1", instance.LocalIPAddress)
-	assert.Equal(t, clusterID, instance.ClusterID)
 }
 
 // The remote proxy routes on the service id, which is the discovered ID. Given
@@ -157,8 +141,8 @@ func TestClusterStartRunsInitialDiscoveryOnlyForSyncImmediately(t *testing.T) {
 
 						return nil, nil
 					}},
-					instanceCreation: func(context.Context, servicediscovery.Instance) (*Instance, error) {
-						return &Instance{}, nil
+					instanceCreation: func(ctx context.Context, _ servicediscovery.Instance) (*Instance, error) {
+						return newTestInstance(ctx, uuid.Nil, servicediscovery.Instance{}, nil, nil), nil
 					},
 				}),
 				nil,

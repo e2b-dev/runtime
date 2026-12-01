@@ -1,14 +1,18 @@
 package clusters
 
 import (
+	"context"
 	"strconv"
 
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/clusters/instances"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/machineinfo"
+	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
 	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 )
 
@@ -64,17 +68,37 @@ func NewTestBuilderCluster(id uuid.UUID, builders ...TestBuilder) *Cluster {
 		if key == "" {
 			key = strconv.Itoa(i)
 		}
-		pool.Insert(key, &Instance{
-			workloadID:     key,
-			ClusterID:      id,
-			NodeID:         key,
-			serviceVersion: b.Version,
-			machine:        b.Machine,
-			client:         b.Client,
-			isBuilder:      true,
-			status:         b.Status,
-		})
+		pool.Insert(key, newTestInstance(context.Background(), id, servicediscovery.Instance{WorkloadID: key, NodeID: key}, b.Client, &infogrpc.ServiceInfoResponse{
+			ServiceVersion: b.Version,
+			ServiceStatus:  b.Status,
+			ServiceRoles:   []infogrpc.ServiceInfoRole{infogrpc.ServiceInfoRole_TemplateBuilder},
+			MachineInfo: &infogrpc.MachineInfo{
+				CpuArchitecture: b.Machine.CPUArchitecture,
+				CpuFamily:       b.Machine.CPUFamily,
+				CpuModel:        b.Machine.CPUModel,
+				CpuModelName:    b.Machine.CPUModelName,
+				CpuFlags:        b.Machine.CPUFlags,
+			},
+		}))
 	}
 
 	return &Cluster{ID: id, instances: pool}
+}
+
+// newTestInstance builds an Instance whose one sync returned report, for tests.
+func newTestInstance(ctx context.Context, clusterID uuid.UUID, sd servicediscovery.Instance, client *GRPCClient, report *infogrpc.ServiceInfoResponse) *Instance {
+	core := instances.From(clusterID, sd, staticInfoClient{report: report}, func() error { return nil })
+	_ = core.Sync(ctx)
+
+	return &Instance{Instance: core, client: client}
+}
+
+type staticInfoClient struct {
+	infogrpc.InfoServiceClient
+
+	report *infogrpc.ServiceInfoResponse
+}
+
+func (c staticInfoClient) ServiceInfo(context.Context, *emptypb.Empty, ...grpc.CallOption) (*infogrpc.ServiceInfoResponse, error) {
+	return c.report, nil
 }
