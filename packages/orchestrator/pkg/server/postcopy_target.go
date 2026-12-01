@@ -72,6 +72,19 @@ var (
 // authorized operation may retry reading or allocating the checkpoint.
 var ErrPostCopyNotRestored = errors.New("the post-copy checkpoint was not installed")
 
+// AdmitCheckpointDisk refuses a checkpoint of about estimate bytes that the
+// build filesystem could not take now. It holds nothing: the restore
+// reserves the checkpoint's real size.
+func (s *Server) AdmitCheckpointDisk(ctx context.Context, estimate int64) error {
+	reservation, err := s.reserveBuildDisk(ctx, estimate+pauseSnapfileAllowance)
+	if err != nil {
+		return fmt.Errorf("the build filesystem cannot take a checkpoint: %w", err)
+	}
+	reservation.Release()
+
+	return nil
+}
+
 // checkpointPayload is one of the two payloads of a checkpoint restored
 // here: the device a guest reads, and its diff, which the copy fills.
 type checkpointPayload struct {

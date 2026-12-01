@@ -50,6 +50,21 @@ var (
 	errLayerNotDurable = errors.New("the sandbox reads a layer that no storage holds")
 )
 
+// errPostCopyUnsupported refuses a migration whose checkpoint never leaves
+// the workers on a node without a peer registry, where no peer can find a
+// checkpoint this node holds, nor this node one a peer holds.
+var errPostCopyUnsupported = errors.New("this node has no peer registry")
+
+// AdmitPostCopy refuses, before anything freezes, a node that cannot take
+// either side of a migration whose checkpoint never leaves the workers.
+func (s *Server) AdmitPostCopy(context.Context) error {
+	if s.checkpointPeers == nil {
+		return errPostCopyUnsupported
+	}
+
+	return nil
+}
+
 // checkpointReceipt is what the target reported about the checkpoint.
 type checkpointReceipt uint8
 
@@ -202,14 +217,6 @@ type PostCopyCheckpoint struct {
 // or that its execution of the checkpoint stopped before it did.
 func (c *PostCopyCheckpoint) Received() <-chan struct{} {
 	return c.offer.received
-}
-
-// TargetStopped reports how the target released its dependency on the source.
-func (c *PostCopyCheckpoint) TargetStopped() bool {
-	c.offer.mu.Lock()
-	defer c.offer.mu.Unlock()
-
-	return c.offer.receipt == receiptStopped
 }
 
 // Release withdraws the checkpoint, so no new read starts, waits within ctx

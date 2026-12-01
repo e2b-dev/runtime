@@ -455,3 +455,12 @@ func TestCapacityShortages(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckpointDiskAdmissionHoldsNothing(t *testing.T) {
+	t.Parallel()
+	const mib = 1 << 20
+	server := &Server{featureFlags: &featureflags.Client{}, buildDisk: &buildDisk{available: func() (int64, error) { return 500 * mib, nil }}}
+	require.Error(t, server.AdmitCheckpointDisk(t.Context(), 460*mib))
+	require.NoError(t, server.AdmitCheckpointDisk(t.Context(), 300*mib))
+	require.Zero(t, server.buildDisk.reserved.Load(), "an advisory estimate leaves no reservation")
+}
