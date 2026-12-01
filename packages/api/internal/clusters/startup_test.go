@@ -14,8 +14,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/synchronization"
 )
 
 func requireCanceledOrExpired(t *testing.T, err error, msgAndArgs ...any) {
@@ -197,7 +195,7 @@ func TestStartupEmptyRemoteDiscoveryAppliesBeforeReadiness(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	lifecycleCtx, cancel := context.WithCancel(t.Context())
-	pool := newLifecycleTestPool(lifecycleCtx, cancel)
+	pool := newLifecycleTestPool(cancel, nil)
 	t.Cleanup(func() { pool.Close(t.Context()) })
 	target := Record{
 		ID:       uuid.New(),
@@ -206,11 +204,9 @@ func TestStartupEmptyRemoteDiscoveryAppliesBeforeReadiness(t *testing.T) {
 	readyResult := make(chan error, 1)
 	coordinator := newStartupCoordinator(
 		func(context.Context) ([]Record, error) { return []Record{target}, nil },
-		func(attemptCtx context.Context, cluster Record) error {
-			return pool.startInitialRemoteCluster(lifecycleCtx, attemptCtx, cluster)
-		},
+		pool.startInitialRemoteCluster,
 		func(ctx context.Context) {
-			if pool.clusters.Count() != 1 {
+			if len(pool.clusters.Items()) != 1 {
 				readyResult <- errors.New("empty remote snapshot was not applied before readiness")
 
 				return
@@ -254,30 +250,33 @@ func TestStartupRemoteFailureRecoversThroughBackgroundSynchronization(t *testing
 	}))
 	t.Cleanup(server.Close)
 
-	lifecycleCtx, cancel := context.WithCancel(t.Context())
-	pool := newLifecycleTestPool(lifecycleCtx, cancel)
-	t.Cleanup(func() { pool.Close(t.Context()) })
 	target := Record{ID: uuid.New(), Endpoint: strings.TrimPrefix(server.URL, "http://")}
 	recovered := make(chan struct{})
 	backgroundRoundStarted := make(chan struct{})
 	releaseBackgroundRound := make(chan struct{})
-	pool.synchronization = synchronization.NewSynchronize(
-		"startup-recovery-test",
-		"Startup recovery test",
-		&startupRecoveryStore{
-			pool:                   pool,
-			target:                 target,
-			recovered:              recovered,
-			backgroundRoundStarted: backgroundRoundStarted,
-			releaseBackgroundRound: releaseBackgroundRound,
-		},
-	)
+	var backgroundRounds atomic.Int32
+	list := func(ctx context.Context) ([]Record, error) {
+		switch backgroundRounds.Add(1) {
+		case 1:
+			close(backgroundRoundStarted)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-releaseBackgroundRound:
+			}
+		case 2:
+			close(recovered)
+		}
+
+		return []Record{target}, nil
+	}
+	lifecycleCtx, cancel := context.WithCancel(t.Context())
+	pool := newLifecycleTestPool(cancel, list)
+	t.Cleanup(func() { pool.Close(t.Context()) })
 
 	coordinator := newStartupCoordinator(
 		func(context.Context) ([]Record, error) { return []Record{target}, nil },
-		func(attemptCtx context.Context, cluster Record) error {
-			return pool.startInitialRemoteCluster(lifecycleCtx, attemptCtx, cluster)
-		},
+		pool.startInitialRemoteCluster,
 		pool.finishStartup,
 	)
 
@@ -291,9 +290,16 @@ func TestStartupRemoteFailureRecoversThroughBackgroundSynchronization(t *testing
 		require.Fail(t, "remote discovery failures did not fail startup open")
 	}
 	require.Equal(t, int32(startupAttempts), discoveryCalls.Load(), "startup must bound real remote discovery failures")
-	require.Zero(t, pool.clusters.Count(), "failed startup probes must not insert the remote target")
+	require.Empty(t, pool.clusters.Items(), "failed startup probes must not insert the remote target")
 
-	go pool.synchronization.Start(lifecycleCtx, time.Millisecond, time.Second, false)
+	require.False(t, pool.clusters.Start(lifecycleCtx, time.Millisecond, time.Second, false, nil))
+	go func() {
+		for range 2 {
+			roundCtx, roundCancel := context.WithTimeout(lifecycleCtx, time.Second)
+			_ = pool.clusters.Sync(roundCtx)
+			roundCancel()
+		}
+	}()
 	select {
 	case <-backgroundRoundStarted:
 	case <-completionCtx.Done():
@@ -306,7 +312,7 @@ func TestStartupRemoteFailureRecoversThroughBackgroundSynchronization(t *testing
 	case <-completionCtx.Done():
 		require.Fail(t, "scheduled background synchronization did not recover the failed-open target")
 	}
-	require.Equal(t, 1, pool.clusters.Count(), "ordinary synchronization must insert a target recovered after startup fail-open")
+	require.Len(t, pool.clusters.Items(), 1, "ordinary synchronization must insert a target recovered after startup fail-open")
 }
 
 func TestStartupParallelTargetsObserveIndependentDeadlineRetries(t *testing.T) {
@@ -454,54 +460,6 @@ func TestStartupParallelTargetsObserveIndependentDeadlineRetries(t *testing.T) {
 	requireCanceledOrExpired(t, attempts[first.ID][2].Err(), "the successful attempt must be canceled or expire")
 	require.ErrorIs(t, attempts[second.ID][0].Err(), context.DeadlineExceeded)
 	requireCanceledOrExpired(t, attempts[second.ID][1].Err(), "the successful attempt must be canceled or expire")
-}
-
-type startupRecoveryStore struct {
-	pool                   *Pool
-	target                 Record
-	recovered              chan<- struct{}
-	backgroundRoundStarted chan<- struct{}
-	releaseBackgroundRound <-chan struct{}
-	recover                sync.Once
-	backgroundRound        sync.Once
-}
-
-func (s *startupRecoveryStore) SourceList(ctx context.Context) ([]Record, error) {
-	s.backgroundRound.Do(func() { close(s.backgroundRoundStarted) })
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-s.releaseBackgroundRound:
-	}
-
-	return []Record{s.target}, nil
-}
-
-func (s *startupRecoveryStore) SourceExists(ctx context.Context, source []Record, cluster *Cluster) bool {
-	return s.pool.store.SourceExists(ctx, source, cluster)
-}
-
-func (s *startupRecoveryStore) PoolList(ctx context.Context) []*Cluster {
-	return s.pool.store.PoolList(ctx)
-}
-
-func (s *startupRecoveryStore) PoolExists(ctx context.Context, cluster Record) bool {
-	return s.pool.store.PoolExists(ctx, cluster)
-}
-
-func (s *startupRecoveryStore) PoolInsert(ctx context.Context, cluster Record) {
-	s.pool.store.PoolInsert(ctx, cluster)
-	if s.pool.clusters.Count() == 1 {
-		s.recover.Do(func() { close(s.recovered) })
-	}
-}
-
-func (s *startupRecoveryStore) PoolUpdate(ctx context.Context, cluster *Cluster) {
-	s.pool.store.PoolUpdate(ctx, cluster)
-}
-
-func (s *startupRecoveryStore) PoolRemove(ctx context.Context, cluster *Cluster) {
-	s.pool.store.PoolRemove(ctx, cluster)
 }
 
 func TestStartupCancellationPreventsReadiness(t *testing.T) {

@@ -50,7 +50,8 @@ type Cluster struct {
 	endpoint          string
 	endpointTLS       bool
 
-	instances *instanceSet
+	instances   *instanceSet
+	initialSync initialSyncMode
 	// builderPick makes choosing a builder and reserving it one step, so
 	// concurrent builds each see the reservations of those placed before them.
 	builderPick sync.Mutex
@@ -235,13 +236,13 @@ const (
 )
 
 // Start begins the periodic discovery loop after construction.
-func (c *Cluster) Start(ctx context.Context, mode initialSyncMode) {
+func (c *Cluster) Start(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
 
 	ctx = logger.ContextWithFields(ctx, logger.WithClusterID(c.ID))
-	c.instances.Start(ctx, instancesSyncInterval, instancesSyncTimeout, mode == syncImmediately)
+	c.instances.Start(ctx, instancesSyncInterval, instancesSyncTimeout, c.initialSync == syncImmediately)
 }
 
 func (c *Cluster) Close(ctx context.Context) error {
