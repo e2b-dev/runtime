@@ -81,7 +81,7 @@ type nodesHarness struct {
 	clients map[string][]*NodeClient
 }
 
-func newNodesHarness(t *testing.T) *nodesHarness {
+func newNodesHarness(t *testing.T, opts ...NodesOption) *nodesHarness {
 	t.Helper()
 
 	h := &nodesHarness{
@@ -89,7 +89,7 @@ func newNodesHarness(t *testing.T) *nodesHarness {
 		clock:     &fakeClock{now: time.Unix(1_700_000_000, 0)},
 		clients:   map[string][]*NodeClient{},
 	}
-	dial := func(item servicediscovery.Instance) (*NodeClient, error) {
+	dial := func(_ context.Context, item servicediscovery.Instance) (*NodeClient, error) {
 		client, err := NewNodeClient(telemetry.NewNoopClient(), item.Address(), insecure.NewCredentials())
 		if err != nil {
 			return nil, err
@@ -100,7 +100,7 @@ func newNodesHarness(t *testing.T) *nodesHarness {
 
 		return client, nil
 	}
-	h.nodes = NewNodes(uuid.New(), h.discovery, dial, 5*time.Second, testGrace)
+	h.nodes = NewNodes(uuid.New(), h.discovery, dial, 5*time.Second, testGrace, opts...)
 	h.nodes.now = h.clock.Now
 	t.Cleanup(func() { h.nodes.Close(t.Context()) })
 
@@ -488,4 +488,49 @@ func TestNodesAddsOneNodeForTwoNewItemsAtOneAddress(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, shutdown)
+}
+
+func TestProxiedNodesAddsTwoItemsAtOneAddress(t *testing.T) {
+	t.Parallel()
+
+	h := newNodesHarness(t, WithProxiedNodes())
+	a, _ := discoveredNode(t, "a", &infogrpc.ServiceInfoResponse{NodeId: "node"})
+	h.discovery.set(a, discoveredAt(t, "b", a.Address()))
+
+	h.sync(t)
+
+	workloads := []string{}
+	for _, info := range h.nodes.List() {
+		workloads = append(workloads, info.WorkloadID)
+		assert.Equal(t, a.Address(), info.Address)
+	}
+	assert.ElementsMatch(t, []string{"a", "b"}, workloads)
+}
+
+func TestProxiedNodesKeepsAMissingNodeWithinGraceWhenAnotherItemUsesItsAddress(t *testing.T) {
+	t.Parallel()
+
+	h := newNodesHarness(t, WithProxiedNodes())
+	a, _ := discoveredNode(t, "a", &infogrpc.ServiceInfoResponse{NodeId: "node"})
+	h.discovery.set(a)
+	h.sync(t)
+
+	h.discovery.set(discoveredAt(t, "b", a.Address()))
+	h.sync(t)
+	h.clock.advance(testGrace - time.Second)
+	h.sync(t)
+
+	info, ok := h.nodes.Get("a")
+	require.True(t, ok)
+	require.NoError(t, info.SyncErr)
+	_, ok = h.nodes.Get("b")
+	assert.True(t, ok)
+
+	h.clock.advance(time.Second)
+	h.sync(t)
+
+	_, ok = h.nodes.Get("a")
+	assert.False(t, ok)
+	_, ok = h.nodes.Get("b")
+	assert.True(t, ok)
 }

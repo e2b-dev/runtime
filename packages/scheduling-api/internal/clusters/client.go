@@ -3,6 +3,7 @@ package clusters
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -20,14 +21,16 @@ import (
 
 // NodeClient is a gRPC connection to one orchestrator or template-manager node.
 type NodeClient struct {
-	conn *grpc.ClientConn
-	info infogrpc.InfoServiceClient
+	conn    *grpc.ClientConn
+	info    infogrpc.InfoServiceClient
+	opts    []grpc.CallOption
+	release func()
 }
 
 // NewNodeClient connects lazily to address ("host:port") with creds: the
 // connection is made on the first call, so an unreachable node is not an error here.
 func NewNodeClient(tel *telemetry.Client, address string, creds credentials.TransportCredentials) (*NodeClient, error) {
-	conn, err := grpc.NewClient(address, dialOptions(tel, creds)...)
+	conn, err := grpc.NewClient(address, DialOptions(tel, creds)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create node client for %s: %w", address, err)
 	}
@@ -35,14 +38,22 @@ func NewNodeClient(tel *telemetry.Client, address string, creds credentials.Tran
 	return &NodeClient{conn: conn, info: infogrpc.NewInfoServiceClient(conn)}, nil
 }
 
+// NewSharedNodeClient issues its calls on conn, which other clients also use,
+// adding opts to every call. Close calls release once and leaves conn open.
+func NewSharedNodeClient(conn *grpc.ClientConn, release func(), opts ...grpc.CallOption) *NodeClient {
+	return &NodeClient{conn: conn, info: infogrpc.NewInfoServiceClient(conn), opts: opts, release: sync.OnceFunc(release)}
+}
+
 // Dialer returns a DialFunc that connects to each discovered node's address with creds.
 func Dialer(tel *telemetry.Client, creds credentials.TransportCredentials) DialFunc {
-	return func(item servicediscovery.Instance) (*NodeClient, error) {
+	return func(_ context.Context, item servicediscovery.Instance) (*NodeClient, error) {
 		return NewNodeClient(tel, item.Address(), creds)
 	}
 }
 
-func dialOptions(tel *telemetry.Client, creds credentials.TransportCredentials) []grpc.DialOption {
+// DialOptions are the options every node connection uses: telemetry,
+// keepalive and creds.
+func DialOptions(tel *telemetry.Client, creds credentials.TransportCredentials) []grpc.DialOption {
 	return []grpc.DialOption{
 		grpc.WithStatsHandler(
 			otelgrpc.NewClientHandler(
@@ -63,7 +74,7 @@ func dialOptions(tel *telemetry.Client, creds credentials.TransportCredentials) 
 }
 
 func (c *NodeClient) ServiceInfo(ctx context.Context) (*infogrpc.ServiceInfoResponse, error) {
-	return c.info.ServiceInfo(ctx, &emptypb.Empty{})
+	return c.info.ServiceInfo(ctx, &emptypb.Empty{}, c.opts...)
 }
 
 func (c *NodeClient) State() connectivity.State {
@@ -71,6 +82,12 @@ func (c *NodeClient) State() connectivity.State {
 }
 
 func (c *NodeClient) Close() error {
+	if c.release != nil {
+		c.release()
+
+		return nil
+	}
+
 	if err := c.conn.Close(); err != nil {
 		return fmt.Errorf("failed to close node connection: %w", err)
 	}

@@ -16,7 +16,7 @@ import (
 )
 
 // DialFunc opens a client to a discovered node.
-type DialFunc func(servicediscovery.Instance) (*NodeClient, error)
+type DialFunc func(context.Context, servicediscovery.Instance) (*NodeClient, error)
 
 // Nodes is the set of nodes of one cluster, kept in step with a discovery
 // source. It is keyed by WorkloadID.
@@ -26,6 +26,7 @@ type Nodes struct {
 	dial        DialFunc
 	syncTimeout time.Duration
 	grace       time.Duration
+	proxied     bool
 	now         func() time.Time
 
 	nodes *smap.Map[*node]
@@ -45,9 +46,18 @@ type node struct {
 	missingSince time.Time
 }
 
+type NodesOption func(*Nodes)
+
+// WithProxiedNodes is for nodes reached through a proxy that routes each call
+// by workload ID: their addresses do not identify them, so several nodes may
+// share one address.
+func WithProxiedNodes() NodesOption {
+	return func(n *Nodes) { n.proxied = true }
+}
+
 // NewNodes keeps a node that is missing from discovery for at most grace,
 // and only while its last sync succeeded. Each node sync runs with syncTimeout.
-func NewNodes(clusterID uuid.UUID, discovery servicediscovery.Discoverer, dial DialFunc, syncTimeout, grace time.Duration) *Nodes {
+func NewNodes(clusterID uuid.UUID, discovery servicediscovery.Discoverer, dial DialFunc, syncTimeout, grace time.Duration, opts ...NodesOption) *Nodes {
 	n := &Nodes{
 		clusterID:   clusterID,
 		discovery:   discovery,
@@ -56,6 +66,9 @@ func NewNodes(clusterID uuid.UUID, discovery servicediscovery.Discoverer, dial D
 		grace:       grace,
 		now:         time.Now,
 		nodes:       smap.New[*node](),
+	}
+	for _, opt := range opts {
+		opt(n)
 	}
 	n.sync = synchronization.NewSynchronize("cluster-nodes", "Cluster nodes", nodesStore{n})
 
@@ -113,6 +126,10 @@ func (n *Nodes) syncNode(ctx context.Context, nd *node) error {
 }
 
 func (n *Nodes) addressHeld(address string) bool {
+	if n.proxied {
+		return false
+	}
+
 	for _, nd := range n.nodes.Items() {
 		if nd.discovered.Address() == address {
 			return true
@@ -154,7 +171,7 @@ func (s nodesStore) SourceExists(_ context.Context, source []servicediscovery.In
 
 			return item.Address() == nd.discovered.Address()
 		}
-		if item.Address() == nd.discovered.Address() {
+		if !s.proxied && item.Address() == nd.discovered.Address() {
 			addressTaken = true
 		}
 	}
@@ -194,7 +211,7 @@ func (s nodesStore) PoolExists(_ context.Context, item servicediscovery.Instance
 func (s nodesStore) PoolInsert(ctx context.Context, item servicediscovery.Instance) {
 	fields := []zap.Field{logger.WithClusterID(s.clusterID), logger.WithNodeID(item.NodeID), zap.String("address", item.Address())}
 
-	client, err := s.dial(item)
+	client, err := s.dial(ctx, item)
 	if err != nil {
 		logger.L().Error(ctx, "Failed to dial cluster node", append(fields, zap.Error(err))...)
 
