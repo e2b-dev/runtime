@@ -62,13 +62,13 @@ type TestBuilder struct {
 // NewTestBuilderCluster builds a Cluster whose pool holds the given builders,
 // for tests of builder selection.
 func NewTestBuilderCluster(id uuid.UUID, builders ...TestBuilder) *Cluster {
-	pool := smap.New[*Instance]()
+	members := make([]*Instance, 0, len(builders))
 	for i, b := range builders {
 		key := b.NodeID
 		if key == "" {
 			key = strconv.Itoa(i)
 		}
-		pool.Insert(key, newTestInstance(context.Background(), id, servicediscovery.Instance{WorkloadID: key, NodeID: key}, b.Client, &infogrpc.ServiceInfoResponse{
+		members = append(members, newTestInstance(context.Background(), id, servicediscovery.Instance{WorkloadID: key, NodeID: key}, b.Client, &infogrpc.ServiceInfoResponse{
 			ServiceVersion: b.Version,
 			ServiceStatus:  b.Status,
 			ServiceRoles:   []infogrpc.ServiceInfoRole{infogrpc.ServiceInfoRole_TemplateBuilder},
@@ -82,7 +82,39 @@ func NewTestBuilderCluster(id uuid.UUID, builders ...TestBuilder) *Cluster {
 		}))
 	}
 
-	return &Cluster{ID: id, instances: pool}
+	return &Cluster{ID: id, instances: newTestInstanceSet(id, members...)}
+}
+
+// newTestInstanceSet builds a set holding members, for tests. It never
+// starts its sync loop.
+func newTestInstanceSet(clusterID uuid.UUID, members ...*Instance) *instanceSet {
+	byID := make(map[string]*Instance, len(members))
+	discovered := make([]servicediscovery.Instance, 0, len(members))
+	for _, m := range members {
+		byID[m.WorkloadID()] = m
+		discovered = append(discovered, servicediscovery.Instance{WorkloadID: m.WorkloadID(), NodeID: m.NodeID})
+	}
+
+	set := instances.NewSet(clusterID, listInstancesFunc{list: func(context.Context) ([]servicediscovery.Instance, error) {
+		return discovered, nil
+	}}, func(_ context.Context, sd servicediscovery.Instance) (*Instance, error) {
+		return byID[sd.WorkloadID], nil
+	}, nil)
+	_ = set.Sync(context.Background())
+
+	return set
+}
+
+// listInstancesFunc is a query-style discoverer: it answers every call
+// directly, so it takes the shared no-op lifecycle half of the interface.
+type listInstancesFunc struct {
+	servicediscovery.NoSync
+
+	list func(ctx context.Context) ([]servicediscovery.Instance, error)
+}
+
+func (f listInstancesFunc) ListInstances(ctx context.Context) ([]servicediscovery.Instance, error) {
+	return f.list(ctx)
 }
 
 // newTestInstance builds an Instance whose one sync returned report, for tests.

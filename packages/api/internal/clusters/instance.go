@@ -26,6 +26,8 @@ type Instance struct {
 // InstanceInfo contains synchronized instance information
 type InstanceInfo = instances.Info
 
+type instanceSet = instances.Set[*Instance]
+
 func newInstance(ctx context.Context, clusterID uuid.UUID, sd servicediscovery.Instance, client *GRPCClient) (*Instance, error) {
 	client.Init(ctx)
 

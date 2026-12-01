@@ -13,19 +13,15 @@ import (
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/machineinfo"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 )
 
 // clusterWithInstances builds only the fields the builder lookup reads.
 func clusterWithInstances(t *testing.T, instances ...*Instance) *Cluster {
 	t.Helper()
 
-	pool := smap.New[*Instance]()
-	for _, i := range instances {
-		pool.Insert(i.WorkloadID(), i)
-	}
+	id := uuid.New()
 
-	return &Cluster{ID: uuid.New(), instances: pool}
+	return &Cluster{ID: id, instances: newTestInstanceSet(id, instances...)}
 }
 
 func builderOn(nodeID, processID string, edits ...func(*infogrpc.ServiceInfoResponse)) *Instance {
@@ -163,8 +159,7 @@ func TestBuildLogs_ResolveTheBuilderByMachineNotByPoolKey(t *testing.T) {
 	t.Parallel()
 
 	builder := builderOn("node-a", "alloc-1")
-	pool := smap.New[*Instance]()
-	pool.Insert(builder.WorkloadID(), builder)
+	pool := newTestInstanceSet(uuid.Nil, builder)
 
 	_, foundByPoolKey := pool.Get("node-a")
 	require.False(t, foundByPoolKey, "the machine is not the pool key; this is the lookup that broke")

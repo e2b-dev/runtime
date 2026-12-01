@@ -15,7 +15,6 @@ import (
 	edgeapi "github.com/e2b-dev/infra/packages/shared/pkg/http/edge"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 )
 
 type ClusterResource interface {
@@ -201,7 +200,7 @@ func logsFromBuilderInstance(ctx context.Context, instance *Instance, templateID
 // the source selection and fallback logic.
 func getBuildLogsWithSources(
 	ctx context.Context,
-	instances *smap.Map[*Instance],
+	instances *instanceSet,
 	nodeID *string,
 	templateID string,
 	buildID string,

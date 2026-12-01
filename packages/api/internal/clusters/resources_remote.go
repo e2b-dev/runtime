@@ -14,16 +14,15 @@ import (
 	edgeapi "github.com/e2b-dev/infra/packages/shared/pkg/http/edge"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 )
 
 type ClusterResourceProviderImpl struct {
 	clusterID uuid.UUID
-	instances *smap.Map[*Instance]
+	instances *instanceSet
 	client    *edgeapi.ClientWithResponses
 }
 
-func newRemoteClusterResourceProvider(clusterID uuid.UUID, instances *smap.Map[*Instance], client *edgeapi.ClientWithResponses) ClusterResource {
+func newRemoteClusterResourceProvider(clusterID uuid.UUID, instances *instanceSet, client *edgeapi.ClientWithResponses) ClusterResource {
 	return &ClusterResourceProviderImpl{
 		clusterID: clusterID,
 		instances: instances,

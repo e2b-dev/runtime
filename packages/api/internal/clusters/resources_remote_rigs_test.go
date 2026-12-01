@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	edgeapi "github.com/e2b-dev/infra/packages/shared/pkg/http/edge"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 )
 
 // rigEdge stands in for a cluster's edge deployment, recording what the
@@ -59,7 +58,7 @@ func (e *rigEdge) provider(t *testing.T) *ClusterResourceProviderImpl {
 
 	return &ClusterResourceProviderImpl{
 		clusterID: uuid.New(),
-		instances: smap.New[*Instance](),
+		instances: newTestInstanceSet(uuid.Nil),
 		client:    client,
 	}
 }

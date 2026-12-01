@@ -122,6 +122,10 @@ func (i *Instance) WorkloadID() string {
 	return i.workloadID
 }
 
+func (i *Instance) GetNodeID() string {
+	return i.NodeID
+}
+
 // Sync function can be called on freshly initialized instance to populate its data
 // In initial case its possible that service instance id needed for proper remote cluster routing is not yet set.
 func (i *Instance) Sync(ctx context.Context) error {

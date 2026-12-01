@@ -206,7 +206,7 @@ func TestTemplateClusterRebuildReadyLookup(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, retried.JSON202.BuildID, readyBuild.ID.String())
 	reader := &originalClusterLogs{}
-	store.clusters = clusters.NewTestPool(clusters.NewCluster(consts.LocalClusterID, nil, "", nil, nil, reader))
+	store.clusters = clusters.NewTestPool(clusters.NewCluster(consts.LocalClusterID, nil, "", nil, reader))
 	for _, read := range []func(*gin.Context){
 		func(c *gin.Context) {
 			store.GetTemplatesTemplateIDBuildsBuildIDLogs(c, old.TemplateID, old.BuildID, api.GetTemplatesTemplateIDBuildsBuildIDLogsParams{})

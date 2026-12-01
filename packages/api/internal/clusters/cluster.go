@@ -19,6 +19,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/cfg"
 	clickhouse "github.com/e2b-dev/infra/packages/clickhouse/pkg"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters/edge"
+	"github.com/e2b-dev/infra/packages/shared/pkg/clusters/instances"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
@@ -29,8 +30,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/machineinfo"
 	"github.com/e2b-dev/infra/packages/shared/pkg/secretmanagementauth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
-	"github.com/e2b-dev/infra/packages/shared/pkg/synchronization"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -53,8 +52,7 @@ type Cluster struct {
 	endpoint          string
 	endpointTLS       bool
 
-	instances       *smap.Map[*Instance]
-	synchronization *synchronization.Synchronize[servicediscovery.Instance, *Instance]
+	instances *instanceSet
 	// builderPick makes choosing a builder and reserving it one step, so
 	// concurrent builds each see the reservations of those placed before them.
 	builderPick sync.Mutex
@@ -124,17 +122,15 @@ func NewCluster(
 	clusterID uuid.UUID,
 	domain *string,
 	authOrgID string,
-	sandboxes *smap.Map[*Instance],
-	synchronization *synchronization.Synchronize[servicediscovery.Instance, *Instance],
+	instances *instanceSet,
 	resources ClusterResource,
 ) *Cluster {
 	return &Cluster{
-		ID:              clusterID,
-		SandboxDomain:   domain,
-		AuthOrgID:       authOrgID,
-		instances:       sandboxes,
-		synchronization: synchronization,
-		resources:       resources,
+		ID:            clusterID,
+		SandboxDomain: domain,
+		AuthOrgID:     authOrgID,
+		instances:     instances,
+		resources:     resources,
 	}
 }
 
@@ -151,7 +147,6 @@ func newLocalCluster(
 ) *Cluster {
 	clusterID := consts.LocalClusterID
 
-	instances := smap.New[*Instance]()
 	instanceCreation := func(ctx context.Context, item servicediscovery.Instance) (*Instance, error) {
 		// For local cluster we are doing direct connection to instance IP and API port and without additional cluster auth.
 		client, err := createClient(tel, item.Address(), false, localCreds)
@@ -162,15 +157,14 @@ func newLocalCluster(
 		return newInstance(ctx, clusterID, item, client)
 	}
 
-	store := instancesSyncStore{clusterID: clusterID, instances: instances, discovery: storeDiscovery, instanceCreation: instanceCreation, onInsert: onInstanceJoined}
+	set := instances.NewSet(clusterID, storeDiscovery, instanceCreation, onInstanceJoined)
 
 	c := NewCluster(
 		clusterID,
 		nil,
 		"",
-		instances,
-		synchronization.NewSynchronize("cluster-instances", "Cluster instances", store),
-		newLocalClusterResourceProvider(clickhouse, queryLogsProvider, sandboxLogsReader, featureFlags, instances, config),
+		set,
+		newLocalClusterResourceProvider(clickhouse, queryLogsProvider, sandboxLogsReader, featureFlags, set, config),
 	)
 
 	return c
@@ -224,7 +218,6 @@ func newRemoteCluster(tel *telemetry.Client, featureFlags *featureflags.Client, 
 		return nil, fmt.Errorf("failed to create http client: %w", err)
 	}
 
-	instances := smap.New[*Instance]()
 	connections := newRemoteConnections(tel, featureFlags, clusterID, endpoint, endpointTLS)
 	instanceCreation := func(ctx context.Context, item servicediscovery.Instance) (*Instance, error) {
 		// A remote cluster is reached through an endpoint acting as a gRPC proxy,
@@ -237,16 +230,14 @@ func newRemoteCluster(tel *telemetry.Client, featureFlags *featureflags.Client, 
 		return newInstance(ctx, clusterID, item, client)
 	}
 
-	storeDiscovery := servicediscovery.NewRemote(httpClient)
-	store := instancesSyncStore{clusterID: clusterID, instances: instances, instanceCreation: instanceCreation, discovery: storeDiscovery}
+	set := instances.NewSet(clusterID, servicediscovery.NewRemote(httpClient), instanceCreation, nil)
 
 	c := NewCluster(
 		clusterID,
 		cluster.SandboxProxyDomain,
 		authOrgID,
-		instances,
-		synchronization.NewSynchronize("cluster-instances", "Cluster instances", store),
-		newRemoteClusterResourceProvider(clusterID, instances, httpClient),
+		set,
+		newRemoteClusterResourceProvider(clusterID, set, httpClient),
 	)
 	c.edgeToken, c.endpoint, c.endpointTLS = secret, endpoint, endpointTLS
 	c.connections = connections
@@ -282,29 +273,11 @@ func (c *Cluster) Start(ctx context.Context, mode initialSyncMode) {
 	}
 
 	ctx = logger.ContextWithFields(ctx, logger.WithClusterID(c.ID))
-	go c.synchronization.Start(ctx, instancesSyncInterval, instancesSyncTimeout, mode == syncImmediately)
+	c.instances.Start(ctx, instancesSyncInterval, instancesSyncTimeout, mode == syncImmediately)
 }
 
 func (c *Cluster) Close(ctx context.Context) error {
-	c.synchronization.Close()
-
-	instances := c.instances.Items()
-	wg := sync.WaitGroup{}
-
-	for _, instance := range instances {
-		wg.Go(func() {
-			if closeErr := instance.Close(); closeErr != nil {
-				logger.L().Error(ctx, "Failed to close cluster instance during cluster closing",
-					zap.Error(closeErr),
-					logger.WithClusterID(c.ID),
-					logger.WithNodeID(instance.NodeID),
-				)
-			}
-		})
-	}
-
-	// Wait for all instances to be closed
-	wg.Wait()
+	c.instances.Close(ctx)
 
 	if c.secretsConn != nil {
 		if err := c.secretsConn.Close(); err != nil {
@@ -339,10 +312,10 @@ func (c *Cluster) GetTemplateBuilderByNodeID(nodeID string) (*Instance, error) {
 // not unhealthy. Like builderOnNode this cannot be a map lookup, but it applies
 // no further filter: callers that only need to reach the machine should not
 // start rejecting instances the old lookup accepted.
-func instanceOnNode(instances *smap.Map[*Instance], nodeID string) (*Instance, bool) {
+func instanceOnNode(set *instanceSet, nodeID string) (*Instance, bool) {
 	var unhealthy *Instance
 
-	for _, instance := range instances.Items() {
+	for _, instance := range set.Items() {
 		if instance.NodeID != nodeID {
 			continue
 		}
@@ -364,8 +337,8 @@ func instanceOnNode(instances *smap.Map[*Instance], nodeID string) (*Instance, b
 // the machine has to be considered rather than the first: a restart leaves the
 // dead run and the live one sharing a machine for a sync round, and stopping
 // early would answer with whichever the map happened to yield.
-func builderOnNode(instances *smap.Map[*Instance], nodeID string) (*Instance, bool) {
-	for _, instance := range instances.Items() {
+func builderOnNode(set *instanceSet, nodeID string) (*Instance, bool) {
+	for _, instance := range set.Items() {
 		if instance.NodeID != nodeID {
 			continue
 		}
@@ -505,5 +478,5 @@ func (c *Cluster) GetResources() ClusterResource {
 // the service discovery source. It is called on-demand when a node lookup fails,
 // to handle newly joined orchestrators that may not yet be in the in-memory pool.
 func (c *Cluster) SyncInstances(ctx context.Context) error {
-	return c.synchronization.Sync(ctx)
+	return c.instances.Sync(ctx)
 }

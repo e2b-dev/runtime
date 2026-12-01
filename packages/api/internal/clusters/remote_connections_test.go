@@ -249,7 +249,7 @@ func TestRemoteCluster_SyncRoundsShareThePool(t *testing.T) {
 	t.Cleanup(func() { _ = cluster.Close(context.WithoutCancel(t.Context())) })
 
 	require.NoError(t, cluster.SyncInstances(t.Context()))
-	require.Equal(t, len(edge.instances)-len(edge.failing), cluster.instances.Count())
+	require.Len(t, cluster.instances.Items(), len(edge.instances)-len(edge.failing))
 	afterFirstRound := edge.connections()
 	assert.LessOrEqual(t, afterFirstRound, featureflags.RemoteClusterMinConnectionsFlag.Fallback())
 

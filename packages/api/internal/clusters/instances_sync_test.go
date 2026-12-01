@@ -2,13 +2,11 @@ package clusters
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +19,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/clusters/instances"
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
@@ -28,67 +27,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/synchronization"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
-
-// storeWithInstances builds a sync store whose creation step is a stub, so the
-// keying can be exercised without a gRPC server behind every instance.
-func storeWithInstances(t *testing.T) (instancesSyncStore, *smap.Map[*Instance]) {
-	t.Helper()
-
-	instances := smap.New[*Instance]()
-
-	return instancesSyncStore{
-		clusterID: uuid.New(),
-		instances: instances,
-		instanceCreation: func(ctx context.Context, item servicediscovery.Instance) (*Instance, error) {
-			return newTestInstance(ctx, uuid.Nil, item, nil, nil), nil
-		},
-	}, instances
-}
-
-// The pool's map key and its source-existence check must be the same identity.
-// While the map keyed on the machine and the check keyed on the process, a
-// builder that restarted on a machine already in the pool was skipped by
-// PoolExists and only re-added a cycle later, after PoolRemove had taken the
-// dead one out.
-func TestInstancesSyncStore_ReplacesAProcessThatRestartedOnTheSameMachine(t *testing.T) {
-	t.Parallel()
-
-	store, instances := storeWithInstances(t)
-
-	before := servicediscovery.Instance{WorkloadID: "alloc-1", NodeID: "node-a", IPAddress: "10.0.0.1"}
-	store.PoolInsert(t.Context(), before)
-	require.Equal(t, 1, instances.Count())
-
-	// Same machine, new run of the process.
-	after := servicediscovery.Instance{WorkloadID: "alloc-2", NodeID: "node-a", IPAddress: "10.0.0.1"}
-
-	assert.False(t, store.PoolExists(t.Context(), after),
-		"the restarted process must not read as already present just because its machine is")
-
-	store.PoolInsert(t.Context(), after)
-
-	assert.False(t, store.SourceExists(t.Context(), []servicediscovery.Instance{after}, mustGet(t, instances, "alloc-1")),
-		"the dead run must read as gone from the source")
-	assert.True(t, store.SourceExists(t.Context(), []servicediscovery.Instance{after}, mustGet(t, instances, "alloc-2")))
-}
-
-// Two builders on one machine are two pool entries; keying the map on the
-// machine silently kept only the first.
-func TestInstancesSyncStore_KeepsBothInstancesSharingAMachine(t *testing.T) {
-	t.Parallel()
-
-	store, instances := storeWithInstances(t)
-
-	for _, i := range []servicediscovery.Instance{
-		{WorkloadID: "alloc-1", NodeID: "node-a", IPAddress: "10.0.0.1"},
-		{WorkloadID: "alloc-2", NodeID: "node-a", IPAddress: "10.0.0.2"},
-	} {
-		require.False(t, store.PoolExists(t.Context(), i))
-		store.PoolInsert(t.Context(), i)
-	}
-
-	assert.Equal(t, 2, instances.Count())
-}
 
 // The remote proxy routes on the service id, which is the discovered ID. Given
 // the machine instead, a call lands on whatever is running there now.
@@ -124,27 +62,21 @@ func TestClusterStartRunsInitialDiscoveryOnlyForSyncImmediately(t *testing.T) {
 			t.Parallel()
 
 			discovered := make(chan struct{}, 1)
-			instances := smap.New[*Instance]()
+			clusterID := uuid.New()
 			cluster := NewCluster(
-				uuid.New(),
+				clusterID,
 				nil,
 				"",
-				instances,
-				synchronization.NewSynchronize("test-cluster-instances", "Test cluster instances", instancesSyncStore{
-					clusterID: uuid.New(),
-					instances: instances,
-					discovery: listInstancesFunc{list: func(context.Context) ([]servicediscovery.Instance, error) {
-						select {
-						case discovered <- struct{}{}:
-						default:
-						}
+				instances.NewSet(clusterID, listInstancesFunc{list: func(context.Context) ([]servicediscovery.Instance, error) {
+					select {
+					case discovered <- struct{}{}:
+					default:
+					}
 
-						return nil, nil
-					}},
-					instanceCreation: func(ctx context.Context, _ servicediscovery.Instance) (*Instance, error) {
-						return newTestInstance(ctx, uuid.Nil, servicediscovery.Instance{}, nil, nil), nil
-					},
-				}),
+					return nil, nil
+				}}, func(ctx context.Context, _ servicediscovery.Instance) (*Instance, error) {
+					return newTestInstance(ctx, uuid.Nil, servicediscovery.Instance{}, nil, nil), nil
+				}, nil),
 				nil,
 			)
 			t.Cleanup(func() { _ = cluster.Close(t.Context()) })
@@ -184,18 +116,6 @@ func TestClusterStartLogsFailedDiscoveryWithClusterID(t *testing.T) {
 		assert.Equal(c, record.ID.String(), fields["cluster.id"])
 		assert.Contains(c, fields["error"], "403 Forbidden")
 	}, time.Second, 10*time.Millisecond)
-}
-
-// listInstancesFunc is a query-style discoverer: it answers every call
-// directly, so it takes the shared no-op lifecycle half of the interface.
-type listInstancesFunc struct {
-	servicediscovery.NoSync
-
-	list func(ctx context.Context) ([]servicediscovery.Instance, error)
-}
-
-func (f listInstancesFunc) ListInstances(ctx context.Context) ([]servicediscovery.Instance, error) {
-	return f.list(ctx)
 }
 
 func TestPoolCloseAndParentCancellationPreventLateStartupMutation(t *testing.T) {
@@ -365,37 +285,6 @@ func newLifecycleTestPool(lifecycleCtx context.Context, cancel context.CancelFun
 	p.synchronization = synchronization.NewSynchronize("test-clusters-pool", "Test clusters pool", p.store)
 
 	return p
-}
-
-func mustGet(t *testing.T, instances *smap.Map[*Instance], key string) *Instance {
-	t.Helper()
-
-	instance, found := instances.Get(key)
-	require.True(t, found, "expected an instance keyed %q", key)
-
-	return instance
-}
-
-func TestInstancesSyncStore_ReportsAJoinAfterTheInsert(t *testing.T) {
-	t.Parallel()
-
-	store, instances := storeWithInstances(t)
-
-	var joins atomic.Int32
-	store.onInsert = func() {
-		assert.Positive(t, instances.Count(), "the hook must run after the insert")
-		joins.Add(1)
-	}
-
-	store.PoolInsert(t.Context(), servicediscovery.Instance{WorkloadID: "alloc-1", NodeID: "node-a"})
-	require.Equal(t, int32(1), joins.Load())
-
-	store.instanceCreation = func(context.Context, servicediscovery.Instance) (*Instance, error) {
-		return nil, errors.New("unreachable")
-	}
-	store.PoolInsert(t.Context(), servicediscovery.Instance{WorkloadID: "alloc-2", NodeID: "node-b"})
-	assert.Equal(t, int32(1), joins.Load(), "a failed creation inserts nothing and reports nothing")
-	assert.Equal(t, 1, instances.Count())
 }
 
 func TestPoolLocalInstanceJoinedCoalescesAndKeepsTheToken(t *testing.T) {

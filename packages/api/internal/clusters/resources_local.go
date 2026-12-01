@@ -20,7 +20,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs/loki"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 )
 
 // ClickhouseLogsReader is the narrow ClickHouse sandbox_logs reader the local
@@ -65,7 +64,7 @@ type LocalClusterResourceProvider struct {
 	queryLogsProvider           *loki.LokiQueryProvider
 	sandboxLogsReader           ClickhouseLogsReader
 	featureFlags                *featureflags.Client
-	instances                   *smap.Map[*Instance]
+	instances                   *instanceSet
 }
 
 func newLocalClusterResourceProvider(
@@ -73,7 +72,7 @@ func newLocalClusterResourceProvider(
 	queryLogsProvider *loki.LokiQueryProvider,
 	sandboxLogsReader ClickhouseLogsReader,
 	featureFlags *featureflags.Client,
-	instances *smap.Map[*Instance],
+	instances *instanceSet,
 	config cfg.Config,
 ) ClusterResource {
 	return &LocalClusterResourceProvider{

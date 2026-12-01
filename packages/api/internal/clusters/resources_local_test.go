@@ -16,7 +16,6 @@ import (
 	"github.com/e2b-dev/infra/packages/clickhouse/pkg/sandboxlogs"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 )
 
 type stubClickhouseLogsReader struct {
@@ -168,7 +167,7 @@ func TestLogReadsUseClickhouseWithoutAnyLokiClient(t *testing.T) {
 			return want, nil
 		},
 	}
-	provider := &LocalClusterResourceProvider{sandboxLogsReader: reader, featureFlags: flagClient(t, true), instances: smap.New[*Instance]()}
+	provider := &LocalClusterResourceProvider{sandboxLogsReader: reader, featureFlags: flagClient(t, true), instances: newTestInstanceSet(uuid.Nil)}
 
 	sandboxLogs, apiErr := provider.GetSandboxLogs(t.Context(), uuid.NewString(), "sandbox-id", nil, nil, nil, nil, nil, nil)
 	require.Nil(t, apiErr)

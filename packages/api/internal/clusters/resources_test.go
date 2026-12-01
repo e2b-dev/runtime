@@ -16,7 +16,6 @@ import (
 	templatemanagergrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 )
 
 type mockTemplateServiceClient struct {
@@ -87,11 +86,10 @@ func TestGetBuildLogsWithSources_ParityBetweenTemporaryAndPersistent(t *testing.
 				},
 			}
 
-			instances := smap.New[*Instance]()
 			// Keyed by workload, as the pool is: on Nomad and Kubernetes the
 			// key is an allocation ID or pod name, never the node name the
 			// build persisted, so the lookup cannot be a map hit on nodeID.
-			instances.Insert("alloc-1", newTestInstance(t.Context(), uuid.Nil, servicediscovery.Instance{WorkloadID: "alloc-1", NodeID: nodeID}, &GRPCClient{
+			instances := newTestInstanceSet(uuid.Nil, newTestInstance(t.Context(), uuid.Nil, servicediscovery.Instance{WorkloadID: "alloc-1", NodeID: nodeID}, &GRPCClient{
 				Template: templateClient,
 			}, nil))
 
