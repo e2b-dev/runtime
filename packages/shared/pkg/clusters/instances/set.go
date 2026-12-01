@@ -39,6 +39,11 @@ type Set[T Member] struct {
 
 	items *smap.Map[T]
 	sync  *synchronization.Synchronize[servicediscovery.Instance, T]
+
+	// mu makes an insert atomic against Close, so no member is added after
+	// Close listed the members it closes.
+	mu     sync.Mutex
+	closed bool
 }
 
 // NewSet returns an empty set. onInsert, when not nil, runs after each
@@ -68,6 +73,10 @@ func (s *Set[T]) Sync(ctx context.Context) error {
 
 // Close stops the sync loop and closes every member, waiting for all of them.
 func (s *Set[T]) Close(ctx context.Context) {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+
 	s.sync.Close()
 
 	wg := sync.WaitGroup{}
@@ -152,7 +161,21 @@ func (d setStore[T]) PoolInsert(ctx context.Context, item servicediscovery.Insta
 		return
 	}
 
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		if closeErr := instance.Close(); closeErr != nil {
+			logger.L().Error(ctx, "Failed to close cluster instance created during cluster closing",
+				zap.Error(closeErr),
+				logger.WithClusterID(d.clusterID),
+				logger.WithNodeID(item.NodeID),
+			)
+		}
+
+		return
+	}
 	d.items.Insert(item.WorkloadID, instance)
+	d.mu.Unlock()
 
 	if d.onInsert != nil {
 		d.onInsert()

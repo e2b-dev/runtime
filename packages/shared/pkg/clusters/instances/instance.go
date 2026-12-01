@@ -197,6 +197,10 @@ func (i *Instance) GetInfo() Info {
 	i.mutex.RLock()
 	defer i.mutex.RUnlock()
 
+	return i.infoLocked()
+}
+
+func (i *Instance) infoLocked() Info {
 	return Info{
 		ServiceInstanceID:    i.serviceInstanceID,
 		ServiceVersion:       i.serviceVersion,
@@ -214,6 +218,18 @@ func (i *Instance) ServiceInfo() *infogrpc.ServiceInfoResponse {
 	i.mutex.RLock()
 	defer i.mutex.RUnlock()
 
+	return i.lastServiceInfo()
+}
+
+// Snapshot returns GetInfo and ServiceInfo from the same sync.
+func (i *Instance) Snapshot() (Info, *infogrpc.ServiceInfoResponse) {
+	i.mutex.RLock()
+	defer i.mutex.RUnlock()
+
+	return i.infoLocked(), i.lastServiceInfo()
+}
+
+func (i *Instance) lastServiceInfo() *infogrpc.ServiceInfoResponse {
 	if i.serviceInfo == nil {
 		return nil
 	}
