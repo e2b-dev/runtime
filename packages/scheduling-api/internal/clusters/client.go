@@ -4,16 +4,13 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"time"
 
-	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/keepalive"
 	"google.golang.org/protobuf/types/known/emptypb"
 
-	grpcshared "github.com/e2b-dev/infra/packages/shared/pkg/grpc"
+	"github.com/e2b-dev/infra/packages/shared/pkg/clusters/instances"
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -30,7 +27,7 @@ type NodeClient struct {
 // NewNodeClient connects lazily to address ("host:port") with creds: the
 // connection is made on the first call, so an unreachable node is not an error here.
 func NewNodeClient(tel *telemetry.Client, address string, creds credentials.TransportCredentials) (*NodeClient, error) {
-	conn, err := grpc.NewClient(address, DialOptions(tel, creds)...)
+	conn, err := grpc.NewClient(address, instances.DialOptions(tel, creds)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create node client for %s: %w", address, err)
 	}
@@ -48,28 +45,6 @@ func NewSharedNodeClient(conn *grpc.ClientConn, release func(), opts ...grpc.Cal
 func Dialer(tel *telemetry.Client, creds credentials.TransportCredentials) DialFunc {
 	return func(_ context.Context, item servicediscovery.Instance) (*NodeClient, error) {
 		return NewNodeClient(tel, item.Address(), creds)
-	}
-}
-
-// DialOptions are the options every node connection uses: telemetry,
-// keepalive and creds.
-func DialOptions(tel *telemetry.Client, creds credentials.TransportCredentials) []grpc.DialOption {
-	return []grpc.DialOption{
-		grpc.WithStatsHandler(
-			otelgrpc.NewClientHandler(
-				otelgrpc.WithTracerProvider(tel.TracerProvider),
-				otelgrpc.WithMeterProvider(tel.MeterProvider),
-				grpcshared.WithSandboxClientMetricAttributes(),
-			),
-		),
-		grpc.WithKeepaliveParams(
-			keepalive.ClientParameters{
-				Time:                30 * time.Second,
-				Timeout:             5 * time.Second,
-				PermitWithoutStream: true,
-			},
-		),
-		grpc.WithTransportCredentials(creds),
 	}
 }
 

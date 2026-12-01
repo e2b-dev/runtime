@@ -30,6 +30,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	edgeapi "github.com/e2b-dev/infra/packages/shared/pkg/http/edge"
+	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
@@ -64,15 +65,14 @@ func echoRoutingEndpoint(t *testing.T) string {
 	return lis.Addr().String()
 }
 
-// newTestRemoteConnections pools connections to an echoRoutingEndpoint for the
-// given cluster.
-func newTestRemoteConnections(t *testing.T, flags *featureflags.Client, clusterID uuid.UUID) *edge.Connections {
+func newTestRemote(t *testing.T, flags *featureflags.Client, clusterID uuid.UUID) *edge.Cluster {
 	t.Helper()
 
-	connections := newRemoteConnections(telemetry.NewNoopClient(), flags, clusterID, echoRoutingEndpoint(t), false)
-	t.Cleanup(func() { _ = connections.Close() })
+	remote, err := edge.NewCluster(telemetry.NewNoopClient(), clusterID, echoRoutingEndpoint(t), false, "", featureflags.RemoteClusterConnectionLimits(flags, clusterID))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = remote.Close() })
 
-	return connections
+	return remote
 }
 
 // Closing one instance must retire only that instance: its calls fail and it
@@ -81,12 +81,12 @@ func newTestRemoteConnections(t *testing.T, flags *featureflags.Client, clusterI
 func TestRemoteConnections_ClosingAnInstanceLeavesTheConnectionOpen(t *testing.T) {
 	t.Parallel()
 
-	connections := newTestRemoteConnections(t, nil, uuid.New())
+	connections := newTestRemote(t, nil, uuid.New())
 
 	// Put two instances on each connection of the minimum pool.
 	clients := make([]*GRPCClient, 0, 2*featureflags.RemoteClusterMinConnectionsFlag.Fallback())
 	for i := range 2 * featureflags.RemoteClusterMinConnectionsFlag.Fallback() {
-		client, err := remoteInstanceClient(t.Context(), connections, edge.Authorization{ServiceInstanceID: fmt.Sprintf("svc-%d", i)})
+		client, err := remoteInstanceClient(t.Context(), connections, servicediscovery.Instance{WorkloadID: fmt.Sprintf("svc-%d", i)})
 		require.NoError(t, err)
 
 		clients = append(clients, client)
@@ -108,7 +108,7 @@ func TestRemoteConnections_ClosingAnInstanceLeavesTheConnectionOpen(t *testing.T
 
 	// Every other connection still carries two instances, so the freed slot is
 	// the least used.
-	next, err := remoteInstanceClient(t.Context(), connections, edge.Authorization{ServiceInstanceID: "svc-next"})
+	next, err := remoteInstanceClient(t.Context(), connections, servicediscovery.Instance{WorkloadID: "svc-next"})
 	require.NoError(t, err)
 	assert.Same(t, closed.Connection, next.Connection, "the freed slot is reused")
 }
@@ -132,11 +132,11 @@ func TestRemoteConnections_FlagsSizeThePoolPerCluster(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
 
-	connections := newTestRemoteConnections(t, flags, clusterID)
+	connections := newTestRemote(t, flags, clusterID)
 
 	perConnection := map[*grpc.ClientConn]int{}
 	for i := range 5 {
-		client, err := remoteInstanceClient(t.Context(), connections, edge.Authorization{ServiceInstanceID: fmt.Sprintf("svc-%d", i)})
+		client, err := remoteInstanceClient(t.Context(), connections, servicediscovery.Instance{WorkloadID: fmt.Sprintf("svc-%d", i)})
 		require.NoError(t, err)
 
 		perConnection[client.Connection]++

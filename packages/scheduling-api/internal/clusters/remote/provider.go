@@ -3,23 +3,16 @@ package remote
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"fmt"
-	"net/http"
 	"sync"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/e2b-dev/infra/packages/scheduling-api/internal/clusters"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters/edge"
-	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/clusters/management"
-	edgeapi "github.com/e2b-dev/infra/packages/shared/pkg/http/edge"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -97,52 +90,24 @@ func revisionOf(registered *management.Cluster) string {
 }
 
 func (p *Provider) newCluster(id uuid.UUID, revision string, registered *management.Cluster) (clusters.Cluster, error) {
-	endpoint, endpointTLS, token := registered.GetEndpoint(), registered.GetEndpointTls(), registered.GetToken()
-
-	scheme := "http"
-	if endpointTLS {
-		scheme = "https"
-	}
-
-	httpClient, err := edgeapi.NewClientWithResponses(scheme+"://"+endpoint, edgeapi.WithRequestEditorFn(func(_ context.Context, req *http.Request) error {
-		req.Header.Set(consts.EdgeApiAuthHeader, token)
-
-		return nil
-	}))
+	remote, err := edge.NewCluster(p.tel, id, registered.GetEndpoint(), registered.GetEndpointTls(), registered.GetToken(), featureflags.RemoteClusterConnectionLimits(p.featureFlags, id))
 	if err != nil {
-		return clusters.Cluster{}, fmt.Errorf("failed to create edge client for %s: %w", endpoint, err)
+		return clusters.Cluster{}, err
 	}
-
-	limits := func(ctx context.Context) (int, int) {
-		return featureflags.GetRemoteClusterConnectionLimits(ctx, p.featureFlags, featureflags.ClusterContext(id))
-	}
-	conns := edge.NewConnections(id, endpoint, func() []grpc.DialOption { return p.dialOptions(endpoint, endpointTLS) }, limits)
 
 	return clusters.Cluster{
 		ID:        id,
 		Revision:  revision,
-		Discovery: servicediscovery.NewRemote(httpClient),
+		Discovery: remote.Discovery,
 		Dial: func(ctx context.Context, item servicediscovery.Instance) (*clusters.NodeClient, error) {
-			conn, release, err := conns.Acquire(ctx)
+			conn, release, auth, err := remote.Acquire(ctx, item)
 			if err != nil {
 				return nil, err
 			}
-			auth := edge.Authorization{Token: token, ServiceInstanceID: item.WorkloadID, TLS: endpointTLS}
 
-			return clusters.NewSharedNodeClient(conn, release, grpc.PerRPCCredentials(auth)), nil
+			return clusters.NewSharedNodeClient(conn, release, auth), nil
 		},
-		Close:   conns.Close,
+		Close:   remote.Close,
 		Proxied: true,
 	}, nil
-}
-
-func (p *Provider) dialOptions(endpoint string, endpointTLS bool) []grpc.DialOption {
-	if !endpointTLS {
-		return clusters.DialOptions(p.tel, insecure.NewCredentials())
-	}
-
-	// AWS ALB terminates TLS with 1.2 by default.
-	creds := credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
-
-	return append(clusters.DialOptions(p.tel, creds), grpc.WithAuthority(endpoint))
 }

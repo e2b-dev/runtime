@@ -28,18 +28,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
-// The remote proxy routes on the service id, which is the discovered ID. Given
-// the machine instead, a call lands on whatever is running there now.
-func TestRemoteInstanceAuthorization_RoutesOnTheProcess(t *testing.T) {
-	t.Parallel()
-
-	auth := remoteInstanceAuthorization("shh", true, servicediscovery.Instance{WorkloadID: "svc-aaa", NodeID: "remote-node-1"})
-
-	assert.Equal(t, "svc-aaa", auth.ServiceInstanceID)
-	assert.Equal(t, "shh", auth.Token)
-	assert.True(t, auth.TLS)
-}
-
 // Cluster.Start's mode decides whether discovery runs immediately or waits for
 // the first scheduled tick. A startup remote already applied its snapshot, so
 // running one immediately would be a second, overlapping discovery round.

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"net/http"
 	"sync"
 	"time"
 
@@ -24,7 +23,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
-	api "github.com/e2b-dev/infra/packages/shared/pkg/http/edge"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs/loki"
 	"github.com/e2b-dev/infra/packages/shared/pkg/machineinfo"
@@ -58,9 +56,9 @@ type Cluster struct {
 	builderPick sync.Mutex
 	resources   ClusterResource
 
-	// connections are shared by a remote cluster's instances; nil for the
-	// local cluster, whose instances each hold their own.
-	connections *edge.Connections
+	// remote is shared by a remote cluster's instances; nil for the local
+	// cluster, whose instances each hold their own connection.
+	remote *edge.Cluster
 }
 
 var (
@@ -149,7 +147,7 @@ func newLocalCluster(
 
 	instanceCreation := func(ctx context.Context, item servicediscovery.Instance) (*Instance, error) {
 		// For local cluster we are doing direct connection to instance IP and API port and without additional cluster auth.
-		client, err := createClient(tel, item.Address(), false, localCreds)
+		client, err := createClient(tel, item.Address(), localCreds)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create cluster instance client: %w", err)
 		}
@@ -170,14 +168,6 @@ func newLocalCluster(
 	return c
 }
 
-// remoteInstanceAuthorization routes a call through the remote proxy to one
-// instance. The discovery ID is that instance's service id: the edge API
-// reports it per run, which is what the proxy keys on — the machine would send
-// the call to whatever is on it now.
-func remoteInstanceAuthorization(secret string, tls bool, sd servicediscovery.Instance) edge.Authorization {
-	return edge.Authorization{Token: secret, TLS: tls, ServiceInstanceID: sd.WorkloadID}
-}
-
 // SecretsManagementFor returns the pooled client only while its connection
 // and signing key match the registry record read for this request.
 func (c *Cluster) SecretsManagementFor(endpoint string, tls bool, token string) management.SecretManagementServiceClient {
@@ -192,37 +182,15 @@ func newRemoteCluster(tel *telemetry.Client, featureFlags *featureflags.Client, 
 	clusterID, endpoint, endpointTLS, secret := cluster.ID, cluster.Endpoint, cluster.EndpointTls, cluster.Token
 	authOrgID := utils.FromPtr(cluster.AuthOrgID)
 
-	scheme := "http"
-	if endpointTLS {
-		scheme = "https"
-	}
-
-	endpointBaseUrl := fmt.Sprintf("%s://%s", scheme, endpoint)
-
-	httpClient, err := api.NewClientWithResponses(
-		endpointBaseUrl,
-		func(c *api.Client) error {
-			c.RequestEditors = append(
-				c.RequestEditors,
-				func(_ context.Context, req *http.Request) error {
-					req.Header.Set(consts.EdgeApiAuthHeader, secret)
-
-					return nil
-				},
-			)
-
-			return nil
-		},
-	)
+	remote, err := edge.NewCluster(tel, clusterID, endpoint, endpointTLS, secret, featureflags.RemoteClusterConnectionLimits(featureFlags, clusterID))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create http client: %w", err)
 	}
 
-	connections := newRemoteConnections(tel, featureFlags, clusterID, endpoint, endpointTLS)
 	instanceCreation := func(ctx context.Context, item servicediscovery.Instance) (*Instance, error) {
 		// A remote cluster is reached through an endpoint acting as a gRPC proxy,
 		// which handles auth and routing for us.
-		client, err := remoteInstanceClient(ctx, connections, remoteInstanceAuthorization(secret, endpointTLS, item))
+		client, err := remoteInstanceClient(ctx, remote, item)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create cluster instance client: %w", err)
 		}
@@ -230,20 +198,20 @@ func newRemoteCluster(tel *telemetry.Client, featureFlags *featureflags.Client, 
 		return newInstance(ctx, clusterID, item, client)
 	}
 
-	set := instances.NewSet(clusterID, servicediscovery.NewRemote(httpClient), instanceCreation, nil)
+	set := instances.NewSet(clusterID, remote.Discovery, instanceCreation, nil)
 
 	c := NewCluster(
 		clusterID,
 		cluster.SandboxProxyDomain,
 		authOrgID,
 		set,
-		newRemoteClusterResourceProvider(clusterID, set, httpClient),
+		newRemoteClusterResourceProvider(clusterID, set, remote.HTTP),
 	)
 	c.edgeToken, c.endpoint, c.endpointTLS = secret, endpoint, endpointTLS
-	c.connections = connections
+	c.remote = remote
 	c.secretStoreToken = cluster.SecretStoreToken
 	if endpointTLS && cluster.SecretStoreToken != "" && cluster.SecretStoreToken != secret {
-		opts := append(dialOptions(tel, endpoint, true, nil), grpc.WithChainUnaryInterceptor(secretmanagementauth.Sign(cluster.SecretStoreToken)), grpc.WithDisableRetry())
+		opts := append(edge.DialOptions(tel, endpoint, true), grpc.WithChainUnaryInterceptor(secretmanagementauth.Sign(cluster.SecretStoreToken)), grpc.WithDisableRetry())
 		conn, err := grpc.NewClient(endpoint, opts...)
 		if err != nil {
 			return nil, fmt.Errorf("configure cluster secret management: %w", err)
@@ -284,8 +252,8 @@ func (c *Cluster) Close(ctx context.Context) error {
 			logger.L().Error(ctx, "Failed to close cluster secret management connection", zap.Error(err), logger.WithClusterID(c.ID))
 		}
 	}
-	if c.connections != nil {
-		if closeErr := c.connections.Close(); closeErr != nil {
+	if c.remote != nil {
+		if closeErr := c.remote.Close(); closeErr != nil {
 			logger.L().Error(ctx, "Failed to close remote cluster connections during cluster closing",
 				zap.Error(closeErr),
 				logger.WithClusterID(c.ID),

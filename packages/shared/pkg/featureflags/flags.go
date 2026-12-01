@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"go.opentelemetry.io/otel/attribute"
@@ -2123,12 +2124,17 @@ func GetExtraCompatibleNodeModels(ctx context.Context, ff *Client, contexts ...l
 	return extra
 }
 
-// GetRemoteClusterConnectionLimits reads RemoteClusterMinConnectionsFlag and
-// RemoteClusterInstancesPerConnectionFlag, or their fallbacks without a client.
-func GetRemoteClusterConnectionLimits(ctx context.Context, ff *Client, contexts ...ldcontext.Context) (minConnections, instancesPerConnection int) {
-	if ff == nil {
-		return RemoteClusterMinConnectionsFlag.Fallback(), RemoteClusterInstancesPerConnectionFlag.Fallback()
-	}
+// RemoteClusterConnectionLimits reads RemoteClusterMinConnectionsFlag and
+// RemoteClusterInstancesPerConnectionFlag for one cluster on each call, or
+// their fallbacks without a client.
+func RemoteClusterConnectionLimits(ff *Client, clusterID uuid.UUID) func(ctx context.Context) (minConnections, instancesPerConnection int) {
+	return func(ctx context.Context) (int, int) {
+		if ff == nil {
+			return RemoteClusterMinConnectionsFlag.Fallback(), RemoteClusterInstancesPerConnectionFlag.Fallback()
+		}
 
-	return ff.IntFlag(ctx, RemoteClusterMinConnectionsFlag, contexts...), ff.IntFlag(ctx, RemoteClusterInstancesPerConnectionFlag, contexts...)
+		cluster := ClusterContext(clusterID)
+
+		return ff.IntFlag(ctx, RemoteClusterMinConnectionsFlag, cluster), ff.IntFlag(ctx, RemoteClusterInstancesPerConnectionFlag, cluster)
+	}
 }
