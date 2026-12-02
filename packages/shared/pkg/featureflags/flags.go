@@ -1554,8 +1554,8 @@ var (
 	//                  whenever it differs from the sandbox's built-with version
 	//                  (no per-publish flag edits needed).
 	//   "<version>"  — pin a specific staged binary, in either layout beside the
-	//                  promoted one: the flat /fc-envd/envd.<version> sibling or
-	//                  the release bucket's /fc-envd/<version>/envd directory.
+	//                  promoted one: the release bucket's /fc-envd/<version>/envd
+	//                  directory, or the legacy flat /fc-envd/envd.<version> sibling.
 	//                  Release names may carry dots and hyphens (v0.7.0,
 	//                  v0.8.0-rc1); legacy git-SHA suffixes keep resolving while
 	//                  the old envd.<sha> objects age out.
@@ -1910,8 +1910,11 @@ func envdUpgradeCandidate(ctx context.Context, target, hostEnvdPath string, stat
 		candidate = hostEnvdPath
 	default:
 		// A concrete version id -> the staged binary next to the promoted one,
-		// in either layout: the flat "envd.<id>" sibling or the release
-		// bucket's "<id>/envd" directory. The flag value becomes both a
+		// in either layout: the release bucket's "<id>/envd" directory, then
+		// the legacy flat "envd.<id>" sibling. The release layout goes first
+		// because current mounts carry only it, and a FUSE mount does not cache
+		// a missing path: checking the flat name first cost a remote lookup on
+		// every resume. The flag value becomes both a
 		// filesystem path and an exec target (version probing runs
 		// `<candidate> -version`), so reject anything that isn't a bare
 		// identifier: a value with path separators (e.g. "../../bin/sh") would
@@ -1921,7 +1924,7 @@ func envdUpgradeCandidate(ctx context.Context, target, hostEnvdPath string, stat
 			return "", "invalid_target"
 		}
 		dir := filepath.Dir(hostEnvdPath)
-		for _, c := range []string{filepath.Join(dir, "envd."+target), filepath.Join(dir, target, "envd")} {
+		for _, c := range []string{filepath.Join(dir, target, "envd"), filepath.Join(dir, "envd."+target)} {
 			_, err := stat(ctx, c)
 			if err == nil {
 				candidate = c
