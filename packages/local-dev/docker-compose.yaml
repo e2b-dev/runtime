@@ -39,7 +39,7 @@ services:
       retries: 12  # try for 2 minutes
 
   memcached:
-    image: memcached:1.6.44
+    image: memcached:1.6.45
     container_name: memcached
     ports:
       - "11211:11211"
