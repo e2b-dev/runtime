@@ -193,6 +193,27 @@ type FreezeResult struct {
 // FreezeResultMode Which sweep actually ran. Echoed back rather than inferred from the flag, so a caller can tell that envd honoured what it asked for
 type FreezeResultMode string
 
+// MemoryReclaimResult The guest memory envd's limit is computed from and what the user and PTY cgroups hold, after any reclaim
+type MemoryReclaimResult struct {
+	// ElapsedMs Wall-clock time of the call, in milliseconds
+	ElapsedMs *int64 `json:"elapsedMs,omitempty"`
+
+	// MemTotal MemTotal now, in bytes
+	MemTotal int64 `json:"memTotal"`
+
+	// ReclaimError Why the reclaim stopped short, empty when it reclaimed what was asked or nothing was asked
+	ReclaimError *string `json:"reclaimError,omitempty"`
+
+	// Reclaimed How much the user and PTY cgroups' memory.current fell during the reclaim, in bytes
+	Reclaimed *int64 `json:"reclaimed,omitempty"`
+
+	// Reserve What envd's limit holds back from MemTotal now, in bytes; at a smaller size it holds back no more
+	Reserve int64 `json:"reserve"`
+
+	// Used What the guest's workload needs resident, in bytes, after the reclaim - the larger of the user and PTY cgroups' memory.current less their inactive page cache (kept on a guest with swap) and the guest's MemTotal less MemAvailable, plus swapped-out memory
+	Used int64 `json:"used"`
+}
+
 // Metrics Resource usage metrics
 type Metrics struct {
 	// CpuCount Number of CPU cores online
@@ -407,6 +428,16 @@ type PostInitJSONBody struct {
 // PostInitJSONBodyThaw defines model for PostInitJSONBody.Thaw.
 type PostInitJSONBodyThaw string
 
+// PostMemoryReclaimParams defines parameters for PostMemoryReclaim.
+type PostMemoryReclaimParams struct {
+	// Bytes How much memory to reclaim before reading, in bytes, through the root
+	// cgroup's memory.reclaim: only inactive page cache, and only what is not free
+	// already, so the call may reclaim less; that is reported, not failed. A guest
+	// with swap reclaims nothing, because there the kernel would also swap out the
+	// processes' memory. Omitted or non-positive reclaims nothing.
+	Bytes *int64 `form:"bytes,omitempty" json:"bytes,omitempty"`
+}
+
 // PostFilesMultipartRequestBody defines body for PostFiles for multipart/form-data ContentType.
 type PostFilesMultipartRequestBody PostFilesMultipartBody
 
@@ -598,6 +629,11 @@ type ClientInterface interface {
 	//
 	// Corresponds with POST /init (the `PostInit` operationId).
 	PostInit(ctx context.Context, body PostInitJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// PostMemoryReclaim Report the memory the guest's workload needs resident and, when asked, reclaim page cache first, so the host can pick a memory size to shrink the guest to without the guest, or the limit envd recomputes, landing below what the processes use. Best-effort.
+	//
+	// Corresponds with POST /memory/reclaim (the `PostMemoryReclaim` operationId).
+	PostMemoryReclaim(ctx context.Context, params *PostMemoryReclaimParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// GetMetrics Service stats
 	//
@@ -829,6 +865,21 @@ func (c *Client) PostInitWithBody(ctx context.Context, contentType string, body 
 // Corresponds with POST /init (the `PostInit` operationId).
 func (c *Client) PostInit(ctx context.Context, body PostInitJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewPostInitRequest(c.Server, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// PostMemoryReclaim Report the memory the guest's workload needs resident and, when asked, reclaim page cache first, so the host can pick a memory size to shrink the guest to without the guest, or the limit envd recomputes, landing below what the processes use. Best-effort.
+//
+// Corresponds with POST /memory/reclaim (the `PostMemoryReclaim` operationId).
+func (c *Client) PostMemoryReclaim(ctx context.Context, params *PostMemoryReclaimParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewPostMemoryReclaimRequest(c.Server, params)
 	if err != nil {
 		return nil, err
 	}
@@ -1344,6 +1395,60 @@ func NewPostInitRequestWithBody(server string, contentType string, body io.Reade
 	return req, nil
 }
 
+// NewPostMemoryReclaimRequest constructs an http.Request for the PostMemoryReclaim method
+func NewPostMemoryReclaimRequest(server string, params *PostMemoryReclaimParams) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/memory/reclaim"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		// queryValues collects non-styled parameters (passthrough, JSON)
+		// that are safe to round-trip through url.Values.Encode().
+		queryValues := queryURL.Query()
+		// rawQueryFragments collects pre-encoded query fragments from
+		// styled parameters, preserving literal commas as delimiters
+		// per the OpenAPI spec (e.g. "color=blue,black,brown").
+		var rawQueryFragments []string
+
+		if params.Bytes != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "bytes", *params.Bytes, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "integer", Format: "int64"}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if encoded := queryValues.Encode(); encoded != "" {
+			rawQueryFragments = append(rawQueryFragments, encoded)
+		}
+		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 // NewGetMetricsRequest constructs an http.Request for the GetMetrics method
 func NewGetMetricsRequest(server string) (*http.Request, error) {
 	var err error
@@ -1564,6 +1669,13 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with POST /init (the `PostInit` operationId).
 	PostInitWithResponse(ctx context.Context, body PostInitJSONRequestBody, reqEditors ...RequestEditorFn) (*PostInitResponse, error)
+
+	// PostMemoryReclaimWithResponse Report the memory the guest's workload needs resident and, when asked, reclaim page cache first, so the host can pick a memory size to shrink the guest to without the guest, or the limit envd recomputes, landing below what the processes use. Best-effort.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /memory/reclaim (the `PostMemoryReclaim` operationId).
+	PostMemoryReclaimWithResponse(ctx context.Context, params *PostMemoryReclaimParams, reqEditors ...RequestEditorFn) (*PostMemoryReclaimResponse, error)
 
 	// GetMetricsWithResponse Service stats
 	//
@@ -2091,6 +2203,54 @@ func (r PostInitResponse) ContentType() string {
 	return ""
 }
 
+type PostMemoryReclaimResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *MemoryReclaimResult
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalServerError
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r PostMemoryReclaimResponse) GetJSON200() *MemoryReclaimResult {
+	return r.JSON200
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r PostMemoryReclaimResponse) GetJSON500() *InternalServerError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r PostMemoryReclaimResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r PostMemoryReclaimResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r PostMemoryReclaimResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r PostMemoryReclaimResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type GetMetricsResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -2366,6 +2526,19 @@ func (c *ClientWithResponses) PostInitWithResponse(ctx context.Context, body Pos
 		return nil, err
 	}
 	return ParsePostInitResponse(rsp)
+}
+
+// PostMemoryReclaimWithResponse Report the memory the guest's workload needs resident and, when asked, reclaim page cache first, so the host can pick a memory size to shrink the guest to without the guest, or the limit envd recomputes, landing below what the processes use. Best-effort.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /memory/reclaim (the `PostMemoryReclaim` operationId).
+func (c *ClientWithResponses) PostMemoryReclaimWithResponse(ctx context.Context, params *PostMemoryReclaimParams, reqEditors ...RequestEditorFn) (*PostMemoryReclaimResponse, error) {
+	rsp, err := c.PostMemoryReclaim(ctx, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePostMemoryReclaimResponse(rsp)
 }
 
 // GetMetricsWithResponse Service stats
@@ -2786,6 +2959,39 @@ func ParsePostInitResponse(rsp *http.Response) (*PostInitResponse, error) {
 			headers.XEnvdThaw = &value
 		}
 		response.Headers204 = &headers
+	}
+
+	return response, nil
+}
+
+// ParsePostMemoryReclaimResponse parses an HTTP response from a PostMemoryReclaimWithResponse call
+func ParsePostMemoryReclaimResponse(rsp *http.Response) (*PostMemoryReclaimResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &PostMemoryReclaimResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest MemoryReclaimResult
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalServerError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
 	}
 
 	return response, nil

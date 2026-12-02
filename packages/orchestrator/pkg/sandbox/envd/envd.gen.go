@@ -186,6 +186,27 @@ type FreezeResult struct {
 // FreezeResultMode Which sweep actually ran. Echoed back rather than inferred from the flag, so a caller can tell that envd honoured what it asked for
 type FreezeResultMode string
 
+// MemoryReclaimResult The guest memory envd's limit is computed from and what the user and PTY cgroups hold, after any reclaim
+type MemoryReclaimResult struct {
+	// ElapsedMs Wall-clock time of the call, in milliseconds
+	ElapsedMs int64 `json:"elapsedMs,omitempty"`
+
+	// MemTotal MemTotal now, in bytes
+	MemTotal int64 `json:"memTotal"`
+
+	// ReclaimError Why the reclaim stopped short, empty when it reclaimed what was asked or nothing was asked
+	ReclaimError string `json:"reclaimError,omitempty"`
+
+	// Reclaimed How much the user and PTY cgroups' memory.current fell during the reclaim, in bytes
+	Reclaimed int64 `json:"reclaimed,omitempty"`
+
+	// Reserve What envd's limit holds back from MemTotal now, in bytes; at a smaller size it holds back no more
+	Reserve int64 `json:"reserve"`
+
+	// Used What the guest's workload needs resident, in bytes, after the reclaim - the larger of the user and PTY cgroups' memory.current less their inactive page cache (kept on a guest with swap) and the guest's MemTotal less MemAvailable, plus swapped-out memory
+	Used int64 `json:"used"`
+}
+
 // Metrics Resource usage metrics
 type Metrics struct {
 	// CpuCount Number of CPU cores online
@@ -399,6 +420,16 @@ type PostInitJSONBody struct {
 
 // PostInitJSONBodyThaw defines model for PostInitJSONBody.Thaw.
 type PostInitJSONBodyThaw string
+
+// PostMemoryReclaimParams defines parameters for PostMemoryReclaim.
+type PostMemoryReclaimParams struct {
+	// Bytes How much memory to reclaim before reading, in bytes, through the root
+	// cgroup's memory.reclaim: only inactive page cache, and only what is not free
+	// already, so the call may reclaim less; that is reported, not failed. A guest
+	// with swap reclaims nothing, because there the kernel would also swap out the
+	// processes' memory. Omitted or non-positive reclaims nothing.
+	Bytes int64 `form:"bytes,omitempty" json:"bytes,omitempty"`
+}
 
 // PostFilesMultipartRequestBody defines body for PostFiles for multipart/form-data ContentType.
 type PostFilesMultipartRequestBody PostFilesMultipartBody
