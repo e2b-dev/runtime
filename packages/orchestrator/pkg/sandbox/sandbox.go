@@ -2191,9 +2191,11 @@ func (f *Factory) ResumeSandbox(
 		// (SameVersionTemplate drops it), so with source=last-cycle/both the
 		// last-cycle diff usually runs alone. When both exist, the small init
 		// trace runs first and last-cycle follows it (a barrier), keeping the
-		// large last-cycle fetch off the resume-critical path.
+		// large last-cycle fetch off the resume-critical path. A memfile still
+		// copied from a migration source is prefetched the same way, as
+		// background reads (see resumePrefetchContext).
 		source := f.featureFlags.StringFlag(ctx, featureflags.ResumePrefetchSourceFlag, sandboxLDContext(runtime, config))
-		useInit, useLastCycle := selectResumePrefetch(source, block.NodeLocalDiffPending(memfile))
+		useInit, useLastCycle := selectResumePrefetch(source)
 
 		var initMapping *metadata.MemoryPrefetchMapping
 		if useInit && meta.Prefetch != nil {
@@ -2244,6 +2246,7 @@ func (f *Factory) ResumeSandbox(
 
 		telemetry.ReportEvent(ctx, "starting prefetcher")
 
+		readCtx := resumePrefetchContext(prefetchCtx, memfile)
 		go func() {
 			// Init trace first, prefaulted (prod behavior). Start blocks until
 			// its fetch+copy complete, so it acts as a barrier before the
@@ -2251,7 +2254,7 @@ func (f *Factory) ResumeSandbox(
 			if initMapping != nil {
 				p := prefetch.New(sbxLogger, memfile, fcUffd, initMapping, f.featureFlags)
 				p.RestorePaused = ropts.vmPaused
-				if err := p.Start(prefetchCtx); err != nil {
+				if err := p.Start(readCtx); err != nil {
 					sbxLogger.Error(ctx, "failed to start init prefetcher", zap.Error(err))
 				}
 			}
@@ -2261,7 +2264,7 @@ func (f *Factory) ResumeSandbox(
 				p := prefetch.New(sbxLogger, memfile, fcUffd, lastCycleMapping, f.featureFlags)
 				p.RestorePaused = ropts.vmPaused
 				p.Prefault = false
-				if err := p.Start(prefetchCtx); err != nil {
+				if err := p.Start(readCtx); err != nil {
 					sbxLogger.Error(ctx, "failed to start last-cycle prefetcher", zap.Error(err))
 				}
 			}

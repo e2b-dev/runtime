@@ -127,7 +127,14 @@ func (c *Chunker) Slice(ctx context.Context, off, length int64, upstream storage
 			return nil, fmt.Errorf("failed to locate chunk for offset %d: %w", cur, lerr)
 		}
 		chunkEnd := chunkOff + chunkLen
-		rangeEnd := min(end, chunkEnd)
+		var rangeEnd int64
+		if c.nodeLocal && storage.IsBackgroundRead(ctx) {
+			// Keep the prefetch worker on this chunk until it is cached, even
+			// when the requested page is near the start of the stream.
+			rangeEnd = chunkEnd
+		} else {
+			rangeEnd = min(end, chunkEnd)
+		}
 		s, err := c.fetch(ctx, cur, rangeEnd-cur, upstream, ft)
 		if err != nil {
 			c.metrics.ChunkSliceTimerFactory.Record(ctx, time.Since(sliceStart), 0, storage.ErrAttrs(c.objType, s, ct, err))

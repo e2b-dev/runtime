@@ -3,11 +3,14 @@
 package sandbox
 
 import (
+	"context"
 	"slices"
 
 	"github.com/google/uuid"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/units"
 )
@@ -24,17 +27,32 @@ const (
 // traces the resume prefetcher replays. "init" (and any unknown value) keeps
 // today's behavior — replay only the build-time/harvested init trace — so the
 // default is a no-op-equivalent.
-func selectResumePrefetch(source string, nodeLocalPending bool) (useInit, useLastCycle bool) {
+func selectResumePrefetch(source string) (useInit, useLastCycle bool) {
 	switch source {
 	case resumePrefetchOff:
 		return false, false
 	case resumePrefetchLastCycle:
-		return false, !nodeLocalPending
+		return false, true
 	case resumePrefetchBoth:
-		return true, !nodeLocalPending
+		return true, true
 	default: // resumePrefetchInit and any unrecognized value
 		return true, false
 	}
+}
+
+// resumePrefetchContext marks the resume prefetch of a memfile whose
+// node-local diff is still fetched from its peer as a background read, so its
+// fetches of that diff queue behind the guest's faults at this node's receive
+// budget and at the peer. A guest fault that joins one of them promotes it.
+// Only the node-local diff's reads act on the mark: the memfile's other
+// layers, and every other resume, prefetch as before.
+func resumePrefetchContext(ctx context.Context, memfile block.ReadonlyDevice) context.Context {
+	if !block.NodeLocalDiffPending(memfile) {
+		return ctx
+	}
+	ctx, _ = storage.WithBackgroundRead(ctx)
+
+	return ctx
 }
 
 // capResumePrefetch bounds a prefetch mapping to at most maxMiB of blocks,

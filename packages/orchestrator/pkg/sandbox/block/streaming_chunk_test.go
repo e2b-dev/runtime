@@ -800,6 +800,31 @@ func TestNodeLocalChunkLastBlockWaitsForTheStreamsEnd(t *testing.T) {
 	}
 }
 
+// A speculative read of the first page must account for the rest of the
+// chunk's transfer. Demand for that same page can use it as soon as it arrives.
+func TestNodeLocalPrefetchWaitsForChunkCompletion(t *testing.T) {
+	t.Parallel()
+
+	data := makeTestData(testFileSize)
+	ended := errors.New("stream ended without its status")
+	for _, background := range []bool{true, false} {
+		c := newTestChunker(t, int64(len(data)))
+		c.UseNodeLocalRanges()
+		ctx := t.Context()
+		if background {
+			ctx, _ = storage.WithBackgroundRead(ctx)
+		}
+		got, err := c.Slice(ctx, 0, testBlockSize, endFailingOpener{data: data, err: ended}, nil)
+		if background {
+			require.ErrorIs(t, err, ended)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, data[:testBlockSize], got)
+		}
+		require.NoError(t, c.Close())
+	}
+}
+
 type expiringBackgroundProbe struct {
 	storage.RangeOpener
 
