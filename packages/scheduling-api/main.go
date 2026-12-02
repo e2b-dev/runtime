@@ -19,12 +19,14 @@ import (
 	"google.golang.org/grpc/health"
 	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 
+	"github.com/e2b-dev/infra/packages/scheduling-api/internal/clusters"
 	"github.com/e2b-dev/infra/packages/scheduling-api/internal/config"
 	"github.com/e2b-dev/infra/packages/scheduling-api/internal/server"
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 	"github.com/e2b-dev/infra/packages/shared/pkg/factories"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	e2bgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc"
+	nodepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/node"
 	reservationpb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/reservation"
 	statepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/state"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -184,7 +186,11 @@ func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, featur
 	}()
 
 	reservations := reservationsredis.NewReservationStorage(redisClient, storage.Notifier())
-	grpcServer, healthServer, err := newServer(tel, tlsConfig, reservations, storage)
+	var nodePool *clusters.Pool
+	if nodes != nil {
+		nodePool = nodes.pool
+	}
+	grpcServer, healthServer, err := newServer(tel, tlsConfig, reservations, storage, nodePool)
 	if err != nil {
 		_ = listener.Close()
 
@@ -231,8 +237,8 @@ func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, featur
 	return serveErr
 }
 
-func newServer(tel *telemetry.Client, tlsConfig mtls.ServerConfig, reservations sandboxtypes.ReservationStorage, storage sandboxtypes.Storage) (*grpc.Server, *health.Server, error) {
-	grpcServer, err := server.New(tel, tlsConfig, reservations, storage)
+func newServer(tel *telemetry.Client, tlsConfig mtls.ServerConfig, reservations sandboxtypes.ReservationStorage, storage sandboxtypes.Storage, nodePool *clusters.Pool) (*grpc.Server, *health.Server, error) {
+	grpcServer, err := server.New(tel, tlsConfig, reservations, storage, nodePool)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -240,6 +246,7 @@ func newServer(tel *telemetry.Client, tlsConfig mtls.ServerConfig, reservations 
 	healthv1.RegisterHealthServer(grpcServer, healthServer)
 	healthServer.SetServingStatus(reservationpb.ReservationService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
 	healthServer.SetServingStatus(statepb.StateService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
+	healthServer.SetServingStatus(nodepb.NodeService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
 
 	return grpcServer, healthServer, nil
 }

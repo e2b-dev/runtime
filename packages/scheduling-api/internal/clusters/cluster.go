@@ -120,6 +120,11 @@ func (c *Cluster) Close(ctx context.Context) error {
 	return nil
 }
 
+// Synced reports whether the cluster's nodes have been listed once.
+func (c *Cluster) Synced() bool {
+	return c.nodes.Synced()
+}
+
 func (c *Cluster) Nodes() []Node {
 	items := c.nodes.Items()
 	nodes := make([]Node, 0, len(items))

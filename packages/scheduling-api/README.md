@@ -3,7 +3,8 @@
 gRPC service for scheduling. It serves the start reservation service
 `e2b.scheduling.reservation.v1.ReservationService` and the sandbox state service
 `e2b.scheduling.state.v1.StateService` on the Redis data of the API: it connects to
-the same Redis and reads and writes the same keys. The API's sandbox store
+the same Redis and reads and writes the same keys. It also serves the node service
+`e2b.scheduling.node.v1.NodeService`. The API's sandbox store
 calls it when the `sandbox-state-scheduling-api` flag is on, which it is not by
 default.
 
@@ -111,14 +112,15 @@ configuration or the listener fails on start, the service closes what it
 opened and exits with an error.
 
 The standard gRPC health service then reports `SERVING` for `""`,
-`e2b.scheduling.reservation.v1.ReservationService` and
-`e2b.scheduling.state.v1.StateService`.
+`e2b.scheduling.reservation.v1.ReservationService`,
+`e2b.scheduling.state.v1.StateService` and
+`e2b.scheduling.node.v1.NodeService`.
 On `SIGTERM` or `SIGINT` all health statuses change to `NOT_SERVING` and node
 discovery starts to stop. The listener keeps serving for 10 s, then stops
 gracefully within 10 s. Then the service stops the sandbox store, waits for
 node discovery to stop and closes the Redis client.
 
-Node discovery does not change health or the RPCs. An invalid discovery
+With node discovery off, `NodeService` calls return `UNAVAILABLE`. An invalid discovery
 configuration fails startup; an unreachable cluster registry or node is only
 logged. Every 15 s the service logs `Cluster nodes changed` for each cluster
 whose node count, counts by status and role, or number of nodes that are not

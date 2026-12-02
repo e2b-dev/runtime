@@ -71,6 +71,11 @@ func (s *Set[T]) Sync(ctx context.Context) error {
 	return s.sync.Sync(ctx)
 }
 
+// Synced reports whether a sync round has finished.
+func (s *Set[T]) Synced() bool {
+	return s.sync.Synced()
+}
+
 // Close stops the sync loop and closes every member, waiting for all of them.
 func (s *Set[T]) Close(ctx context.Context) {
 	s.mu.Lock()

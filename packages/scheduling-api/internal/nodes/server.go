@@ -15,11 +15,12 @@ import (
 
 type Cluster interface {
 	Nodes() []clusters.Node
+	Synced() bool
 }
 
 type Pool[C Cluster] interface {
-	Clusters() []C
 	Get(id uuid.UUID) (C, bool)
+	Synced() bool
 }
 
 type Server[C Cluster] struct {
@@ -31,27 +32,29 @@ type Server[C Cluster] struct {
 var (
 	_ Pool[*clusters.Cluster]  = (*clusters.Pool)(nil)
 	_ nodepb.NodeServiceServer = (*Server[*clusters.Cluster])(nil)
+
+	errNotSynced    = status.Error(codes.Unavailable, "nodes are not synced yet")
+	errDiscoveryOff = status.Error(codes.Unavailable, "node discovery is off")
 )
 
+// NewServer returns a server whose every method fails with UNAVAILABLE when
+// pool is nil.
 func NewServer[C Cluster](pool Pool[C]) *Server[C] {
 	return &Server[C]{pool: pool}
 }
 
 func (s *Server[C]) ListNodes(_ context.Context, req *nodepb.ListNodesRequest) (*nodepb.ListNodesResponse, error) {
-	listed := s.pool.Clusters()
-	if req.HasClusterId() {
-		id, err := parseClusterID(req.GetClusterId())
-		if err != nil {
-			return nil, err
-		}
-		listed = nil
-		if cluster, ok := s.pool.Get(id); ok {
-			listed = []C{cluster}
-		}
+	id, err := parseClusterID(req.GetClusterId())
+	if err != nil {
+		return nil, err
+	}
+	cluster, ok, err := s.cluster(id)
+	if err != nil {
+		return nil, err
 	}
 
 	var nodes []*nodepb.Node
-	for _, cluster := range listed {
+	if ok {
 		for _, node := range cluster.Nodes() {
 			nodes = append(nodes, toProto(node))
 		}
@@ -96,7 +99,10 @@ func (s *Server[C]) find(clusterID, nodeID string) (clusters.Node, error) {
 		return clusters.Node{}, status.Error(codes.InvalidArgument, "node_id: must not be empty")
 	}
 
-	cluster, ok := s.pool.Get(id)
+	cluster, ok, err := s.cluster(id)
+	if err != nil {
+		return clusters.Node{}, err
+	}
 	if !ok {
 		return clusters.Node{}, status.Error(codes.NotFound, "cluster not found")
 	}
@@ -115,6 +121,22 @@ func (s *Server[C]) find(clusterID, nodeID string) (clusters.Node, error) {
 	default:
 		return clusters.Node{}, status.Error(codes.FailedPrecondition, "node ID matches more than one node")
 	}
+}
+
+func (s *Server[C]) cluster(id uuid.UUID) (C, bool, error) {
+	var zero C
+	if s.pool == nil {
+		return zero, false, errDiscoveryOff
+	}
+	// Read before Get, so a cluster that the first round adds after Get is
+	// reported as not synced, not as unknown.
+	poolSynced := s.pool.Synced()
+	cluster, ok := s.pool.Get(id)
+	if (!ok && !poolSynced) || (ok && !cluster.Synced()) {
+		return zero, false, errNotSynced
+	}
+
+	return cluster, ok, nil
 }
 
 func parseClusterID(clusterID string) (uuid.UUID, error) {

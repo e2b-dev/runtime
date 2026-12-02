@@ -255,7 +255,7 @@ func (x *ListNodesRequest) ClearClusterId() {
 type ListNodesRequest_builder struct {
 	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
 
-	// Unset lists the nodes of every cluster. An unknown cluster has no nodes.
+	// An unknown cluster has no nodes.
 	ClusterId *string
 }
 
@@ -660,10 +660,10 @@ const file_e2b_scheduling_node_v1_node_proto_rawDesc = "" +
 	"\x11discovery_node_id\x18\x04 \x01(\tR\x0fdiscoveryNodeId\x12*\n" +
 	"\x06status\x18\x05 \x01(\x0e2\x12.ServiceInfoStatusR\x06status\x12F\n" +
 	"\x11status_changed_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\x0fstatusChangedAt\x127\n" +
-	"\fservice_info\x18\a \x01(\v2\x14.ServiceInfoResponseR\vserviceInfo\"@\n" +
-	"\x10ListNodesRequest\x12,\n" +
+	"\fservice_info\x18\a \x01(\v2\x14.ServiceInfoResponseR\vserviceInfo\"C\n" +
+	"\x10ListNodesRequest\x12/\n" +
 	"\n" +
-	"cluster_id\x18\x01 \x01(\tB\r\xbaH\x05r\x03\xb0\x01\x01\xaa\x01\x02\b\x01R\tclusterId\"G\n" +
+	"cluster_id\x18\x01 \x01(\tB\x10\xbaH\b\xc8\x01\x01r\x03\xb0\x01\x01\xaa\x01\x02\b\x01R\tclusterId\"G\n" +
 	"\x11ListNodesResponse\x122\n" +
 	"\x05nodes\x18\x01 \x03(\v2\x1c.e2b.scheduling.node.v1.NodeR\x05nodes\"[\n" +
 	"\x0eGetNodeRequest\x12'\n" +

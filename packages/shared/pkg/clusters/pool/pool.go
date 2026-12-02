@@ -121,6 +121,11 @@ func (p *Pool[R, C]) Sync(ctx context.Context) error {
 	return p.sync.Sync(ctx)
 }
 
+// Synced reports whether a sync round has finished. A static pool never syncs.
+func (p *Pool[R, C]) Synced() bool {
+	return p.sync.Synced()
+}
+
 func (p *Pool[R, C]) Get(id uuid.UUID) (C, bool) {
 	item, ok := p.items.Get(id.String())
 

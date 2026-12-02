@@ -28,10 +28,13 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// The nodes of every cluster, as last synced. GetNode and SetNodeStatus look
+// The nodes of each cluster, as last synced. GetNode and SetNodeStatus look
 // up only nodes with the orchestrator role: NOT_FOUND for an unknown cluster
 // or node, FAILED_PRECONDITION when node_id matches more than one node.
+// Each method returns UNAVAILABLE when node discovery is off or before the
+// cluster it reads has synced once.
 type NodeServiceClient interface {
+	// Lists the nodes of one cluster.
 	ListNodes(ctx context.Context, in *ListNodesRequest, opts ...grpc.CallOption) (*ListNodesResponse, error)
 	GetNode(ctx context.Context, in *GetNodeRequest, opts ...grpc.CallOption) (*GetNodeResponse, error)
 	// Forwards the override to the node and returns the node's error
@@ -81,10 +84,13 @@ func (c *nodeServiceClient) SetNodeStatus(ctx context.Context, in *SetNodeStatus
 // All implementations must embed UnimplementedNodeServiceServer
 // for forward compatibility.
 //
-// The nodes of every cluster, as last synced. GetNode and SetNodeStatus look
+// The nodes of each cluster, as last synced. GetNode and SetNodeStatus look
 // up only nodes with the orchestrator role: NOT_FOUND for an unknown cluster
 // or node, FAILED_PRECONDITION when node_id matches more than one node.
+// Each method returns UNAVAILABLE when node discovery is off or before the
+// cluster it reads has synced once.
 type NodeServiceServer interface {
+	// Lists the nodes of one cluster.
 	ListNodes(context.Context, *ListNodesRequest) (*ListNodesResponse, error)
 	GetNode(context.Context, *GetNodeRequest) (*GetNodeResponse, error)
 	// Forwards the override to the node and returns the node's error

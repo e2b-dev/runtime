@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/e2b-dev/infra/packages/scheduling-api/internal/clusters"
 	"github.com/e2b-dev/infra/packages/scheduling-api/internal/server"
 	reservationpb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/reservation"
 	statepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/state"
@@ -114,16 +115,7 @@ func TestInvalidRequests(t *testing.T) {
 			client := newClient(t, fake)
 
 			err := tc.call(callContext(t), client)
-			require.Equal(t, codes.InvalidArgument, status.Code(err), err)
-			var fields []string
-			for _, detail := range status.Convert(err).Details() {
-				violations, ok := detail.(*validate.Violations)
-				require.True(t, ok, "detail %T", detail)
-				for _, violation := range violations.GetViolations() {
-					fields = append(fields, protovalidate.FieldPathString(violation.GetField()))
-				}
-			}
-			assert.Equal(t, []string{tc.field}, fields, "the validation interceptor reports the field")
+			assert.Equal(t, []string{tc.field}, violationFields(t, err), "the validation interceptor reports the field")
 			assert.Zero(t, fake.calls.Load())
 		})
 	}
@@ -223,19 +215,19 @@ func TestWaitForStartWaiting(t *testing.T) {
 func newClient(t *testing.T, reservations sandboxtypes.ReservationStorage) reservationpb.ReservationServiceClient {
 	t.Helper()
 
-	return reservationpb.NewReservationServiceClient(newConn(t, reservations, &fakeState{}))
+	return reservationpb.NewReservationServiceClient(newConn(t, reservations, &fakeState{}, nil))
 }
 
 func newStateClient(t *testing.T, storage sandboxtypes.Storage, options ...grpc.DialOption) statepb.StateServiceClient {
 	t.Helper()
 
-	return statepb.NewStateServiceClient(newConn(t, &fakeStorage{}, storage, options...))
+	return statepb.NewStateServiceClient(newConn(t, &fakeStorage{}, storage, nil, options...))
 }
 
-func newConn(t *testing.T, reservations sandboxtypes.ReservationStorage, storage sandboxtypes.Storage, options ...grpc.DialOption) *grpc.ClientConn {
+func newConn(t *testing.T, reservations sandboxtypes.ReservationStorage, storage sandboxtypes.Storage, nodePool *clusters.Pool, options ...grpc.DialOption) *grpc.ClientConn {
 	t.Helper()
 
-	grpcServer, err := server.New(telemetry.NewNoopClient(), mtls.ServerConfig{Mode: mtls.StaticMode(mtls.ModeOff)}, reservations, storage)
+	grpcServer, err := server.New(telemetry.NewNoopClient(), mtls.ServerConfig{Mode: mtls.StaticMode(mtls.ModeOff)}, reservations, storage, nodePool)
 	require.NoError(t, err)
 	listener := bufconn.Listen(1 << 20)
 	go func() { _ = grpcServer.Serve(listener) }()
@@ -249,6 +241,22 @@ func newConn(t *testing.T, reservations sandboxtypes.ReservationStorage, storage
 	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
 
 	return conn
+}
+
+func violationFields(t *testing.T, err error) []string {
+	t.Helper()
+
+	require.Equal(t, codes.InvalidArgument, status.Code(err), err)
+	var fields []string
+	for _, detail := range status.Convert(err).Details() {
+		violations, ok := detail.(*validate.Violations)
+		require.True(t, ok, "detail %T", detail)
+		for _, violation := range violations.GetViolations() {
+			fields = append(fields, protovalidate.FieldPathString(violation.GetField()))
+		}
+	}
+
+	return fields
 }
 
 func callContext(t *testing.T) context.Context {

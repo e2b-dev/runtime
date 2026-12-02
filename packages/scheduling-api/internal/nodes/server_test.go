@@ -2,9 +2,7 @@ package nodes_test
 
 import (
 	"context"
-	"maps"
 	"net"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -30,23 +28,36 @@ import (
 )
 
 type fakeCluster struct {
-	nodes []clusters.Node
+	nodes    []clusters.Node
+	unsynced bool
 }
 
 func (c fakeCluster) Nodes() []clusters.Node {
 	return c.nodes
 }
 
-type fakePool map[uuid.UUID]fakeCluster
-
-func (p fakePool) Clusters() []fakeCluster {
-	return slices.Collect(maps.Values(p))
+func (c fakeCluster) Synced() bool {
+	return !c.unsynced
 }
+
+type fakePool map[uuid.UUID]fakeCluster
 
 func (p fakePool) Get(id uuid.UUID) (fakeCluster, bool) {
 	cluster, ok := p[id]
 
 	return cluster, ok
+}
+
+func (p fakePool) Synced() bool {
+	return true
+}
+
+type unsyncedPool struct {
+	fakePool
+}
+
+func (unsyncedPool) Synced() bool {
+	return false
 }
 
 type fakeInfo struct {
@@ -92,7 +103,7 @@ func newNode(clusterID uuid.UUID, workloadID, discoveryNodeID, reportedNodeID st
 	}
 }
 
-func newClient(t *testing.T, pool fakePool) nodepb.NodeServiceClient {
+func newClient(t *testing.T, pool nodes.Pool[fakeCluster]) nodepb.NodeServiceClient {
 	t.Helper()
 
 	listener := bufconn.Listen(1 << 20)
@@ -133,7 +144,7 @@ func nodeIDs(resp *nodepb.ListNodesResponse) []string {
 	return ids
 }
 
-func TestListNodesListsEveryClusterOrOne(t *testing.T) {
+func TestListNodesListsOneCluster(t *testing.T) {
 	t.Parallel()
 
 	a, b := uuid.New(), uuid.New()
@@ -141,10 +152,6 @@ func TestListNodesListsEveryClusterOrOne(t *testing.T) {
 		a: {nodes: []clusters.Node{newNode(a, "w-a1", "d-a1", "a1", nil), newNode(a, "w-a2", "d-a2", "a2", nil)}},
 		b: {nodes: []clusters.Node{newNode(b, "w-b1", "d-b1", "b1", nil)}},
 	})
-
-	all, err := client.ListNodes(t.Context(), nodepb.ListNodesRequest_builder{}.Build())
-	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"a1", "a2", "b1"}, nodeIDs(all))
 
 	one, err := client.ListNodes(t.Context(), nodepb.ListNodesRequest_builder{ClusterId: new(b.String())}.Build())
 	require.NoError(t, err)
@@ -308,4 +315,49 @@ func TestNodeLookupsRefuseAnAmbiguousNodeID(t *testing.T) {
 	requireCode(t, err, codes.FailedPrecondition)
 	assert.Empty(t, oldInfo.received())
 	assert.Empty(t, newInfo.received())
+}
+
+func TestNodeLookupsAreUnavailableBeforeTheClustersWereListed(t *testing.T) {
+	t.Parallel()
+
+	known, unknown := uuid.New(), uuid.NewString()
+	info := &fakeInfo{}
+	client := newClient(t, unsyncedPool{fakePool{known: {nodes: []clusters.Node{newNode(known, "w-1", "d-1", "node-1", info)}}}})
+
+	_, err := client.ListNodes(t.Context(), nodepb.ListNodesRequest_builder{ClusterId: new(unknown)}.Build())
+	requireCode(t, err, codes.Unavailable)
+	_, err = client.GetNode(t.Context(), nodepb.GetNodeRequest_builder{ClusterId: unknown, NodeId: "node-1"}.Build())
+	requireCode(t, err, codes.Unavailable)
+	_, err = client.SetNodeStatus(t.Context(), nodepb.SetNodeStatusRequest_builder{ClusterId: unknown, NodeId: "node-1", Status: new(infogrpc.ServiceInfoStatus_Draining)}.Build())
+	requireCode(t, err, codes.Unavailable)
+
+	resp, err := client.ListNodes(t.Context(), nodepb.ListNodesRequest_builder{ClusterId: new(known.String())}.Build())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"node-1"}, nodeIDs(resp))
+	_, err = client.SetNodeStatus(t.Context(), nodepb.SetNodeStatusRequest_builder{ClusterId: known.String(), NodeId: "node-1", Status: new(infogrpc.ServiceInfoStatus_Draining)}.Build())
+	require.NoError(t, err)
+	assert.Len(t, info.received(), 1)
+}
+
+func TestNodeLookupsAreUnavailableBeforeTheClusterNodesWereListed(t *testing.T) {
+	t.Parallel()
+
+	synced, pending := uuid.New(), uuid.New()
+	info := &fakeInfo{}
+	client := newClient(t, fakePool{
+		synced:  {nodes: []clusters.Node{newNode(synced, "w-1", "d-1", "node-1", nil)}},
+		pending: {nodes: []clusters.Node{newNode(pending, "w-2", "d-2", "node-2", info)}, unsynced: true},
+	})
+
+	_, err := client.ListNodes(t.Context(), nodepb.ListNodesRequest_builder{ClusterId: new(pending.String())}.Build())
+	requireCode(t, err, codes.Unavailable)
+	_, err = client.GetNode(t.Context(), nodepb.GetNodeRequest_builder{ClusterId: pending.String(), NodeId: "node-2"}.Build())
+	requireCode(t, err, codes.Unavailable)
+	_, err = client.SetNodeStatus(t.Context(), nodepb.SetNodeStatusRequest_builder{ClusterId: pending.String(), NodeId: "node-2", Status: new(infogrpc.ServiceInfoStatus_Draining)}.Build())
+	requireCode(t, err, codes.Unavailable)
+	assert.Empty(t, info.received())
+
+	resp, err := client.ListNodes(t.Context(), nodepb.ListNodesRequest_builder{ClusterId: new(synced.String())}.Build())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"node-1"}, nodeIDs(resp))
 }

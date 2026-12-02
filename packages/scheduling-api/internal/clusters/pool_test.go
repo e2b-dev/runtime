@@ -1,10 +1,12 @@
 package clusters
 
 import (
+	"context"
 	"errors"
 	"net"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -20,6 +22,7 @@ import (
 	edgeapi "github.com/e2b-dev/infra/packages/shared/pkg/http/edge"
 	"github.com/e2b-dev/infra/packages/shared/pkg/mtls/servicetest"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
+	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
 func clusterIDs(p *Pool) []uuid.UUID {
@@ -199,6 +202,35 @@ func TestPoolWithoutLocalDiscoveryOrRegistryIsEmpty(t *testing.T) {
 	require.NoError(t, p.Start(t.Context()))
 
 	assert.Empty(t, p.Clusters())
+}
+
+func TestPoolIsSyncedOnceTheRegistryListedTheClusters(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, newTestPool(t, Config{}).Synced())
+
+	registry := &fakeRegistry{}
+	registry.fail(errors.New("registry unavailable"))
+	p := newTestPool(t, Config{Registry: registry})
+	assert.False(t, p.Synced())
+
+	require.Error(t, p.clusters.Sync(callContext(t)))
+	assert.False(t, p.Synced())
+
+	registry.set()
+	syncClusters(t, p)
+	assert.True(t, p.Synced())
+}
+
+func TestClusterIsSyncedOnceItsNodesWereListed(t *testing.T) {
+	t.Parallel()
+
+	cluster := newLocalCluster(telemetry.NewNoopClient(), &fakeDiscoverer{}, insecure.NewCredentials(), time.Hour)
+	t.Cleanup(func() { assert.NoError(t, cluster.Close(context.WithoutCancel(t.Context()))) })
+	assert.False(t, cluster.Synced())
+
+	require.NoError(t, cluster.nodes.Sync(callContext(t)))
+	assert.True(t, cluster.Synced())
 }
 
 func TestLocalClusterNodesAreDialedDirectlyWithTheGivenCredentials(t *testing.T) {

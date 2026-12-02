@@ -42,7 +42,7 @@ func TestRemoteClientDeadlinesMatchTheServer(t *testing.T) {
 
 	seen := make(chan callDeadline, 2)
 	reservations := &fakeStorage{wait: func(context.Context) ([]byte, error) { return []byte("result"), nil }}
-	conn := newConn(t, reservations, &fakeState{}, recordDeadlines(seen))
+	conn := newConn(t, reservations, &fakeState{}, nil, recordDeadlines(seen))
 	ctx := context.WithoutCancel(t.Context())
 
 	before := time.Now()
@@ -80,7 +80,7 @@ func TestRemoteClientReceivesTheServersLargestMessage(t *testing.T) {
 	require.Equal(t, server.MaxMessageSize, size(sbx), "the response is exactly the server's message limit")
 
 	fake := &fakeState{get: func(context.Context) (sandboxtypes.Sandbox, error) { return sbx, nil }}
-	got, err := remote.NewStorage(newConn(t, &fakeStorage{}, fake)).Get(callContext(t), team, sbx.SandboxID)
+	got, err := remote.NewStorage(newConn(t, &fakeStorage{}, fake, nil)).Get(callContext(t), team, sbx.SandboxID)
 	require.NoError(t, err)
 	assert.Equal(t, sbx, got)
 }
@@ -93,7 +93,7 @@ func TestRemoteLargeRecordThroughRedis(t *testing.T) {
 	require.NoError(t, err)
 	go records.Start(t.Context())
 	t.Cleanup(func() { records.Close(context.WithoutCancel(t.Context())) })
-	store := remote.NewStorage(newConn(t, reservations_redis.NewReservationStorage(client, records.Notifier()), records))
+	store := remote.NewStorage(newConn(t, reservations_redis.NewReservationStorage(client, records.Notifier()), records, nil))
 
 	ctx := callContext(t)
 	sbx := testRecord(uuid.New())

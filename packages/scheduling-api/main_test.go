@@ -17,6 +17,7 @@ import (
 	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/e2b-dev/infra/packages/scheduling-api/internal/config"
+	nodepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/node"
 	reservationpb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/reservation"
 	statepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/state"
 	"github.com/e2b-dev/infra/packages/shared/pkg/mtls"
@@ -30,6 +31,7 @@ const hangTimeout = 30 * time.Second
 var (
 	reservationServiceName = reservationpb.ReservationService_ServiceDesc.ServiceName
 	stateServiceName       = statepb.StateService_ServiceDesc.ServiceName
+	nodeServiceName        = nodepb.NodeService_ServiceDesc.ServiceName
 )
 
 func TestServe(t *testing.T) {
@@ -50,7 +52,7 @@ func TestServe(t *testing.T) {
 	// Watches, not Check polling: the result must not depend on the drain's length.
 	healthClient := healthv1.NewHealthClient(conn)
 	watches := map[string]healthv1.Health_WatchClient{}
-	for _, service := range []string{"", reservationServiceName, stateServiceName} {
+	for _, service := range []string{"", reservationServiceName, stateServiceName, nodeServiceName} {
 		watch, err := healthClient.Watch(callCtx, &healthv1.HealthCheckRequest{Service: service}, grpc.WaitForReady(true))
 		require.NoError(t, err)
 		response, err := watch.Recv()

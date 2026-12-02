@@ -87,6 +87,12 @@ func (p *Pool) Close(ctx context.Context) {
 	p.clusters.Close(ctx)
 }
 
+// Synced reports whether the remote clusters have been listed once. Without
+// a registry there is nothing to list.
+func (p *Pool) Synced() bool {
+	return p.config.Registry == nil || p.clusters.Synced()
+}
+
 func (p *Pool) Get(id uuid.UUID) (*Cluster, bool) {
 	return p.clusters.Get(id)
 }
