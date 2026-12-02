@@ -61,6 +61,9 @@ func NewPool(tel *telemetry.Client, featureFlags *featureflags.Client, config Co
 		ID:        func(r record) uuid.UUID { return r.id },
 		Unchanged: func(r record, c *Cluster) bool { return r == c.record },
 		Build:     func(_ context.Context, r record) (*Cluster, error) { return p.build(r) },
+		// A replacement lists its nodes before it is visible, so a cluster
+		// that has synced once never reports not synced again.
+		PrepareReplacement: func(ctx context.Context, c *Cluster) error { return c.syncNodes(ctx) },
 	})
 
 	return p

@@ -111,6 +111,13 @@ func (c *Cluster) Start(ctx context.Context) {
 	c.nodes.Start(ctx, c.interval, c.interval, true)
 }
 
+func (c *Cluster) syncNodes(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, c.interval)
+	defer cancel()
+
+	return c.nodes.Sync(ctx)
+}
+
 func (c *Cluster) Close(ctx context.Context) error {
 	c.nodes.Close(ctx)
 	if c.remote != nil {

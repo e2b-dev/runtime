@@ -34,6 +34,10 @@ type Source[R any, C Cluster] struct {
 	Unchanged func(record R, cluster C) bool
 	// Build returns a cluster that is not started yet.
 	Build func(ctx context.Context, record R) (C, error)
+	// PrepareReplacement, when set, runs on a built replacement before it
+	// takes the place of a changed cluster. On error the changed cluster
+	// stays until a later round, and the replacement is closed.
+	PrepareReplacement func(ctx context.Context, replacement C) error
 }
 
 // Pool is a set of clusters, keyed by cluster ID, kept in step with a Source.
@@ -251,6 +255,16 @@ func (s poolStore[R, C]) PoolReplace(ctx context.Context, records []R, old entry
 		logger.L().Error(ctx, "Initializing changed cluster failed", zap.Error(err), logger.WithClusterID(old.id))
 
 		return false
+	}
+	if s.source.PrepareReplacement != nil {
+		if err := s.source.PrepareReplacement(ctx, replacement); err != nil {
+			logger.L().Warn(ctx, "Keeping changed cluster until its replacement is ready", zap.Error(err), logger.WithClusterID(old.id))
+			if err := replacement.Close(ctx); err != nil {
+				logger.L().Error(ctx, "Error closing an unready replacement cluster", zap.Error(err), logger.WithClusterID(old.id))
+			}
+
+			return true
+		}
 	}
 	if err := s.Add(ctx, old.id, replacement); err != nil {
 		logger.L().Info(ctx, "Skipped changed cluster replacement during shutdown", zap.Error(err), logger.WithClusterID(old.id))

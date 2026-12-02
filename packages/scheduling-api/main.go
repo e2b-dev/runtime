@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
@@ -153,15 +152,14 @@ func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, featur
 	if err != nil {
 		return err
 	}
-	closeNodes := sync.OnceFunc(func() {
-		if nodes == nil {
-			return
-		}
-		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
-		defer cancel()
-		nodes.close(closeCtx)
-	})
-	defer closeNodes()
+	// The handlers use the nodes until the gRPC server has stopped.
+	if nodes != nil {
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+			defer cancel()
+			nodes.close(closeCtx)
+		}()
+	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.GRPCAddress)
 	if err != nil {
 		return fmt.Errorf("gRPC listener initialization failed: %w", err)
@@ -216,7 +214,6 @@ func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, featur
 	}
 
 	healthServer.Shutdown()
-	go closeNodes()
 	if serveErr == nil {
 		logger.L().Info(context.WithoutCancel(ctx), serviceName+" draining before shutdown", zap.Duration("drain", drain))
 		timer := time.NewTimer(drain)

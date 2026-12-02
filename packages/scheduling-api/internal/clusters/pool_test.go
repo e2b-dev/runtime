@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,31 +97,103 @@ func TestPoolListsEveryUsableRegisteredClusterAndTheLocalCluster(t *testing.T) {
 func TestPoolReplacesAClusterWhoseEndpointTLSOrTokenChanged(t *testing.T) {
 	t.Parallel()
 
-	for name, change := range map[string]func(cluster *management.Cluster_builder){
-		"endpoint": func(c *management.Cluster_builder) { c.Endpoint = "127.0.0.1:2" },
+	for name, outdate := range map[string]func(cluster *management.Cluster_builder){
+		"endpoint": func(c *management.Cluster_builder) { c.Endpoint = "127.0.0.1:1" },
 		"tls":      func(c *management.Cluster_builder) { c.EndpointTls = true },
-		"token":    func(c *management.Cluster_builder) { c.Token = "token-2" },
+		"token":    func(c *management.Cluster_builder) { c.Token = "token-1" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			id := uuid.New()
+			current := registered(id.String(), startEdge(t), "token")
+			outdated := current
+			outdate(&outdated)
 			registry := &fakeRegistry{}
-			registry.set(registered(id.String(), "127.0.0.1:1", "token-1"))
+			registry.set(outdated)
 			p := newTestPool(t, Config{Registry: registry})
 			require.NoError(t, p.Start(t.Context()))
 			syncClusters(t, p)
 			old := getCluster(t, p, id)
 
-			changed := registered(id.String(), "127.0.0.1:1", "token-1")
-			change(&changed)
-			registry.set(changed)
+			registry.set(current)
 			syncClusters(t, p)
 
-			assert.NotSame(t, old, getCluster(t, p, id))
+			replacement := getCluster(t, p, id)
+			assert.NotSame(t, old, replacement)
+			assert.True(t, replacement.Synced())
 			assertClosed(t, old)
 		})
 	}
+}
+
+func TestPoolKeepsAChangedClusterVisibleWhileItsReplacementListsItsNodes(t *testing.T) {
+	t.Parallel()
+
+	id := uuid.New()
+	registry := &fakeRegistry{}
+	registry.set(registered(id.String(), startEdge(t), "token"))
+	p := newTestPool(t, Config{Registry: registry})
+	require.NoError(t, p.Start(t.Context()))
+	syncClusters(t, p)
+	old := getCluster(t, p, id)
+	require.NoError(t, old.nodes.Sync(callContext(t)))
+
+	listing, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	endpoint := startEdgeWith(t, func() {
+		once.Do(func() {
+			close(listing)
+			<-release
+		})
+	})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
+	registry.set(registered(id.String(), endpoint, "token"))
+	synced := make(chan error, 1)
+	go func() { synced <- p.clusters.Sync(callContext(t)) }()
+
+	select {
+	case <-listing:
+	case <-callContext(t).Done():
+		require.Fail(t, "the replacement never listed its nodes")
+	}
+	during := getCluster(t, p, id)
+	assert.Same(t, old, during)
+	assert.True(t, during.Synced())
+	releaseOnce()
+	require.NoError(t, <-synced)
+
+	replacement := getCluster(t, p, id)
+	assert.NotSame(t, old, replacement)
+	assert.True(t, replacement.Synced())
+}
+
+func TestPoolKeepsAChangedClusterUntilItsReplacementListsItsNodes(t *testing.T) {
+	t.Parallel()
+
+	id := uuid.New()
+	endpoint := startEdge(t, edgeapi.ClusterOrchestratorNode{NodeID: "node-1", ServiceInstanceID: "w1", ServiceHost: "10.0.0.1:5008"})
+	registry := &fakeRegistry{}
+	registry.set(registered(id.String(), endpoint, "token"))
+	p := newTestPool(t, Config{Registry: registry})
+	require.NoError(t, p.Start(t.Context()))
+	syncClusters(t, p)
+	kept := getCluster(t, p, id)
+	require.NoError(t, kept.nodes.Sync(callContext(t)))
+
+	registry.set(registered(id.String(), "127.0.0.1:1", "token"))
+	syncClusters(t, p)
+
+	assert.Same(t, kept, getCluster(t, p, id))
+	assert.True(t, kept.Synced())
+	assert.Len(t, kept.Nodes(), 1)
+
+	registry.set(registered(id.String(), startEdge(t), "token"))
+	syncClusters(t, p)
+
+	assert.NotSame(t, kept, getCluster(t, p, id))
+	assertClosed(t, kept)
 }
 
 func TestPoolKeepsAClusterWhoseOtherFieldsChanged(t *testing.T) {
@@ -271,7 +344,7 @@ func TestLocalClusterNodesAreDialedDirectlyWithTheGivenCredentials(t *testing.T)
 func TestRemoteClusterNodesCarryTheTokenAndTheirWorkloadID(t *testing.T) {
 	t.Parallel()
 
-	endpoint := startEdge(t, "token",
+	endpoint := startEdge(t,
 		edgeapi.ClusterOrchestratorNode{NodeID: "node-1", ServiceInstanceID: "w1", ServiceHost: "10.0.0.1:5008"},
 		edgeapi.ClusterOrchestratorNode{NodeID: "node-2", ServiceInstanceID: "w2", ServiceHost: "10.0.0.2:5008"},
 	)
@@ -302,7 +375,7 @@ func TestRemoteClusterNodesCarryTheTokenAndTheirWorkloadID(t *testing.T) {
 func TestPoolCloseClosesEveryCluster(t *testing.T) {
 	t.Parallel()
 
-	endpoint := startEdge(t, "token", edgeapi.ClusterOrchestratorNode{NodeID: "node-1", ServiceInstanceID: "w1", ServiceHost: "10.0.0.1:5008"})
+	endpoint := startEdge(t, edgeapi.ClusterOrchestratorNode{NodeID: "node-1", ServiceInstanceID: "w1", ServiceHost: "10.0.0.1:5008"})
 	id := uuid.New()
 	registry := &fakeRegistry{}
 	registry.set(registered(id.String(), endpoint, "token"))

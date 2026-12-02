@@ -45,6 +45,7 @@ type fakeSource struct {
 	listErr error
 	built   []*fakeCluster
 	build   func(context.Context, record) (*fakeCluster, error)
+	prepare func(context.Context, *fakeCluster) error
 }
 
 func (s *fakeSource) set(records ...record) {
@@ -80,6 +81,7 @@ func (s *fakeSource) source() Source[record, *fakeCluster] {
 
 			return c, nil
 		},
+		PrepareReplacement: s.prepare,
 	}
 }
 
@@ -152,6 +154,76 @@ func TestPoolSyncSwapsInAChangedClusterBeforeClosingTheOldOne(t *testing.T) {
 	assert.Equal(t, int32(1), replacement.starts.Load())
 	assert.Equal(t, int32(1), old.closes.Load())
 	assert.Same(t, replacement, duringClose)
+}
+
+func TestPoolSyncSwapsInAChangedClusterOnlyAfterPreparingIt(t *testing.T) {
+	t.Parallel()
+
+	id := uuid.New()
+	source := &fakeSource{}
+	source.set(record{id: id, version: 1})
+	var p *Pool[record, *fakeCluster]
+	var duringPrepare *fakeCluster
+	var startsDuringPrepare int32
+	source.prepare = func(_ context.Context, replacement *fakeCluster) error {
+		duringPrepare, _ = p.Get(id)
+		startsDuringPrepare = replacement.starts.Load()
+
+		return nil
+	}
+	p = newTestPool(t, source)
+	require.NoError(t, p.Sync(t.Context()))
+	old, _ := p.Get(id)
+
+	source.set(record{id: id, version: 2})
+	require.NoError(t, p.Sync(t.Context()))
+
+	replacement, ok := p.Get(id)
+	require.True(t, ok)
+	assert.Equal(t, 2, replacement.record.version)
+	assert.Same(t, old, duringPrepare)
+	assert.Zero(t, startsDuringPrepare)
+	assert.Equal(t, int32(1), replacement.starts.Load())
+	assert.Equal(t, int32(1), old.closes.Load())
+}
+
+func TestPoolSyncKeepsAChangedClusterWhoseReplacementFailedToPrepare(t *testing.T) {
+	t.Parallel()
+
+	id := uuid.New()
+	source := &fakeSource{}
+	source.set(record{id: id, version: 1})
+	var failPrepare atomic.Bool
+	failPrepare.Store(true)
+	source.prepare = func(context.Context, *fakeCluster) error {
+		if failPrepare.Load() {
+			return errors.New("nodes unreachable")
+		}
+
+		return nil
+	}
+	p := newTestPool(t, source)
+	require.NoError(t, p.Sync(t.Context()))
+	old, _ := p.Get(id)
+
+	source.set(record{id: id, version: 2})
+	require.NoError(t, p.Sync(t.Context()))
+
+	kept, ok := p.Get(id)
+	require.True(t, ok)
+	assert.Same(t, old, kept)
+	assert.Zero(t, old.closes.Load())
+	require.Len(t, source.built, 2)
+	unready := source.built[1]
+	assert.Zero(t, unready.starts.Load())
+	assert.Equal(t, int32(1), unready.closes.Load())
+
+	failPrepare.Store(false)
+	require.NoError(t, p.Sync(t.Context()))
+
+	replacement, _ := p.Get(id)
+	assert.Equal(t, 2, replacement.record.version)
+	assert.Equal(t, int32(1), old.closes.Load())
 }
 
 func TestPoolSyncRemovesAndClosesAClusterNoLongerListed(t *testing.T) {

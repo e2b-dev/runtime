@@ -123,7 +123,13 @@ func (edgeEchoServer) ServiceInfo(ctx context.Context, _ *emptypb.Empty) (*infog
 	}, nil
 }
 
-func startEdge(t *testing.T, token string, nodes ...edgeapi.ClusterOrchestratorNode) string {
+func startEdge(t *testing.T, nodes ...edgeapi.ClusterOrchestratorNode) string {
+	t.Helper()
+
+	return startEdgeWith(t, func() {}, nodes...)
+}
+
+func startEdgeWith(t *testing.T, onDiscovery func(), nodes ...edgeapi.ClusterOrchestratorNode) string {
 	t.Helper()
 
 	grpcServer := grpc.NewServer()
@@ -136,11 +142,12 @@ func startEdge(t *testing.T, token string, nodes ...edgeapi.ClusterOrchestratorN
 
 			return
 		}
-		if r.URL.Path != "/v1/service-discovery" || r.Header.Get(consts.EdgeApiAuthHeader) != token {
+		if r.URL.Path != "/v1/service-discovery" || r.Header.Get(consts.EdgeApiAuthHeader) != "token" {
 			w.WriteHeader(http.StatusUnauthorized)
 
 			return
 		}
+		onDiscovery()
 		w.Header().Set("Content-Type", "application/json")
 		assert.NoError(t, json.NewEncoder(w).Encode(edgeapi.ClusterServiceDiscovery{Orchestrators: nodes}))
 	}))
