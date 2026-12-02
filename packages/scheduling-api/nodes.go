@@ -12,7 +12,6 @@ import (
 	"google.golang.org/grpc/credentials"
 
 	"github.com/e2b-dev/infra/packages/scheduling-api/internal/clusters"
-	"github.com/e2b-dev/infra/packages/scheduling-api/internal/clusters/k8s"
 	"github.com/e2b-dev/infra/packages/scheduling-api/internal/config"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
@@ -22,7 +21,9 @@ import (
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/mtls"
+	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery/kube"
+	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery/planes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
@@ -40,11 +41,12 @@ type nodeDiscovery struct {
 	summariesDone chan struct{}
 }
 
-// newNodeDiscovery returns nil when neither K8S_NAMESPACE nor
+// newNodeDiscovery returns nil when neither the local cluster's discovery nor
 // CLUSTER_SERVICE_GRPC_ADDRESS is set. Nothing runs until start.
 func newNodeDiscovery(ctx context.Context, cfg config.Config, tel *telemetry.Client, featureFlags *featureflags.Client, proc *mtls.Process) (*nodeDiscovery, error) {
-	if cfg.K8sNamespace == "" && cfg.ClusterServiceGrpcAddress == "" {
-		logger.L().Info(ctx, "Node discovery is off; set K8S_NAMESPACE for the local cluster or CLUSTER_SERVICE_GRPC_ADDRESS for remote clusters")
+	provider := cfg.LocalDiscoveryProvider()
+	if provider == "" && cfg.ClusterServiceGrpcAddress == "" {
+		logger.L().Info(ctx, "Node discovery is off; set SERVICE_DISCOVERY_PROVIDER or K8S_NAMESPACE for the local cluster or CLUSTER_SERVICE_GRPC_ADDRESS for remote clusters")
 
 		return nil, nil
 	}
@@ -60,17 +62,8 @@ func newNodeDiscovery(ctx context.Context, cfg config.Config, tel *telemetry.Cli
 		ClustersInterval:    clustersInterval,
 	}
 
-	if cfg.K8sNamespace != "" {
-		client, err := kube.NewClient(ctx, cfg.K8sAPIEndpoint)
-		if err != nil {
-			return nil, fmt.Errorf("kubernetes client initialization failed: %w", err)
-		}
-		discovery, err := k8s.NewDiscovery(client, k8s.Config{
-			Namespace:               cfg.K8sNamespace,
-			OrchestratorSelector:    cfg.K8sOrchestratorPodLabelSelector,
-			TemplateManagerSelector: cfg.K8sTemplateManagerPodLabelSelector,
-			Port:                    consts.OrchestratorAPIPort,
-		})
+	if provider != "" {
+		discovery, err := newLocalDiscovery(ctx, cfg, kube.NewClient)
 		if err != nil {
 			return nil, fmt.Errorf("node discovery initialization failed: %w", err)
 		}
@@ -89,10 +82,23 @@ func newNodeDiscovery(ctx context.Context, cfg config.Config, tel *telemetry.Cli
 
 	logger.L().Info(ctx, "Node discovery is on",
 		zap.Bool("local_cluster", poolConfig.LocalDiscovery != nil),
-		zap.String("namespace", cfg.K8sNamespace),
+		zap.String("provider", provider),
 		zap.Bool("remote_clusters", poolConfig.Registry != nil))
 
 	return &nodeDiscovery{pool: clusters.NewPool(tel, featureFlags, poolConfig), conn: conn}, nil
+}
+
+// newLocalDiscovery lists the local cluster's orchestrators and template
+// builders as one set, each process once. The planes can list one process
+// under two workload IDs, for example a Nomad node and the template-manager
+// allocation on it, so the set is deduplicated by address too.
+func newLocalDiscovery(ctx context.Context, cfg config.Config, newKube planes.KubeClientFactory) (servicediscovery.Discoverer, error) {
+	sd, err := planes.New(ctx, cfg.LocalDiscovery(), newKube, cfg.LocalDiscoveryProvider())
+	if err != nil {
+		return nil, err
+	}
+
+	return servicediscovery.NewUniqueAddresses(servicediscovery.NewMerged(sd.Nodes, sd.TemplateBuilders)), nil
 }
 
 func (d *nodeDiscovery) start(ctx context.Context) error {
@@ -214,7 +220,7 @@ func summarize(nodes []clusters.Node) nodeSummary {
 // on. Remote nodes are dialed through each cluster's edge, not on the
 // orchestrator hop.
 func newNodeCredentials(proc *mtls.Process, cfg config.Config) (orchestrator, clusterService credentials.TransportCredentials, err error) {
-	if cfg.K8sNamespace != "" {
+	if cfg.LocalDiscoveryProvider() != "" {
 		hop, err := proc.Hop("orchestrator", "", cfg.Orchestrator)
 		if err != nil {
 			return nil, nil, fmt.Errorf("orchestrator TLS initialization failed: %w", err)

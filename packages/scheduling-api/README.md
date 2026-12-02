@@ -83,7 +83,12 @@ own storage.
 | `ENVIRONMENT` | no | `local` skips the shutdown drain |
 | `DEPLOYMENT_ENVIRONMENT` | no | Deployment environment, for example `staging`, sent to LaunchDarkly with every flag evaluation |
 | `LAUNCH_DARKLY_API_KEY` | no | LaunchDarkly SDK key; without it the feature flags use their fallback values and the service makes no LaunchDarkly connection |
-| `K8S_NAMESPACE` | no | Turns on node discovery of the local cluster: the orchestrator and template-manager pods in this namespace |
+| `SERVICE_DISCOVERY_PROVIDER` | no | Turns on node discovery of the local cluster: `kubernetes`, `nomad` or `nomad+kubernetes`; see [Local cluster discovery](#local-cluster-discovery) |
+| `NOMAD_ADDRESS` | with `nomad` or `nomad+kubernetes` | Nomad HTTP API address |
+| `NOMAD_TOKEN` | no | Nomad ACL token |
+| `NOMAD_ORCHESTRATOR_SERVICE_NAMES` | no | Comma-separated Nomad service names of the orchestrators, default `orchestrator` |
+| `NOMAD_ORCHESTRATOR_LEGACY_DISCOVERY_ENABLED` | no | Default `true`: also list the ready nodes of the Nomad node pool `default` as orchestrators |
+| `K8S_NAMESPACE` | with `kubernetes` or `nomad+kubernetes` | Namespace of the orchestrator and template-manager pods; without `SERVICE_DISCOVERY_PROVIDER` it turns on `kubernetes` |
 | `K8S_API_ENDPOINT` | no | Kubernetes API endpoint; empty uses the pod's ServiceAccount |
 | `K8S_ORCHESTRATOR_POD_LABEL_SELECTOR` | no | Default `app.kubernetes.io/name=orchestrator` |
 | `K8S_TEMPLATE_MANAGER_POD_LABEL_SELECTOR` | no | Default `app.kubernetes.io/name=template-manager` |
@@ -103,6 +108,27 @@ Telemetry uses the shared OpenTelemetry client and its standard environment.
 The service does not log request or response payloads.
 
 The shared gRPC server metrics count calls by status code.
+
+### Local cluster discovery
+
+The local cluster's nodes are discovered as in the API, with the same code
+(`packages/shared/pkg/servicediscovery/planes`) and the same variables. Copy
+the API's values. The defaults are the API's, except that `NOMAD_ADDRESS` has
+none.
+
+| Provider | Orchestrators | Template managers |
+|---|---|---|
+| `kubernetes` | Pods in `K8S_NAMESPACE` that match `K8S_ORCHESTRATOR_POD_LABEL_SELECTOR` | Pods that match `K8S_TEMPLATE_MANAGER_POD_LABEL_SELECTOR` |
+| `nomad` | Registrations of the `NOMAD_ORCHESTRATOR_SERVICE_NAMES` services, plus the legacy node listing | Running `template-manager` allocations |
+| `nomad+kubernetes` | Both; Nomad wins when both report one instance | Both; Nomad wins |
+
+The local cluster lists both sets as one; an instance in both sets, for
+example a pod that matches both selectors, is listed once. Each node reports
+its roles itself. Unlike the API, an unset provider does not default to
+`nomad`: discovery is off unless `K8S_NAMESPACE` is set. The `local` provider
+is not supported. A missing `NOMAD_ADDRESS` or `K8S_NAMESPACE` fails startup.
+The nodes are dialed with the `E2B_TLS_ORCHESTRATOR_*` hop; set its mode as
+the API's orchestrator hop, blank for plaintext.
 
 ## Startup, health and shutdown
 
@@ -152,11 +178,11 @@ make test
 
 | Package | Covers |
 |---|---|
-| `internal/config` | Configuration parsing and TLS settings validation |
+| `internal/config` | Configuration parsing, the local cluster discovery settings and TLS settings validation |
 | `internal/reservation` | Reservation gRPC handlers: outcomes, validation and errors, against Redis and a fake store |
 | `internal/state` | Sandbox state gRPC handlers: record fidelity, outcomes, validation and errors, against Redis and a fake store |
 | `internal/server` | The production gRPC server with fake stores: unary and stream request validation, panic recovery, the request deadline, the `WaitForStart` and `WaitForTransition` bounds, the message limit; mTLS: trusted and wrong caller identities, untrusted certificates, wrong server identity, plaintext; the client's deadlines and message limit against the server's, and a record above 4 MiB through Redis |
-| `.` | Startup with Redis, health, a start, a record and a kill through the listener, shutdown, listener in use; node discovery off, its configuration errors and the node change log |
+| `.` | Startup with Redis, health, a start, a record and a kill through the listener, shutdown, listener in use; node discovery off, its configuration errors, the local cluster's discovery for each provider and the node change log |
 
 ## Commands
 

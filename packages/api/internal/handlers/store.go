@@ -11,7 +11,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	nomadapi "github.com/hashicorp/nomad/api"
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 	"github.com/riverqueue/river"
@@ -19,7 +18,6 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
-	"k8s.io/client-go/kubernetes"
 
 	analyticscollector "github.com/e2b-dev/infra/packages/api/internal/analytics_collector"
 	"github.com/e2b-dev/infra/packages/api/internal/api"
@@ -43,7 +41,6 @@ import (
 	clickhouse "github.com/e2b-dev/infra/packages/clickhouse/pkg"
 	"github.com/e2b-dev/infra/packages/clickhouse/pkg/sandboxlogs"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
-	sharedclusters "github.com/e2b-dev/infra/packages/shared/pkg/clusters/discovery"
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	sharedgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc"
@@ -58,143 +55,26 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/mtls"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/pool"
-	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery/kube"
-	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery/nomad"
+	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery/planes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	sharedutils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
-// kubeClientFactory builds the client the Kubernetes discovery backends list
-// pods with. Injected so the provider wiring is testable without a cluster.
-type kubeClientFactory func(ctx context.Context, endpoint string) (kubernetes.Interface, error)
-
-// serviceDiscovery is the pair of discovery backends the API runs on: the node
-// plane (orchestrators) and the template-builder plane.
-// Both planes are the same interface over the same package now; they differ in
-// what they list, not in how.
-type serviceDiscovery struct {
-	nodes            servicediscovery.Discoverer
-	templateBuilders servicediscovery.Discoverer
-}
-
-// newServiceDiscovery builds both discovery planes for
-// cfg.ServiceDiscoveryProvider:
-//
-//	nomad            - both go through the local Nomad agent
-//	kubernetes       - both list pods via the K8s API
-//	nomad+kubernetes - both are the deduplicated union of the two above
-//	local            - both point at one statically configured address
-func newServiceDiscovery(ctx context.Context, config cfg.Config, newKube kubeClientFactory, provider string) (serviceDiscovery, error) {
-	switch provider {
-	case cfg.ServiceDiscoveryProviderKubernetes:
-		return newKubernetesServiceDiscovery(ctx, config, newKube)
-	case cfg.ServiceDiscoveryProviderNomadKubernetes:
-		return newComposedServiceDiscovery(ctx, config, newKube)
-	case cfg.ServiceDiscoveryProviderLocal:
-		return newLocalServiceDiscovery(config)
-	default: // ServiceDiscoveryProviderNomad
-		return newNomadServiceDiscovery(config)
+// serviceDiscoveryConfig is the part of the API configuration the discovery
+// planes read.
+func serviceDiscoveryConfig(config cfg.Config) planes.Config {
+	return planes.Config{
+		NomadAddress:                            config.NomadAddress,
+		NomadToken:                              config.NomadToken,
+		NomadOrchestratorServiceNames:           config.NomadOrchestratorServiceNames,
+		NomadOrchestratorLegacyDiscoveryEnabled: config.NomadOrchestratorLegacyDiscoveryEnabled,
+		K8sAPIEndpoint:                          config.K8sAPIEndpoint,
+		K8sNamespace:                            config.K8sNamespace,
+		K8sOrchestratorPodLabelSelector:         config.K8sOrchestratorPodLabelSelector,
+		K8sTemplateManagerPodLabelSelector:      config.K8sTemplateManagerPodLabelSelector,
+		LocalOrchestratorAddress:                config.LocalOrchestratorAddress,
 	}
-}
-
-// newComposedServiceDiscovery unions the Nomad and Kubernetes backends on both
-// planes. Nomad is the primary, so its entries win a dedup conflict and its own
-// union over the legacy node listing stays nested intact inside this one.
-func newComposedServiceDiscovery(ctx context.Context, config cfg.Config, newKube kubeClientFactory) (serviceDiscovery, error) {
-	nomadPlanes, err := newNomadServiceDiscovery(config)
-	if err != nil {
-		return serviceDiscovery{}, err
-	}
-
-	kubePlanes, err := newKubernetesServiceDiscovery(ctx, config, newKube)
-	if err != nil {
-		return serviceDiscovery{}, err
-	}
-
-	return serviceDiscovery{
-		nodes:            servicediscovery.NewMerged(nomadPlanes.nodes, kubePlanes.nodes),
-		templateBuilders: servicediscovery.NewMerged(nomadPlanes.templateBuilders, kubePlanes.templateBuilders),
-	}, nil
-}
-
-// serviceDiscoveryProvider resolves which provider to build. A provider the
-// operator named always wins, including nomad: someone running a local Nomad
-// agent has to be able to say so. Only an unset provider defaults, and it
-// defaults to local in a local environment because no Nomad agent runs there
-// and the builder plane would otherwise dial nothing.
-func serviceDiscoveryProvider(config cfg.Config, localEnv bool) string {
-	if config.ServiceDiscoveryProvider != "" {
-		return config.ServiceDiscoveryProvider
-	}
-
-	if localEnv {
-		return cfg.ServiceDiscoveryProviderLocal
-	}
-
-	return cfg.ServiceDiscoveryProviderNomad
-}
-
-func newKubernetesServiceDiscovery(ctx context.Context, config cfg.Config, newKube kubeClientFactory) (serviceDiscovery, error) {
-	client, err := newKube(ctx, config.K8sAPIEndpoint)
-	if err != nil {
-		return serviceDiscovery{}, fmt.Errorf("kubernetes client: %w", err)
-	}
-
-	return serviceDiscovery{
-		nodes: kube.NewPods(
-			client,
-			config.K8sNamespace,
-			config.K8sOrchestratorPodLabelSelector,
-		),
-		templateBuilders: kube.NewPods(
-			client,
-			config.K8sNamespace,
-			config.K8sTemplateManagerPodLabelSelector,
-		),
-	}, nil
-}
-
-func newLocalServiceDiscovery(config cfg.Config) (serviceDiscovery, error) {
-	nodes, err := servicediscovery.NewLocal(config.LocalOrchestratorAddress)
-	if err != nil {
-		return serviceDiscovery{}, fmt.Errorf("local orchestrator discovery: %w", err)
-	}
-
-	// The local orchestrator doubles as the template builder when it is started
-	// with ORCHESTRATOR_SERVICES=orchestrator,template-manager, so both planes
-	// point at the same address — the same backend, now that there is only one.
-	// An instance that does not report the TemplateBuilder role (the darwin
-	// dummy) registers with IsBuilder=false and is never selected for builds.
-	return serviceDiscovery{nodes: nodes, templateBuilders: nodes}, nil
-}
-
-func newNomadServiceDiscovery(config cfg.Config) (serviceDiscovery, error) {
-	client, err := nomadapi.NewClient(&nomadapi.Config{
-		Address:  config.NomadAddress,
-		SecretID: config.NomadToken,
-	})
-	if err != nil {
-		return serviceDiscovery{}, fmt.Errorf("nomad client: %w", err)
-	}
-
-	nodes := nomad.NewServices(client, config.NomadOrchestratorServiceNames)
-	// Migration fallback: orchestrator jobs deployed from jobspecs that
-	// predate the service port-label fix register their service with an
-	// empty Address, so service discovery alone would miss them until
-	// they are redeployed. Union in the legacy node-pool listing (service
-	// entries win on conflict) so the API flip has no rollout ordering
-	// constraint. Disable via NOMAD_ORCHESTRATOR_LEGACY_DISCOVERY_ENABLED
-	// once no legacy jobs remain. The pool is hardcoded: legacy jobs only
-	// ever ran on the "default" pool.
-	if config.NomadOrchestratorLegacyDiscoveryEnabled {
-		nodes = servicediscovery.NewMerged(nodes, nomad.NewNodePool(client, "default"))
-	}
-
-	return serviceDiscovery{
-		nodes:            nodes,
-		templateBuilders: nomad.NewAllocations(client, sharedclusters.FilterTemplateBuilders),
-	}, nil
 }
 
 var _ api.ServerInterface = (*APIStore)(nil)
@@ -364,9 +244,9 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 		logger.L().Fatal(ctx, "Initializing Posthog client", zap.Error(posthogErr))
 	}
 
-	provider := serviceDiscoveryProvider(config, env.IsLocal())
+	provider := planes.Provider(config.ServiceDiscoveryProvider, env.IsLocal())
 
-	sd, err := newServiceDiscovery(ctx, config, kube.NewClient, provider)
+	sd, err := planes.New(ctx, serviceDiscoveryConfig(config), kube.NewClient, provider)
 	if err != nil {
 		logger.L().Fatal(ctx, "Initializing service discovery", zap.Error(err))
 	}
@@ -405,7 +285,7 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 		logger.L().Warn(ctx, "CLUSTER_SERVICE_GRPC_ADDRESS is not set: only the local cluster is available")
 	}
 
-	clusters, err := clusters.NewPool(ctx, tel, sqlcDB, clusterService, sd.templateBuilders, clickhouseStore, queryLogsProvider, clusterLogsReader, featureFlags, config, hops.Orchestrator)
+	clusters, err := clusters.NewPool(ctx, tel, sqlcDB, clusterService, sd.TemplateBuilders, clickhouseStore, queryLogsProvider, clusterLogsReader, featureFlags, config, hops.Orchestrator)
 	if err != nil {
 		logger.L().Fatal(ctx, "initializing edge clusters pool failed", zap.Error(err))
 	}
@@ -441,7 +321,7 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 	}
 	nodeService := newNodeService(schedulingConn, provider)
 
-	orch, err := orchestrator.New(ctx, config, tel, sd.nodes, provider == cfg.ServiceDiscoveryProviderLocal, posthogClient, redisClient, sqlcDB, clusters, featureFlags, accessTokenGenerator, snapshotCache, snapshotUpsertSem, hops.Analytics, hops.Orchestrator, schedulingConn)
+	orch, err := orchestrator.New(ctx, config, tel, sd.Nodes, provider == cfg.ServiceDiscoveryProviderLocal, posthogClient, redisClient, sqlcDB, clusters, featureFlags, accessTokenGenerator, snapshotCache, snapshotUpsertSem, hops.Analytics, hops.Orchestrator, schedulingConn)
 	if err != nil {
 		logger.L().Fatal(ctx, "Initializing Orchestrator client", zap.Error(err))
 	}

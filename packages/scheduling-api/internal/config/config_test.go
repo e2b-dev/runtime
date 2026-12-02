@@ -18,11 +18,13 @@ func TestParse(t *testing.T) {
 	config, err := parseConfig(env.Options{Environment: valid})
 	require.NoError(t, err)
 	require.Equal(t, Config{
-		GRPCAddress:                        ":50051",
-		InfraRedisURL:                      "redis://localhost:6379",
-		InfraRedisPoolSize:                 160,
-		K8sOrchestratorPodLabelSelector:    "app.kubernetes.io/name=orchestrator",
-		K8sTemplateManagerPodLabelSelector: "app.kubernetes.io/name=template-manager",
+		GRPCAddress:                             ":50051",
+		InfraRedisURL:                           "redis://localhost:6379",
+		InfraRedisPoolSize:                      160,
+		NomadOrchestratorServiceNames:           []string{"orchestrator"},
+		NomadOrchestratorLegacyDiscoveryEnabled: true,
+		K8sOrchestratorPodLabelSelector:         "app.kubernetes.io/name=orchestrator",
+		K8sTemplateManagerPodLabelSelector:      "app.kubernetes.io/name=template-manager",
 	}, config)
 
 	for name, value := range map[string]*string{"missing": nil, "empty": new("")} {
@@ -71,8 +73,10 @@ func TestParseRedis(t *testing.T) {
 		InfraRedisPassword:    "secret",
 		InfraRedisPoolSize:    20,
 
-		K8sOrchestratorPodLabelSelector:    "app.kubernetes.io/name=orchestrator",
-		K8sTemplateManagerPodLabelSelector: "app.kubernetes.io/name=template-manager",
+		NomadOrchestratorServiceNames:           []string{"orchestrator"},
+		NomadOrchestratorLegacyDiscoveryEnabled: true,
+		K8sOrchestratorPodLabelSelector:         "app.kubernetes.io/name=orchestrator",
+		K8sTemplateManagerPodLabelSelector:      "app.kubernetes.io/name=template-manager",
 	}, config)
 
 	for name, environment := range map[string]map[string]string{
@@ -134,14 +138,147 @@ func TestParseNodeDiscovery(t *testing.T) {
 			require.NoError(t, err)
 
 			want := Config{
-				GRPCAddress:                        ":50051",
-				InfraRedisURL:                      "redis://localhost:6379",
-				InfraRedisPoolSize:                 160,
-				K8sOrchestratorPodLabelSelector:    "app.kubernetes.io/name=orchestrator",
-				K8sTemplateManagerPodLabelSelector: "app.kubernetes.io/name=template-manager",
+				GRPCAddress:                             ":50051",
+				InfraRedisURL:                           "redis://localhost:6379",
+				InfraRedisPoolSize:                      160,
+				NomadOrchestratorServiceNames:           []string{"orchestrator"},
+				NomadOrchestratorLegacyDiscoveryEnabled: true,
+				K8sOrchestratorPodLabelSelector:         "app.kubernetes.io/name=orchestrator",
+				K8sTemplateManagerPodLabelSelector:      "app.kubernetes.io/name=template-manager",
 			}
 			tt.want(&want)
 			require.Equal(t, want, config)
+		})
+	}
+}
+
+func TestParseLocalDiscovery(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		environment map[string]string
+		provider    string
+		want        func(*Config)
+	}{
+		"off": {
+			want: func(*Config) {},
+		},
+		"K8S_NAMESPACE alone is kubernetes": {
+			environment: map[string]string{"K8S_NAMESPACE": "e2b-orchestrator"},
+			provider:    "kubernetes",
+			want:        func(c *Config) { c.K8sNamespace = "e2b-orchestrator" },
+		},
+		"nomad": {
+			environment: map[string]string{
+				"SERVICE_DISCOVERY_PROVIDER":                  "nomad",
+				"NOMAD_ADDRESS":                               "https://nomad.example",
+				"NOMAD_TOKEN":                                 "nomad-token",
+				"NOMAD_ORCHESTRATOR_SERVICE_NAMES":            "orchestrator,orchestrator-next",
+				"NOMAD_ORCHESTRATOR_LEGACY_DISCOVERY_ENABLED": "false",
+			},
+			provider: "nomad",
+			want: func(c *Config) {
+				c.ServiceDiscoveryProvider = "nomad"
+				c.NomadAddress = "https://nomad.example"
+				c.NomadToken = "nomad-token"
+				c.NomadOrchestratorServiceNames = []string{"orchestrator", "orchestrator-next"}
+				c.NomadOrchestratorLegacyDiscoveryEnabled = false
+			},
+		},
+		"nomad+kubernetes": {
+			environment: map[string]string{
+				"SERVICE_DISCOVERY_PROVIDER": "nomad+kubernetes",
+				"NOMAD_ADDRESS":              "https://nomad.example",
+				"K8S_NAMESPACE":              "e2b-orchestrator",
+			},
+			provider: "nomad+kubernetes",
+			want: func(c *Config) {
+				c.ServiceDiscoveryProvider = "nomad+kubernetes"
+				c.NomadAddress = "https://nomad.example"
+				c.K8sNamespace = "e2b-orchestrator"
+			},
+		},
+		"nomad ignores K8S_NAMESPACE": {
+			environment: map[string]string{
+				"SERVICE_DISCOVERY_PROVIDER": "nomad",
+				"NOMAD_ADDRESS":              "https://nomad.example",
+				"K8S_NAMESPACE":              "e2b-orchestrator",
+			},
+			provider: "nomad",
+			want: func(c *Config) {
+				c.ServiceDiscoveryProvider = "nomad"
+				c.NomadAddress = "https://nomad.example"
+				c.K8sNamespace = "e2b-orchestrator"
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			environment := map[string]string{"SCHEDULING_GRPC_ADDRESS": ":50051", "INFRA_REDIS_URL": "redis://localhost:6379"}
+			maps.Copy(environment, tt.environment)
+			config, err := parseConfig(env.Options{Environment: environment})
+			require.NoError(t, err)
+
+			want := Config{
+				GRPCAddress:                             ":50051",
+				InfraRedisURL:                           "redis://localhost:6379",
+				InfraRedisPoolSize:                      160,
+				NomadOrchestratorServiceNames:           []string{"orchestrator"},
+				NomadOrchestratorLegacyDiscoveryEnabled: true,
+				K8sOrchestratorPodLabelSelector:         "app.kubernetes.io/name=orchestrator",
+				K8sTemplateManagerPodLabelSelector:      "app.kubernetes.io/name=template-manager",
+			}
+			tt.want(&want)
+			require.Equal(t, want, config)
+			require.Equal(t, tt.provider, config.LocalDiscoveryProvider())
+		})
+	}
+}
+
+func TestParseLocalDiscoveryErrors(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		environment map[string]string
+		err         string
+	}{
+		"nomad without NOMAD_ADDRESS": {
+			environment: map[string]string{"SERVICE_DISCOVERY_PROVIDER": "nomad"},
+			err:         "invalid configuration: SERVICE_DISCOVERY_PROVIDER=nomad needs NOMAD_ADDRESS",
+		},
+		"nomad+kubernetes without NOMAD_ADDRESS": {
+			environment: map[string]string{"SERVICE_DISCOVERY_PROVIDER": "nomad+kubernetes", "K8S_NAMESPACE": "e2b-orchestrator"},
+			err:         "invalid configuration: SERVICE_DISCOVERY_PROVIDER=nomad+kubernetes needs NOMAD_ADDRESS",
+		},
+		"nomad+kubernetes without K8S_NAMESPACE": {
+			environment: map[string]string{"SERVICE_DISCOVERY_PROVIDER": "nomad+kubernetes", "NOMAD_ADDRESS": "https://nomad.example"},
+			err:         "invalid configuration: SERVICE_DISCOVERY_PROVIDER=nomad+kubernetes needs K8S_NAMESPACE",
+		},
+		"kubernetes without K8S_NAMESPACE": {
+			environment: map[string]string{"SERVICE_DISCOVERY_PROVIDER": "kubernetes"},
+			err:         "invalid configuration: SERVICE_DISCOVERY_PROVIDER=kubernetes needs K8S_NAMESPACE",
+		},
+		"local": {
+			environment: map[string]string{"SERVICE_DISCOVERY_PROVIDER": "local"},
+			err:         "invalid configuration: SERVICE_DISCOVERY_PROVIDER=local is not supported; use nomad, kubernetes or nomad+kubernetes",
+		},
+		"unknown": {
+			environment: map[string]string{"SERVICE_DISCOVERY_PROVIDER": "consul"},
+			err:         `invalid configuration: unknown SERVICE_DISCOVERY_PROVIDER "consul"`,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			environment := map[string]string{"SCHEDULING_GRPC_ADDRESS": ":50051", "INFRA_REDIS_URL": "redis://localhost:6379"}
+			maps.Copy(environment, tt.environment)
+			_, err := parseConfig(env.Options{Environment: environment})
+			require.EqualError(t, err, tt.err)
 		})
 	}
 }
