@@ -1,7 +1,9 @@
 package resumetoken
 
 import (
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
 	"testing"
@@ -53,4 +55,31 @@ func TestRegionalResumeCredential(t *testing.T) {
 	require.NoError(t, err)
 	_, _, err = (Verifier{"current": other}).Verify(rawToken)
 	require.Error(t, err)
+}
+
+func TestP256VerificationKeyRotation(t *testing.T) {
+	t.Parallel()
+	keys := jose.JSONWebKeySet{}
+	var tokens []string
+	cluster := uuid.NewString()
+	for _, kid := range []string{"old", "new"} {
+		private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		keys.Keys = append(keys.Keys, jose.JSONWebKey{Key: &private.PublicKey, KeyID: kid})
+		signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: private}, new(jose.SignerOptions).WithHeader("kid", kid))
+		require.NoError(t, err)
+		token, err := Issue(signer, cluster, time.Now().Add(Lifetime))
+		require.NoError(t, err)
+		tokens = append(tokens, token)
+	}
+	raw, err := json.Marshal(keys)
+	require.NoError(t, err)
+	verifier, err := NewVerifier(string(raw))
+	require.NoError(t, err)
+	for _, token := range tokens {
+		id, regional, err := verifier.Verify(token)
+		require.NoError(t, err)
+		require.True(t, regional)
+		require.Equal(t, cluster, id)
+	}
 }
