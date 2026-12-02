@@ -39,6 +39,7 @@ type Node struct {
 	WorkloadID  string
 	NodeID      string
 	ServiceInfo *infogrpc.ServiceInfoResponse
+	InfoClient  infogrpc.InfoServiceClient
 }
 
 func newLocalCluster(tel *telemetry.Client, discovery servicediscovery.Discoverer, creds credentials.TransportCredentials, interval time.Duration) *Cluster {
@@ -130,6 +131,7 @@ func (c *Cluster) Nodes() []Node {
 			NodeID:      instance.NodeID,
 			Info:        info,
 			ServiceInfo: serviceInfo,
+			InfoClient:  instance.InfoClient(),
 		})
 	}
 

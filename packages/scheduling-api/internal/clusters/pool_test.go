@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
@@ -258,6 +259,9 @@ func TestRemoteClusterNodesCarryTheTokenAndTheirWorkloadID(t *testing.T) {
 	for _, node := range remote.Nodes() {
 		assert.Equal(t, id, node.ClusterID)
 		assert.Equal(t, "token", node.ServiceInfo.GetNodeId())
+		reported, err := node.InfoClient.ServiceInfo(callContext(t), &emptypb.Empty{})
+		require.NoError(t, err)
+		assert.Equal(t, "token", reported.GetNodeId())
 		got[node.NodeID] = node.ServiceInstanceID
 	}
 	assert.Equal(t, map[string]string{"node-1": "w1", "node-2": "w2"}, got)
