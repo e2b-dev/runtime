@@ -103,12 +103,6 @@ func New(
 		return nil, fmt.Errorf("failed to get node service info: %w", err)
 	}
 
-	nodeMetadata := NodeMetadata{
-		ServiceInstanceID: nodeInfo.GetServiceId(),
-		Commit:            nodeInfo.GetServiceCommit(),
-		Version:           nodeInfo.GetServiceVersion(),
-	}
-
 	n := &Node{
 		source:        sourceNodePlane,
 		WorkloadID:    discoveredNode.WorkloadID,
@@ -120,7 +114,7 @@ func New(
 
 		client: client,
 		status: reportedStatus(ctx, nodeInfo.GetNodeId(), nodeInfo),
-		meta:   nodeMetadata,
+		meta:   metadataFromServiceInfo(nodeInfo),
 
 		PlacementMetrics: PlacementMetrics{
 			sandboxesInProgress: smap.New[SandboxResources](),

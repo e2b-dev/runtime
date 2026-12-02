@@ -558,6 +558,12 @@ var (
 	// address. The fallback reads SANDBOX_STATE_SCHEDULING_API.
 	SandboxStateSchedulingAPIFlag = NewBoolFlag("sandbox-state-scheduling-api", envBoolOr("SANDBOX_STATE_SCHEDULING_API", false))
 
+	// NodesSchedulingAPIFlag makes the API's admin node routes, except a
+	// node's sandbox list, read and change nodes through scheduling-api.
+	// Evaluated per request with the cluster context, and only when the API
+	// has a scheduling-api address.
+	NodesSchedulingAPIFlag = NewBoolFlag("nodes-scheduling-api", false)
+
 	// NodeInfoRefreshIntervalSecondsFlag is how often, in seconds, each API
 	// replica asks the local cluster's nodes for their status and metrics
 	// between syncs, so a node that stopped accepting sandboxes is seen that

@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	grpcstatus "google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	orchestratorinfo "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
@@ -148,29 +149,46 @@ func (n *Node) UnreachableSince() (time.Time, bool) {
 	return n.unreachableSince, !n.unreachableSince.IsZero()
 }
 
-func (n *Node) SendStatusChange(ctx context.Context, change StatusChange) error {
-	if change.Status == api.NodeStatusShuttingDown {
-		return grpcstatus.Error(codes.FailedPrecondition, "shutting_down can only be entered during process shutdown")
+// OverrideStatus is the orchestrator status a change to status asks for,
+// refusing the statuses only the node itself enters.
+func OverrideStatus(ctx context.Context, nodeID string, status api.NodeStatus) (orchestratorinfo.ServiceInfoStatus, error) {
+	if status == api.NodeStatusShuttingDown {
+		return 0, grpcstatus.Error(codes.FailedPrecondition, "shutting_down can only be entered during process shutdown")
 	}
-	if change.Status == api.NodeStatusNotReady {
-		return grpcstatus.Error(codes.FailedPrecondition, "not_ready can only be entered during process startup")
+	if status == api.NodeStatusNotReady {
+		return 0, grpcstatus.Error(codes.FailedPrecondition, "not_ready can only be entered during process startup")
 	}
 
-	nodeStatus, ok := ApiNodeToOrchestratorStateMapper[change.Status]
+	nodeStatus, ok := ApiNodeToOrchestratorStateMapper[status]
 	if !ok {
-		logger.L().Error(ctx, "Unknown service info status", zap.String("status", string(change.Status)), logger.WithNodeID(n.ID))
+		logger.L().Error(ctx, "Unknown service info status", zap.String("status", string(status)), logger.WithNodeID(nodeID))
 
-		return fmt.Errorf("unknown service info status: %s", change.Status)
+		return 0, fmt.Errorf("unknown service info status: %s", status)
+	}
+
+	return nodeStatus, nil
+}
+
+func (n *Node) SendStatusChange(ctx context.Context, change StatusChange) error {
+	nodeStatus, err := OverrideStatus(ctx, n.ID, change.Status)
+	if err != nil {
+		return err
 	}
 
 	client, ctx := n.GetClient(ctx)
-	_, err := client.Info.ServiceStatusOverride(ctx, &orchestratorinfo.ServiceStatusChangeRequest{ServiceStatus: nodeStatus, Owner: change.Owner, Force: change.Force})
+	_, err = client.Info.ServiceStatusOverride(ctx, &orchestratorinfo.ServiceStatusChangeRequest{ServiceStatus: nodeStatus, Owner: change.Owner, Force: change.Force})
 	if err != nil {
 		logger.L().Error(ctx, "Failed to send status change", zap.Error(err))
 
 		return err
 	}
 
+	n.ShowStatusChange(ctx, change)
+
+	return nil
+}
+
+func (n *Node) ShowStatusChange(ctx context.Context, change StatusChange) {
 	// The node took the change, so show it now rather than at the next sync,
 	// which overwrites both from the node's report. Only a Standby keeps an
 	// owner, and a repeated change keeps its time.
@@ -186,23 +204,27 @@ func (n *Node) SendStatusChange(ctx context.Context, change StatusChange) error 
 		changedAt = current.ChangedAt
 	}
 	n.setStatus(ctx, change.Status, owner, changedAt)
-
-	return nil
 }
 
-// reportedStatus is the status a node's report maps to, Unhealthy for one
-// this build does not know, with the owner and change time it carries.
+// reportedStatus is the status a node's report maps to, with the owner and
+// change time it carries.
 func reportedStatus(ctx context.Context, nodeID string, info *orchestratorinfo.ServiceInfoResponse) StatusInfo {
-	status, ok := OrchestratorToApiNodeStateMapper[info.GetServiceStatus()]
+	return statusFromReport(ctx, nodeID, info.GetServiceStatus(), info.GetServiceStatusChangedAt(), info.GetStatusOwner())
+}
+
+// statusFromReport maps a reported status, Unhealthy for one this build does
+// not know.
+func statusFromReport(ctx context.Context, nodeID string, reported orchestratorinfo.ServiceInfoStatus, changedAt *timestamppb.Timestamp, owner string) StatusInfo {
+	status, ok := OrchestratorToApiNodeStateMapper[reported]
 	if !ok {
-		logger.L().Error(ctx, "Unknown service info status", zap.String("status", info.GetServiceStatus().String()), logger.WithNodeID(nodeID))
+		logger.L().Error(ctx, "Unknown service info status", zap.String("status", reported.String()), logger.WithNodeID(nodeID))
 		status = api.NodeStatusUnhealthy
 	}
 
-	var changedAt time.Time
-	if ts := info.GetServiceStatusChangedAt(); ts.IsValid() {
-		changedAt = ts.AsTime()
+	var at time.Time
+	if changedAt.IsValid() {
+		at = changedAt.AsTime()
 	}
 
-	return StatusInfo{Status: status, Owner: info.GetStatusOwner(), ChangedAt: changedAt}
+	return StatusInfo{Status: status, Owner: owner, ChangedAt: at}
 }

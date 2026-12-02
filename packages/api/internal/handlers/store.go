@@ -49,6 +49,7 @@ import (
 	sharedgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc"
 	clustersgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/clusters/management"
 	placementpb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/sandbox/placement"
+	nodepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/node"
 	managementv1 "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
 	webhookevents "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/webhooks/events"
 	webhookmanagement "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/webhooks/management"
@@ -270,6 +271,9 @@ type APIStore struct {
 	clusterService     clustersgrpc.ClusterServiceClient
 
 	schedulingConn *grpc.ClientConn
+	// nodeService is nil without a scheduling-api address or with the local
+	// discovery provider.
+	nodeService nodepb.NodeServiceClient
 }
 
 const (
@@ -435,6 +439,7 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 			logger.L().Fatal(ctx, "Initializing scheduling-api client", zap.Error(err))
 		}
 	}
+	nodeService := newNodeService(schedulingConn, provider)
 
 	orch, err := orchestrator.New(ctx, config, tel, sd.nodes, provider == cfg.ServiceDiscoveryProviderLocal, posthogClient, redisClient, sqlcDB, clusters, featureFlags, accessTokenGenerator, snapshotCache, snapshotUpsertSem, hops.Analytics, hops.Orchestrator, schedulingConn)
 	if err != nil {
@@ -536,6 +541,7 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 		clusterServiceConn:    clusterServiceConn,
 		clusterService:        clusterService,
 		schedulingConn:        schedulingConn,
+		nodeService:           nodeService,
 	}
 
 	go a.updateDBThrottleLimits(ctx)

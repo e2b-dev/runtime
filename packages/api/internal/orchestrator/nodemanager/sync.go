@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	orchestratorinfo "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -52,20 +53,7 @@ func (n *Node) Sync(ctx context.Context, store *sandbox.Store) error {
 
 		answered = true
 
-		reported := reportedStatus(ctx, n.ID, nodeInfo)
-		n.setStatus(ctx, reported.Status, reported.Owner, reported.ChangedAt)
-		n.setMachineInfo(nodeInfo.GetMachineInfo())
-		n.setLabels(nodeInfo.GetLabels())
-		n.setCapabilities(nodeInfo.GetCapabilities())
-		n.setMetadata(
-			NodeMetadata{
-				ServiceInstanceID: nodeInfo.GetServiceId(),
-				Commit:            nodeInfo.GetServiceCommit(),
-				Version:           nodeInfo.GetServiceVersion(),
-			},
-		)
-		// Update host metrics from service info
-		n.UpdateMetricsFromSync(nodeInfo, requestedAt)
+		n.applyReport(ctx, nodeInfo, requestedAt)
 
 		orphanCandidates, instancesErr := n.GetOrphanCandidates(ctx)
 		if instancesErr != nil {
@@ -115,4 +103,16 @@ func (n *Node) Sync(ctx context.Context, store *sandbox.Store) error {
 	}
 
 	return nil
+}
+
+// applyReport stores what a node reported in answer to a request sent at
+// requestedAt.
+func (n *Node) applyReport(ctx context.Context, info *orchestratorinfo.ServiceInfoResponse, requestedAt time.Time) {
+	reported := reportedStatus(ctx, n.ID, info)
+	n.setStatus(ctx, reported.Status, reported.Owner, reported.ChangedAt)
+	n.setMachineInfo(info.GetMachineInfo())
+	n.setLabels(info.GetLabels())
+	n.setCapabilities(info.GetCapabilities())
+	n.setMetadata(metadataFromServiceInfo(info))
+	n.UpdateMetricsFromSync(info, requestedAt)
 }

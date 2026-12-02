@@ -640,6 +640,14 @@ Admin `/nodes` and `/nodes/{nodeID}` return required `maxSandboxes`, including z
 metrics, and node info share the value refreshed from node-scoped flags every 30 seconds. The
 flag's fallback reads `MAX_SANDBOXES_PER_NODE`.
 
+With the per-cluster flag `nodes-scheduling-api` on and a scheduling-api address set (not with
+the `local` discovery provider), admin
+`GET /nodes`, `GET /nodes/{nodeID}` and `POST /nodes/{nodeID}` read and change nodes through
+scheduling-api's `NodeService`; otherwise they use the API's own node pool. Turning the flag off
+switches back; errors do not fall back automatically. Create counters stay per API replica,
+`GET /nodes/{nodeID}/sandboxes` stays on the API's pool, and a node ID that matches more than one
+node returns 409.
+
 Key mechanisms (all under `pkg/sandbox/`):
 
 - **Firecracker** (`fc/`): each sandbox is one Firecracker process in its own cgroup and network
