@@ -30,6 +30,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/cgroup"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/envd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/envdbin"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc/cputemplate"
@@ -149,6 +150,13 @@ type Config struct {
 	// plugged into the hotplug region. 0 keeps what the snapshot had asked for (nothing for a
 	// template build or a fresh cold boot).
 	MemoryMB int64
+	// MemoryShrinkToMB is a smaller size, in MiB, the start was asked to shrink to, MemoryMB being
+	// the size it paused with; 0 is none. A memory resume restores at MemoryMB and unplugs towards
+	// it within the start; the server turns it into MemoryMB for a cold boot.
+	MemoryShrinkToMB int64
+	// MemoryShrinkWait is how long a memory resume asked to shrink waits for the guest to unplug the
+	// difference; 0 is a node whose shrinking is off, which ignores MemoryShrinkToMB.
+	MemoryShrinkWait time.Duration
 
 	// TotalDiskSizeMB optional, now used only for metrics.
 	TotalDiskSizeMB   int64
@@ -535,7 +543,24 @@ type Sandbox struct {
 	// memoryHotplugRequestedMB is how much of that region this VM asked Firecracker to plug: a
 	// resume's target or what its snapshot had asked for, or a cold boot's request. Pause
 	// records it.
-	memoryHotplugRequestedMB int64
+	memoryHotplugRequestedMB atomic.Int64
+	// memoryShrink is this start's shrink towards a smaller memory size than its snapshot had,
+	// which the start runs once envd answered; nil when the start keeps or grows its size.
+	memoryShrink atomic.Pointer[memoryShrink]
+	// memoryResizeSuperseded is set once a shrink lowered the request this start's resize
+	// confirmation waits for, which then stops instead of waiting for a size it no longer asks.
+	memoryResizeSuperseded atomic.Bool
+	// memoryRelease is the background release of a shrink's unplugged slots, which Pause, Stop and
+	// Close stop before they touch the guest memory file; nil when none was started.
+	memoryRelease atomic.Pointer[memoryRelease]
+	// releasedMemory are the ranges of the guest memory file a shrink released, or is releasing. No
+	// copy of guest memory may read them: a read would take a huge page back without a reservation.
+	releasedMemory atomic.Pointer[[]block.Range]
+	// prefetchDone is closed once the resume's prefaulting prefetcher has finished, or never
+	// started; nil for a start with no prefetcher.
+	prefetchDone <-chan struct{}
+	// memoryReclaim replaces envd's memory reclaim call in tests; nil means envd.
+	memoryReclaim func(ctx context.Context, bytes int64, timeout time.Duration) (envd.MemoryReclaimResult, error)
 	// memoryResize is this start's change to the plugged memory, which the start completes once
 	// envd answered; nil when the size did not change. Completing it claims it, so it runs once
 	// per lifecycle, however many times ResumeVM runs the same sandbox.
@@ -824,13 +849,13 @@ func (s *Sandbox) MemoryHotplugMB() int64 {
 // MemoryMB is the memory this sandbox runs with, in MiB: boot RAM plus what it asked Firecracker
 // to plug, including a size kept from its snapshot. The node's accounting counts this, not boot RAM.
 func (s *Sandbox) MemoryMB() int64 {
-	return s.Config.RamMB + s.memoryHotplugRequestedMB
+	return s.Config.RamMB + s.memoryHotplugRequestedMB.Load()
 }
 
 // MemoryHotplugRequestedMB is how much of the hotplug region this VM asked Firecracker to plug, in
 // MiB; the guest never plugs more. Pause records it as the snapshot's memory_hotplug_requested_mb.
 func (s *Sandbox) MemoryHotplugRequestedMB() int64 {
-	return s.memoryHotplugRequestedMB
+	return s.memoryHotplugRequestedMB.Load()
 }
 
 // LastPluggedMB is the memory Firecracker last reported plugged while a start confirmed its size,
@@ -1604,10 +1629,9 @@ func (f *Factory) CreateSandbox(
 		rootfsRelease:  rootfsRelease,
 		planeRelease:   planeRelease,
 		executionSpan:  trace.SpanContextFromContext(execCtx),
-
-		// A cold boot starts with nothing plugged; the request is sent once the guest is up.
-		memoryHotplugRequestedMB: memoryRequestMB,
 	}
+	// A cold boot starts with nothing plugged; the request is sent once the guest is up.
+	sbx.memoryHotplugRequestedMB.Store(memoryRequestMB)
 
 	// The network-assign hook reads the envd version the guest will boot and
 	// whether the execution it continues has started.
@@ -2165,7 +2189,16 @@ func (f *Factory) ResumeSandbox(
 		return nil
 	})
 
+	// Closed once the prefaulting prefetcher finished, or will not run: a shrink's release of
+	// unplugged slots waits for it, so no prefetched page lands in a slot after its release.
+	prefetchDone := make(chan struct{})
 	go func() {
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				close(prefetchDone)
+			}
+		}()
 		memfile, err := t.Memfile(ctx)
 		if err != nil {
 			return
@@ -2247,6 +2280,7 @@ func (f *Factory) ResumeSandbox(
 		telemetry.ReportEvent(ctx, "starting prefetcher")
 
 		readCtx := resumePrefetchContext(prefetchCtx, memfile)
+		handedOff = true
 		go func() {
 			// Init trace first, prefaulted (prod behavior). Start blocks until
 			// its fetch+copy complete, so it acts as a barrier before the
@@ -2258,6 +2292,8 @@ func (f *Factory) ResumeSandbox(
 					sbxLogger.Error(ctx, "failed to start init prefetcher", zap.Error(err))
 				}
 			}
+			// The last-cycle prefetch below only fetches; nothing after this point writes guest memory.
+			close(prefetchDone)
 
 			// Last-cycle diff, fetch-only.
 			if lastCycleMapping != nil {
@@ -2541,13 +2577,17 @@ func (f *Factory) ResumeSandbox(
 
 		// A throwaway resume keeps its warm, customer-indistinguishable start out
 		// of the per-resume KPI histograms (see WaitForEnvd).
-		skipStartupMetrics:       !ropts.describesCustomerStart(),
-		resolvedVmVcpus:          resolvedVmVcpus,
-		memoryHotplugMB:          meta.MemoryHotplugMB,
-		memoryHotplugRequestedMB: memoryRequestMB,
+		skipStartupMetrics: !ropts.describesCustomerStart(),
+		resolvedVmVcpus:    resolvedVmVcpus,
+		memoryHotplugMB:    meta.MemoryHotplugMB,
+		prefetchDone:       prefetchDone,
 
 		skipThaw:             ropts.skipThaw,
 		inheritedEnvdVersion: resumeGateEnvdVersion(ropts.inheritedEnvdVersion, meta.RunningEnvdVersion),
+	}
+	sbx.memoryHotplugRequestedMB.Store(memoryRequestMB)
+	if sh := newMemoryShrink(config, memoryRequestMB); sh != nil {
+		sbx.memoryShrink.Store(sh)
 	}
 	// Known before the VM starts for templates built with the field, so the
 	// resume working set is labelled; older templates are labelled by
@@ -2758,6 +2798,7 @@ func (f *Factory) ResumeSandbox(
 		)
 		if err == nil {
 			sbx.completeMemoryResize(ctx, StartTypeResume)
+			sbx.completeMemoryShrink(ctx)
 		}
 		if err != nil {
 			err = fmt.Errorf("failed to wait for sandbox start: %w", err)
@@ -2828,6 +2869,7 @@ func (f *Factory) ResumeVM(ctx context.Context, sbx *Sandbox) error {
 	if err != nil {
 		return fmt.Errorf("failed to set the restored VM's MMDS metadata: %w", err)
 	}
+	sbx.restartMemoryRelease(ctx)
 	if sbx.Config.SkipEnvdWait {
 		return nil
 	}
@@ -2837,6 +2879,7 @@ func (f *Factory) ResumeVM(ctx context.Context, sbx *Sandbox) error {
 		return fmt.Errorf("failed to wait for sandbox start: %w", err)
 	}
 	sbx.completeMemoryResize(ctx, StartTypeResume)
+	sbx.completeMemoryShrink(ctx)
 
 	return nil
 }
@@ -2941,6 +2984,8 @@ func (s *Sandbox) MemoryUsage() (block.MemoryUsage, bool) {
 }
 
 func (s *Sandbox) Close(ctx context.Context) error {
+	// A shrink's background release works on the guest memory file the cleanup closes.
+	s.stopMemoryRelease()
 	// Stop admission, then join the exact live callback before any teardown.
 	// No admission or update lock is held across resource cleanup.
 	if activeDone := s.updateAdmission.closeAndSnapshotActive(); activeDone != nil {
@@ -2971,6 +3016,7 @@ func (s *Sandbox) Close(ctx context.Context) error {
 // a power-off hold. The Firecracker exit has run the stop operation by then,
 // so the hold cannot hang on it.
 func (s *Sandbox) Stop(ctx context.Context) error {
+	s.stopMemoryRelease()
 	if s.GetStopReason() != StopReasonCrashed {
 		s.endPoweredOff()
 	}
@@ -3205,6 +3251,8 @@ func (s *Sandbox) Pause(
 	if err != nil {
 		return nil, err
 	}
+	// The capture reads the guest memory file, which a shrink's background release must have left.
+	s.stopMemoryRelease()
 
 	if s.GuestPoweredOff() {
 		// The disk-only capture ends the lifecycle, which a capture that
@@ -3219,6 +3267,19 @@ func (s *Sandbox) Pause(
 
 		return s.pausePoweredOff(ctx, m)
 	}
+
+	var pauseLanded bool
+	// A guest that runs on after the capture finishes the release it cut; for a retained pause,
+	// ResumeVM does once its caller resumes it.
+	defer func() {
+		runsOn := pauseOpts.maintainSandbox && !pauseOpts.retainPaused
+		if e != nil {
+			runsOn = pauseOpts.maintainSandbox || !pauseLanded
+		}
+		if runsOn {
+			s.restartMemoryRelease(ctx)
+		}
+	}()
 
 	ctx, span := tracer.Start(ctx, "sandbox-snapshot", trace.WithAttributes(
 		attribute.Bool("fs_only_snapshot", pauseOpts.filesystemSnapshot),
@@ -3297,7 +3358,6 @@ func (s *Sandbox) Pause(
 	// pauseLanded is set once the VM pause is known to have landed; see its use below.
 	// Setting it also releases the cut's hold on fresh re-inits, which the cut's cleanup
 	// releases instead for a Pause that fails before it.
-	pauseLanded := false
 	landed := func() {
 		pauseLanded = true
 		s.releaseEnvdReinit()
@@ -3404,7 +3464,7 @@ func (s *Sandbox) Pause(
 	// Device truth over lineage, like the balloon: a cold boot that configured no region
 	// records none, whatever its template was built with.
 	m = m.WithMemoryHotplugMB(s.memoryHotplugMB)
-	m = m.WithMemoryHotplugRequestedMB(s.memoryHotplugRequestedMB)
+	m = m.WithMemoryHotplugRequestedMB(s.memoryHotplugRequestedMB.Load())
 	// The device names the memory image bakes are the ones this VM was loaded with;
 	// a snapshot this runtime made has none and stays as it was.
 	m = m.WithDeviceNames(s.Config.FirecrackerConfig.RootfsDriveID, s.Config.FirecrackerConfig.NetIfaceID, s.Config.FirecrackerConfig.RootfsFile)
@@ -3890,6 +3950,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	// artifacts the new snapshot does not parent). Only the in-place path
 	// advances the baseline — a destroyed sandbox has no next interval.
 	s.applyInPlaceExportUnion(memfileDiffMetadata, keepMemfdOpen)
+	s.maskReleasedMemory(memfileDiffMetadata)
 	recordSnapshotDiff(ctx, s.Runtime.TeamID, "memfile", memfileDiffMetadata, memfileHeader)
 
 	if opts.frozen != nil {

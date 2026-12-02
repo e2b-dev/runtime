@@ -149,6 +149,14 @@ const (
 	// confirmation got (outcome), start_type and stage: start for the bounded wait inside the
 	// start, background for the final outcome of a confirmation the start returned before.
 	SandboxMemoryResize CounterType = "orchestrator.sandbox.memory_resize"
+	// SandboxMemoryShrink counts starts asked to shrink a sandbox's memory, by outcome and
+	// start_type (resume, cold_boot): reached, floor, partial, nothing_to_unplug,
+	// envd_unsupported, envd_unavailable, firecracker_error, invalid_target, deadline,
+	// cold_boot, and disabled when the node's shrinking is off and it ignored the request.
+	SandboxMemoryShrink CounterType = "orchestrator.sandbox.memory_shrink"
+	// SandboxMemoryShrinkRelease counts the background releases of unplugged slots' huge
+	// pages after a shrink, by outcome: released, skipped, cancelled, unsettled or error.
+	SandboxMemoryShrinkRelease CounterType = "orchestrator.sandbox.memory_shrink.release"
 	// SandboxMemoryHotplugPluggedAboveRequested counts pauses that found more memory plugged than
 	// the sandbox recorded asking for, which a sandbox never does unless that record was lost.
 	SandboxMemoryHotplugPluggedAboveRequested CounterType = "orchestrator.sandbox.memory_hotplug.plugged_above_requested"
@@ -566,17 +574,33 @@ const (
 	// confirmed it, by outcome and start_type.
 	SandboxMemoryResizePlugHistogramName    HistogramType = "orchestrator.sandbox.memory_resize.plug"
 	SandboxMemoryResizeConfirmHistogramName HistogramType = "orchestrator.sandbox.memory_resize.confirm"
-	EnvdInitTimestampAgeHistogramName       HistogramType = "orchestrator.sandbox.envd.init.timestamp_age"
-	EnvdInitClockCorrectionHistogramName    HistogramType = "orchestrator.sandbox.envd.init.clock_correction"
-	GuestSyncDurationHistogramName          HistogramType = "orchestrator.sandbox.guest_sync.duration"
-	PauseDurationHistogramName              HistogramType = "orchestrator.sandbox.pause.duration"
-	GuestRebootDurationHistogramName        HistogramType = "orchestrator.sandbox.guest_reboot.duration"
-	SnapshotProcessMemoryDurationName       HistogramType = "orchestrator.sandbox.snapshot.process_memory.duration"
-	SnapshotProcessRootfsDurationName       HistogramType = "orchestrator.sandbox.snapshot.process_rootfs.duration"
-	SnapshotRootfsSealDurationName          HistogramType = "orchestrator.sandbox.snapshot.rootfs_seal.duration"
-	SnapshotGuestFreezeDurationName         HistogramType = "orchestrator.sandbox.snapshot.guest_freeze.duration"
-	CheckpointDurationName                  HistogramType = "orchestrator.sandbox.checkpoint.duration"
-	SnapshotMemorySealDurationName          HistogramType = "orchestrator.sandbox.snapshot.memory_seal.duration"
+	// SandboxMemoryShrinkDurationHistogramName is how long a start's shrink took, by outcome
+	// and phase: envd, unplug, settle, limit, and total.
+	SandboxMemoryShrinkDurationHistogramName HistogramType = "orchestrator.sandbox.memory_shrink.duration"
+	// SandboxMemoryShrinkUnpluggedHistogramName is how much memory a shrink unplugged, and
+	// SandboxMemoryShrinkShortfallHistogramName how much it kept above the size asked for,
+	// both by outcome.
+	SandboxMemoryShrinkUnpluggedHistogramName HistogramType = "orchestrator.sandbox.memory_shrink.unplugged"
+	SandboxMemoryShrinkShortfallHistogramName HistogramType = "orchestrator.sandbox.memory_shrink.shortfall"
+	// SandboxMemoryShrinkReclaimedHistogramName is how much page cache envd reclaimed for a
+	// shrink.
+	SandboxMemoryShrinkReclaimedHistogramName HistogramType = "orchestrator.sandbox.memory_shrink.reclaimed"
+	// SandboxMemoryShrinkReleasedHistogramName and SandboxMemoryShrinkReleaseDurationHistogramName
+	// are how many bytes of huge pages a release gave back to the node and how long it took,
+	// by outcome.
+	SandboxMemoryShrinkReleasedHistogramName        HistogramType = "orchestrator.sandbox.memory_shrink.release.size"
+	SandboxMemoryShrinkReleaseDurationHistogramName HistogramType = "orchestrator.sandbox.memory_shrink.release.duration"
+	EnvdInitTimestampAgeHistogramName               HistogramType = "orchestrator.sandbox.envd.init.timestamp_age"
+	EnvdInitClockCorrectionHistogramName            HistogramType = "orchestrator.sandbox.envd.init.clock_correction"
+	GuestSyncDurationHistogramName                  HistogramType = "orchestrator.sandbox.guest_sync.duration"
+	PauseDurationHistogramName                      HistogramType = "orchestrator.sandbox.pause.duration"
+	GuestRebootDurationHistogramName                HistogramType = "orchestrator.sandbox.guest_reboot.duration"
+	SnapshotProcessMemoryDurationName               HistogramType = "orchestrator.sandbox.snapshot.process_memory.duration"
+	SnapshotProcessRootfsDurationName               HistogramType = "orchestrator.sandbox.snapshot.process_rootfs.duration"
+	SnapshotRootfsSealDurationName                  HistogramType = "orchestrator.sandbox.snapshot.rootfs_seal.duration"
+	SnapshotGuestFreezeDurationName                 HistogramType = "orchestrator.sandbox.snapshot.guest_freeze.duration"
+	CheckpointDurationName                          HistogramType = "orchestrator.sandbox.checkpoint.duration"
+	SnapshotMemorySealDurationName                  HistogramType = "orchestrator.sandbox.snapshot.memory_seal.duration"
 
 	// OrchestratorSandboxExecutionDurationName is one sample per Firecracker
 	// run, so a sandbox that is paused and resumed records one per run.
@@ -970,7 +994,9 @@ var counterDesc = map[CounterType]string{
 	OrchestratorSandboxGuestRebootsCounterName:   "Guest resets the orchestrator handled, labeled by outcome, guest_os and path",
 	SandboxMemoryHotplugRefused:                  "Sandbox starts and in-place reboots refused because their memory hotplug region or memory request cannot run here, by reason (firecracker|kernel|invalid for the platform; shrink|invalid_request for a requested memory size the sandbox cannot take) and path (start|reboot)",
 	SandboxMemoryHotplugPluggedAboveRequested:    "Pauses that found more memory plugged into a sandbox's hotplug region than it recorded asking for: its recorded size was lost (for example by a rollback to a build that drops memory_hotplug_requested_mb), so the node counts it smaller than it is",
-	SandboxMemoryResize:                          "Sandbox starts that changed their plugged memory, by outcome (settled: confirmed, envd_unsupported, firecracker_error for a permanent refusal, aborted when the sandbox stopped or the start ended; unsettled: plug_timeout, device_inactive, firecracker_unavailable, envd_unconfirmed, envd_mismatch), start_type and stage (start for the bounded wait, background for the final outcome of a confirmation the start returned before)",
+	SandboxMemoryResize:                          "Sandbox starts that changed their plugged memory, by outcome (settled: confirmed, envd_unsupported, firecracker_error for a permanent refusal, aborted when the sandbox stopped or the start ended, superseded when a shrink at the same start lowered the request; unsettled: plug_timeout, device_inactive, firecracker_unavailable, envd_unconfirmed, envd_mismatch), start_type and stage (start for the bounded wait, background for the final outcome of a confirmation the start returned before)",
+	SandboxMemoryShrink:                          "Sandbox starts asked to shrink their memory, by outcome (reached, floor, partial, nothing_to_unplug, envd_unsupported, envd_unavailable, firecracker_error, invalid_target, deadline, cold_boot, disabled) and start_type (resume, cold_boot)",
+	SandboxMemoryShrinkRelease:                   "Background releases of an unplugged slot's huge pages after a shrink, by outcome (released, skipped, cancelled, unsettled when the guest never settled at the kept size, error)",
 	OrchestratorSandboxPauseAdmissionCounterName: "Snapshot-admission decisions, labeled by outcome (ready/ready_after_wait/refused/latched_error/refused_disk for the durable-header and disk checks; source_dependent/fold_pending/fold_failed/fold_grace_expired for the fold of a node-local parent, which also counts refused_disk when the node is short of disk for it; envd_healthy/envd_unhealthy/envd_unhealthy_proceeded for the guest-agent probe, where envd_unhealthy refused the snapshot and envd_unhealthy_proceeded took the memory snapshot anyway and recorded it as taken over an unresponsive agent), rpc (pause/checkpoint) and, on envd_unhealthy and envd_unhealthy_proceeded only, cause (unanswered|powered_off|checkpoint_in_flight|rebooting|superseded|exited|exited_held|not_found; the orchestrator's envdProbeCause constants define them, and unanswered is the only cause a proceeded snapshot carries)",
 	OrchestratorSandboxCheckpointCounterName:     "Number of sandbox checkpoints taken, labeled by in_place, fs_only (filesystem-only, no memory export; always in place), route (in_place, or the gate condition that sent it resume-fresh: sync_wp_off, flag_off, fc_unsupported, balloon_reporting, balloon_unknown), balloon_mode, deferred (in-place memory export through the CoW window rather than the synchronous copy; always false on resume-fresh) and success",
 	OrchestratorFPRResumeCounterName:             "Free-page-reporting resumes after a CoW window, labeled by outcome (inline, retry, fenced, fc_exited, abandoned); produced only while in-place-checkpoint-reporting admits reporting balloons to the in-place path",
@@ -1083,6 +1109,8 @@ var counterUnits = map[CounterType]string{
 	SandboxMemoryHotplugRefused:                  "{sandbox}",
 	SandboxMemoryHotplugPluggedAboveRequested:    "{pause}",
 	SandboxMemoryResize:                          "{sandbox}",
+	SandboxMemoryShrink:                          "{sandbox}",
+	SandboxMemoryShrinkRelease:                   "{sandbox}",
 	OrchestratorSandboxPauseAdmissionCounterName: "{decision}",
 	OrchestratorSandboxCheckpointCounterName:     "{checkpoint}",
 	OrchestratorFPRResumeCounterName:             "{resume}",
@@ -1398,6 +1426,12 @@ var histogramDesc = map[HistogramType]string{
 	OrchestratorEnvdUpgradePhaseDurationName:          "Wall-time of one resume-time envd upgrade phase (resolve|deliver|ready); resolve is absent from the combined histogram",
 	WaitForEnvdDurationHistogramName:                  "Time taken for Envd to initialize successfully",
 	SandboxMemoryResizeWaitHistogramName:              "Time a start that changed its plugged memory waited for Firecracker and envd to confirm it, by outcome and start_type",
+	SandboxMemoryShrinkDurationHistogramName:          "Time a start's memory shrink took, by outcome and phase (envd, unplug, settle, limit, total)",
+	SandboxMemoryShrinkUnpluggedHistogramName:         "Memory a start's shrink unplugged from the guest, by outcome",
+	SandboxMemoryShrinkShortfallHistogramName:         "Memory a start's shrink kept above the size asked for, by outcome",
+	SandboxMemoryShrinkReclaimedHistogramName:         "Page cache envd reclaimed in the guest before a shrink unplugged",
+	SandboxMemoryShrinkReleasedHistogramName:          "Huge pages a release gave back to the node after a shrink, by outcome",
+	SandboxMemoryShrinkReleaseDurationHistogramName:   "Time a release of an unplugged slot's huge pages took after a shrink, by outcome",
 	SandboxMemoryResizePlugHistogramName:              "Time a start that changed its plugged memory waited for Firecracker to report the requested memory plugged (or gave up), by outcome and start_type",
 	SandboxMemoryResizeConfirmHistogramName:           "Time from Firecracker reporting a start's requested memory plugged until envd confirmed it in use (or the start gave up), by outcome and start_type",
 	EnvdInitTimestampAgeHistogramName:                 "Age of the host timestamp carried by the served envd /init when its response arrived, on a handle's first customer start that succeeded. envd steps the guest clock to that timestamp, so this bounds how far behind the host the guest clock is left by it: the age also holds the rest of the handler and the response's transit, which come after the step, and an envd that corrects the timestamp (clock_correction) removes its own share before the step",
@@ -1504,6 +1538,12 @@ var histogramUnits = map[HistogramType]string{
 	OrchestratorFsRecoveryDurationName:                "ms",
 	WaitForEnvdDurationHistogramName:                  "ms",
 	SandboxMemoryResizeWaitHistogramName:              "ms",
+	SandboxMemoryShrinkDurationHistogramName:          "ms",
+	SandboxMemoryShrinkUnpluggedHistogramName:         "{By}",
+	SandboxMemoryShrinkShortfallHistogramName:         "{By}",
+	SandboxMemoryShrinkReclaimedHistogramName:         "{By}",
+	SandboxMemoryShrinkReleasedHistogramName:          "{By}",
+	SandboxMemoryShrinkReleaseDurationHistogramName:   "ms",
 	SandboxMemoryResizePlugHistogramName:              "ms",
 	SandboxMemoryResizeConfirmHistogramName:           "ms",
 	EnvdInitTimestampAgeHistogramName:                 "ms",

@@ -102,6 +102,47 @@ func TestHostStatsFinalMemorySample(t *testing.T) {
 	require.Equal(t, final.HeldBytes(), got.GuestMemoryHeldBytes)
 }
 
+// The export bills the largest size an execution's rows name, so a resume that shrinks writes no
+// row until the shrink settled, and every row names the size it kept.
+func TestHostStatsRowsFollowAShrink(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var size atomic.Int64
+		size.Store(4096)
+		delivery := &memoryDelivery{}
+		h := NewHostStatsCollector(HostStatsMetadata{MemoryMB: 4096, CurrentMemoryMB: size.Load}, delivery,
+			func(context.Context) (*cgroup.Stats, error) { return &cgroup.Stats{}, nil },
+			func() (block.MemoryUsage, bool) { return block.MemoryUsage{}, false })
+		shrunk := make(chan struct{})
+		go h.StartAfter(t.Context(), shrunk)
+		time.Sleep(3 * hostStatsSamplingInterval)
+		synctest.Wait()
+		delivery.mu.Lock()
+		require.Empty(t, delivery.rows)
+		delivery.mu.Unlock()
+		size.Store(1024)
+		close(shrunk)
+		time.Sleep(2*hostStatsSamplingInterval + time.Millisecond)
+		h.Stop(t.Context())
+		require.Len(t, delivery.rows, 4)
+		for _, row := range delivery.rows {
+			require.Equal(t, int64(1024), row.SandboxMemoryMB)
+		}
+	})
+}
+
+// A sandbox that ends before its shrink settled still stops its collector.
+func TestHostStatsStopBeforeTheShrink(t *testing.T) {
+	t.Parallel()
+	delivery := &memoryDelivery{}
+	h := NewHostStatsCollector(HostStatsMetadata{MemoryMB: 4096}, delivery,
+		func(context.Context) (*cgroup.Stats, error) { return &cgroup.Stats{}, nil },
+		func() (block.MemoryUsage, bool) { return block.MemoryUsage{}, false })
+	go h.StartAfter(t.Context(), make(chan struct{}))
+	h.Stop(t.Context())
+	require.NotEmpty(t, delivery.rows)
+}
+
 func TestMemoryUsageUnavailable(t *testing.T) {
 	t.Parallel()
 	for _, s := range []*Sandbox{{}, {Resources: &Resources{memory: uffd.NewNoopMemory(4096, 4096)}}} {

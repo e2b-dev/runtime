@@ -117,9 +117,16 @@ type SandboxConfig struct {
 	MaxVcpus int64 `protobuf:"varint,28,opt,name=max_vcpus,json=maxVcpus,proto3" json:"max_vcpus,omitempty"`
 	// Memory the sandbox runs with, in MiB: ram_mb is boot RAM and the rest is plugged
 	// into the template's hotplug region. 0 keeps the size the sandbox was paused with
-	// (boot RAM for a template). A memory resume never shrinks a sandbox.
-	MemoryMb int64  `protobuf:"varint,29,opt,name=memory_mb,json=memoryMb,proto3" json:"memory_mb,omitempty"`
-	TeamId   string `protobuf:"bytes,13,opt,name=team_id,json=teamId,proto3" json:"team_id,omitempty"`
+	// (boot RAM for a template). A memory resume never starts below it.
+	MemoryMb int64 `protobuf:"varint,29,opt,name=memory_mb,json=memoryMb,proto3" json:"memory_mb,omitempty"`
+	// A smaller size, in MiB, the caller asks the start to shrink to, with memory_mb
+	// the size the sandbox paused with. A cold boot plugs it instead of memory_mb; a
+	// memory resume restores at memory_mb and then unplugs towards it, best effort,
+	// within the start. A node that predates the field, or whose shrinking is off,
+	// starts at memory_mb, so a caller may always send it. The response's memory_mb
+	// says the node honoured it, and with what result.
+	MemoryShrinkToMb *int64 `protobuf:"varint,30,opt,name=memory_shrink_to_mb,json=memoryShrinkToMb,proto3,oneof" json:"memory_shrink_to_mb,omitempty"`
+	TeamId           string `protobuf:"bytes,13,opt,name=team_id,json=teamId,proto3" json:"team_id,omitempty"`
 	// Maximum length of the sandbox in Hours.
 	MaxSandboxLength int64   `protobuf:"varint,14,opt,name=max_sandbox_length,json=maxSandboxLength,proto3" json:"max_sandbox_length,omitempty"`
 	TotalDiskSizeMb  int64   `protobuf:"varint,15,opt,name=total_disk_size_mb,json=totalDiskSizeMb,proto3" json:"total_disk_size_mb,omitempty"`
@@ -277,6 +284,13 @@ func (x *SandboxConfig) GetMaxVcpus() int64 {
 func (x *SandboxConfig) GetMemoryMb() int64 {
 	if x != nil {
 		return x.MemoryMb
+	}
+	return 0
+}
+
+func (x *SandboxConfig) GetMemoryShrinkToMb() int64 {
+	if x != nil && x.MemoryShrinkToMb != nil {
+		return *x.MemoryShrinkToMb
 	}
 	return 0
 }
@@ -1128,8 +1142,14 @@ type SandboxCreateResponse struct {
 	// predate routed networking; callers then keep using the worker endpoint
 	// they already resolve today.
 	NetworkPlacement *SandboxNetworkPlacement `protobuf:"bytes,5,opt,name=network_placement,json=networkPlacement,proto3,oneof" json:"network_placement,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The memory the sandbox runs with after the start, in MiB: boot RAM plus what
+	// stayed plugged. Set only when the start honoured memory_shrink_to_mb, whatever
+	// the shrink achieved, so the caller records the size kept rather than the size
+	// asked for. Absent otherwise, from orchestrators that predate it and from nodes
+	// whose shrinking is off; the caller then keeps the memory_mb it sent.
+	MemoryMb      *int64 `protobuf:"varint,6,opt,name=memory_mb,json=memoryMb,proto3,oneof" json:"memory_mb,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SandboxCreateResponse) Reset() {
@@ -1195,6 +1215,13 @@ func (x *SandboxCreateResponse) GetNetworkPlacement() *SandboxNetworkPlacement {
 		return x.NetworkPlacement
 	}
 	return nil
+}
+
+func (x *SandboxCreateResponse) GetMemoryMb() int64 {
+	if x != nil && x.MemoryMb != nil {
+		return *x.MemoryMb
+	}
+	return 0
 }
 
 // The network placement of one execution of a sandbox: its mode, the router
@@ -2037,8 +2064,7 @@ var File_orchestrator_proto protoreflect.FileDescriptor
 
 const file_orchestrator_proto_rawDesc = "" +
 	"\n" +
-	"\x12orchestrator.proto\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xef\n" +
-	"\n" +
+	"\x12orchestrator.proto\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xbb\v\n" +
 	"\rSandboxConfig\x12\x1f\n" +
 	"\vtemplate_id\x18\x01 \x01(\tR\n" +
 	"templateId\x12\x19\n" +
@@ -2057,7 +2083,8 @@ const file_orchestrator_proto_rawDesc = "" +
 	"\x04vcpu\x18\v \x01(\x03R\x04vcpu\x12\x15\n" +
 	"\x06ram_mb\x18\f \x01(\x03R\x05ramMb\x12\x1b\n" +
 	"\tmax_vcpus\x18\x1c \x01(\x03R\bmaxVcpus\x12\x1b\n" +
-	"\tmemory_mb\x18\x1d \x01(\x03R\bmemoryMb\x12\x17\n" +
+	"\tmemory_mb\x18\x1d \x01(\x03R\bmemoryMb\x122\n" +
+	"\x13memory_shrink_to_mb\x18\x1e \x01(\x03H\x01R\x10memoryShrinkToMb\x88\x01\x01\x12\x17\n" +
 	"\ateam_id\x18\r \x01(\tR\x06teamId\x12,\n" +
 	"\x12max_sandbox_length\x18\x0e \x01(\x03R\x10maxSandboxLength\x12+\n" +
 	"\x12total_disk_size_mb\x18\x0f \x01(\x03R\x0ftotalDiskSizeMb\x12\x1a\n" +
@@ -2065,23 +2092,24 @@ const file_orchestrator_proto_rawDesc = "" +
 	"\x10base_template_id\x18\x11 \x01(\tR\x0ebaseTemplateId\x12\x1d\n" +
 	"\n" +
 	"auto_pause\x18\x12 \x01(\bR\tautoPause\x12/\n" +
-	"\x11envd_access_token\x18\x13 \x01(\tH\x01R\x0fenvdAccessToken\x88\x01\x01\x12!\n" +
+	"\x11envd_access_token\x18\x13 \x01(\tH\x02R\x0fenvdAccessToken\x88\x01\x01\x12!\n" +
 	"\fexecution_id\x18\x14 \x01(\tR\vexecutionId\x127\n" +
-	"\x15allow_internet_access\x18\x15 \x01(\bH\x02R\x13allowInternetAccess\x88\x01\x01\x124\n" +
-	"\anetwork\x18\x16 \x01(\v2\x15.SandboxNetworkConfigH\x03R\anetwork\x88\x01\x01\x127\n" +
+	"\x15allow_internet_access\x18\x15 \x01(\bH\x03R\x13allowInternetAccess\x88\x01\x01\x124\n" +
+	"\anetwork\x18\x16 \x01(\v2\x15.SandboxNetworkConfigH\x04R\anetwork\x88\x01\x01\x127\n" +
 	"\fvolumeMounts\x18\x17 \x03(\v2\x13.SandboxVolumeMountR\fvolumeMounts\x12>\n" +
-	"\vauto_resume\x18\x18 \x01(\v2\x18.SandboxAutoResumeConfigH\x04R\n" +
+	"\vauto_resume\x18\x18 \x01(\v2\x18.SandboxAutoResumeConfigH\x05R\n" +
 	"autoResume\x88\x01\x01\x12;\n" +
 	"\x1aauto_pause_filesystem_only\x18\x19 \x01(\bR\x17autoPauseFilesystemOnly\x12&\n" +
 	"\x0fevents_ttl_days\x18\x1a \x01(\x03R\reventsTtlDays\x12\"\n" +
-	"\x03iam\x18\x1b \x01(\v2\v.SandboxIamH\x05R\x03iam\x88\x01\x01\x1a:\n" +
+	"\x03iam\x18\x1b \x01(\v2\v.SandboxIamH\x06R\x03iam\x88\x01\x01\x1a:\n" +
 	"\fEnvVarsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\b\n" +
-	"\x06_aliasB\x14\n" +
+	"\x06_aliasB\x16\n" +
+	"\x14_memory_shrink_to_mbB\x14\n" +
 	"\x12_envd_access_tokenB\x18\n" +
 	"\x16_allow_internet_accessB\n" +
 	"\n" +
@@ -2157,14 +2185,17 @@ const file_orchestrator_proto_rawDesc = "" +
 	"start_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\tstartTime\x125\n" +
 	"\bend_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\aendTime\x12,\n" +
 	"\x0ffilesystem_boot\x18\x04 \x01(\bH\x00R\x0efilesystemBoot\x88\x01\x01B\x12\n" +
-	"\x10_filesystem_boot\"\xd6\x02\n" +
+	"\x10_filesystem_boot\"\x86\x03\n" +
 	"\x15SandboxCreateResponse\x12\x1b\n" +
 	"\tclient_id\x18\x01 \x01(\tR\bclientId\x12D\n" +
 	"\x13scheduling_metadata\x18\x02 \x01(\v2\x13.SchedulingMetadataR\x12schedulingMetadata\x126\n" +
 	"\x17filesystem_boot_applied\x18\x03 \x01(\bR\x15filesystemBootApplied\x12@\n" +
 	"\x1cresolved_firecracker_version\x18\x04 \x01(\tR\x1aresolvedFirecrackerVersion\x12J\n" +
-	"\x11network_placement\x18\x05 \x01(\v2\x18.SandboxNetworkPlacementH\x00R\x10networkPlacement\x88\x01\x01B\x14\n" +
-	"\x12_network_placement\"\xc8\x01\n" +
+	"\x11network_placement\x18\x05 \x01(\v2\x18.SandboxNetworkPlacementH\x00R\x10networkPlacement\x88\x01\x01\x12 \n" +
+	"\tmemory_mb\x18\x06 \x01(\x03H\x01R\bmemoryMb\x88\x01\x01B\x14\n" +
+	"\x12_network_placementB\f\n" +
+	"\n" +
+	"_memory_mb\"\xc8\x01\n" +
 	"\x17SandboxNetworkPlacement\x12!\n" +
 	"\fexecution_id\x18\x01 \x01(\tR\vexecutionId\x12!\n" +
 	"\fnetwork_mode\x18\x02 \x01(\tR\vnetworkMode\x12\x1b\n" +

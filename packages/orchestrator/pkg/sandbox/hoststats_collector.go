@@ -46,7 +46,18 @@ type HostStatsMetadata struct {
 	TeamID      uuid.UUID
 	VCPUCount   int64
 	MemoryMB    int64
-	SandboxType sandboxtypes.SandboxType
+	// CurrentMemoryMB, when set, is read for every row instead of MemoryMB: a shrink at resume
+	// lowers the size after the collector is built.
+	CurrentMemoryMB func() int64
+	SandboxType     sandboxtypes.SandboxType
+}
+
+func (m HostStatsMetadata) memoryMB() int64 {
+	if m.CurrentMemoryMB != nil {
+		return m.CurrentMemoryMB()
+	}
+
+	return m.MemoryMB
 }
 
 func NewHostStatsCollector(
@@ -113,7 +124,7 @@ func (h *HostStatsCollector) sampleCgroup(ctx context.Context) (hoststats.Sandbo
 		SandboxBuildID:           h.metadata.BuildID,
 		SandboxTeamID:            h.metadata.TeamID,
 		SandboxVCPUCount:         h.metadata.VCPUCount,
-		SandboxMemoryMB:          h.metadata.MemoryMB,
+		SandboxMemoryMB:          h.metadata.memoryMB(),
 		CgroupCPUUsageUsec:       cgroupStats.CPUUsageUsec,
 		CgroupCPUUserUsec:        cgroupStats.CPUUserUsec,
 		CgroupCPUSystemUsec:      cgroupStats.CPUSystemUsec,
@@ -154,6 +165,19 @@ func (h *HostStatsCollector) pushWithMemory(ctx context.Context, stat hoststats.
 	return nil
 }
 
+// StartAfter begins collection once ready closes, or at once when ready is nil. The export bills
+// the largest size any row of an execution names, so no row may precede a resume's shrink.
+func (h *HostStatsCollector) StartAfter(ctx context.Context, ready <-chan struct{}) {
+	if ready != nil {
+		select {
+		case <-ready:
+		case <-h.stopCh:
+		case <-ctx.Done():
+		}
+	}
+	h.Start(ctx)
+}
+
 // Start begins periodic collection of host statistics.
 func (h *HostStatsCollector) Start(ctx context.Context) {
 	defer close(h.stoppedCh)
@@ -169,7 +193,7 @@ func (h *HostStatsCollector) Start(ctx context.Context) {
 		SandboxBuildID:     h.metadata.BuildID,
 		SandboxTeamID:      h.metadata.TeamID,
 		SandboxVCPUCount:   h.metadata.VCPUCount,
-		SandboxMemoryMB:    h.metadata.MemoryMB,
+		SandboxMemoryMB:    h.metadata.memoryMB(),
 		SandboxType:        h.metadata.SandboxType.String(),
 	}
 	if err := h.delivery.Push(initial); err != nil {

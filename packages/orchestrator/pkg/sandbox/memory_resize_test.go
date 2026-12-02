@@ -152,7 +152,7 @@ func TestSandboxMemoryMB(t *testing.T) {
 
 	s := &Sandbox{Metadata: &Metadata{Config: NewConfig(Config{RamMB: 1024})}}
 	assert.Equal(t, int64(1024), s.MemoryMB())
-	s.memoryHotplugRequestedMB = 2048
+	s.memoryHotplugRequestedMB.Store(2048)
 	assert.Equal(t, int64(3072), s.MemoryMB())
 }
 
@@ -169,6 +169,19 @@ func TestCompleteMemoryResizeConfirmsAGrownResume(t *testing.T) {
 	assert.Equal(t, 1, *inits)
 	assert.Empty(t, hotplug.sent(), "a resume sent its target before the vCPUs ran")
 	assert.Equal(t, int64(2048), s.lastPluggedMB.Load())
+}
+
+// A shrink that lowered the request stops the resize's confirmation, which would otherwise wait for
+// a size the start no longer asks for and end as a false plug_timeout.
+func TestDriveMemoryResizeStopsWhenAShrinkSupersedesIt(t *testing.T) {
+	t.Parallel()
+
+	hotplug := &fakeHotplug{requested: 2048, plugAfter: 1000}
+	s, _ := resizeSandbox(hotplug, &memoryResize{requestedMB: 2048}, memoryHeader(3171225600, 3037007872, 2048*mib, false))
+	s.memoryResizeSuperseded.Store(true)
+	outcome, settled := s.driveMemoryResize(t.Context(), s.memoryResize.Load(), StartTypeResume, time.Now().Add(time.Second))
+	assert.Equal(t, memoryResizeSuperseded, outcome)
+	assert.True(t, settled)
 }
 
 // A cold boot sends its request once Firecracker takes it, then confirms the same way.

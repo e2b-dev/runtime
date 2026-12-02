@@ -408,6 +408,11 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			return nil, err
 		}
 	}
+	apiConfig := req.GetSandbox()
+	shrinkHonoured := false
+	if config.MemoryShrinkToMB > 0 {
+		shrinkHonoured, apiConfig = s.applyMemoryShrink(ctx, config, apiConfig, meta, filesystemBooted)
+	}
 	// Admission charged boot RAM. The rest of the size the start will run at, a named size, the one
 	// a memory resume's snapshot had asked for, or the one a cold boot plugs back, is checked
 	// against the template and then charged, so a size the template cannot take is refused as the
@@ -447,7 +452,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			config,
 			runtime,
 			req.GetEndTime().AsTime(),
-			req.GetSandbox(),
+			apiConfig,
 			// Defer routing until after the resume-time envd upgrade's
 			// post-/init, so the sandbox isn't reachable during its pre-init
 			// auth window. Promoted below via markSandboxLive.
@@ -470,7 +475,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			runtime,
 			req.GetStartTime().AsTime(),
 			req.GetEndTime().AsTime(),
-			req.GetSandbox(),
+			apiConfig,
 			opts...,
 		)
 	}
@@ -619,6 +624,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 		// The placement of the network this execution started on; none when it
 		// uses the worker's own network.
 		NetworkPlacement: sbx.NetworkPlacement,
+		MemoryMb:         keptMemoryMB(shrinkHonoured, sbx),
 	}, nil
 }
 
@@ -675,6 +681,7 @@ func sandboxConfigOf(api *orchestrator.SandboxConfig, firecracker fc.Config) (*s
 		ConfiguredVmVcpus: api.GetMaxVcpus(),
 		RamMB:             api.GetRamMb(),
 		MemoryMB:          api.GetMemoryMb(),
+		MemoryShrinkToMB:  api.GetMemoryShrinkToMb(),
 		TotalDiskSizeMB:   api.GetTotalDiskSizeMb(),
 		HugePages:         true,
 
@@ -4449,4 +4456,82 @@ func permanentFoldError(err error) bool {
 		errors.Is(err, build.ErrDeferredSealFailed) ||
 		errors.Is(err, storage.ErrObjectNotExist) ||
 		fault && !backing
+}
+
+// keptMemoryMB is the size a start reports it kept: set only when it honoured a request to
+// shrink, whatever the shrink achieved, so the caller records the size the guest holds. A start
+// that did not leaves it unset, and the caller keeps the size it sent.
+func keptMemoryMB(shrinkHonoured bool, sbx *sandbox.Sandbox) *int64 {
+	if !shrinkHonoured {
+		return nil
+	}
+	kept := sbx.MemoryMB()
+
+	return &kept
+}
+
+// applyMemoryShrink decides what a start asked to shrink to config.MemoryShrinkToMB does, and
+// returns whether the node honours the request and the configuration the sandbox stores for later
+// restores. A node whose memory-shrink-wait-milliseconds is 0 ignores the request: the start runs
+// at the size it paused with, the caller records that size, and nothing else changes, which is
+// what a node that predates the field does too. A memory resume shrinks within the start, and the
+// sandbox settles its stored configuration afterwards. A cold boot just plugs the smaller size.
+func (s *Server) applyMemoryShrink(
+	ctx context.Context,
+	config *sandbox.Config,
+	api *orchestrator.SandboxConfig,
+	meta metadata.Template,
+	coldBoot bool,
+) (bool, *orchestrator.SandboxConfig) {
+	startType := sandbox.MemoryShrinkStartResume
+	if coldBoot {
+		startType = sandbox.MemoryShrinkStartColdBoot
+	}
+	logFields := []zap.Field{
+		logger.WithSandboxID(api.GetSandboxId()),
+		zap.Int64("memory_mb", config.MemoryMB),
+		zap.Int64("shrink_to_mb", config.MemoryShrinkToMB),
+		zap.String("start_type", startType),
+	}
+	ms := s.featureFlags.IntFlag(ctx, featureflags.MemoryShrinkWaitMilliseconds,
+		featureflags.TeamContext(api.GetTeamId()), featureflags.SandboxContext(api.GetSandboxId()))
+	if ms <= 0 {
+		config.MemoryShrinkToMB = 0
+		stored := proto.CloneOf(api)
+		stored.MemoryShrinkToMb = nil
+		sandbox.CountMemoryShrink(ctx, sandbox.MemoryShrinkDisabled, startType)
+		logger.L().Info(ctx, "memory shrink ignored: shrinking is off on this node", logFields...)
+
+		return false, stored
+	}
+	if !coldBoot {
+		config.MemoryShrinkWait = time.Duration(ms) * time.Millisecond
+
+		return true, api
+	}
+
+	region := config.MemoryHotplugMB
+	if region == 0 {
+		region = meta.MemoryHotplugMB
+	}
+	target, err := sandbox.ColdBootShrinkTarget(config.MemoryShrinkToMB, config.MemoryMB, config.RamMB, region)
+	config.MemoryShrinkToMB = 0
+	stored := proto.CloneOf(api)
+	stored.MemoryShrinkToMb = nil
+	switch {
+	case errors.Is(err, sandbox.ErrMemoryShrinkNotSmaller):
+		sandbox.CountMemoryShrink(ctx, sandbox.MemoryShrinkNothing, startType)
+
+		return true, stored
+	case err != nil:
+		sandbox.CountMemoryShrink(ctx, sandbox.MemoryShrinkInvalidTarget, startType)
+		logger.L().Warn(ctx, "memory shrink refused on a cold boot, booting at the size it paused with", append(logFields, zap.Error(err))...)
+
+		return true, stored
+	}
+	config.MemoryMB = target
+	stored.MemoryMb = target
+	sandbox.CountMemoryShrink(ctx, sandbox.MemoryShrinkColdBoot, startType)
+
+	return true, stored
 }

@@ -1966,6 +1966,7 @@ definitions:
       requested_size_mib:
         type: integer
         description: New target region size.
+        x-omitempty: false
 
   MemoryHotplugStatus:
     type: object

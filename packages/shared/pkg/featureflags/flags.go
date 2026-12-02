@@ -781,6 +781,14 @@ var (
 	// Default 1500: a 2 GiB plug and envd's limit took under 0.1 s on a dev guest, and a plug scales
 	// with its size, so this covers plugs of tens of GiB while capping what a slow guest adds to a start.
 	MemoryResizeWaitMilliseconds = NewIntFlag("memory-resize-wait-milliseconds", 1500)
+	// MemoryShrinkWaitMilliseconds bounds how long a memory resume that asked for less memory than its
+	// snapshot had waits for the guest to unplug the difference; whatever is still plugged then stays.
+	// 0 makes the node ignore a request to shrink, as a node that predates it does: the start runs at
+	// the size the sandbox paused with, and the caller records that size. It is the node's kill switch.
+	MemoryShrinkWaitMilliseconds = NewIntFlag("memory-shrink-wait-milliseconds", memoryShrinkWaitFallbackMs())
+	// MemoryShrinkMarginMB is the memory, in MiB, a shrink leaves free in the guest above what its
+	// processes use and what envd's limit holds back.
+	MemoryShrinkMarginMB = NewIntFlag("memory-shrink-margin-mb", 256)
 	// MemoryResizePollMilliseconds is how often, within that wait, a start that changes a sandbox's
 	// plugged memory asks Firecracker whether the plugged size has reached the requested one. The wait
 	// is the whole budget before confirmation moves to the background; this is the pace inside it, so
@@ -2147,4 +2155,13 @@ func RemoteClusterConnectionLimits(ff *Client, clusterID uuid.UUID) func(ctx con
 
 		return ff.IntFlag(ctx, RemoteClusterMinConnectionsFlag, cluster), ff.IntFlag(ctx, RemoteClusterInstancesPerConnectionFlag, cluster)
 	}
+}
+
+// memoryShrinkWaitFallbackMs turns shrinking at resume on by default only in development.
+func memoryShrinkWaitFallbackMs() int {
+	if env.IsDevelopment() {
+		return 2000
+	}
+
+	return 0
 }

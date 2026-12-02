@@ -107,6 +107,97 @@ func (m *Memfd) Extend(unusedTail int64) error {
 	return nil
 }
 
+// Release gives back the huge pages reserved for ranges the guest unplugged, and returns how many
+// bytes it released. A shared mapping's reservation belongs to the file's range, and punching a hole
+// returns it only for pages that exist there, so each page is first allocated, which consumes the
+// reservation this file already holds, and then punched. A page the guest's unplug already
+// discarded has no reservation left, and allocating it borrows a page from the node's free pool;
+// going one page at a time keeps that to a single page. Firecracker seals the file against
+// shrinking, so shortening it is not an option.
+//
+// It works in chunks of ReleaseChunk bytes, takes the lock per chunk and checks ctx between them,
+// so a Close or a caller that cancels waits for one chunk at most. Only ranges inside this
+// process's mapping are touched: the rest of the file holds no reservation, and allocating it
+// would take free pages from the node. Nothing may read a released range afterwards: a read would
+// allocate the page again without a reservation.
+func (m *Memfd) Release(ctx context.Context, ranges []Range) (int64, error) {
+	var released int64
+	for _, r := range ranges {
+		for off := r.Start; off < r.Start+r.Size; off += ReleaseChunk {
+			if err := ctx.Err(); err != nil {
+				return released, err
+			}
+			n, err := m.releaseChunk(off, min(ReleaseChunk, r.Start+r.Size-off))
+			released += n
+			if err != nil {
+				return released, err
+			}
+		}
+	}
+
+	return released, nil
+}
+
+// ReleaseChunk is the most Release allocates and punches under one hold of the lock: a hotplug
+// slot.
+const ReleaseChunk = 128 << 20
+
+// fallocate retries a call a signal interrupted: allocating huge pages sleeps interruptibly, and the
+// Go runtime's preemption signal alone interrupts it.
+func fallocate(fd int, mode uint32, off, size int64) error {
+	for {
+		err := fallocateCall(fd, mode, off, size)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+// fallocateCall is the system call fallocate retries; tests replace it.
+var fallocateCall = unix.Fallocate
+
+func (m *Memfd) releaseChunk(off, size int64) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return 0, ErrMemfdClosed
+	}
+	end := min(off+size, int64(len(m.mmap)))
+	if off < 0 || off >= end {
+		return 0, nil
+	}
+	size = end - off
+	step := releaseStep(m.fd)
+	for p := off; p < end; p += step {
+		n := min(step, end-p)
+		// An allocation the pool cannot complete, for a page whose reservation the guest's own
+		// unplug already returned, still leaves the punch to free what it did allocate.
+		if err := fallocate(m.fd, 0, p, n); err != nil && !errors.Is(err, unix.ENOSPC) {
+			return p - off, fmt.Errorf("allocate memfd [%d,%d): %w", p, p+n, err)
+		}
+		if err := fallocate(m.fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, p, n); err != nil {
+			return p - off, fmt.Errorf("punch memfd [%d,%d): %w", p, p+n, err)
+		}
+	}
+
+	return size, nil
+}
+
+// releaseStep is how much releaseChunk allocates and punches at once: one huge page, the block size
+// hugetlbfs reports, or the whole chunk for a file of small pages, which holds no reservation to
+// borrow against. Tests replace it.
+var releaseStep = func(fd int) int64 {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil || st.Blksize < hugePageMin {
+		return ReleaseChunk
+	}
+
+	return st.Blksize
+}
+
+// hugePageMin is the smallest huge page.
+const hugePageMin = 2 << 20
+
 // Seal fixes the mapping: Extend is refused from now on. A restore seals the memfd once it has
 // applied the guest's hotplug size, before anything reads through Slice.
 func (m *Memfd) Seal() {

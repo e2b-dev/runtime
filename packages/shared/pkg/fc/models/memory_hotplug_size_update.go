@@ -15,7 +15,7 @@ import (
 type MemoryHotplugSizeUpdate struct {
 
 	// New target region size.
-	RequestedSizeMib int64 `json:"requested_size_mib,omitempty"`
+	RequestedSizeMib int64 `json:"requested_size_mib"`
 }
 
 // Validate validates this memory hotplug size update

@@ -132,7 +132,7 @@ func (s *Sandbox) SetMemoryHotplugMBForTest(mb int64) {
 
 // SetMemoryHotplugRequestedMBForTest sets how much of the region the sandbox reports it asked to plug.
 func (s *Sandbox) SetMemoryHotplugRequestedMBForTest(mb int64) {
-	s.memoryHotplugRequestedMB = mb
+	s.memoryHotplugRequestedMB.Store(mb)
 }
 
 // SetLastPluggedMBForTest sets the plugged size the sandbox reports it last read.
