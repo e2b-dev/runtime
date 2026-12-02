@@ -501,7 +501,7 @@ func run(opts Options) int {
 		}
 	}
 	if config.ClusterServiceGrpcAddress != "" {
-		tlsConfig.hops.ClusterService, err = newClusterServiceHop(tlsProcess, config.TLS.ClusterService, config.ClusterServiceGrpcAddress, env.IsLocal())
+		tlsConfig.hops.ClusterService, err = mtls.ClusterServiceCredentials(tlsProcess, config.TLS.ClusterService, config.ClusterServiceGrpcAddress, env.IsLocal())
 		if err != nil {
 			l.Fatal(ctx, "invalid mutual TLS configuration for the cluster service hop", zap.Error(err))
 		}

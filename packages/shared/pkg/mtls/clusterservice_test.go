@@ -1,18 +1,17 @@
-package apiserver
+package mtls_test
 
 import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/mtls"
 	"github.com/e2b-dev/infra/packages/shared/pkg/mtls/servicetest"
 )
 
-// The cluster service hands out every cluster's edge token, so a plaintext
-// hop is refused wherever the token would cross the network.
-func TestClusterServiceHopRefusesAnUnverifiedServer(t *testing.T) {
+func TestClusterServiceCredentialsRefuseAnUnverifiedServer(t *testing.T) {
 	t.Parallel()
 
 	proc, _ := servicetest.NewProcess(t, nil)
@@ -27,7 +26,6 @@ func TestClusterServiceHopRefusesAnUnverifiedServer(t *testing.T) {
 		local    bool
 		valid    bool
 	}{
-		// A blank mode is on, which needs the server's name.
 		"blank mode":                      {mtls.HopSettings{}, remote, false, false},
 		"blank mode in local development": {mtls.HopSettings{}, remote, true, false},
 		"blank mode with a server":        {mtls.HopSettings{Expect: []string{server}}, remote, false, true},
@@ -44,7 +42,7 @@ func TestClusterServiceHopRefusesAnUnverifiedServer(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			creds, err := newClusterServiceHop(proc, tc.settings, tc.address, tc.local)
+			creds, err := mtls.ClusterServiceCredentials(proc, tc.settings, tc.address, tc.local)
 			if !tc.valid {
 				require.Error(t, err)
 
@@ -56,16 +54,17 @@ func TestClusterServiceHopRefusesAnUnverifiedServer(t *testing.T) {
 	}
 }
 
-func TestClusterServiceHopOffDialsPlaintext(t *testing.T) {
+func TestClusterServiceCredentialsOffDialPlaintext(t *testing.T) {
 	t.Parallel()
 
 	proc, _ := servicetest.NewProcess(t, nil)
 	address := servicetest.GRPCServer(t)
-	creds, err := newClusterServiceHop(proc, mtls.HopSettings{Mode: "off"}, address, false)
+	creds, err := mtls.ClusterServiceCredentials(proc, mtls.HopSettings{Mode: "off"}, address, false)
 	require.NoError(t, err)
 	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(creds))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	healthCheck(t, conn)
+	_, err = healthpb.NewHealthClient(conn).Check(t.Context(), &healthpb.HealthCheckRequest{})
+	require.NoError(t, err)
 }
