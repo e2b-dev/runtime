@@ -235,7 +235,12 @@ image, which E2B Embed runs on port 3001 against the API alone.
   cannot back while a sandbox on that node is still tearing down is refused
   with `ResourceExhausted`, so placement retries the node once the pages are
   back; with nothing tearing down it fails at once and says why. Off, it fails
-  as an internal error and the node is excluded.
+  as an internal error and the node is excluded. With the orchestrator's
+  `create-hugepage-admission` flag on (`CREATE_HUGEPAGE_ADMISSION`), a node
+  whose pool cannot back the guest memory refuses the create before it starts;
+  placement excludes that node without spending one of the create's three
+  attempts, so a burst reaches a node with room, and answers with a capacity
+  error when every node refuses.
 - **State**: writes sandbox records to Redis (source of truth for *running* sandboxes). It does
   not write routing: client-proxy reads the orchestrator-written `sandbox:routing:{id}` (see
   "Sandbox routing records"). Persistent entities (templates, builds, snapshots, teams) live in

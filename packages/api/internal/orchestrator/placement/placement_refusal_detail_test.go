@@ -2,6 +2,7 @@ package placement
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -120,12 +121,63 @@ func TestPlaceSandbox_RefusedForGoodAfterTheContextEndedIsNoTimeout(t *testing.T
 	assert.Nil(t, result.WarmedNode, "a refusal for good surfaced the refusing node as warmed")
 }
 
+var poolRefusals = map[string]string{
+	"admission": "this node cannot allocate 512 MiB of guest memory in hugepages",
+	"mapping":   "this node cannot map 512 MiB of guest memory: its memory pool is too small or in use by running sandboxes",
+}
+
+// Only a refusal before the start is free: a mapping refusal cost the node a
+// start, so those stay capped at maxRetries.
+func TestPlaceSandbox_FullPoolBeforeTheStartSpendsNoAttempt(t *testing.T) {
+	t.Parallel()
+	for name, message := range poolRefusals {
+		for _, roomLeft := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/room_left=%t", name, roomLeft), func(t *testing.T) {
+				t.Parallel()
+				refusal := status.Error(codes.FailedPrecondition, message)
+				var nodes []*nodemanager.Node
+				for i := range maxRetries + 1 {
+					node, _ := countingCreate(t, fmt.Sprintf("full-%d", i), refusal)
+					nodes = append(nodes, node)
+				}
+				if roomLeft {
+					nodes = append(nodes, nodemanager.NewTestNode("room", api.NodeStatusReady, 0, 4))
+				}
+
+				var picks []string
+				result, err := placeSandbox(t.Context(), firstNotExcluded(nodes, &picks), nodes, nil, testSbxRequest("burst"),
+					Requirements{}, false, nil, refusalBackoff{}, time.Time{})
+
+				switch {
+				case name == "mapping":
+					var createErr SandboxCreateError
+					require.ErrorAs(t, err, &createErr)
+					assert.Equal(t, maxRetries, createErr.Attempts)
+					assert.Len(t, picks, maxRetries)
+				case roomLeft:
+					require.NoError(t, err)
+					assert.Equal(t, "room", result.Node.ID)
+					assert.Len(t, picks, len(nodes))
+				default:
+					require.ErrorAs(t, err, &NoNodesAvailableError{})
+					assert.Len(t, picks, len(nodes))
+				}
+			})
+		}
+	}
+}
+
 func TestPlaceSandbox_RemembersRemotePoolRefusalUntilFreshSample(t *testing.T) {
 	t.Parallel()
-	for _, scope := range []string{"remote", "local"} {
-		t.Run(scope, func(t *testing.T) {
+	for _, tc := range []struct{ scope, refusal string }{
+		{"remote", "admission"},
+		{"remote", "mapping"},
+		{"local", "mapping"},
+	} {
+		t.Run(tc.scope+"/"+tc.refusal, func(t *testing.T) {
 			t.Parallel()
-			refusal := status.Error(codes.FailedPrecondition, "this node cannot map 512 MiB of guest memory: its memory pool is too small or in use by running sandboxes")
+			scope := tc.scope
+			refusal := status.Error(codes.FailedPrecondition, poolRefusals[tc.refusal])
 			first, calls := countingCreate(t, "first", refusal)
 			if scope == "local" {
 				first.ClusterID = consts.LocalClusterID

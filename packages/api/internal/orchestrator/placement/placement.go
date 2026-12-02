@@ -27,8 +27,12 @@ var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/api/internal/orchest
 
 var createRefusals = sharedutils.Must(telemetry.GetCounter(otel.Meter("github.com/e2b-dev/infra/packages/api/internal/orchestrator/placement"), telemetry.ApiOrchestratorCreateRefusals))
 
-// The node reports a guest memory mapping refusal without a typed detail.
-var guestMemoryPoolRefusal = regexp.MustCompile(`^this node cannot map [0-9]+ MiB of guest memory: its memory pool is too small or in use by running sandboxes$`)
+// The node reports a full hugepage pool without a typed detail: refused
+// before the start, or after mapping the guest memory failed.
+var (
+	hugePageAdmissionRefusal = regexp.MustCompile(`^this node cannot allocate [0-9]+ MiB of guest memory in hugepages$`)
+	guestMemoryPoolRefusal   = regexp.MustCompile(`^this node cannot map [0-9]+ MiB of guest memory: its memory pool is too small or in use by running sandboxes$`)
+)
 
 // PlacementResult carries the outcome of a placement attempt alongside the error.
 type PlacementResult struct {
@@ -324,8 +328,26 @@ func placeSandbox(
 			statusCode = st.Code()
 		}
 
-		if statusCode == codes.FailedPrecondition && failedNode.IsClusterNode() && guestMemoryPoolRefusal.MatchString(st.Message()) {
+		admissionRefused := statusCode == codes.FailedPrecondition && hugePageAdmissionRefusal.MatchString(st.Message())
+		mapRefused := statusCode == codes.FailedPrecondition && guestMemoryPoolRefusal.MatchString(st.Message())
+		if failedNode.IsClusterNode() && (admissionRefused || mapRefused) {
 			failedNode.RecordHugePageRefusal()
+		}
+
+		// Refused before the start, a full pool costs the node nothing and
+		// spends no attempt: a burst would otherwise burn its attempts on full
+		// nodes while the one node with room is busy starting. A mapping
+		// refusal cost a start and still spends one.
+		if admissionRefused {
+			failedNode.PlacementMetrics.Skip(sbxRequest.GetSandbox().GetSandboxId())
+			nodesExcluded[failedNode.ID] = struct{}{}
+			poolsFull = true
+			logger.L().Warn(ctx, "Node's hugepage pool is full, trying another node", logger.WithSandboxID(sbxRequest.GetSandbox().GetSandboxId()), logger.WithNodeID(failedNode.ID), zap.Error(utils.UnwrapGRPCError(err)))
+			if createDetached && ctx.Err() != nil {
+				return answered()
+			}
+
+			continue
 		}
 
 		// Remember the first node that got far enough to actually attempt the

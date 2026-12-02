@@ -65,11 +65,12 @@ the hub is [`../README.md`](../README.md).
   512 MiB `base` sandbox), so the pool carries `HUGEPAGES` times 2 MiB
   divided by the sandbox's memory: eight `base` sandboxes by default. Past
   that the stack stays healthy and each create is refused before it starts
-  (`CREATE_HUGEPAGE_ADMISSION`) with `500: Failed to place sandbox: this node
-  cannot allocate 512 MiB of guest memory in hugepages`, with the sandbox's
-  own size in the message, while `docker compose logs orchestrator` shows
-  `Insufficient hugepages for sandbox start`. Set a larger `HUGEPAGES` in
-  `.env` and run `up` again: `host-setup` re-applies the sysctl on every
+  (`CREATE_HUGEPAGE_ADMISSION`) with `503: Failed to place sandbox: not enough
+  capacity for the requested resources right now, please retry shortly`
+  (`sandbox_capacity_unavailable`), while `docker compose logs orchestrator`
+  shows `Insufficient hugepages for sandbox start` with the sandbox's own size
+  in `ram_mb`. Waiting does not help while those sandboxes run: set a larger
+  `HUGEPAGES` in `.env` and run `up` again: `host-setup` re-applies the sysctl on every
   start and the orchestrator needs no restart. A killed sandbox gives its
   pages back a few hundred milliseconds after the kill returns; a create
   sent in that window is retried on this host until they are back
