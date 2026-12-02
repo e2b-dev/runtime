@@ -14,7 +14,7 @@ services:
       - ./clickhouse-config-generated.xml:/etc/clickhouse-server/config.d/config.xml:z
 
   grafana:
-    image: grafana/grafana:13.3.1
+    image: grafana/grafana:13.3.2
     volumes:
       - ./grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:z
     environment:
@@ -74,7 +74,7 @@ services:
       - postgres:/var/lib/postgresql
 
   redis:
-    image: redis:7.4.11
+    image: redis:7.4.12
     ports:
       - "6379:6379"
 
