@@ -1258,7 +1258,7 @@ type ConnectSandboxV2 struct {
 	// Memory Defaults to true. When false and the sandbox is paused, resume from disk state only: the sandbox cold-boots fresh and any memory in the snapshot is ignored, never modified or deleted. Disk state has crash-recovery semantics — writes not flushed before the pause may be lost. A no-op for snapshots that contain no memory. Rejected with an error in environments where this capability is not enabled, never silently downgraded to a memory restore. A snapshot taken while the sandbox guest agent was not responding (envdUnresponsiveAtPause) can only be resumed this way, and needs no enablement.
 	Memory *bool `json:"memory,omitempty"`
 
-	// MemoryMB Memory for the sandbox in MiB when this connect resumes it, from its memory snapshot or by cold-booting (memory false). Defaults to the memory the sandbox had when it was paused; at least that, and at most the template's maxMemoryMB, in steps of 128 MiB above its memoryMB. A sandbox that is already running keeps its size and the field is ignored. For a paused sandbox, a size the snapshot or the team cannot take is refused with 400; a size it can take applies only when this connect resumes the sandbox, and is ignored when another request is already resuming it. The response's memoryMB reports the size the sandbox runs with.
+	// MemoryMB Memory for the sandbox in MiB when this connect resumes it, from its memory snapshot or by cold-booting (memory false). Defaults to the memory the sandbox had when it was paused; at most the template's maxMemoryMB, in steps of 128 MiB above its memoryMB. A size below the one the sandbox paused with, down to the template's memoryMB, is accepted only where resuming with less memory is enabled, and is best effort: the sandbox may keep more memory than asked for, never less. A sandbox that is already running keeps its size and the field is ignored. For a paused sandbox, a size the snapshot or the team cannot take is refused with 400; a size it can take applies only when this connect resumes the sandbox, and is ignored when another request is already resuming it. The response's memoryMB reports the size the sandbox runs with.
 	MemoryMB *MemoryMB `json:"memoryMB,omitempty"`
 
 	// Timeout Timeout in seconds from the current time after which the sandbox should expire
@@ -1969,7 +1969,7 @@ type ResumedSandbox struct {
 	// Memory Defaults to true. When false, resume from disk state only: the sandbox cold-boots fresh and any memory in the snapshot is ignored, never modified or deleted. Disk state has crash-recovery semantics — writes not flushed before the pause may be lost. A no-op for snapshots that contain no memory. Rejected with an error in environments where this capability is not enabled, never silently downgraded to a memory restore. A snapshot taken while the sandbox guest agent was not responding (envdUnresponsiveAtPause) can only be resumed this way, and needs no enablement.
 	Memory *bool `json:"memory,omitempty"`
 
-	// MemoryMB Memory for the resumed sandbox in MiB. Defaults to the memory the sandbox had when it was paused; at least that, and at most the template's maxMemoryMB, in steps of 128 MiB above its memoryMB.
+	// MemoryMB Memory for the resumed sandbox in MiB. Defaults to the memory the sandbox had when it was paused; at most the template's maxMemoryMB, in steps of 128 MiB above its memoryMB. A size below the one the sandbox paused with, down to the template's memoryMB, is accepted only where resuming with less memory is enabled, and is refused with 400 elsewhere. It is best effort: the sandbox may keep more memory than asked for, never less, and the response's memoryMB reports the size it kept.
 	MemoryMB *MemoryMB `json:"memoryMB,omitempty"`
 
 	// Timeout Time to live for the sandbox in seconds.
@@ -2060,7 +2060,7 @@ type Sandbox struct {
 	// EnvdVersion Version of the envd running in the sandbox
 	EnvdVersion EnvdVersion `json:"envdVersion"`
 
-	// MemoryMB Memory the sandbox runs with in MiB. A connect reports the size of the sandbox it returns, which differs from a requested memoryMB when the request was ignored. While the API does not know a sandbox's size (it was started by an older API version, for example), this reports its boot RAM. Absent from older API versions.
+	// MemoryMB Memory the sandbox runs with in MiB. A connect reports the size of the sandbox it returns, which differs from a requested memoryMB when the request was ignored. A resume or connect that asked for less memory than the sandbox paused with reports the size the sandbox kept, which can be more than asked. While the API does not know a sandbox's size (it was started by an older API version, for example), this reports its boot RAM. Absent from older API versions.
 	MemoryMB *MemoryMB `json:"memoryMB,omitempty"`
 
 	// SandboxID Identifier of the sandbox

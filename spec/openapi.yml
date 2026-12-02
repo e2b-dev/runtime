@@ -1149,8 +1149,10 @@ components:
           description: >-
             Memory the sandbox runs with in MiB. A connect reports the size of
             the sandbox it returns, which differs from a requested memoryMB
-            when the request was ignored. While the API does not know a
-            sandbox's size (it was started by an older API version, for
+            when the request was ignored. A resume or connect that asked for
+            less memory than the sandbox paused with reports the size the
+            sandbox kept, which can be more than asked. While the API does not
+            know a sandbox's size (it was started by an older API version, for
             example), this reports its boot RAM. Absent from older API
             versions.
 
@@ -1559,8 +1561,13 @@ components:
             - $ref: "#/components/schemas/MemoryMB"
           description: >-
             Memory for the resumed sandbox in MiB. Defaults to the memory the
-            sandbox had when it was paused; at least that, and at most the
-            template's maxMemoryMB, in steps of 128 MiB above its memoryMB.
+            sandbox had when it was paused; at most the template's
+            maxMemoryMB, in steps of 128 MiB above its memoryMB. A size below
+            the one the sandbox paused with, down to the template's memoryMB,
+            is accepted only where resuming with less memory is enabled, and
+            is refused with 400 elsewhere. It is best effort: the sandbox may
+            keep more memory than asked for, never less, and the response's
+            memoryMB reports the size it kept.
         autoPause:
           type: boolean
           deprecated: true
@@ -1625,16 +1632,19 @@ components:
           allOf:
             - $ref: "#/components/schemas/MemoryMB"
           description: >-
-            Memory for the sandbox in MiB when this connect resumes it, from its
-            memory snapshot or by cold-booting (memory false). Defaults to the
-            memory the sandbox had when it was paused; at least that, and at most
-            the template's maxMemoryMB, in steps of 128 MiB above its memoryMB.
-            A sandbox that is already running keeps its size and the field is
-            ignored. For a paused sandbox, a size the snapshot or the team
-            cannot take is refused with 400; a size it can take applies only
-            when this connect resumes the sandbox, and is ignored when another
-            request is already resuming it. The response's memoryMB reports
-            the size the sandbox runs with.
+            Memory for the sandbox in MiB when this connect resumes it, from
+            its memory snapshot or by cold-booting (memory false). Defaults to
+            the memory the sandbox had when it was paused; at most the
+            template's maxMemoryMB, in steps of 128 MiB above its memoryMB. A
+            size below the one the sandbox paused with, down to the template's
+            memoryMB, is accepted only where resuming with less memory is
+            enabled, and is best effort: the sandbox may keep more memory than
+            asked for, never less. A sandbox that is already running keeps its
+            size and the field is ignored. For a paused sandbox, a size the
+            snapshot or the team cannot take is refused with 400; a size it
+            can take applies only when this connect resumes the sandbox, and
+            is ignored when another request is already resuming it. The
+            response's memoryMB reports the size the sandbox runs with.
         cpuCount:
           allOf:
             - $ref: "#/components/schemas/CPUCount"

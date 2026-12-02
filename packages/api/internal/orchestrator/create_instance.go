@@ -424,7 +424,7 @@ func (o *Orchestrator) CreateSandbox(
 		return sandbox.Sandbox{}, cpuErr
 	}
 
-	memoryMB, memoryKnown, memoryErr := o.resolveSandboxMemory(ctx, o.featureFlagsClient, team, sandboxID, sbxData.TemplateID, sbxData.Build, opts.memoryMB, !isResume)
+	memoryMB, shrinkToMB, memoryKnown, memoryErr := o.resolveSandboxMemory(ctx, o.featureFlagsClient, team, sandboxID, sbxData.TemplateID, sbxData.Build, opts.memoryMB, !isResume)
 	if memoryErr != nil {
 		return sandbox.Sandbox{}, memoryErr
 	}
@@ -532,6 +532,12 @@ func (o *Orchestrator) CreateSandbox(
 		// sends none: the orchestrator keeps its snapshot's, which the API does
 		// not know. A build that cannot grow runs at boot RAM, which needs no field.
 		sbxRequest.Sandbox.MemoryMb = memoryMB
+		if shrinkToMB > 0 {
+			// The start goes out at the size the sandbox paused with, which a node that predates
+			// the shrink, or whose shrinking is off, runs at; one that honours it unplugs towards
+			// this size and answers with the size it kept.
+			sbxRequest.Sandbox.MemoryShrinkToMb = &shrinkToMB
+		}
 	}
 	if sbxData.Build.MaxRamMb != nil && !memoryKnown {
 		reportMemorySizeUnknown(ctx, "start", sbxData.Build.RamMb, *sbxData.Build.MaxRamMb,
@@ -622,9 +628,10 @@ func (o *Orchestrator) CreateSandbox(
 		}
 
 		// A refused size is the caller's only when it is below the size the API
-		// records; at or above it the node and the API's record disagree.
+		// records; at or above it the node and the API's record disagree. A shrink
+		// goes out at the recorded size, so a refusal of it is a disagreement too.
 		recordedMB, recordedKnown := BuildStartMemoryMB(sbxData.Build.RamMb, sbxData.Build.MaxRamMb, sbxData.Build.StartMemoryMb)
-		callersSize := opts.memoryMB != nil && (!recordedKnown || int64(*opts.memoryMB) < recordedMB)
+		callersSize := opts.memoryMB != nil && shrinkToMB == 0 && (!recordedKnown || int64(*opts.memoryMB) < recordedMB)
 		refusalCode := memoryRefusalCodeOf(err)
 		apiErr := placementAPIError(err, callersSize)
 		if opts.memoryMB != nil {
@@ -731,7 +738,11 @@ func (o *Orchestrator) CreateSandbox(
 		// lost the field reads as unknown and its pause records no size.
 		sbx.MemoryMB = memoryMB
 	}
-	if charged := requirements.MemoryMiB; charged > sbx.TotalMemoryMB() {
+	if shrinkToMB > 0 && sbxData.Build.MaxRamMb != nil && memoryKnown {
+		sbx.MemoryMB = shrinkResult(ctx, memoryMB, shrinkToMB, placed.Response, placed.Response != nil && placed.Response.MemoryMb != nil)
+	}
+	// A node that shrank counts only the kept size, so a kill releases that, not the paused size.
+	if charged := requirements.MemoryMiB; charged > sbx.TotalMemoryMB() && shrinkToMB == 0 {
 		sbx.PlacedMemoryMB = charged
 	}
 	if names := placement.RequestFeatureNames(sbxRequest); len(names) > 0 {

@@ -111,6 +111,8 @@ func sandboxCPUFlags(t *testing.T, enabled bool) *featureflags.Client {
 	t.Helper()
 	source := ldtestdata.DataSource()
 	source.Update(source.Flag(featureflags.ResizableTemplatesFlag.Key()).VariationForAll(enabled))
+	// Pinned off: its default follows ENVIRONMENT, and these tests expect a smaller size refused.
+	source.Update(source.Flag(featureflags.MemoryShrinkAtResumeFlag.Key()).VariationForAll(false))
 	flags, err := featureflags.NewClientWithDatasource(source)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, flags.Close(context.WithoutCancel(t.Context()))) })

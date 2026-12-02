@@ -1267,7 +1267,9 @@ sequenceDiagram
     node.
 - **Resume**: same path as creation, but placement prefers the **origin node** — if the snapshot
   is still in its local cache, resume avoids any object-storage reads. The origin node gets
-  the same hugepage-limit check as any other node, so a full origin is skipped. `Checkpoint` is a
+  the same hugepage-limit check as any other node, so a full origin is skipped. A resume may
+  ask for less memory than the sandbox paused with, which the node honours best effort within
+  the start (see the memory paragraphs under Template build). `Checkpoint` is a
   pause+resume in place used to persist state while keeping the sandbox running.
 - **Post-checkpoint re-init and the pre-pause cut**: after an in-place checkpoint the sandbox
   keeps running, so the orchestrator re-sends `/init` in the background to re-sync the guest
@@ -1533,7 +1535,7 @@ that named a size or count fails before any sandbox was created, because a field
 refused or no node could be found for it, the requests that joined it start the sandbox again on
 their own terms; any other failure reaches them unchanged, so none starts a sandbox that may
 still be being removed. Memory only
-grows, a size the sandbox already has survives a lowered team limit, and a new sandbox's growth
+grows, except at a resume (below); a size the sandbox already has survives a lowered team limit, and a new sandbox's growth
 above boot RAM, named or inherited from a snapshot template, is held to the caller's limit. Every
 start from a build with a max memory sends the resolved size as `memory_mb` and is placed only on
 orchestrators at or above the release that plugs it and reserves only boot RAM plus it. A pause
@@ -1541,6 +1543,22 @@ records the sandbox's whole size as the snapshot build's `start_memory_mb`, and 
 `max_ram_mb` from the source build (or from the snapshot's newest build that has one), so the size
 takes effect only when that build is ready. Placement, node accounting and billing count the whole
 size; when it is unknown, placement counts the max memory and billing boot RAM.
+
+A resume or v2 connect of a paused sandbox may name a `memoryMB` below the size it paused with,
+down to the template's `memoryMB`, when the team has the `memory-shrink-at-resume` flag; without
+it, and on any create, a smaller size is refused with 400 `sandbox_memory_shrink_unsupported`.
+Such a start goes out at the paused size in `memory_mb`, with the smaller size in
+`memory_shrink_to_mb`, and placement charges the paused size, which is what the sandbox restores
+at. The shrink is best effort and happens within the start: once envd has reclaimed page cache
+and reported what the workload uses, the node unplugs towards the larger of the size asked for
+and a floor that keeps the workload's memory plus a margin, keeps whatever is still plugged
+(rounded up to a whole slot) when its wait runs out, and answers the size it kept in
+`SandboxCreateResponse.memory_mb`; the unplugged huge pages go back to the node in the
+background. The API records the kept size, so billing, the next pause and the sandbox's info
+follow the memory the guest has, and a later kill releases that size from the node's accounting.
+A node that predates the field, or whose `memory-shrink-wait-milliseconds` flag is 0 (the default
+outside development), runs the sandbox at the paused size and answers none, and that size stays
+on record; so the API and the orchestrator roll out in either order.
 
 The project provisioning system enqueues a base build when a cluster-backed project becomes active.
 The job registers and starts an ordinary base build, then completes when the API accepts it.

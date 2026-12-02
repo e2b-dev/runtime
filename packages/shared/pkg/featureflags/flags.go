@@ -625,6 +625,11 @@ var (
 	// Off, a request carrying the field is refused.
 	ResizableTemplatesFlag = NewBoolFlag("resizable-templates", env.IsDevelopment())
 
+	// MemoryShrinkAtResumeFlag lets a team resume a paused sandbox with a memoryMB below the size it
+	// paused with. The node keeps the larger size if the guest cannot give the memory back in time,
+	// and the API records the size the node kept. Off, such a request is refused as before.
+	MemoryShrinkAtResumeFlag = NewBoolFlag("memory-shrink-at-resume", env.IsDevelopment())
+
 	// ResizableTemplateDefaultMaxCpuFlag is the max CPU count applied to a
 	// team's builds that omit maxCpuCount while ResizableTemplatesFlag is on;
 	// 0 applies no default.

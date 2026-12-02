@@ -22,12 +22,14 @@ func TestMemoryDecisionsLandOnTheSpan(t *testing.T) {
 
 	var o *Orchestrator
 	ctx, span := provider.Tracer("github.com/e2b-dev/infra/packages/api/internal/orchestrator").Start(t.Context(), "refused")
-	_, _, apiErr := o.resolveSandboxMemory(ctx, flags, team, "sbx", "tpl", growableBuild(4096, 1024), new(int32(3072)), true)
+	_, shrinkToMB, _, apiErr := o.resolveSandboxMemory(ctx, flags, team, "sbx", "tpl", growableBuild(4096, 1024), new(int32(3072)), true)
+	assert.Zero(t, shrinkToMB)
 	require.NotNil(t, apiErr)
 	span.End()
 
 	ctx, span = provider.Tracer("github.com/e2b-dev/infra/packages/api/internal/orchestrator").Start(t.Context(), "accepted")
-	_, _, apiErr = o.resolveSandboxMemory(ctx, flags, memoryTeam(), "sbx", "tpl", growableBuild(4096, 1024), new(int32(2048)), true)
+	_, shrinkToMB, _, apiErr = o.resolveSandboxMemory(ctx, flags, memoryTeam(), "sbx", "tpl", growableBuild(4096, 1024), new(int32(2048)), true)
+	assert.Zero(t, shrinkToMB, "growth is not a shrink")
 	require.Nil(t, apiErr)
 	span.End()
 
