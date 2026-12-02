@@ -23,6 +23,17 @@ type Config struct {
 	InfraRedisTLSEnabled  bool   `env:"INFRA_REDIS_TLS_ENABLED"`
 	InfraRedisPassword    string `env:"INFRA_REDIS_PASSWORD"`
 	InfraRedisPoolSize    int    `env:"INFRA_REDIS_POOL_SIZE"     envDefault:"160"`
+
+	// K8sNamespace turns on the local cluster's node discovery.
+	K8sNamespace                       string `env:"K8S_NAMESPACE"`
+	K8sAPIEndpoint                     string `env:"K8S_API_ENDPOINT"`
+	K8sOrchestratorPodLabelSelector    string `env:"K8S_ORCHESTRATOR_POD_LABEL_SELECTOR"     envDefault:"app.kubernetes.io/name=orchestrator"`
+	K8sTemplateManagerPodLabelSelector string `env:"K8S_TEMPLATE_MANAGER_POD_LABEL_SELECTOR" envDefault:"app.kubernetes.io/name=template-manager"`
+	// ClusterServiceGrpcAddress turns on the remote clusters' node discovery.
+	ClusterServiceGrpcAddress string `env:"CLUSTER_SERVICE_GRPC_ADDRESS"`
+
+	Orchestrator   mtls.HopSettings `envPrefix:"E2B_TLS_ORCHESTRATOR_"`
+	ClusterService mtls.HopSettings `envPrefix:"E2B_TLS_CLUSTER_SERVICE_"`
 }
 
 func Parse() (Config, error) {

@@ -6,6 +6,8 @@ import (
 
 	"github.com/caarlos0/env/v11"
 	"github.com/stretchr/testify/require"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/mtls"
 )
 
 func TestParse(t *testing.T) {
@@ -15,7 +17,13 @@ func TestParse(t *testing.T) {
 	valid := map[string]string{variable: ":50051", "INFRA_REDIS_URL": "redis://localhost:6379"}
 	config, err := parseConfig(env.Options{Environment: valid})
 	require.NoError(t, err)
-	require.Equal(t, Config{GRPCAddress: ":50051", InfraRedisURL: "redis://localhost:6379", InfraRedisPoolSize: 160}, config)
+	require.Equal(t, Config{
+		GRPCAddress:                        ":50051",
+		InfraRedisURL:                      "redis://localhost:6379",
+		InfraRedisPoolSize:                 160,
+		K8sOrchestratorPodLabelSelector:    "app.kubernetes.io/name=orchestrator",
+		K8sTemplateManagerPodLabelSelector: "app.kubernetes.io/name=template-manager",
+	}, config)
 
 	for name, value := range map[string]*string{"missing": nil, "empty": new("")} {
 		t.Run(variable+" "+name, func(t *testing.T) {
@@ -62,6 +70,9 @@ func TestParseRedis(t *testing.T) {
 		InfraRedisTLSEnabled:  true,
 		InfraRedisPassword:    "secret",
 		InfraRedisPoolSize:    20,
+
+		K8sOrchestratorPodLabelSelector:    "app.kubernetes.io/name=orchestrator",
+		K8sTemplateManagerPodLabelSelector: "app.kubernetes.io/name=template-manager",
 	}, config)
 
 	for name, environment := range map[string]map[string]string{
@@ -72,6 +83,65 @@ func TestParseRedis(t *testing.T) {
 			t.Parallel()
 			_, err := parseConfig(env.Options{Environment: environment})
 			require.EqualError(t, err, "invalid configuration: set INFRA_REDIS_URL or INFRA_REDIS_CLUSTER_URL")
+		})
+	}
+}
+
+func TestParseNodeDiscovery(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		environment map[string]string
+		want        func(*Config)
+	}{
+		{
+			name: "off",
+			want: func(*Config) {},
+		},
+		{
+			name: "local",
+			environment: map[string]string{
+				"K8S_NAMESPACE":                    "e2b-orchestrator",
+				"E2B_TLS_ORCHESTRATOR_EXPECT":      "spiffe://test.example/ns/e2b-orchestrator/sa/orchestrator",
+				"E2B_TLS_ORCHESTRATOR_SERVER_NAME": "orchestrator.test.example",
+			},
+			want: func(c *Config) {
+				c.K8sNamespace = "e2b-orchestrator"
+				c.Orchestrator = mtls.HopSettings{Expect: []string{"spiffe://test.example/ns/e2b-orchestrator/sa/orchestrator"}, ServerName: "orchestrator.test.example"}
+			},
+		},
+		{
+			name: "remote",
+			environment: map[string]string{
+				"CLUSTER_SERVICE_GRPC_ADDRESS":        "cluster-registry:5010",
+				"E2B_TLS_CLUSTER_SERVICE_CLIENT_MODE": "on",
+			},
+			want: func(c *Config) {
+				c.ClusterServiceGrpcAddress = "cluster-registry:5010"
+				c.ClusterService.Mode = "on"
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			environment := map[string]string{"SCHEDULING_GRPC_ADDRESS": ":50051", "INFRA_REDIS_URL": "redis://localhost:6379"}
+			maps.Copy(environment, tt.environment)
+			config, err := parseConfig(env.Options{Environment: environment})
+			require.NoError(t, err)
+
+			want := Config{
+				GRPCAddress:                        ":50051",
+				InfraRedisURL:                      "redis://localhost:6379",
+				InfraRedisPoolSize:                 160,
+				K8sOrchestratorPodLabelSelector:    "app.kubernetes.io/name=orchestrator",
+				K8sTemplateManagerPodLabelSelector: "app.kubernetes.io/name=template-manager",
+			}
+			tt.want(&want)
+			require.Equal(t, want, config)
 		})
 	}
 }

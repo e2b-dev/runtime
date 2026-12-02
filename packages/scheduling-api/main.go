@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -128,7 +129,7 @@ func run() int {
 		}
 	}()
 
-	if err := serve(ctx, cfg, tel, drain, redisClient); err != nil {
+	if err := serve(ctx, cfg, tel, featureFlags, drain, redisClient); err != nil {
 		log.Error(ctx, serviceName+" stopped with an error", zap.Error(err))
 
 		return 1
@@ -137,7 +138,7 @@ func run() int {
 	return 0
 }
 
-func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, drain time.Duration, redisClient redis.UniversalClient) error {
+func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, featureFlags *featureflags.Client, drain time.Duration, redisClient redis.UniversalClient) error {
 	proc, err := mtls.NewProcess(ctx, tel.MeterProvider, nil, logger.L())
 	if err != nil {
 		return err
@@ -146,6 +147,19 @@ func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, drain 
 	if err != nil {
 		return fmt.Errorf("gRPC TLS initialization failed: %w", err)
 	}
+	nodes, err := newNodeDiscovery(ctx, cfg, tel, featureFlags, proc)
+	if err != nil {
+		return err
+	}
+	closeNodes := sync.OnceFunc(func() {
+		if nodes == nil {
+			return
+		}
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+		defer cancel()
+		nodes.close(closeCtx)
+	})
+	defer closeNodes()
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.GRPCAddress)
 	if err != nil {
 		return fmt.Errorf("gRPC listener initialization failed: %w", err)
@@ -177,6 +191,13 @@ func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, drain 
 		return fmt.Errorf("gRPC server initialization failed: %w", err)
 	}
 
+	if nodes != nil {
+		if err := nodes.start(ctx); err != nil {
+			_ = listener.Close()
+
+			return fmt.Errorf("node discovery start failed: %w", err)
+		}
+	}
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- grpcServer.Serve(listener) }()
 	logger.L().Info(ctx, serviceName+" gRPC listener is serving", zap.String("address", listener.Addr().String()))
@@ -189,6 +210,7 @@ func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, drain 
 	}
 
 	healthServer.Shutdown()
+	go closeNodes()
 	if serveErr == nil {
 		logger.L().Info(context.WithoutCancel(ctx), serviceName+" draining before shutdown", zap.Duration("drain", drain))
 		timer := time.NewTimer(drain)

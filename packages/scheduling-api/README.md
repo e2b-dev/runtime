@@ -82,6 +82,14 @@ own storage.
 | `ENVIRONMENT` | no | `local` skips the shutdown drain |
 | `DEPLOYMENT_ENVIRONMENT` | no | Deployment environment, for example `staging`, sent to LaunchDarkly with every flag evaluation |
 | `LAUNCH_DARKLY_API_KEY` | no | LaunchDarkly SDK key; without it the feature flags use their fallback values and the service makes no LaunchDarkly connection |
+| `K8S_NAMESPACE` | no | Turns on node discovery of the local cluster: the orchestrator and template-manager pods in this namespace |
+| `K8S_API_ENDPOINT` | no | Kubernetes API endpoint; empty uses the pod's ServiceAccount |
+| `K8S_ORCHESTRATOR_POD_LABEL_SELECTOR` | no | Default `app.kubernetes.io/name=orchestrator` |
+| `K8S_TEMPLATE_MANAGER_POD_LABEL_SELECTOR` | no | Default `app.kubernetes.io/name=template-manager` |
+| `ORCHESTRATOR_PORT` | no | Node gRPC port, default `5008` |
+| `E2B_TLS_ORCHESTRATOR_CLIENT_MODE`, `_EXPECT`, `_SERVER_NAME` | no | Hop to the local cluster's nodes; blank mode is off |
+| `CLUSTER_SERVICE_GRPC_ADDRESS` | no | Turns on node discovery of the remote clusters registered in the cluster registry |
+| `E2B_TLS_CLUSTER_SERVICE_CLIENT_MODE`, `_EXPECT`, `_SERVER_NAME` | no | Hop to the cluster registry; blank mode is on, off only for a loopback address or `ENVIRONMENT=local` |
 
 Startup waits at most 5 s for LaunchDarkly. If LaunchDarkly has not answered
 by then, the service starts on the flag fallback values and follows the flags
@@ -105,9 +113,16 @@ opened and exits with an error.
 The standard gRPC health service then reports `SERVING` for `""`,
 `e2b.scheduling.reservation.v1.ReservationService` and
 `e2b.scheduling.state.v1.StateService`.
-On `SIGTERM` or `SIGINT` all health statuses change to `NOT_SERVING`. The listener keeps serving for 10 s, then
-stops gracefully within 10 s. Then the service stops the sandbox store and
-closes the Redis client.
+On `SIGTERM` or `SIGINT` all health statuses change to `NOT_SERVING` and node
+discovery starts to stop. The listener keeps serving for 10 s, then stops
+gracefully within 10 s. Then the service stops the sandbox store, waits for
+node discovery to stop and closes the Redis client.
+
+Node discovery does not change health or the RPCs. An invalid discovery
+configuration fails startup; an unreachable cluster registry or node is only
+logged. Every 15 s the service logs `Cluster nodes changed` for each cluster
+whose node count, counts by status and role, or number of nodes that are not
+healthy changed, and `Cluster removed` for a cluster that is gone.
 
 As in the API, the sandbox store runs in the background: it sends and receives
 the Redis notifications that wake `WaitForStart` and `WaitForTransition` calls
@@ -139,7 +154,7 @@ make test
 | `internal/reservation` | Reservation gRPC handlers: outcomes, validation and errors, against Redis and a fake store |
 | `internal/state` | Sandbox state gRPC handlers: record fidelity, outcomes, validation and errors, against Redis and a fake store |
 | `internal/server` | The production gRPC server with fake stores: unary and stream request validation, panic recovery, the request deadline, the `WaitForStart` and `WaitForTransition` bounds, the message limit; mTLS: trusted and wrong caller identities, untrusted certificates, wrong server identity, plaintext; the client's deadlines and message limit against the server's, and a record above 4 MiB through Redis |
-| `.` | Startup with Redis, health, a start, a record and a kill through the listener, shutdown, listener in use |
+| `.` | Startup with Redis, health, a start, a record and a kill through the listener, shutdown, listener in use; node discovery off, its configuration errors and the node change log |
 
 ## Commands
 

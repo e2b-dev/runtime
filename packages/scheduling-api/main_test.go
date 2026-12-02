@@ -39,7 +39,7 @@ func TestServe(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	served := make(chan error, 1)
-	go func() { served <- serve(ctx, cfg, telemetry.NewNoopClient(), 2*time.Second, redisClient) }()
+	go func() { served <- serve(ctx, cfg, telemetry.NewNoopClient(), nil, 2*time.Second, redisClient) }()
 
 	conn, err := grpc.NewClient(cfg.GRPCAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
@@ -149,7 +149,7 @@ func TestServeListenerInUse(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, listener.Close()) })
 
-	err = serve(t.Context(), config.Config{TLS: mtls.ListenerSettings{Mode: "off"}, GRPCAddress: listener.Addr().String()}, telemetry.NewNoopClient(), 0, nil)
+	err = serve(t.Context(), config.Config{TLS: mtls.ListenerSettings{Mode: "off"}, GRPCAddress: listener.Addr().String()}, telemetry.NewNoopClient(), nil, 0, nil)
 	require.ErrorContains(t, err, "gRPC listener initialization failed")
 }
 
