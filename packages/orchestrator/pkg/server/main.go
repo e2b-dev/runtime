@@ -214,6 +214,7 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 		server.hugePages = &hugePageAdmission{read: cfg.HostMetrics.GetMemoryMetrics}
 	}
 	server.shutdownCtx, server.shutdown = context.WithCancel(context.Background())
+	server.refreshCheckpointBandwidth(ctx)
 	server.updateNodeLimits(ctx)
 	logger.L().Info(ctx, "node limits",
 		zap.Int("max_starting_sandboxes", startingLimit),

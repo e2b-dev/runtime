@@ -459,6 +459,10 @@ var (
 	// MigrationCheckpointTransferMiBps limits all outgoing post-copy RAM and
 	// disk payloads on each source worker. A nonpositive value uses the default.
 	MigrationCheckpointTransferMiBps = NewIntFlag("migration-checkpoint-transfer-mibps", 200)
+	// MigrationCheckpointTransferBurstKiB is the maximum saved send credit per source worker.
+	MigrationCheckpointTransferBurstKiB = NewIntFlag("migration-checkpoint-transfer-burst-kib", 64)
+	// MigrationCheckpointTransferDemandReserveKiB leaves saved credit for an arriving demand read.
+	MigrationCheckpointTransferDemandReserveKiB = NewIntFlag("migration-checkpoint-transfer-demand-reserve-kib", 0)
 	// MigrationCheckpointReceiveMiBps limits all incoming post-copy RAM and
 	// disk payload ranges on each target worker. A nonpositive value leaves
 	// them unpaced.

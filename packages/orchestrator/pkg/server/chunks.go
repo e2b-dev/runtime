@@ -257,9 +257,9 @@ func (f checkpointSendFunc) Send(data []byte) error { return f(data) }
 
 // checkpointSender sends a checkpoint file's bytes through send under the
 // source's bandwidth limit, one quantum at a time, for the stream of ctx. It
-// reads the limit once, as the stream starts.
+// refreshes the worker's rate and burst as the stream starts.
 func (s *Server) checkpointSender(ctx context.Context, name string, background bool, send func([]byte) error) checkpointSendFunc {
-	s.checkpointBandwidth.SetBytesPerSecond(s.checkpointTransferLimit(ctx))
+	s.refreshCheckpointBandwidth(ctx)
 	class := checkpointDemand
 	if background {
 		class = checkpointBackground

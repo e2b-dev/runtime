@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -528,13 +529,19 @@ func newCheckpointBandwidth() *limit.ByteRate {
 	return limit.NewByteRate(featureflags.MigrationCheckpointTransferMiBps.Fallback()<<20, checkpointSendQuantum, 4, 1)
 }
 
-// checkpointTransferLimit is the source's budget for all its post-copy
-// streams, in bytes per second.
-func (s *Server) checkpointTransferLimit(ctx context.Context) int {
+// refreshCheckpointBandwidth applies the flags without refilling the shared bucket.
+func (s *Server) refreshCheckpointBandwidth(ctx context.Context) {
 	mibps := s.featureFlags.IntFlag(ctx, featureflags.MigrationCheckpointTransferMiBps)
 	if mibps <= 0 {
 		mibps = featureflags.MigrationCheckpointTransferMiBps.Fallback()
 	}
 
-	return mibps << 20
+	burstKiB := s.featureFlags.IntFlag(ctx, featureflags.MigrationCheckpointTransferBurstKiB)
+	if burstKiB <= 0 || burstKiB > math.MaxInt>>10 {
+		burstKiB = featureflags.MigrationCheckpointTransferBurstKiB.Fallback()
+	}
+
+	reserveKiB := s.featureFlags.IntFlag(ctx, featureflags.MigrationCheckpointTransferDemandReserveKiB)
+	reserveKiB = max(0, min(reserveKiB, burstKiB))
+	s.checkpointBandwidth.SetLimits(min(mibps, math.MaxInt>>20)<<20, burstKiB<<10, reserveKiB<<10)
 }

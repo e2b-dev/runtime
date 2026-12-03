@@ -102,3 +102,83 @@ func TestByteRateChangesAndBounds(t *testing.T) {
 		require.Error(t, budget.Wait(t.Context(), first, burst+1))
 	})
 }
+
+func TestByteRateResizesCreditWithoutChangingTheGrant(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		budget := newTestByteRate()
+		ctx := t.Context()
+		require.NoError(t, budget.Wait(ctx, first, burst))
+
+		start := time.Now()
+		budget.SetLimits(1<<20, 4*burst, 0)
+		require.NoError(t, budget.Wait(ctx, first, burst))
+		assert.Equal(t, perBurst, time.Since(start), "growing an empty bucket must not grant credit")
+		require.Error(t, budget.Wait(ctx, first, burst+1))
+
+		time.Sleep(time.Second)
+		budget.SetBytesPerSecond(2 << 20)
+		start = time.Now()
+		for range 4 {
+			require.NoError(t, budget.Wait(ctx, first, burst))
+		}
+		assert.Equal(t, time.Duration(0), time.Since(start), "a rate change preserves earned credit")
+
+		time.Sleep(time.Second)
+		budget.SetLimits(2<<20, burst/2, 0)
+		start = time.Now()
+		require.NoError(t, budget.Wait(ctx, first, burst))
+		require.NoError(t, budget.Wait(ctx, second, burst))
+		assert.Equal(t, perBurst/2, time.Since(start), "shrinking keeps one full grant and drops excess credit")
+	})
+}
+
+func TestByteRateKeepsCreditForAnArrivingFirstClassWaiter(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		budget := newTestByteRate()
+		budget.SetLimits(1<<20, 4*burst, 8*burst)
+		time.Sleep(time.Second)
+		start := time.Now()
+		for range 2 {
+			require.NoError(t, budget.Wait(t.Context(), second, burst))
+		}
+		done := make(chan error, 1)
+		go func() { done <- budget.Wait(t.Context(), second, burst) }()
+		synctest.Wait()
+		require.Empty(t, done, "lower classes leave at most half the bucket for class zero")
+		require.NoError(t, budget.Wait(t.Context(), first, burst))
+		assert.Equal(t, time.Duration(0), time.Since(start), "earned credit serves the new waiter immediately")
+
+		budget.SetLimits(1<<20, 4*burst, 0)
+		require.NoError(t, <-done)
+		assert.Equal(t, time.Duration(0), time.Since(start), "disabling the reserve wakes a queued waiter")
+		require.NoError(t, budget.Wait(t.Context(), second, burst))
+		assert.Equal(t, perBurst, time.Since(start), "all classes drew from the same bucket")
+	})
+}
+
+func TestByteRateServesAWeightedTurnWhileCreditIsReserved(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		budget := newTestByteRate()
+		budget.SetLimits(1<<20, 4*burst, 2*burst)
+		time.Sleep(time.Second)
+		for range testWeight {
+			require.NoError(t, budget.Wait(t.Context(), first, burst))
+		}
+		start := time.Now()
+		served := make(chan int, 2)
+		for _, class := range []int{second, first} {
+			go func() {
+				if budget.Wait(t.Context(), class, burst) == nil {
+					served <- class
+				}
+			}()
+			synctest.Wait()
+		}
+		assert.Equal(t, second, <-served, "class zero has already spent its four grants")
+		assert.Equal(t, perBurst, time.Since(start), "the background turn need only earn one grant")
+		assert.Equal(t, first, <-served)
+	})
+}

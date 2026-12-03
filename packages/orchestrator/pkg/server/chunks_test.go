@@ -131,3 +131,41 @@ func TestCheckpointBlobsShareTheBandwidth(t *testing.T) {
 		assert.Len(t, stream.data, 2*checkpointSendQuantum)
 	})
 }
+
+func TestCheckpointStreamsShareBurstCredit(t *testing.T) {
+	t.Parallel()
+	data := ldtestdata.DataSource()
+	data.Update(data.Flag(featureflags.MigrationCheckpointTransferMiBps.Key()).ValueForAll(ldvalue.Int(1)))
+	data.Update(data.Flag(featureflags.MigrationCheckpointTransferBurstKiB.Key()).ValueForAll(ldvalue.Int(256)))
+	data.Update(data.Flag(featureflags.MigrationCheckpointTransferDemandReserveKiB.Key()).ValueForAll(ldvalue.Int(128)))
+	flags, err := featureflags.NewClientWithDatasource(data)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = flags.Close(t.Context()) })
+
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{featureFlags: flags, checkpointBandwidth: newCheckpointBandwidth()}
+		send := func(data []byte) error {
+			assert.Len(t, data, checkpointSendQuantum)
+
+			return nil
+		}
+		background := s.checkpointSender(t.Context(), storage.RootfsName, true, send)
+		time.Sleep(time.Second)
+		start := time.Now()
+		payload := make([]byte, 2*checkpointSendQuantum)
+		require.NoError(t, background.Send(payload))
+		done := make(chan error, 1)
+		go func() { done <- background.Send(payload[:checkpointSendQuantum]) }()
+		synctest.Wait()
+		require.Empty(t, done, "the remaining two grants are reserved for demand")
+		demand := s.checkpointSender(t.Context(), storage.MemfileName, false, send)
+		require.NoError(t, demand.Send(payload))
+		assert.Equal(t, time.Duration(0), time.Since(start), "demand can use its saved credit immediately")
+
+		next := s.checkpointSender(t.Context(), storage.MemfileName, false, send)
+		require.NoError(t, next.Send(payload[:checkpointSendQuantum]))
+		assert.Equal(t, time.Second/16, time.Since(start), "opening a stream does not refill the bucket")
+		require.NoError(t, <-done)
+		assert.Equal(t, 4*time.Second/16, time.Since(start), "the lone background stream earns the reserve and its next grant")
+	})
+}
