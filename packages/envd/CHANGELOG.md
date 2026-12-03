@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.13.0 (2026-12-03)
+
+
+### Features
+
+* **envd:** report what the guest's processes use and reclaim page cache before a shrink (b0c4ae1)
+
+
+### Code Refactoring
+
+* **logs:** query Loki over HTTP with our own client (3267386)
+
+
+### Miscellaneous Chores
+
+* **deps:** update module github.com/go-swagger/go-swagger to v0.36.8 (a0fd9d7)
+* **deps:** update module github.com/oapi-codegen/oapi-codegen/v2 to v2.9.0 (b7e406f)
+
 ## 0.12.1 (2026-11-27)
 
 
