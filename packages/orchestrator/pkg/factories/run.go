@@ -1194,11 +1194,20 @@ func run(config cfg.Config, opts Options) (success bool) {
 
 	// nfs proxy server
 	if len(config.PersistentVolumeMounts) > 0 {
-		nfsClosers, err := startNFSProxy(ctx, config, builder, startService, sandboxes)
+		nfsServer, err := newNFSProxyServer(ctx, config, builder, sandboxes)
 		if err != nil {
-			logger.L().Fatal(ctx, "failed to start nfs proxy", zap.Error(err))
+			logger.L().Fatal(ctx, "failed to create nfs proxy", zap.Error(err))
 		}
-		closers = append(closers, nfsClosers...)
+		startService("portmapper server", func() error {
+			return nfsServer.portmap.Serve(ctx, nfsServer.portmapLis)
+		})
+		startService("nfs proxy", func() error {
+			return nfsServer.proxy.Serve(nfsServer.proxyLis)
+		})
+		closers = append(closers,
+			closer{"portmapper server", func(context.Context) error { return nfsServer.portmapLis.Close() }},
+			closer{"nfs proxy server", func(context.Context) error { return nfsServer.proxyLis.Close() }},
+		)
 	}
 
 	// hyperloop server
@@ -1418,39 +1427,49 @@ func run(config cfg.Config, opts Options) (success bool) {
 	return success
 }
 
-func startNFSProxy(
+type nfsProxyServer struct {
+	portmap    *portmap.Server
+	portmapLis net.Listener
+	proxy      *nfsproxy.Proxy
+	proxyLis   net.Listener
+}
+
+// newNFSProxyServer returns a server ready to start, or closes whatever it
+// opened and returns the error.
+func newNFSProxyServer(
 	ctx context.Context,
 	config cfg.Config,
 	builder *chrooted.Builder,
-	startService func(name string, f func() error),
 	sandboxes *sandbox.Map,
-) ([]closer, error) {
-	var closers []closer
-
-	// portmapper listener
+) (_ *nfsProxyServer, err error) {
 	var pmConfig net.ListenConfig
-	pmLis, err := pmConfig.Listen(ctx, "tcp", fmt.Sprintf(":%d", config.NetworkConfig.PortmapperPort))
+	portmapLis, err := pmConfig.Listen(ctx, "tcp", fmt.Sprintf(":%d", config.NetworkConfig.PortmapperPort))
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen on portmapper port: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, portmapLis.Close())
+		}
+	}()
 
-	// portmapper implementation
-	pm := portmap.NewPortMap(ctx)
-	pm.RegisterPort(ctx, 2049)
-	startService("portmapper server", func() error {
-		return pm.Serve(ctx, pmLis)
-	})
-	closers = append(closers, closer{"portmapper server", func(_ context.Context) error { return pmLis.Close() }})
-
-	// nfs proxy listener
 	var nfsConfig net.ListenConfig
-	lis, err := nfsConfig.Listen(ctx, "tcp", fmt.Sprintf(":%d", config.NetworkConfig.NFSProxyPort))
+	proxyLis, err := nfsConfig.Listen(ctx, "tcp", fmt.Sprintf(":%d", config.NetworkConfig.NFSProxyPort))
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen on nfs port: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, proxyLis.Close())
+		}
+	}()
 
-	// nfs proxy implementation
-	nfsServer, err := nfsproxy.NewProxy(ctx, builder, sandboxes, nfscfg.Config{
+	pm := portmap.NewPortMap(ctx)
+	pm.RegisterPort(ctx, 2049)
+
+	// NewProxy subscribes to sandboxes and registers metrics, neither of
+	// which can be undone, so it runs after everything else that can fail.
+	proxy, err := nfsproxy.NewProxy(ctx, builder, sandboxes, nfscfg.Config{
 		Logging:           config.NFSProxyLogging,
 		Tracing:           config.NFSProxyTracing,
 		Metrics:           config.NFSProxyMetrics,
@@ -1463,16 +1482,13 @@ func startNFSProxy(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create nfs proxy: %w", err)
 	}
-	startService("nfs proxy", func() error {
-		return nfsServer.Serve(lis)
-	})
-	closers = append(closers, closer{
-		"nfs proxy server", func(_ context.Context) error {
-			return lis.Close()
-		},
-	})
 
-	return closers, nil
+	return &nfsProxyServer{
+		portmap:    pm,
+		portmapLis: portmapLis,
+		proxy:      proxy,
+		proxyLis:   proxyLis,
+	}, nil
 }
 
 func setupBuildStorage(ctx context.Context, limiter *limit.Limiter, orchConfig cfg.Config) (storage.StorageProvider, *localupload.Handler, error) {
