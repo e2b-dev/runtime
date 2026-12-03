@@ -37,6 +37,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/team"
 	template_manager "github.com/e2b-dev/infra/packages/api/internal/template-manager"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
+	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 	clickhouse "github.com/e2b-dev/infra/packages/clickhouse/pkg"
 	"github.com/e2b-dev/infra/packages/clickhouse/pkg/sandboxlogs"
@@ -637,6 +638,31 @@ func (a *APIStore) GetTeamFromAPIKey(ctx context.Context, ginCtx *gin.Context, a
 	defer span.End()
 
 	return a.authService.ValidateAPIKey(ctx, ginCtx, apiKey)
+}
+
+// LookupAPIKeyProject returns the owning project and the validation status.
+// The auth store calls projects teams. Do not return diagnostic errors to callers.
+func (a *APIStore) LookupAPIKeyProject(ctx context.Context, key string) (string, int) {
+	team, apiErr := a.authService.LookupAPIKey(ctx, key)
+	if apiErr != nil {
+		if apiErr.Code != http.StatusUnauthorized && apiErr.Code != http.StatusForbidden {
+			// Backend errors may include query details; log the cause's type
+			// rather than its message to avoid exposing credential material.
+			cause := apiErr.Err
+			for next := errors.Unwrap(cause); next != nil; next = errors.Unwrap(cause) {
+				cause = next
+			}
+			logger.L().Error(ctx, "internal API key lookup failed",
+				zap.Int("status_code", apiErr.Code), zap.String("cause_type", fmt.Sprintf("%T", cause)))
+		}
+
+		return "", apiErr.Code
+	}
+	if err := auth.CheckTeamBlocked(team); err != nil {
+		return "", http.StatusForbidden
+	}
+
+	return team.TeamID(), http.StatusOK
 }
 
 func (a *APIStore) GetUserIDFromAuthProviderToken(ctx context.Context, ginCtx *gin.Context, token string) (uuid.UUID, *api.APIError) {

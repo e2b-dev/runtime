@@ -111,6 +111,9 @@ type Options struct {
 	// after the api's gRPC listeners stopped taking requests, nil for
 	// nothing. An error fails the start.
 	Runtime func(ctx context.Context, rt Runtime) (func(context.Context) error, error)
+	// Internal RPC guards run after service mTLS has established the peer.
+	InternalUnaryGuard  grpc.UnaryServerInterceptor
+	InternalStreamGuard grpc.StreamServerInterceptor
 }
 
 // Runtime is what Options.Runtime receives: the api's internal gRPC server,
@@ -120,6 +123,9 @@ type Runtime struct {
 	Tel          *telemetry.Client
 	Logger       logger.Logger
 	FeatureFlags *featureflags.Client
+	// LookupAPIKeyProject validates a key using the API's auth store and
+	// returns its owning project and an HTTP status code.
+	LookupAPIKeyProject func(context.Context, string) (string, int)
 	// MTLS is the api's mutual TLS process, for a service's own client hops.
 	MTLS *mtls.Process
 }
@@ -559,19 +565,27 @@ func run(opts Options) int {
 	}
 	// The placement calls carry the caller's deadline; the proxy's resume
 	// on the same listener must not be bounded by a server ceiling.
-	grpcServer := e2bgrpc.NewGRPCServer(tel, append(grpcTLSOptions(tlsConfig.internalGRPC),
+	internalOptions := append(grpcTLSOptions(tlsConfig.internalGRPC),
 		e2bgrpc.WithRecoveryHandler(func(any) error { return status.Error(codes.Internal, "internal error") }),
 		e2bgrpc.WithUnaryInterceptors(protovalidatemw.UnaryServerInterceptor(validator)),
-	)...)
+	)
+	if opts.InternalUnaryGuard != nil {
+		internalOptions = append(internalOptions, e2bgrpc.WithUnaryInterceptors(opts.InternalUnaryGuard))
+	}
+	if opts.InternalStreamGuard != nil {
+		internalOptions = append(internalOptions, e2bgrpc.WithStreamInterceptors(opts.InternalStreamGuard))
+	}
+	grpcServer := e2bgrpc.NewGRPCServer(tel, internalOptions...)
 	placementpb.RegisterSandboxPlacementServiceServer(grpcServer, apiStore.SandboxPlacementService(placementCallers))
 	proxygrpc.RegisterSandboxServiceServer(grpcServer, handlers.NewSandboxService(apiStore, false, nil))
 	if opts.Runtime != nil {
 		closeRuntime, err := opts.Runtime(ctx, Runtime{
-			InternalGRPC: grpcServer,
-			Tel:          tel,
-			Logger:       l,
-			FeatureFlags: featureFlags,
-			MTLS:         tlsProcess,
+			InternalGRPC:        grpcServer,
+			Tel:                 tel,
+			Logger:              l,
+			FeatureFlags:        featureFlags,
+			LookupAPIKeyProject: apiStore.LookupAPIKeyProject,
+			MTLS:                tlsProcess,
 		})
 		if err != nil {
 			l.Fatal(ctx, "failed to hand the runtime to the binary", zap.Error(err))

@@ -39,6 +39,7 @@ type APIError = apierrors.APIError
 // used by callers such as APIStore.
 type Service interface {
 	ValidateAPIKey(ctx context.Context, ginCtx *gin.Context, apiKey string) (*types.Team, *APIError)
+	LookupAPIKey(ctx context.Context, apiKey string) (*types.Team, *APIError)
 	ValidateAuthProviderToken(ctx context.Context, ginCtx *gin.Context, token string) (uuid.UUID, *APIError)
 	ValidateAuthProviderTeam(ctx context.Context, ginCtx *gin.Context, teamID string) (*types.Team, *APIError)
 	GetTeamByID(ctx context.Context, teamID uuid.UUID) (*types.Team, error)
@@ -98,6 +99,22 @@ func NewAuthService(
 
 // ValidateAPIKey verifies the API key format and fetches the associated team via cache + store.
 func (s *AuthService) ValidateAPIKey(ctx context.Context, ginCtx *gin.Context, apiKey string) (*types.Team, *APIError) {
+	result, apiErr := s.LookupAPIKey(ctx, apiKey)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+
+	//nolint:contextcheck // We use the gin request context to set attributes on the parent span.
+	telemetry.SetAttributes(ginCtx.Request.Context(),
+		telemetry.WithMaskedAPIKey(keys.MaskToken(keys.ApiKeyPrefix, apiKey)),
+		telemetry.WithTeamID(result.TeamID()),
+	)
+
+	return result, nil
+}
+
+// LookupAPIKey shares key validation with callers outside the HTTP server.
+func (s *AuthService) LookupAPIKey(ctx context.Context, apiKey string) (*types.Team, *APIError) {
 	hashedKey, err := keys.VerifyKey(keys.ApiKeyPrefix, apiKey)
 	if err != nil {
 		return nil, &APIError{
@@ -133,12 +150,6 @@ func (s *AuthService) ValidateAPIKey(ctx context.Context, ginCtx *gin.Context, a
 			Code:      http.StatusInternalServerError,
 		}
 	}
-
-	//nolint:contextcheck // We use the gin request context to set attributes on the parent span.
-	telemetry.SetAttributes(ginCtx.Request.Context(),
-		telemetry.WithMaskedAPIKey(keys.MaskToken(keys.ApiKeyPrefix, apiKey)),
-		telemetry.WithTeamID(result.TeamID()),
-	)
 
 	return result, nil
 }

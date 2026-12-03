@@ -147,6 +147,10 @@ func (noopAuthService) ValidateAPIKey(context.Context, *gin.Context, string) (*a
 	return nil, nil
 }
 
+func (noopAuthService) LookupAPIKey(context.Context, string) (*authtypes.Team, *sharedauth.APIError) {
+	panic("unexpected API key lookup")
+}
+
 func (noopAuthService) ValidateAuthProviderToken(context.Context, *gin.Context, string) (uuid.UUID, *sharedauth.APIError) {
 	return uuid.Nil, nil
 }
