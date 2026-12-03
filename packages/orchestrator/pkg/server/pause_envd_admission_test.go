@@ -571,8 +571,8 @@ func TestPause_EnvdProbeMissAfterTheVMExitedIsNotFound(t *testing.T) {
 	s.featureFlags = envdProbeFlagClient(t, new(envdFailingProbeMs))
 	sbx := envdProbeSandbox(t, "sbx-envd-exited", 78)
 	registerEnvd(t, sbx, &envdAnswer{unreachable: true})
+	require.NoError(t, sbx.ExitSignalForTest().SetError(errors.New("firecracker exited")))
 	s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx)
-	sbx.MarkExitedForTest(errors.New("firecracker died during the probe"))
 
 	_, pauseErr := s.Pause(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: "sbx-envd-exited", AllowEnvdUnresponsive: true})
 	require.Error(t, pauseErr)
@@ -600,6 +600,7 @@ func TestPause_EnvdProbeMissAfterASuccessorTookTheIDIsRetryable(t *testing.T) {
 	s, reader := admissionMetricsServer(t, -1)
 	s.featureFlags = envdProbeFlagClient(t, new(2000))
 	sbx := envdProbeSandbox(t, "sbx-envd-successor", 79)
+	exit := sbx.ExitSignalForTest()
 	answer := &envdAnswer{status: http.StatusNoContent, delay: time.Hour, begun: make(chan struct{})}
 	registerEnvd(t, sbx, answer)
 	require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
@@ -617,7 +618,7 @@ func TestPause_EnvdProbeMissAfterASuccessorTookTheIDIsRetryable(t *testing.T) {
 
 	// The probed execution ends and a fresh one takes its ID.
 	require.True(t, s.sandboxFactory.Sandboxes.MarkStopping(t.Context(), "sbx-envd-successor", sbx.LifecycleID))
-	sbx.MarkExitedForTest(errors.New("stopped by the checkpoint"))
+	require.NoError(t, exit.SetError(errors.New("stopped by the checkpoint")))
 	successor := envdProbeSandbox(t, "sbx-envd-successor", 80)
 	successor.LifecycleID = "lifecycle-2"
 	require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), successor))

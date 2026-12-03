@@ -44,13 +44,14 @@ func (s *Sandbox) SetEnvdServerURLForTest(url string) {
 	s.internalConfig.envdServerURLOverride = url
 }
 
-// MarkExitedForTest ends this sandbox's execution with err, as a Firecracker
-// exit would, without any cleanup: the live-map entry stays where it is.
-func (s *Sandbox) MarkExitedForTest(err error) {
+// ExitSignalForTest prepares the exit signal before any goroutine can read it.
+// Completing the signal simulates a Firecracker exit before lifecycle cleanup.
+func (s *Sandbox) ExitSignalForTest() *utils.ErrorOnce {
 	if s.exit == nil {
 		s.exit = utils.NewErrorOnce()
 	}
-	_ = s.exit.SetError(err)
+
+	return s.exit
 }
 
 // MarkStoppedForTest records this sandbox's stop as already run, as the
