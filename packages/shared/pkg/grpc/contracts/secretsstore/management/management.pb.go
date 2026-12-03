@@ -172,9 +172,17 @@ type Secret struct {
 	// Version served when a reader does not name one. Always positive.
 	CurrentVersion int64 `protobuf:"varint,3,opt,name=current_version,json=currentVersion,proto3" json:"current_version,omitempty"`
 	// Customer metadata owned by the logical secret.
-	Metadata      map[string]string      `protobuf:"bytes,4,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
-	UpdatedAt     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	Metadata  map[string]string      `protobuf:"bytes,4,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	CreatedAt *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	UpdatedAt *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	// The complete string a sandbox request sends where the secret belongs.
+	// A secret created without a randomized placeholder answers with its name
+	// reference, "${e2b.secrets.<name>}". A secret created with one answers with
+	// the stored "${e2b.secrets.v2.<random>}" marker, which is a credential:
+	// only a request carrying it can have the value injected, and the name no
+	// longer selects the secret for injection. Set on create, get and update
+	// responses, never on a list.
+	Placeholder   string `protobuf:"bytes,7,opt,name=placeholder,proto3" json:"placeholder,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -251,6 +259,13 @@ func (x *Secret) GetUpdatedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *Secret) GetPlaceholder() string {
+	if x != nil {
+		return x.Placeholder
+	}
+	return ""
+}
+
 // Wraps update metadata so omission can be distinguished from an explicitly
 // empty map, which clears the logical secret's metadata.
 type SecretMetadata struct {
@@ -309,8 +324,12 @@ type CreateSecretRequest struct {
 	// Live secrets the project may hold, as the caller resolved it for the
 	// project's plan. At least one; a create without it is refused.
 	ProjectSecretsLimit int32 `protobuf:"varint,5,opt,name=project_secrets_limit,json=projectSecretsLimit,proto3" json:"project_secrets_limit,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Stores a fresh randomized placeholder with the secret. The secret keeps
+	// that placeholder until it is deleted; no update changes it. False keeps
+	// the name reference as the placeholder.
+	RandomizedPlaceholder bool `protobuf:"varint,6,opt,name=randomized_placeholder,json=randomizedPlaceholder,proto3" json:"randomized_placeholder,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *CreateSecretRequest) Reset() {
@@ -376,6 +395,13 @@ func (x *CreateSecretRequest) GetProjectSecretsLimit() int32 {
 		return x.ProjectSecretsLimit
 	}
 	return 0
+}
+
+func (x *CreateSecretRequest) GetRandomizedPlaceholder() bool {
+	if x != nil {
+		return x.RandomizedPlaceholder
+	}
+	return false
 }
 
 type CreateSecretResponse struct {
@@ -908,7 +934,7 @@ const file_e2b_secretsstore_management_v1_management_proto_rawDesc = "" +
 	"\tSecretRef\x12\x1d\n" +
 	"\tsecret_id\x18\x01 \x01(\tH\x00R\bsecretId\x12\x14\n" +
 	"\x04name\x18\x02 \x01(\tH\x00R\x04nameB\x05\n" +
-	"\x03ref\"\xe7\x02\n" +
+	"\x03ref\"\x89\x03\n" +
 	"\x06Secret\x12\x1b\n" +
 	"\tsecret_id\x18\x01 \x01(\tR\bsecretId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12'\n" +
@@ -917,7 +943,8 @@ const file_e2b_secretsstore_management_v1_management_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
-	"updated_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x1a;\n" +
+	"updated_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12 \n" +
+	"\vplaceholder\x18\a \x01(\tR\vplaceholder\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9f\x01\n" +
@@ -925,14 +952,15 @@ const file_e2b_secretsstore_management_v1_management_proto_rawDesc = "" +
 	"\x06values\x18\x01 \x03(\v2:.e2b.secretsstore.management.v1.SecretMetadata.ValuesEntryR\x06values\x1a9\n" +
 	"\vValuesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xae\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xe5\x02\n" +
 	"\x13CreateSecretRequest\x12\x1d\n" +
 	"\n" +
 	"project_id\x18\x01 \x01(\tR\tprojectId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x14\n" +
 	"\x05value\x18\x03 \x01(\fR\x05value\x12]\n" +
 	"\bmetadata\x18\x04 \x03(\v2A.e2b.secretsstore.management.v1.CreateSecretRequest.MetadataEntryR\bmetadata\x122\n" +
-	"\x15project_secrets_limit\x18\x05 \x01(\x05R\x13projectSecretsLimit\x1a;\n" +
+	"\x15project_secrets_limit\x18\x05 \x01(\x05R\x13projectSecretsLimit\x125\n" +
+	"\x16randomized_placeholder\x18\x06 \x01(\bR\x15randomizedPlaceholder\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"V\n" +
