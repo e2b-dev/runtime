@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.31.0 (2026-12-03)
+
+
+### Features
+
+* **envd:** let the host turn off localhost port forwarding (c96fee1)
+* **envd:** report what the guest's processes use and reclaim page cache before a shrink (b0c4ae1)
+* **ext4:** allow building the rootfs without inline data (02c94f9)
+* **migration:** admit concurrent incoming migrations and abort early on capacity refusals (d0ba5d6)
+* **orchestrator:** add node-local diffs for builds read from one peer (8b8930d)
+* **orchestrator:** coordinate post-copy migration across workers (12370e7)
+* **orchestrator:** fold a node-local parent into the next snapshot (b264cfe)
+* **orchestrator:** guard and pace migration checkpoint serving (4834bb8)
+* **orchestrator:** pace incoming post-copy checkpoint reads (a4dab29)
+* **orchestrator:** read migration checkpoints from the source peer (65eed1b)
+* **orchestrator:** resume guests before checkpoint copying finishes (a35284b)
+* **orchestrator:** retry post-copy restores while the target lacks capacity (f4beca0)
+* **orchestrator:** serve private migration checkpoints to worker peers (8cdf4d4)
+* **orchestrator:** shrink a sandbox's memory at resume, best effort, within the start (e1d5003)
+* **orchestrator:** turn off localhost port forwarding when the sandbox asks (c3e9845)
+
+
+### Bug Fixes
+
+* **deps:** update go-redis to v9.24.0 (5c9d15a)
+* **deps:** update Kubernetes Go modules to v0.37.3 and unblock CI (8d28ddf)
+* **deps:** update module github.com/aws/aws-sdk-go-v2 to v1.48.1 (921a101)
+* **deps:** update module github.com/aws/aws-sdk-go-v2/config to v1.33.22 (61acbe7)
+* **deps:** update module github.com/aws/aws-sdk-go-v2/credentials to v1.21.4 (e1724c6)
+* **deps:** update module github.com/aws/aws-sdk-go-v2/feature/s3/manager to v1.23.29 (0630ca3)
+* **deps:** update module github.com/aws/aws-sdk-go-v2/service/ecr to v1.69.1 (aa9eccd)
+* **deps:** update module github.com/grafana/loki/v3 to v3.7.10 (61aa1d6)
+* **deps:** update module github.com/launchdarkly/go-sdk-common/v3 to v3.6.0 (8a9edbb)
+* **deps:** update module github.com/launchdarkly/go-server-sdk/v7 to v7.23.0 (5c28b7d)
+* **deps:** update module google.golang.org/api to v0.317.0 (38d5fd7)
+* **logger:** reuse collector connections and bound queued log writes (b862f42)
+* **network:** honor cluster egress CIDRs for private SOCKS5 proxies (fe44c92)
+* **orchestrator:** convert the memfd block size to int64 so arm64 builds (af38a84)
+* **orchestrator:** count a plug that runs out of time as plug_timeout, not a Firecracker failure (8ec0042)
+* **orchestrator:** include mount's error output in the rootfs mount error (a8079ef)
+* **orchestrator:** pack the cert bundle after every build step so cached layers keep their /etc/ssl/certs writes (dcb82b2)
+* **orchestrator:** release nfs proxy listeners when startup fails (bd01573)
+* **orchestrator:** stop resetting memory.peak once the kernel refuses (c4ef700)
+
+
+### Dependencies
+
+* **orchestrator:** use upstream go-nfs-client (38a544c)
+
+
+### Performance Improvements
+
+* **orchestrator:** allow checkpoint streams to use saved send credit (8364671)
+* **orchestrator:** prefetch memory during post-copy resume (29bed51)
+* **orchestrator:** serve migration checkpoints from the paused guest (64cd0b5)
+
+
+### Code Refactoring
+
+* **logs:** query Loki over HTTP with our own client (3267386)
+* **orchestrator:** export the NFS proxy server (dbfade3)
+* **orchestrator:** share the sandbox NFS port constant (da15657)
+
+
+### Miscellaneous Chores
+
+* **deps:** update module github.com/go-swagger/go-swagger to v0.36.8 (a0fd9d7)
+* **deps:** update module github.com/oapi-codegen/oapi-codegen/v2 to v2.9.0 (b7e406f)
+
 ## 0.30.0 (2026-11-06)
 
 

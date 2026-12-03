@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.31.0 (2026-12-03)
+
+
+### Features
+
+* **api:** accept a paused-sandbox retention period on create (6aa5858)
+* **api:** accept Idempotency-Key on sandbox fork (b0a8573)
+* **api:** add an admin route that resolves template names in one call (f760b01)
+* **api:** apply a project default for localhost port forwarding (5754c72)
+* **api:** expose shared sandbox operations with kill support (44d215b)
+* **api:** extend internal API key authorization (063e37a)
+* **api:** let a paused sandbox resume with less memory than it paused with (5151be7)
+* **api:** let a sandbox turn off localhost port forwarding on create (2c528a9)
+* **api:** let admin requests read and delete a banned team's resources (1b7de8b)
+* **api:** let connect choose the vCPU count a paused sandbox resumes with (e54984b)
+* **api:** report orchestrator versions with sandbox placement (90f66d6)
+* **api:** return alias rows from the admin template lookup (ae58dfe)
+* **api:** return aliases of resolved templates in admin resolve (7bff15c)
+* **api:** return CPU and memory resize limits on build and sandbox reads (3f0822f)
+* **api:** route node requests through scheduling-api behind a flag (401f7ec)
+* **api:** serve sandbox resume and creation through the shared core (78d5ea0)
+* **api:** soft-delete expired paused sandboxes in a periodic sweep (1d0679e)
+* **api:** start the api from an importable server package (27d3900)
+* **envd:** report what the guest's processes use and reclaim page cache before a shrink (b0c4ae1)
+* route secret management to the assigned cluster (b0d4303)
+* **scheduling-api:** support nomad service discovery (385c568)
+
+
+### Bug Fixes
+
+* **api:** keep an existing river schema when migrating (6af41c6)
+* **api:** skip full hugepage pools without spending a placement attempt (9e1a9e2)
+* **api:** stop build status pollers before shutdown closes their connections (e478822)
+* **deps:** update go-redis to v9.24.0 (5c9d15a)
+* **deps:** update Kubernetes Go modules to v0.37.3 and unblock CI (8d28ddf)
+* **deps:** update module github.com/aws/aws-sdk-go-v2 to v1.48.1 (921a101)
+* **deps:** update module github.com/aws/aws-sdk-go-v2/config to v1.33.22 (61acbe7)
+* **deps:** update module github.com/aws/aws-sdk-go-v2/credentials to v1.21.4 (e1724c6)
+* **deps:** update module github.com/aws/aws-sdk-go-v2/feature/s3/manager to v1.23.29 (0630ca3)
+* **deps:** update module github.com/aws/aws-sdk-go-v2/service/ecr to v1.69.1 (aa9eccd)
+* **deps:** update module github.com/grafana/loki/v3 to v3.7.10 (61aa1d6)
+* **deps:** update module github.com/launchdarkly/go-sdk-common/v3 to v3.6.0 (8a9edbb)
+* **deps:** update module github.com/launchdarkly/go-server-sdk/v7 to v7.23.0 (5c28b7d)
+* **deps:** update module github.com/pressly/goose/v3 to v3.30.2 (7926c46)
+* **deps:** update module google.golang.org/api to v0.317.0 (38d5fd7)
+* **logger:** reuse collector connections and bound queued log writes (b862f42)
+* **network:** honor cluster egress CIDRs for private SOCKS5 proxies (fe44c92)
+* **orchestrator:** pack the cert bundle after every build step so cached layers keep their /etc/ssl/certs writes (dcb82b2)
+
+
+### Performance Improvements
+
+* **api:** scope build log reads to the template's team (241387f)
+
+
+### Code Refactoring
+
+* **api:** remove the admin template alias search (14979e9)
+* **logs:** query Loki over HTTP with our own client (3267386)
+* **shared:** centralize client mtls credentials (7e56e58)
+* **shared:** centralize remote cluster connections (ac89ecd)
+* **shared:** extract reusable cluster pool (6aa511a)
+* **shared:** extract reusable instance set (df822f7)
+* **shared:** extract shared cluster instance code (14ffecb)
+* **shared:** extract the remote cluster connection pool (d82d36a)
+
+
+### Miscellaneous Chores
+
+* **deps:** update module github.com/go-swagger/go-swagger to v0.36.8 (a0fd9d7)
+* **deps:** update module github.com/oapi-codegen/oapi-codegen/v2 to v2.9.0 (b7e406f)
+* **deps:** update module gotest.tools/gotestsum to v1.13.0 (7232a2f)
+
 ## 0.30.0 (2026-11-06)
 
 
