@@ -1132,11 +1132,23 @@ type AssignedTemplateTags struct {
 
 // BuildInfo defines model for BuildInfo.
 type BuildInfo struct {
+	// CpuCount CPU cores configured for the build.
+	CpuCount int64 `json:"cpuCount"`
+
 	// CreatedAt Build creation timestamp in RFC3339 format.
 	CreatedAt time.Time `json:"createdAt"`
 
 	// FinishedAt Build completion timestamp in RFC3339 format, if finished.
 	FinishedAt *time.Time `json:"finishedAt"`
+
+	// MaxCpuCount Maximum CPU count for resizable templates; absent for fixed-size builds.
+	MaxCpuCount *int64 `json:"maxCpuCount,omitempty"`
+
+	// MaxMemoryMB Memory sandboxes of this build can grow to, in MiB; absent for builds whose memory cannot grow.
+	MaxMemoryMB *int64 `json:"maxMemoryMB,omitempty"`
+
+	// MemoryMB Memory in MiB a sandbox created from this build starts with: the build's memory, or for a snapshot of a grown sandbox the size it was taken at.
+	MemoryMB int64 `json:"memoryMB"`
 
 	// Names Template names related to this build, if available.
 	Names *[]string `json:"names,omitempty"`
@@ -1403,7 +1415,13 @@ type ListedBuild struct {
 	// Id Identifier of the build.
 	Id openapi_types.UUID `json:"id"`
 
-	// MemoryMB Memory in MiB configured for the build.
+	// MaxCpuCount Maximum CPU count for resizable templates; absent for fixed-size builds.
+	MaxCpuCount *int64 `json:"maxCpuCount,omitempty"`
+
+	// MaxMemoryMB Memory sandboxes of this build can grow to, in MiB; absent for builds whose memory cannot grow.
+	MaxMemoryMB *int64 `json:"maxMemoryMB,omitempty"`
+
+	// MemoryMB Memory in MiB a sandbox created from this build starts with: the build's memory, or for a snapshot of a grown sandbox the size it was taken at.
 	MemoryMB int64 `json:"memoryMB"`
 
 	// Status Build status as the builds list reports it.
@@ -2120,6 +2138,12 @@ type SandboxDetail struct {
 
 	// Lifecycle Sandbox lifecycle policy returned by sandbox info.
 	Lifecycle *SandboxLifecycle `json:"lifecycle,omitempty"`
+
+	// MaxCpuCount Maximum CPU count for a sandbox of a resizable template; absent for fixed-size templates.
+	MaxCpuCount *CPUCount `json:"maxCpuCount,omitempty"`
+
+	// MaxMemoryMB Memory the sandbox can grow to, in MiB; absent for templates whose memory cannot grow.
+	MaxMemoryMB *MemoryMB `json:"maxMemoryMB,omitempty"`
 
 	// MemoryMB Memory for the sandbox in MiB
 	MemoryMB MemoryMB              `json:"memoryMB"`

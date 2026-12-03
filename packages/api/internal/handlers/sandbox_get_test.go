@@ -79,12 +79,18 @@ func newSandboxGetTestStore(t *testing.T) (*APIStore, redis.UniversalClient) {
 func seedPausedSnapshot(t *testing.T, redisClient redis.UniversalClient, aliases []string, snapshot queries.Snapshot) {
 	t.Helper()
 
-	diskSize := int64(1024)
-	envdVersion := "v1.0.0"
+	seedPausedSnapshotOfBuild(t, redisClient, aliases, snapshot, queries.EnvBuild{})
+}
+
+func seedPausedSnapshotOfBuild(t *testing.T, redisClient redis.UniversalClient, aliases []string, snapshot queries.Snapshot, build queries.EnvBuild) {
+	t.Helper()
+
+	build.TotalDiskSizeMb = new(int64(1024))
+	build.EnvdVersion = new("v1.0.0")
 	data, err := json.Marshal(snapshotcache.SnapshotInfo{ //nolint:musttag // Snapshot rows use their Go field names in the shared cache format.
 		Aliases:  aliases,
 		Snapshot: snapshot,
-		EnvBuild: queries.EnvBuild{TotalDiskSizeMb: &diskSize, EnvdVersion: &envdVersion},
+		EnvBuild: build,
 		Format:   snapshotcache.SnapshotInfoFormat,
 	})
 	require.NoError(t, err)
@@ -375,6 +381,79 @@ func TestDBNetworkConfigToAPI_DnsServers(t *testing.T) {
 				assert.NotContains(t, string(data), "dnsServers")
 			} else {
 				assert.Contains(t, string(data), tt.wantJSON)
+			}
+		})
+	}
+}
+
+func TestGetSandboxesSandboxID_ResizeLimits(t *testing.T) {
+	t.Parallel()
+
+	store, redisClient := newSandboxGetTestStore(t)
+	storage, err := sandboxredis.NewStorage(redisClient, noop.NewMeterProvider())
+	require.NoError(t, err)
+	teamID := uuid.New()
+
+	running := func(maxVCpu, maxMemoryMB int64) func(*testing.T, string) {
+		return func(t *testing.T, sandboxID string) {
+			t.Helper()
+			now := time.Now()
+			require.NoError(t, storage.Add(t.Context(), sandbox.Sandbox{
+				SandboxID: sandboxID, ExecutionID: uuid.NewString(), TeamID: teamID, TemplateID: "template",
+				StartTime: now, EndTime: now.Add(time.Hour), MaxInstanceLength: time.Hour,
+				ClusterID: consts.LocalClusterID, State: sandbox.StateRunning,
+				VCpu: 4, RamMB: 2048, MemoryMB: 6144, MaxVCpu: maxVCpu, MaxMemoryMB: maxMemoryMB,
+			}))
+		}
+	}
+	paused := func(build queries.EnvBuild) func(*testing.T, string) {
+		return func(t *testing.T, sandboxID string) {
+			t.Helper()
+			seedPausedSnapshotOfBuild(t, redisClient, nil, queries.Snapshot{
+				SandboxID: sandboxID, TeamID: teamID, BaseEnvID: "template",
+			}, build)
+		}
+	}
+
+	for _, tt := range []struct {
+		name, sandboxID           string
+		seed                      func(t *testing.T, sandboxID string)
+		wantCPU, wantMemory       string
+		wantMaxCPU, wantMaxMemory string
+	}{
+		{
+			name: "running resizable", sandboxID: "runningresizable", seed: running(8, 8192),
+			wantCPU: `4`, wantMemory: `6144`, wantMaxCPU: `8`, wantMaxMemory: `8192`,
+		},
+		{
+			name: "running fixed size", sandboxID: "runningfixed", seed: running(0, 0),
+			wantCPU: `4`, wantMemory: `6144`,
+		},
+		{
+			name: "paused resizable", sandboxID: "pausedresizable",
+			seed:    paused(queries.EnvBuild{Vcpu: 4, RamMb: 2048, MaxVcpu: new(int64(8)), MaxRamMb: new(int64(8192)), StartMemoryMb: new(int64(6144))}),
+			wantCPU: `4`, wantMemory: `6144`, wantMaxCPU: `8`, wantMaxMemory: `8192`,
+		},
+		{
+			name: "paused fixed size", sandboxID: "pausedfixed",
+			seed:    paused(queries.EnvBuild{Vcpu: 2, RamMb: 2048}),
+			wantCPU: `2`, wantMemory: `2048`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			tt.seed(t, tt.sandboxID)
+
+			body, _ := getSandboxBody(t, store, teamID, "", tt.sandboxID)
+			assert.JSONEq(t, tt.wantCPU, string(body["cpuCount"]))
+			assert.JSONEq(t, tt.wantMemory, string(body["memoryMB"]))
+			for field, want := range map[string]string{"maxCpuCount": tt.wantMaxCPU, "maxMemoryMB": tt.wantMaxMemory} {
+				if want == "" {
+					assert.NotContains(t, body, field)
+				} else {
+					assert.JSONEq(t, want, string(body[field]), field)
+				}
 			}
 		})
 	}

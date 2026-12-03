@@ -22,6 +22,9 @@ SELECT
   b.finished_at,
   b.vcpu,
   b.ram_mb,
+  b.max_vcpu,
+  b.max_ram_mb,
+  b.start_memory_mb,
   b.total_disk_size_mb,
   b.envd_version,
   eba.env_id AS template_id,
@@ -70,6 +73,9 @@ type GetTeamBuildingBuildsPageRow struct {
 	FinishedAt      *time.Time
 	Vcpu            int64
 	RamMb           int64
+	MaxVcpu         *int64
+	MaxRamMb        *int64
+	StartMemoryMb   *int64
 	TotalDiskSizeMb *int64
 	EnvdVersion     *string
 	TemplateID      string
@@ -98,6 +104,9 @@ func (q *Queries) GetTeamBuildingBuildsPage(ctx context.Context, arg GetTeamBuil
 			&i.FinishedAt,
 			&i.Vcpu,
 			&i.RamMb,
+			&i.MaxVcpu,
+			&i.MaxRamMb,
+			&i.StartMemoryMb,
 			&i.TotalDiskSizeMb,
 			&i.EnvdVersion,
 			&i.TemplateID,
@@ -122,6 +131,9 @@ SELECT
   b.finished_at,
   b.vcpu,
   b.ram_mb,
+  b.max_vcpu,
+  b.max_ram_mb,
+  b.start_memory_mb,
   b.total_disk_size_mb,
   b.envd_version,
   eba.env_id AS template_id,
@@ -169,6 +181,9 @@ type GetTeamBuildsPageRow struct {
 	FinishedAt      *time.Time
 	Vcpu            int64
 	RamMb           int64
+	MaxVcpu         *int64
+	MaxRamMb        *int64
+	StartMemoryMb   *int64
 	TotalDiskSizeMb *int64
 	EnvdVersion     *string
 	TemplateID      string
@@ -198,6 +213,9 @@ func (q *Queries) GetTeamBuildsPage(ctx context.Context, arg GetTeamBuildsPagePa
 			&i.FinishedAt,
 			&i.Vcpu,
 			&i.RamMb,
+			&i.MaxVcpu,
+			&i.MaxRamMb,
+			&i.StartMemoryMb,
 			&i.TotalDiskSizeMb,
 			&i.EnvdVersion,
 			&i.TemplateID,
@@ -222,6 +240,9 @@ SELECT
   b.finished_at,
   b.vcpu,
   b.ram_mb,
+  b.max_vcpu,
+  b.max_ram_mb,
+  b.start_memory_mb,
   b.total_disk_size_mb,
   b.envd_version,
   eba.env_id AS template_id,
@@ -271,6 +292,9 @@ type GetTeamBuildsPageByBuildIDRow struct {
 	FinishedAt      *time.Time
 	Vcpu            int64
 	RamMb           int64
+	MaxVcpu         *int64
+	MaxRamMb        *int64
+	StartMemoryMb   *int64
 	TotalDiskSizeMb *int64
 	EnvdVersion     *string
 	TemplateID      string
@@ -301,6 +325,9 @@ func (q *Queries) GetTeamBuildsPageByBuildID(ctx context.Context, arg GetTeamBui
 			&i.FinishedAt,
 			&i.Vcpu,
 			&i.RamMb,
+			&i.MaxVcpu,
+			&i.MaxRamMb,
+			&i.StartMemoryMb,
 			&i.TotalDiskSizeMb,
 			&i.EnvdVersion,
 			&i.TemplateID,
@@ -325,6 +352,9 @@ SELECT
   b.finished_at,
   b.vcpu,
   b.ram_mb,
+  b.max_vcpu,
+  b.max_ram_mb,
+  b.start_memory_mb,
   b.total_disk_size_mb,
   b.envd_version,
   eba.env_id AS template_id,
@@ -379,6 +409,9 @@ type GetTeamBuildsPageByTemplateAliasRow struct {
 	FinishedAt      *time.Time
 	Vcpu            int64
 	RamMb           int64
+	MaxVcpu         *int64
+	MaxRamMb        *int64
+	StartMemoryMb   *int64
 	TotalDiskSizeMb *int64
 	EnvdVersion     *string
 	TemplateID      string
@@ -409,6 +442,9 @@ func (q *Queries) GetTeamBuildsPageByTemplateAlias(ctx context.Context, arg GetT
 			&i.FinishedAt,
 			&i.Vcpu,
 			&i.RamMb,
+			&i.MaxVcpu,
+			&i.MaxRamMb,
+			&i.StartMemoryMb,
 			&i.TotalDiskSizeMb,
 			&i.EnvdVersion,
 			&i.TemplateID,
@@ -433,6 +469,9 @@ SELECT
   b.finished_at,
   b.vcpu,
   b.ram_mb,
+  b.max_vcpu,
+  b.max_ram_mb,
+  b.start_memory_mb,
   b.total_disk_size_mb,
   b.envd_version,
   eba.env_id AS template_id,
@@ -482,6 +521,9 @@ type GetTeamBuildsPageByTemplateIDRow struct {
 	FinishedAt      *time.Time
 	Vcpu            int64
 	RamMb           int64
+	MaxVcpu         *int64
+	MaxRamMb        *int64
+	StartMemoryMb   *int64
 	TotalDiskSizeMb *int64
 	EnvdVersion     *string
 	TemplateID      string
@@ -512,6 +554,9 @@ func (q *Queries) GetTeamBuildsPageByTemplateID(ctx context.Context, arg GetTeam
 			&i.FinishedAt,
 			&i.Vcpu,
 			&i.RamMb,
+			&i.MaxVcpu,
+			&i.MaxRamMb,
+			&i.StartMemoryMb,
 			&i.TotalDiskSizeMb,
 			&i.EnvdVersion,
 			&i.TemplateID,

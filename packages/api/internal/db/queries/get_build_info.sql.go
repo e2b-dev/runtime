@@ -19,6 +19,11 @@ SELECT
   b.finished_at,
   b.status_group,
   b.reason,
+  b.vcpu,
+  b.ram_mb,
+  b.max_vcpu,
+  b.max_ram_mb,
+  b.start_memory_mb,
   COALESCE(ea.names, ARRAY[]::text[])::text[] AS names
 FROM public.env_builds b
 JOIN LATERAL (
@@ -51,11 +56,16 @@ type GetBuildInfoByTeamAndBuildIDParams struct {
 }
 
 type GetBuildInfoByTeamAndBuildIDRow struct {
-	CreatedAt   time.Time
-	FinishedAt  *time.Time
-	StatusGroup types.BuildStatusGroup
-	Reason      types.BuildReason
-	Names       []string
+	CreatedAt     time.Time
+	FinishedAt    *time.Time
+	StatusGroup   types.BuildStatusGroup
+	Reason        types.BuildReason
+	Vcpu          int64
+	RamMb         int64
+	MaxVcpu       *int64
+	MaxRamMb      *int64
+	StartMemoryMb *int64
+	Names         []string
 }
 
 func (q *Queries) GetBuildInfoByTeamAndBuildID(ctx context.Context, arg GetBuildInfoByTeamAndBuildIDParams) (GetBuildInfoByTeamAndBuildIDRow, error) {
@@ -66,6 +76,11 @@ func (q *Queries) GetBuildInfoByTeamAndBuildID(ctx context.Context, arg GetBuild
 		&i.FinishedAt,
 		&i.StatusGroup,
 		&i.Reason,
+		&i.Vcpu,
+		&i.RamMb,
+		&i.MaxVcpu,
+		&i.MaxRamMb,
+		&i.StartMemoryMb,
 		&i.Names,
 	)
 	return i, err

@@ -141,6 +141,8 @@ func fullRecord(teamID uuid.UUID, sandboxID string) sandboxtypes.Sandbox {
 		TotalDiskSizeMB:            1024,
 		RamMB:                      512,
 		MemoryMB:                   1024,
+		MaxVCpu:                    8,
+		MaxMemoryMB:                4096,
 		PlacedMemoryMB:             2048,
 		RequiredFeatures:           []string{"memory-resize"},
 		KernelVersion:              "kernel",

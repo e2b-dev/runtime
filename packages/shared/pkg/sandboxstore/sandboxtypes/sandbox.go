@@ -97,6 +97,9 @@ type Sandbox struct {
 	TotalDiskSizeMB   int64             `json:"totalDiskSizeMB"`
 	RamMB             int64             `json:"ramMB"`
 	MemoryMB          int64             `json:"memoryMB,omitempty"`
+	// MaxVCpu and MaxMemoryMB are the build's resize limits; 0 for a fixed size.
+	MaxVCpu     int64 `json:"maxVCpu,omitempty"`
+	MaxMemoryMB int64 `json:"maxMemoryMB,omitempty"`
 	// PlacedMemoryMB is the memory placement charged the node when it was more
 	// than TotalMemoryMB: a start whose size the API did not know is charged the
 	// template's maximum. Only node accounting reads it, so a kill releases what

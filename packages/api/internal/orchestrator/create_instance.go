@@ -733,6 +733,8 @@ func (o *Orchestrator) CreateSandbox(
 	sbx.NetworkPlacement = placed.Response.GetNetworkPlacement()
 	sbx.PausedTTL = sbxData.PausedTTL
 	sbx.PausedTTLStored = sbxData.PausedTTLStored
+	sbx.MaxVCpu = ut.FromPtr(sbxData.Build.MaxVcpu)
+	sbx.MaxMemoryMB = ut.FromPtr(sbxData.Build.MaxRamMb)
 	if sbxData.Build.MaxRamMb != nil && memoryKnown {
 		// Set whenever the size is known, boot RAM included, so a record that
 		// lost the field reads as unknown and its pause records no size.

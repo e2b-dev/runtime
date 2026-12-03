@@ -19,6 +19,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+	sharedUtils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 func sandboxLifecycleToAPI(autoPause bool, autoResumeConfig *dbtypes.SandboxAutoResumeConfig) *api.SandboxLifecycle {
@@ -182,6 +183,8 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 			StartedAt:              sbx.StartTime,
 			CpuCount:               api.CPUCount(sbx.VCpu),
 			MemoryMB:               api.MemoryMB(sbx.TotalMemoryMB()),
+			MaxCpuCount:            resizeLimit(sbx.MaxVCpu),
+			MaxMemoryMB:            resizeLimit(sbx.MaxMemoryMB),
 			DiskSizeMB:             api.DiskSizeMB(sbx.TotalDiskSizeMB),
 			EndAt:                  sbx.EndTime,
 			State:                  state,
@@ -278,7 +281,9 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 		SandboxID:               lastSnapshot.Snapshot.SandboxID,
 		StartedAt:               lastSnapshot.Snapshot.SandboxStartedAt.Time,
 		CpuCount:                cpuCount,
+		MaxCpuCount:             resizeLimit(sharedUtils.DerefOrDefault(lastSnapshot.EnvBuild.MaxVcpu, 0)),
 		MemoryMB:                memoryMB,
+		MaxMemoryMB:             resizeLimit(sharedUtils.DerefOrDefault(lastSnapshot.EnvBuild.MaxRamMb, 0)),
 		DiskSizeMB:              diskSize,
 		EndAt:                   lastSnapshot.EnvBuild.CreatedAt, // Latest build created_at represents last pause time
 		State:                   api.Paused,
@@ -327,4 +332,13 @@ func sendSandboxDetail(c *gin.Context, team *authtypes.Team, detail api.SandboxD
 	}
 
 	c.JSON(http.StatusOK, detail)
+}
+
+// resizeLimit returns a resize limit, or nil for a fixed size (0).
+func resizeLimit(limit int64) *int32 {
+	if limit <= 0 {
+		return nil
+	}
+
+	return new(int32(limit))
 }

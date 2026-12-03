@@ -1211,8 +1211,16 @@ components:
           description: Base domain where the sandbox traffic is accessible
         cpuCount:
           $ref: "#/components/schemas/CPUCount"
+        maxCpuCount:
+          allOf:
+            - $ref: "#/components/schemas/CPUCount"
+          description: "Maximum CPU count for a sandbox of a resizable template; absent for fixed-size templates."
         memoryMB:
           $ref: "#/components/schemas/MemoryMB"
+        maxMemoryMB:
+          allOf:
+            - $ref: "#/components/schemas/MemoryMB"
+          description: "Memory the sandbox can grow to, in MiB; absent for templates whose memory cannot grow."
         diskSizeMB:
           $ref: "#/components/schemas/DiskSizeMB"
         metadata:
@@ -2998,10 +3006,20 @@ components:
           type: integer
           format: int64
           description: CPU cores configured for the build.
+        maxCpuCount:
+          type: integer
+          format: int64
+          description: Maximum CPU count for resizable templates; absent for fixed-size builds.
         memoryMB:
           type: integer
           format: int64
-          description: Memory in MiB configured for the build.
+          description: >-
+            Memory in MiB a sandbox created from this build starts with: the build's
+            memory, or for a snapshot of a grown sandbox the size it was taken at.
+        maxMemoryMB:
+          type: integer
+          format: int64
+          description: Memory sandboxes of this build can grow to, in MiB; absent for builds whose memory cannot grow.
         diskSizeMB:
           type: integer
           format: int64
@@ -3069,6 +3087,8 @@ components:
         - finishedAt
         - status
         - statusMessage
+        - cpuCount
+        - memoryMB
       properties:
         names:
           type: array
@@ -3092,6 +3112,24 @@ components:
           type: string
           nullable: true
           description: Failure message when status is `failed`, otherwise `null`.
+        cpuCount:
+          type: integer
+          format: int64
+          description: CPU cores configured for the build.
+        maxCpuCount:
+          type: integer
+          format: int64
+          description: Maximum CPU count for resizable templates; absent for fixed-size builds.
+        memoryMB:
+          type: integer
+          format: int64
+          description: >-
+            Memory in MiB a sandbox created from this build starts with: the build's
+            memory, or for a snapshot of a grown sandbox the size it was taken at.
+        maxMemoryMB:
+          type: integer
+          format: int64
+          description: Memory sandboxes of this build can grow to, in MiB; absent for builds whose memory cannot grow.
 
     TemplateRequestResponseV3:
       required:
