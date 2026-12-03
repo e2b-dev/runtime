@@ -47,8 +47,29 @@ func (a *APIStore) resumeBackend() resumeWaitOrchestrator {
 	return a.orchestrator
 }
 
+// resumeSandboxParams holds the resume request's optional fields. The zero
+// value is a resume with every REST default.
+type resumeSandboxParams struct {
+	api.ResumedSandbox
+
+	request requestHooks
+}
+
+// requestHooks carries what a REST request adds to a core call. The zero value
+// adds nothing.
+type requestHooks struct {
+	header http.Header
+	setKey func(key, value any)
+}
+
+func (h requestHooks) set(key, value any) {
+	if h.setKey != nil {
+		h.setKey(key, value)
+	}
+}
+
 func (a *APIStore) PostSandboxesSandboxIDResume(c *gin.Context, sandboxID api.SandboxID) {
-	ctx := orchestrator.WithMemoryRoute(c.Request.Context(), orchestrator.MemoryRouteResume)
+	ctx := c.Request.Context()
 
 	// Get team from context, use TeamContextKey
 	teamInfo := auth.MustGetTeamInfo(c)
@@ -78,23 +99,43 @@ func (a *APIStore) PostSandboxesSandboxIDResume(c *gin.Context, sandboxID api.Sa
 
 	telemetry.ReportEvent(ctx, "Parsed body")
 
-	timeout, apiErr := validateAndParseTimeout(body.Timeout, teamInfo.Limits.MaxLengthHours)
+	sbx, apiErr := a.resumeSandbox(ctx, teamInfo, sandboxID, resumeSandboxParams{
+		ResumedSandbox: body,
+		request:        requestHooks{header: c.Request.Header, setKey: c.Set},
+	})
 	if apiErr != nil {
-		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
+		apierrors.SendAPIError(c, apiErr)
 
 		return
 	}
 
-	teamID := teamInfo.Team.ID
+	c.JSON(http.StatusCreated, sbx)
+}
+
+func (a *APIStore) resumeSandbox(ctx context.Context, team *typesteam.Team, sandboxID string, params resumeSandboxParams) (*api.Sandbox, *api.APIError) {
+	ctx = orchestrator.WithMemoryRoute(ctx, orchestrator.MemoryRouteResume)
+
+	sandboxID, err := utils.ShortID(sandboxID)
+	if err != nil {
+		return nil, &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Invalid sandbox ID"}
+	}
+
+	trace.SpanFromContext(ctx).SetAttributes(telemetry.WithSandboxID(sandboxID))
+
+	timeout, apiErr := validateAndParseTimeout(params.Timeout, team.Limits.MaxLengthHours)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+
+	teamID := team.Team.ID
 	backend := a.resumeBackend()
 
 	sandboxData, err := backend.GetSandbox(ctx, teamID, sandboxID)
 	if err == nil {
 		if sandboxData.TeamID != teamID {
 			logger.L().Debug(ctx, "Sandbox team mismatch on resume", logger.WithSandboxID(sandboxID), logger.WithTeamID(teamID.String()))
-			a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(sandboxID))
 
-			return
+			return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(sandboxID)}
 		}
 
 		switch sandboxData.State {
@@ -102,38 +143,28 @@ func (a *APIStore) PostSandboxesSandboxIDResume(c *gin.Context, sandboxID api.Sa
 			logger.L().Debug(ctx, "Waiting for sandbox to pause", logger.WithSandboxID(sandboxID))
 			err = backend.WaitForStateChange(ctx, teamID, sandboxID)
 			if errors.Is(err, sandbox.ErrTransitionRestored) {
-				a.sendAPIStoreError(c, http.StatusConflict, fmt.Sprintf("Sandbox %s is already running", sandboxID))
-
-				return
+				return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox %s is already running", sandboxID)}
 			}
 			if err != nil {
 				telemetry.ReportCriticalError(ctx, "error waiting for sandbox to pause", err,
 					telemetry.WithSandboxID(sandboxID),
 					telemetry.WithTeamID(teamID.String()),
 				)
-				a.sendAPIStoreError(c, http.StatusInternalServerError, "Error waiting for sandbox to pause")
 
-				return
+				return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error waiting for sandbox to pause"}
 			}
 			// The transition can complete before the wait looks: re-read, a
 			// refused-and-restored pause leaves the sandbox running.
 			if current, getErr := backend.GetSandbox(ctx, teamID, sandboxID); getErr == nil && current.State == sandbox.StateRunning {
-				a.sendAPIStoreError(c, http.StatusConflict, fmt.Sprintf("Sandbox %s is already running", sandboxID))
-
-				return
+				return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox %s is already running", sandboxID)}
 			}
 		case sandbox.StateKilling:
 			logger.L().Debug(ctx, "Sandbox is being killed, cannot resume", logger.WithSandboxID(sandboxID))
-			a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(sandboxID))
 
-			return
+			return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(sandboxID)}
 		case sandbox.StateSnapshotting:
-			a.sendAPIStoreError(c, http.StatusConflict, fmt.Sprintf("Sandbox snapshot is currently being created for sandbox '%s'", sandboxID))
-
-			return
+			return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox snapshot is currently being created for sandbox '%s'", sandboxID)}
 		case sandbox.StateRunning:
-			a.sendAPIStoreError(c, http.StatusConflict, fmt.Sprintf("Sandbox %s is already running", sandboxID))
-
 			logger.L().Debug(ctx, "Sandbox is already running",
 				logger.WithSandboxID(sandboxID),
 				logger.Time("end_time", sandboxData.EndTime),
@@ -141,15 +172,14 @@ func (a *APIStore) PostSandboxesSandboxIDResume(c *gin.Context, sandboxID api.Sa
 				zap.String("node_id", sandboxData.NodeID),
 			)
 
-			return
+			return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox %s is already running", sandboxID)}
 		default:
 			telemetry.ReportCriticalError(ctx, "Sandbox is in an unknown state", fmt.Errorf("state: %s", sandboxData.State),
 				telemetry.WithSandboxID(sandboxID),
 				telemetry.WithTeamID(teamID.String()),
 			)
-			a.sendAPIStoreError(c, http.StatusInternalServerError, "Sandbox is in an unknown state")
 
-			return
+			return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Sandbox is in an unknown state"}
 		}
 	}
 
@@ -158,42 +188,37 @@ func (a *APIStore) PostSandboxesSandboxIDResume(c *gin.Context, sandboxID api.Sa
 	if err != nil {
 		if errors.Is(err, snapshotcache.ErrSnapshotNotFound) {
 			logger.L().Debug(ctx, "Snapshot not found", logger.WithSandboxID(sandboxID))
-			a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(sandboxID))
 
-			return
+			return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(sandboxID)}
 		}
 
 		telemetry.ReportCriticalError(ctx, "Error getting last snapshot", err,
 			telemetry.WithSandboxID(sandboxID),
 			telemetry.WithTeamID(teamID.String()),
 		)
-		a.sendAPIStoreError(c, http.StatusInternalServerError, "Error when getting snapshot")
 
-		return
+		return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error when getting snapshot"}
 	}
 
 	if lastSnapshot.Snapshot.TeamID != teamID {
 		telemetry.ReportError(ctx, fmt.Sprintf("snapshot for sandbox '%s' doesn't belong to team '%s'", sandboxID, teamID.String()), nil)
-		a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(sandboxID))
 
-		return
+		return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(sandboxID)}
 	}
 
 	// Pre-flight of the fetcher's authoritative gate so a disabled flag answers
 	// 400 even when the start would otherwise join an in-flight one (409).
-	if _, apiErr := resolveFilesystemBoot(ctx, a.featureFlags, body.Memory, lastSnapshot.Snapshot, lastSnapshot.EnvBuild); apiErr != nil {
-		setMemoryOverrideOutcome(c, body.Memory, apiErr)
-		setResumeGateOutcome(c, body.Memory, lastSnapshot.EnvBuild, apiErr)
-		apierrors.SendAPIError(c, apiErr)
+	if _, apiErr := resolveFilesystemBoot(ctx, a.featureFlags, params.Memory, lastSnapshot.Snapshot, lastSnapshot.EnvBuild); apiErr != nil {
+		setMemoryOverrideOutcome(params.request.set, params.Memory, apiErr)
+		setResumeGateOutcome(params.request.set, params.Memory, lastSnapshot.EnvBuild, apiErr)
 
-		return
+		return nil, apiErr
 	}
 
-	if apiErr := a.validateResumeSize(ctx, teamInfo, lastSnapshot.EnvBuild, body.CpuCount, body.MemoryMB); apiErr != nil {
-		setMemoryOverrideOutcome(c, body.Memory, apiErr)
-		apierrors.SendAPIError(c, apiErr)
+	if apiErr := a.validateResumeSize(ctx, team, lastSnapshot.EnvBuild, params.CpuCount, params.MemoryMB); apiErr != nil {
+		setMemoryOverrideOutcome(params.request.set, params.Memory, apiErr)
 
-		return
+		return nil, apiErr
 	}
 
 	sbxlogger.E(&sbxlogger.SandboxMetadata{
@@ -206,28 +231,27 @@ func (a *APIStore) PostSandboxesSandboxIDResume(c *gin.Context, sandboxID api.Sa
 		ctx,
 		sandboxID,
 		timeout,
-		teamInfo,
-		a.buildResumeSandboxData(sandboxID, body.AutoPause, body.Memory),
-		&c.Request.Header,
+		team,
+		a.buildResumeSandboxData(sandboxID, params.AutoPause, params.Memory),
+		&params.request.header,
 		true,
-		demandsFilesystemBoot(body.Memory, lastSnapshot.Snapshot),
+		demandsFilesystemBoot(params.Memory, lastSnapshot.Snapshot),
 		nil, // mcp
-		orchestrator.WithCPUCount(body.CpuCount),
-		orchestrator.WithMemoryMB(body.MemoryMB),
+		orchestrator.WithCPUCount(params.CpuCount),
+		orchestrator.WithMemoryMB(params.MemoryMB),
 	)
-	setMemoryOverrideOutcome(c, body.Memory, createErr)
-	setResumeGateOutcome(c, body.Memory, lastSnapshot.EnvBuild, createErr)
+	setMemoryOverrideOutcome(params.request.set, params.Memory, createErr)
+	setResumeGateOutcome(params.request.set, params.Memory, lastSnapshot.EnvBuild, createErr)
 	if createErr != nil {
 		responseErr := *createErr
 		if !orchestrator.StartErrorKeepsRetryHint(createErr) {
 			responseErr.Retryable = apierrors.UndefinedRetry
 		}
-		apierrors.SendAPIError(c, &responseErr)
 
-		return
+		return nil, &responseErr
 	}
 
-	c.JSON(http.StatusCreated, &sbx)
+	return sbx, nil
 }
 
 // validateResumeSize refuses a cpuCount or memoryMB that the paused sandbox's
@@ -275,7 +299,7 @@ const (
 // setMemoryOverrideOutcome labels the request metric with the fate of an
 // explicit memory:false so the ramp is measurable on http.server.duration:
 // served, or rejected (flag off, join refused, unconfirmed echo, other).
-func setMemoryOverrideOutcome(c *gin.Context, memory *bool, createErr *api.APIError) {
+func setMemoryOverrideOutcome(set func(key, value any), memory *bool, createErr *api.APIError) {
 	if memory == nil || *memory {
 		return
 	}
@@ -292,7 +316,7 @@ func setMemoryOverrideOutcome(c *gin.Context, memory *bool, createErr *api.APIEr
 	default:
 		outcome = "error"
 	}
-	c.Set(metricMemoryOverride, outcome)
+	set(metricMemoryOverride, outcome)
 }
 
 // snapshotIsFilesystemOnly reports whether the stored snapshot persists only
@@ -307,12 +331,12 @@ func snapshotIsFilesystemOnly(snap queries.Snapshot) bool {
 // the memory-less recoveries are countable on http.server.duration: refused
 // (a plain resume answered the conflict) or served without memory. Any other
 // resume is unlabeled; metricMemoryOverride keeps labeling memory:false.
-func setResumeGateOutcome(c *gin.Context, memory *bool, build queries.EnvBuild, createErr *api.APIError) {
+func setResumeGateOutcome(set func(key, value any), memory *bool, build queries.EnvBuild, createErr *api.APIError) {
 	switch {
 	case createErr != nil && createErr.ErrorCode == errCodeSnapshotGuestAgentUnresponsive:
-		c.Set(metricResumeGate, "refused_guest_agent_unresponsive")
+		set(metricResumeGate, "refused_guest_agent_unresponsive")
 	case createErr == nil && memory != nil && !*memory && snapshotEnvdUnresponsive(build):
-		c.Set(metricResumeGate, "served_without_memory")
+		set(metricResumeGate, "served_without_memory")
 	}
 }
 

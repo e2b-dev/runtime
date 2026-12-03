@@ -31,6 +31,7 @@ import (
 	apiorch "github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
+	typesteam "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
@@ -81,8 +82,11 @@ func (a *APIStore) PostSandboxes(c *gin.Context) {
 		return
 	}
 
-	body.Secure = new(true)
-	sbx, apiErr := a.createSandbox(c, body, sandbox.SandboxTimeoutDefault, nil)
+	sbx, apiErr := a.createSandbox(ctx, auth.MustGetTeamInfo(c), createSandboxParams{
+		NewSandbox:     body,
+		defaultTimeout: sandbox.SandboxTimeoutDefault,
+		request:        requestHooks{header: c.Request.Header, setKey: c.Set},
+	})
 	if apiErr != nil {
 		// Only POST /v2/sandboxes exposes Should-Retry.
 		apiErr.Retryable = apierrors.UndefinedRetry
@@ -129,7 +133,12 @@ func (a *APIStore) PostV2Sandboxes(c *gin.Context, _ api.PostV2SandboxesParams) 
 	}
 
 	idempotency.Execute(c, fingerprintContent, func() *apierrors.APIError {
-		sbx, apiErr := a.createSandbox(c, newSandboxFromV2(body), sandbox.SandboxTimeoutDefaultV2, pausedTTLDuration(body.PausedRetentionSeconds))
+		sbx, apiErr := a.createSandbox(c.Request.Context(), auth.MustGetTeamInfo(c), createSandboxParams{
+			NewSandbox:     newSandboxFromV2(body),
+			defaultTimeout: sandbox.SandboxTimeoutDefaultV2,
+			pausedTTL:      pausedTTLDuration(body.PausedRetentionSeconds),
+			request:        requestHooks{header: c.Request.Header, setKey: c.Set},
+		})
 		if apiErr != nil {
 			return apiErr
 		}
@@ -161,19 +170,33 @@ func newSandboxFromV2(body api.NewSandboxV2) api.NewSandbox {
 	}
 }
 
-// createSandbox runs the shared create flow; defaultTimeout applies when the body omits timeout.
-// pausedTTL comes from the v2 body only, as only the v2 request carries it.
-func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTimeout time.Duration, pausedTTL *time.Duration) (*api.Sandbox, *api.APIError) {
-	ctx := apiorch.WithMemoryRoute(c.Request.Context(), apiorch.MemoryRouteCreate)
+// createSandboxParams is a create request. Every field besides the body may be left
+// zero: defaultTimeout then is the v1 default.
+type createSandboxParams struct {
+	api.NewSandbox
 
-	// Get team from context, use TeamContextKey
-	teamInfo := auth.MustGetTeamInfo(c)
+	// defaultTimeout applies when the body omits timeout.
+	defaultTimeout time.Duration
+	// pausedTTL comes from the v2 body only, as only the v2 request carries it.
+	pausedTTL *time.Duration
+	request   requestHooks
+}
 
-	c.Set("teamID", teamInfo.Team.ID.String())
+// createSandbox runs the shared create flow for the team. Envd access is always secured;
+// the body's secure field is ignored.
+func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, p createSandboxParams) (*api.Sandbox, *api.APIError) {
+	ctx = apiorch.WithMemoryRoute(ctx, apiorch.MemoryRouteCreate)
+	body := p.NewSandbox
+	defaultTimeout := p.defaultTimeout
+	if defaultTimeout == 0 {
+		defaultTimeout = sandbox.SandboxTimeoutDefault
+	}
+
+	p.request.set("teamID", teamInfo.Team.ID.String())
 
 	span := trace.SpanFromContext(ctx)
 	traceID := span.SpanContext().TraceID().String()
-	c.Set("traceID", traceID)
+	p.request.set("traceID", traceID)
 
 	telemetry.ReportEvent(ctx, "Parsed body")
 
@@ -225,12 +248,12 @@ func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTim
 
 	telemetry.ReportEvent(ctx, "Checked team access")
 
-	c.Set("envID", env.TemplateID)
-	setTemplateNameMetric(ctx, c, a.featureFlags, env.TemplateID, env.Names)
+	p.request.set("envID", env.TemplateID)
+	setTemplateNameMetric(ctx, p.request.set, a.featureFlags, env.TemplateID, env.Names)
 
 	sandboxID := InstanceIDPrefix + id.Generate()
 
-	c.Set("instanceID", sandboxID)
+	p.request.set("instanceID", sandboxID)
 
 	sbxlogger.E(&sbxlogger.SandboxMetadata{
 		SandboxID:  sandboxID,
@@ -306,17 +329,13 @@ func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTim
 		}
 	}
 
-	var envdAccessToken *string = nil
-	if body.Secure != nil && *body.Secure == true {
-		accessToken, tokenErr := a.getEnvdAccessToken(build.EnvdVersion, sandboxID)
-		if tokenErr != nil {
-			telemetry.ReportError(ctx, "secure envd access token error", tokenErr.Err, telemetry.WithSandboxID(sandboxID), telemetry.WithBuildID(build.ID.String()))
+	accessToken, tokenErr := a.getEnvdAccessToken(build.EnvdVersion, sandboxID)
+	if tokenErr != nil {
+		telemetry.ReportError(ctx, "secure envd access token error", tokenErr.Err, telemetry.WithSandboxID(sandboxID), telemetry.WithBuildID(build.ID.String()))
 
-			return nil, tokenErr
-		}
-
-		envdAccessToken = &accessToken
+		return nil, tokenErr
 	}
+	envdAccessToken := &accessToken
 
 	iamCfg, iamErr := buildSandboxIam(body.Iam)
 	if iamErr != nil {
@@ -428,7 +447,7 @@ func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTim
 			VolumeMounts:            sbxVolumeMounts,
 			EnvdAccessToken:         envdAccessToken,
 			Iam:                     iamCfg,
-			PausedTTL:               pausedTTL,
+			PausedTTL:               p.pausedTTL,
 		}, nil
 	}
 
@@ -438,7 +457,7 @@ func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTim
 		timeout,
 		teamInfo,
 		getSandboxData,
-		&c.Request.Header,
+		&p.request.header,
 		false,
 		false,
 		mcp,
@@ -456,7 +475,7 @@ func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTim
 		}
 
 		a.posthog.CreateAnalyticsSandboxEvent(ctx, teamInfo.Team.ID.String(), sandboxID, "sandbox with network transform rules created",
-			a.posthog.GetPackageToPosthogProperties(&c.Request.Header).
+			a.posthog.GetPackageToPosthogProperties(&p.request.header).
 				Set("sandbox_id", sandboxID).
 				Set("domains", domains),
 		)
@@ -866,12 +885,12 @@ func (a *APIStore) getEnvdAccessToken(envdVersion *string, sandboxID string) (st
 	return key, nil
 }
 
-func setTemplateNameMetric(ctx context.Context, c *gin.Context, ff *featureflags.Client, templateID string, names []string) {
+func setTemplateNameMetric(ctx context.Context, set func(key, value any), ff *featureflags.Client, templateID string, names []string) {
 	trackedTemplates := featureflags.GetTrackedTemplatesSet(ctx, ff)
 
 	// Check template ID first
 	if _, exists := trackedTemplates[templateID]; exists {
-		c.Set(metricTemplateAlias, templateID)
+		set(metricTemplateAlias, templateID)
 
 		return
 	}
@@ -879,14 +898,14 @@ func setTemplateNameMetric(ctx context.Context, c *gin.Context, ff *featureflags
 	// Then check names (namespace/alias format when namespaced)
 	for _, name := range names {
 		if _, exists := trackedTemplates[name]; exists {
-			c.Set(metricTemplateAlias, name)
+			set(metricTemplateAlias, name)
 
 			return
 		}
 	}
 
 	// Fallback to 'other' if no match of tracked templates found
-	c.Set(metricTemplateAlias, "other")
+	set(metricTemplateAlias, "other")
 }
 
 func firstAlias(aliases []string) string {

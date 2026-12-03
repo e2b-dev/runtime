@@ -6,12 +6,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/launchdarkly/go-sdk-common/v3/ldlog"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
@@ -24,6 +26,7 @@ import (
 	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
 	"github.com/e2b-dev/infra/packages/api/internal/cfg"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
+	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/pauselimit"
@@ -292,14 +295,184 @@ func TestSandboxesPause(t *testing.T) {
 	})
 }
 
-func TestSandboxesNotImplemented(t *testing.T) {
+func (f killFixture) resumable(t *testing.T) *startRecorder {
+	t.Helper()
+
+	starts := &startRecorder{}
+	f.api.featureFlags = connectMemoryFlags(t, false)
+	f.api.resumeBackendOverride = notFoundResumeBackend{}
+	f.api.createBackendOverride, f.api.templateSpawnCounter = starts, testSpawnCounter(t)
+
+	return starts
+}
+
+func TestSandboxesResume(t *testing.T) {
 	t.Parallel()
 
-	s := NewSandboxesService(&APIStore{})
-	_, err := s.Create(t.Context(), uuid.New(), sandboxes.CreateSandboxRequest{TemplateID: "base"})
-	requireAPIError(t, err, http.StatusNotImplemented, "Not implemented")
-	_, err = s.Resume(t.Context(), uuid.New(), "sbx", 0)
-	requireAPIError(t, err, http.StatusNotImplemented, "Not implemented")
+	t.Run("a paused sandbox is resumed for the timeout", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		starts := f.resumable(t)
+		sandboxID := f.pausedWithExpiry(t, time.Hour)
+
+		sbx, err := NewSandboxesService(f.api).Resume(t.Context(), f.teamID, sandboxID, 10*time.Minute)
+		require.NoError(t, err)
+		assert.Equal(t, sandboxID, sbx.SandboxID)
+		require.Equal(t, 1, starts.calls)
+		assert.True(t, starts.isResume)
+		assert.Equal(t, 10*time.Minute, starts.timeout)
+	})
+
+	t.Run("a zero timeout is the REST default", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		starts := f.resumable(t)
+		sandboxID := f.pausedWithExpiry(t, time.Hour)
+
+		_, err := NewSandboxesService(f.api).Resume(t.Context(), f.teamID, sandboxID, 0)
+		require.NoError(t, err)
+		assert.Equal(t, sandbox.SandboxTimeoutDefault, starts.timeout)
+	})
+
+	t.Run("an unknown sandbox is not found", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		starts := f.resumable(t)
+		sandboxID := "i" + id.Generate()
+
+		_, err := NewSandboxesService(f.api).Resume(t.Context(), f.teamID, sandboxID, 0)
+		requireAPIError(t, err, http.StatusNotFound, utils.SandboxNotFoundMsg(sandboxID))
+		assert.Equal(t, utils.SandboxNotFoundMsg(sandboxID), err.Error())
+		assert.Zero(t, starts.calls)
+	})
+}
+
+func (f killFixture) creatable(t *testing.T) (*coreCreateStart, string, string) {
+	t.Helper()
+
+	ctx := t.Context()
+	flags, err := featureflags.NewClientWithLogLevel("", "", "", ldlog.Error)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, flags.Close(context.WithoutCancel(ctx))) })
+	tokens, err := sandbox.NewAccessTokenGenerator("test-seed")
+	require.NoError(t, err)
+	start := &coreCreateStart{}
+	f.api.featureFlags, f.api.accessTokenGenerator = flags, tokens
+	f.api.createBackendOverride, f.api.templateSpawnCounter = start, testSpawnCounter(t)
+
+	teamSlug := testutils.GetTeamSlug(t, ctx, f.db, f.teamID)
+	templateID := createTestTemplate(ctx, t, f.db, f.teamID)
+	createTestTemplateAliasWithName(ctx, t, f.db, templateID, "seam-create", &teamSlug)
+	buildID := testutils.CreateTestBuild(t, ctx, f.db, templateID, dbtypes.BuildStatusGroupReady)
+	require.NoError(t, f.db.SqlcClient.TestsRawSQL(ctx, "UPDATE public.env_builds SET envd_version = '0.5.0' WHERE id = $1", buildID))
+	testutils.CreateTestBuildAssignment(t, ctx, f.db, templateID, buildID, id.DefaultTag)
+
+	return start, templateID, id.WithNamespace(teamSlug, "seam-create")
+}
+
+func TestSandboxesCreate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a sandbox is created with the request", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, templateID, ref := f.creatable(t)
+
+		sbx, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{
+			TemplateID: ref,
+			Timeout:    2 * time.Minute,
+			Metadata:   map[string]string{"owner": "seam"},
+			EnvVars:    map[string]string{"FOO": "bar"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, start.calls)
+		assert.True(t, strings.HasPrefix(sbx.SandboxID, InstanceIDPrefix))
+		assert.Equal(t, templateID, sbx.TemplateID)
+		assert.Equal(t, "0.5.0", sbx.EnvdVersion)
+		assert.Equal(t, 2*time.Minute, start.timeout)
+		assert.Equal(t, map[string]string{"owner": "seam"}, start.data.Metadata)
+		assert.Equal(t, map[string]string{"FOO": "bar"}, start.data.EnvVars)
+	})
+
+	t.Run("a zero request takes the REST defaults", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, ref := f.creatable(t)
+
+		_, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: ref})
+		require.NoError(t, err)
+		assert.Equal(t, sandbox.SandboxTimeoutDefault, start.timeout)
+		assert.Nil(t, start.data.Metadata)
+		assert.Nil(t, start.data.EnvVars)
+	})
+
+	t.Run("a project's localhost forwarding default applies when the control flag targets the team", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, templateID, ref := f.creatable(t)
+		require.NoError(t, f.db.SqlcClient.TestsRawSQL(t.Context(), "UPDATE public.env_builds SET envd_version = $2 WHERE id IN (SELECT build_id FROM public.env_build_assignments WHERE env_id = $1)", templateID, sharedutils.MinEnvdVersionForExposeLocalhostPorts))
+		require.NoError(t, f.db.SqlcClient.TestsRawSQL(t.Context(), "INSERT INTO projection.project_settings (project_id, revision, sandbox_default_expose_localhost_ports) VALUES ($1, 1, false)", f.teamID))
+		source := ldtestdata.DataSource()
+		source.Update(source.Flag(featureflags.LocalhostForwardingControlFlag.Key()).VariationForAll(false).VariationForKey(featureflags.TeamKind, f.teamID.String(), true))
+		flags, err := featureflags.NewClientWithDatasource(source)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, flags.Close(context.WithoutCancel(t.Context()))) })
+		f.api.featureFlags = flags
+
+		_, err = NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: ref})
+		require.NoError(t, err)
+		require.NotNil(t, start.data.Network)
+		require.NotNil(t, start.data.Network.Ingress)
+		require.NotNil(t, start.data.Network.Ingress.ExposeLocalhostPorts)
+		assert.False(t, *start.data.Network.Ingress.ExposeLocalhostPorts)
+	})
+
+	t.Run("an unknown template is not found", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, _ := f.creatable(t)
+
+		_, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: "missing-" + uuid.NewString()})
+		apiErr, ok := errors.AsType[*api.APIError](err)
+		require.True(t, ok, "%T: %v", err, err)
+		assert.Equal(t, http.StatusNotFound, apiErr.Code)
+		assert.Zero(t, start.calls)
+	})
+}
+
+func TestSandboxResult(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   *api.Sandbox
+		want sandboxes.Sandbox
+	}{
+		{
+			name: "absent optional fields are empty",
+			in:   &api.Sandbox{SandboxID: "isandbox", TemplateID: "base", EnvdVersion: "0.5.0"},
+			want: sandboxes.Sandbox{SandboxID: "isandbox", TemplateID: "base", EnvdVersion: "0.5.0"},
+		},
+		{
+			name: "present optional fields are copied",
+			in:   &api.Sandbox{SandboxID: "isandbox", EnvdAccessToken: new("envd"), TrafficAccessToken: new("traffic"), Domain: new("example.test")},
+			want: sandboxes.Sandbox{SandboxID: "isandbox", EnvdAccessToken: "envd", TrafficAccessToken: "traffic", Domain: "example.test"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, sandboxResult(tt.in))
+		})
+	}
 }
 
 func deleteSandbox(t *testing.T, f killFixture, sandboxID string) *httptest.ResponseRecorder {

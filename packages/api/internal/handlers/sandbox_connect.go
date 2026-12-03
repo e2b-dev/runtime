@@ -221,8 +221,8 @@ func (a *APIStore) connectSandbox(c *gin.Context, sandboxID api.SandboxID, timeo
 	// Pre-flight of the fetcher's authoritative gate so a disabled flag answers
 	// 400 even when the start would otherwise join an in-flight one (409).
 	if _, apiErr := resolveFilesystemBoot(ctx, a.featureFlags, memory, lastSnapshot.Snapshot, lastSnapshot.EnvBuild); apiErr != nil {
-		setMemoryOverrideOutcome(c, memory, apiErr)
-		setResumeGateOutcome(c, memory, lastSnapshot.EnvBuild, apiErr)
+		setMemoryOverrideOutcome(c.Set, memory, apiErr)
+		setResumeGateOutcome(c.Set, memory, lastSnapshot.EnvBuild, apiErr)
 		apierrors.SendAPIError(c, apiErr)
 
 		return
@@ -231,7 +231,7 @@ func (a *APIStore) connectSandbox(c *gin.Context, sandboxID api.SandboxID, timeo
 	// As resume does; the check under the start stays for what changes in
 	// between.
 	if apiErr := a.validateResumeSize(ctx, teamInfo, lastSnapshot.EnvBuild, cpuCount, memoryMB); apiErr != nil {
-		setMemoryOverrideOutcome(c, memory, apiErr)
+		setMemoryOverrideOutcome(c.Set, memory, apiErr)
 		apierrors.SendAPIError(c, apiErr)
 
 		return
@@ -261,8 +261,8 @@ func (a *APIStore) connectSandbox(c *gin.Context, sandboxID api.SandboxID, timeo
 		// refused rather than ride a memory restore.
 		orchestrator.Connect(),
 	)
-	setMemoryOverrideOutcome(c, memory, createErr)
-	setResumeGateOutcome(c, memory, lastSnapshot.EnvBuild, createErr)
+	setMemoryOverrideOutcome(c.Set, memory, createErr)
+	setResumeGateOutcome(c.Set, memory, lastSnapshot.EnvBuild, createErr)
 	if createErr != nil {
 		responseErr := *createErr
 		if !orchestrator.StartErrorKeepsRetryHint(createErr) {

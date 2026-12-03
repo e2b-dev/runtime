@@ -14,8 +14,7 @@ import (
 // Service creates, kills, pauses and resumes a team's sandboxes. Every error
 // is a *httperror.APIError (package
 // github.com/e2b-dev/infra/packages/shared/pkg/apierrors/httperror) carrying
-// the REST status code and the client message. http.StatusNotImplemented
-// marks a method the api does not implement yet.
+// the REST status code and the client message.
 type Service interface {
 	Create(ctx context.Context, teamID uuid.UUID, req CreateSandboxRequest) (Sandbox, error)
 	Kill(ctx context.Context, teamID uuid.UUID, sandboxID string) error

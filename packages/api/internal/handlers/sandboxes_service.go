@@ -13,9 +13,11 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/cfg"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware"
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
+	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	sharedmiddleware "github.com/e2b-dev/infra/packages/shared/pkg/middleware"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
+	sharedUtils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 // SandboxesService serves sandboxes.Service with the REST handlers' cores.
@@ -29,29 +31,50 @@ func NewSandboxesService(store *APIStore) *SandboxesService {
 	return &SandboxesService{store: store}
 }
 
-// loadTeam returns ctx with the team's feature-flag context, the context a
-// REST request gives the core.
-func (s SandboxesService) loadTeam(ctx context.Context, teamID uuid.UUID) (context.Context, *api.APIError) {
+// loadTeam returns the team and ctx with the team's feature-flag context, the
+// context a REST request gives the core.
+func (s SandboxesService) loadTeam(ctx context.Context, teamID uuid.UUID) (context.Context, *types.Team, *api.APIError) {
 	team, err := s.store.authService.GetTeamByIDIncludingBanned(ctx, teamID)
 	if err != nil {
 		if dberrors.IsNotFoundError(err) {
-			return ctx, &api.APIError{Code: http.StatusNotFound, ClientMsg: "Team not found", Err: err}
+			return ctx, nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: "Team not found", Err: err}
 		}
 
-		return ctx, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Backend authentication failed", Err: fmt.Errorf("failed getting team: %w", err)}
+		return ctx, nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Backend authentication failed", Err: fmt.Errorf("failed getting team: %w", err)}
 	}
 
-	return featureflags.AddToContext(ctx, middleware.TeamFlagContext(team)), nil
+	return featureflags.AddToContext(ctx, middleware.TeamFlagContext(team)), team, nil
 }
 
-func (s SandboxesService) Create(context.Context, uuid.UUID, sandboxes.CreateSandboxRequest) (sandboxes.Sandbox, error) {
-	return sandboxes.Sandbox{}, notImplemented("create")
+func (s SandboxesService) Create(ctx context.Context, teamID uuid.UUID, req sandboxes.CreateSandboxRequest) (sandboxes.Sandbox, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, team, apiErr := s.loadTeam(ctx, teamID)
+	if apiErr != nil {
+		return sandboxes.Sandbox{}, asError(apiErr)
+	}
+	params := createSandboxParams{NewSandbox: api.NewSandbox{TemplateID: req.TemplateID}}
+	if req.Timeout > 0 {
+		params.Timeout = new(int32(req.Timeout / time.Second))
+	}
+	if len(req.Metadata) > 0 {
+		params.Metadata = new(api.SandboxMetadata(req.Metadata))
+	}
+	if len(req.EnvVars) > 0 {
+		params.EnvVars = new(api.EnvVars(req.EnvVars))
+	}
+	sbx, apiErr := s.store.createSandbox(ctx, team, params)
+	if apiErr != nil {
+		return sandboxes.Sandbox{}, asError(apiErr)
+	}
+
+	return sandboxResult(sbx), nil
 }
 
 func (s SandboxesService) Kill(ctx context.Context, teamID uuid.UUID, sandboxID string) error {
 	ctx, cancel := requestContext(ctx)
 	defer cancel()
-	ctx, apiErr := s.loadTeam(ctx, teamID)
+	ctx, _, apiErr := s.loadTeam(ctx, teamID)
 	if apiErr != nil {
 		return asError(apiErr)
 	}
@@ -62,7 +85,7 @@ func (s SandboxesService) Kill(ctx context.Context, teamID uuid.UUID, sandboxID 
 func (s SandboxesService) Pause(ctx context.Context, teamID uuid.UUID, sandboxID string) error {
 	ctx, cancel := requestContext(ctx)
 	defer cancel()
-	ctx, apiErr := s.loadTeam(ctx, teamID)
+	ctx, _, apiErr := s.loadTeam(ctx, teamID)
 	if apiErr != nil {
 		return asError(apiErr)
 	}
@@ -70,8 +93,34 @@ func (s SandboxesService) Pause(ctx context.Context, teamID uuid.UUID, sandboxID
 	return asError(s.store.pauseSandbox(ctx, teamID, sandboxID, pauseOptions{}))
 }
 
-func (s SandboxesService) Resume(context.Context, uuid.UUID, string, time.Duration) (sandboxes.Sandbox, error) {
-	return sandboxes.Sandbox{}, notImplemented("resume")
+func (s SandboxesService) Resume(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (sandboxes.Sandbox, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, team, apiErr := s.loadTeam(ctx, teamID)
+	if apiErr != nil {
+		return sandboxes.Sandbox{}, asError(apiErr)
+	}
+	var params resumeSandboxParams
+	if timeout > 0 {
+		params.Timeout = new(int32(timeout / time.Second))
+	}
+	sbx, apiErr := s.store.resumeSandbox(ctx, team, sandboxID, params)
+	if apiErr != nil {
+		return sandboxes.Sandbox{}, asError(apiErr)
+	}
+
+	return sandboxResult(sbx), nil
+}
+
+func sandboxResult(sbx *api.Sandbox) sandboxes.Sandbox {
+	return sandboxes.Sandbox{
+		SandboxID:          sbx.SandboxID,
+		TemplateID:         sbx.TemplateID,
+		EnvdVersion:        sbx.EnvdVersion,
+		EnvdAccessToken:    sharedUtils.FromPtr(sbx.EnvdAccessToken),
+		TrafficAccessToken: sharedUtils.FromPtr(sbx.TrafficAccessToken),
+		Domain:             sharedUtils.FromPtr(sbx.Domain),
+	}
 }
 
 // requestContext bounds a call as the REST API bounds a request.
@@ -93,8 +142,4 @@ func asError(apiErr *api.APIError) error {
 	}
 
 	return apiErr
-}
-
-func notImplemented(method string) *api.APIError {
-	return &api.APIError{Code: http.StatusNotImplemented, ClientMsg: "Not implemented", Err: errors.New(method + " is not implemented")}
 }
