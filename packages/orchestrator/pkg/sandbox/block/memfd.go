@@ -192,7 +192,7 @@ var releaseStep = func(fd int) int64 {
 		return ReleaseChunk
 	}
 
-	return st.Blksize
+	return int64(st.Blksize) //nolint:unconvert // Blksize is int32 on arm64
 }
 
 // hugePageMin is the smallest huge page.
