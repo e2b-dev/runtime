@@ -235,6 +235,27 @@ func (c *Client) BoolFlag(ctx context.Context, flag BoolFlag, contexts ...ldcont
 	return getFlag(ctx, c.ld, c.ld.BoolVariationCtx, flag, c.allContexts(ctx, contexts))
 }
 
+// BoolFlagWithError uses the fallback for a missing flag but reports unavailable
+// flag data and other evaluation failures.
+func (c *Client) BoolFlagWithError(ctx context.Context, flag BoolFlag, contexts ...ldcontext.Context) (bool, error) {
+	if c == nil || c.ld == nil || !c.ld.Initialized() {
+		return flag.Fallback(), ldclient.ErrClientNotInitialized
+	}
+
+	value, detail, err := c.ld.BoolVariationDetailCtx(ctx, flag.Key(), mergeContexts(ctx, c.allContexts(ctx, contexts)), flag.Fallback())
+	if detail.Reason.GetErrorKind() == ldreason.EvalErrorFlagNotFound {
+		return flag.Fallback(), nil
+	}
+	if err != nil {
+		return flag.Fallback(), fmt.Errorf("evaluate boolean flag %q: %w", flag.Key(), err)
+	}
+	if detail.Reason.GetKind() == ldreason.EvalReasonError {
+		return flag.Fallback(), fmt.Errorf("evaluate boolean flag %q: %s", flag.Key(), detail.Reason.GetErrorKind())
+	}
+
+	return value, nil
+}
+
 // BoolFlagOverride returns whether a flag was successfully evaluated. Callers
 // with different legacy defaults can distinguish an explicit false from a fallback.
 func (c *Client) BoolFlagOverride(ctx context.Context, flag BoolFlag, contexts ...ldcontext.Context) (bool, bool) {

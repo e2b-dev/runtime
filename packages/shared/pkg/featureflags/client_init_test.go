@@ -149,6 +149,9 @@ func TestConnectStartsOnFallbacksWhenOptedIn(t *testing.T) {
 
 	assert.True(t, client.Live(), "the stream is still connecting, so values can change")
 	assert.False(t, client.ld.Initialized(), "the SDK reports the client not initialized until the stream connects")
+	value, err := client.BoolFlagWithError(t.Context(), BoolFlag{name: "missing-bool"})
+	assert.False(t, value)
+	require.ErrorIs(t, err, ldclient.ErrClientNotInitialized)
 	core, logs := observer.New(zap.DebugLevel)
 	t.Cleanup(logger.ReplaceGlobals(t.Context(), logger.NewTracedLoggerFromCore(core)))
 	assert.Equal(t, "fallback", client.StringFlag(t.Context(), StringFlag{name: "mode-flag", fallback: "fallback"}))
@@ -160,4 +163,7 @@ func TestConnectStartsOnFallbacksWhenOptedIn(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return reader.String(t.Context(), "mode-flag", "env") == "permissive"
 	}, 5*time.Second, 10*time.Millisecond, "once the stream connects, the flag value, without a restart")
+	value, err = client.BoolFlagWithError(t.Context(), BoolFlag{name: "missing-bool"})
+	assert.False(t, value)
+	require.NoError(t, err)
 }
