@@ -143,7 +143,7 @@ services:
   # host is the check. No service depends on it, `ready` included.
   otel-collector:
     logging: *logging
-    image: otel/opentelemetry-collector-contrib:0.164.0
+    image: otel/opentelemetry-collector-contrib:0.166.0
     profiles: [otel]
     restart: unless-stopped
     network_mode: host
