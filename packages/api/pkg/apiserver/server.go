@@ -39,6 +39,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/ratelimit"
 	"github.com/e2b-dev/infra/packages/api/internal/oauth"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
@@ -128,6 +129,9 @@ type Runtime struct {
 	LookupAPIKeyProject func(context.Context, string) (string, int)
 	// MTLS is the api's mutual TLS process, for a service's own client hops.
 	MTLS *mtls.Process
+	// Sandboxes is the api's sandbox lifecycle, answering as the REST API does
+	// for a team the caller has verified.
+	Sandboxes sandboxes.Service
 }
 
 func NewGinServer(ctx context.Context, config cfg.Config, tel *telemetry.Client, l logger.Logger, apiStore *handlers.APIStore, adminJWTVerifier *auth.JWKSVerifier, redisClient redis.UniversalClient, ff *featureflags.Client, swagger *openapi3.T) *http.Server {
@@ -586,6 +590,7 @@ func run(opts Options) int {
 			FeatureFlags:        featureFlags,
 			LookupAPIKeyProject: apiStore.LookupAPIKeyProject,
 			MTLS:                tlsProcess,
+			Sandboxes:           handlers.NewSandboxesService(apiStore),
 		})
 		if err != nil {
 			l.Fatal(ctx, "failed to hand the runtime to the binary", zap.Error(err))

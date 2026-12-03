@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/api/internal/api"
 	db "github.com/e2b-dev/infra/packages/api/internal/db/readmodel"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
@@ -45,17 +46,23 @@ func (a *APIStore) DeleteSandboxesSandboxID(
 	c *gin.Context,
 	sandboxID string,
 ) {
-	ctx := c.Request.Context()
-
-	var err error
-	sandboxID, err = utils.ShortID(sandboxID)
-	if err != nil {
-		a.sendAPIStoreError(c, http.StatusBadRequest, "Invalid sandbox ID")
+	if apiErr := a.killSandbox(c.Request.Context(), auth.MustGetTeamID(c), sandboxID); apiErr != nil {
+		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
 
 		return
 	}
 
-	teamID := auth.MustGetTeamID(c)
+	c.Status(http.StatusNoContent)
+}
+
+// killSandbox kills the team's sandbox and deletes its snapshot, answering as
+// DELETE /sandboxes/{sandboxID} does. A nil error means it was killed or
+// removed.
+func (a *APIStore) killSandbox(ctx context.Context, teamID uuid.UUID, sandboxID string) *api.APIError {
+	sandboxID, err := utils.ShortID(sandboxID)
+	if err != nil {
+		return &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Invalid sandbox ID", Err: err}
+	}
 
 	telemetry.SetAttributes(ctx,
 		telemetry.WithSandboxID(sandboxID),
@@ -73,22 +80,16 @@ func (a *APIStore) DeleteSandboxesSandboxID(
 	case err == nil:
 	case errors.Is(err, orchestrator.ErrSandboxStillResuming):
 		logger.L().Info(ctx, "Refusing to delete sandbox: it is still resuming", logger.WithSandboxID(sandboxID), zap.Error(err))
-		a.sendAPIStoreError(c, http.StatusConflict, fmt.Sprintf("Sandbox %s is still resuming; retry the delete", sandboxID))
 
-		return
+		return &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox %s is still resuming; retry the delete", sandboxID), Err: err}
 	case errors.Is(err, orchestrator.ErrSandboxLifecycleHeld), errors.Is(err, sandbox.ErrLockLost):
-		a.sendAPIStoreError(c, http.StatusConflict, utils.SandboxLifecycleHeldMsg(sandboxID))
-
-		return
+		return &api.APIError{Code: http.StatusConflict, ClientMsg: utils.SandboxLifecycleHeldMsg(sandboxID), Err: err}
 	case errors.Is(err, orchestrator.ErrSandboxOperationFailed):
-		a.sendAPIStoreError(c, http.StatusInternalServerError, fmt.Sprintf("Error killing sandbox: %s", err))
-
-		return
+		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error killing sandbox: %s", err), Err: err}
 	default:
 		telemetry.ReportError(ctx, "error killing sandbox", err)
-		a.sendAPIStoreError(c, http.StatusInternalServerError, fmt.Sprintf("Error killing sandbox: %s", err))
 
-		return
+		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error killing sandbox: %s", err), Err: err}
 	}
 
 	deleteCtx, cancel := context.WithTimeout(ctx, orchestrator.SnapshotDeleteTimeout)
@@ -101,19 +102,19 @@ func (a *APIStore) DeleteSandboxesSandboxID(
 		// The snapshot survived, so let resumes through again.
 		a.orchestrator.ReleaseKillClaim(context.WithoutCancel(ctx), teamID, sandboxID, claimID)
 		telemetry.ReportError(ctx, "error deleting sandbox", deleteSnapshotErr)
-		a.sendAPIStoreError(c, http.StatusInternalServerError, fmt.Sprintf("Error deleting sandbox: %s", deleteSnapshotErr))
 
-		return
+		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error deleting sandbox: %s", deleteSnapshotErr), Err: deleteSnapshotErr}
 	default:
 		killedOrRemoved = true
 	}
 
-	if killedOrRemoved {
-		c.Status(http.StatusNoContent)
-	} else {
+	if !killedOrRemoved {
 		logger.L().Debug(ctx, "Sandbox not found for deletion", logger.WithSandboxID(sandboxID))
-		a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(sandboxID))
+
+		return &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(sandboxID), Err: orchestrator.ErrSandboxNotFound}
 	}
+
+	return nil
 }
 
 // throttledGetSnapshotBuilds runs GetSnapshotBuilds gated by the snapshot build query semaphore.

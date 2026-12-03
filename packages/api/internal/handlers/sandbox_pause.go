@@ -76,11 +76,40 @@ func (a *APIStore) PostSandboxesSandboxIDPause(c *gin.Context, sandboxID api.San
 
 		return
 	}
-	filesystemOnly := body.Memory != nil && !*body.Memory
-	// By default the node takes a memory snapshot over a guest agent that does
-	// not answer and records it; the caller can ask to be refused instead.
-	requireEnvdHealthy := body.RequireHealthyGuest != nil && *body.RequireHealthyGuest
-	setPauseMode(c, filesystemOnly, requireEnvdHealthy)
+	opts := pauseOptions{
+		filesystemOnly: body.Memory != nil && !*body.Memory,
+		// By default the node takes a memory snapshot over a guest agent that does
+		// not answer and records it; the caller can ask to be refused instead.
+		requireEnvdHealthy: body.RequireHealthyGuest != nil && *body.RequireHealthyGuest,
+	}
+	setPauseMode(c, opts.filesystemOnly, opts.requireEnvdHealthy)
+
+	if apiErr := a.pauseSandbox(ctx, teamID, sandboxID, opts); apiErr != nil {
+		if limitErr, ok := errors.AsType[pauseRateLimitedError](apiErr.Err); ok {
+			c.Header("Retry-After", strconv.Itoa(limitErr.retryAfterSeconds()))
+		}
+		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
+
+		return
+	}
+
+	c.Status(http.StatusNoContent)
+}
+
+type pauseOptions struct {
+	filesystemOnly     bool
+	requireEnvdHealthy bool
+}
+
+func (a *APIStore) pauseSandbox(ctx context.Context, teamID uuid.UUID, sandboxID string, opts pauseOptions) *api.APIError {
+	sandboxID, err := utils.ShortID(sandboxID)
+	if err != nil {
+		return &api.APIError{Err: err, Code: http.StatusBadRequest, ClientMsg: "Invalid sandbox ID"}
+	}
+
+	trace.SpanFromContext(ctx).SetAttributes(telemetry.WithSandboxID(sandboxID))
+
+	filesystemOnly := opts.filesystemOnly
 
 	// Version-gate filesystem-only snapshots HERE, before the pause chain
 	// commits: RemoveSandbox tears down routing and store state regardless of
@@ -97,7 +126,7 @@ func (a *APIStore) PostSandboxesSandboxIDPause(c *gin.Context, sandboxID api.San
 		WaitForLifecycleHold: true,
 		Action:               sandbox.StateActionPause,
 		FilesystemOnly:       filesystemOnly,
-		RequireEnvdHealthy:   requireEnvdHealthy,
+		RequireEnvdHealthy:   opts.requireEnvdHealthy,
 	})
 	var transErr *sandbox.InvalidStateTransitionError
 	var limitErr pauseRateLimitedError
@@ -105,29 +134,25 @@ func (a *APIStore) PostSandboxesSandboxIDPause(c *gin.Context, sandboxID api.San
 	switch {
 	case err == nil:
 		pause.LogSuccess(ctx, sandboxID, teamID.String(), pause.ReasonRequest, filesystemOnly)
+
+		return nil
 	case errors.As(err, &limitErr):
 		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonRateLimited, filesystemOnly)
-		retryAfterSecs := max(int(math.Ceil(limitErr.retryAfter.Seconds())), 1)
-		c.Header("Retry-After", strconv.Itoa(retryAfterSecs))
-		a.sendAPIStoreError(c, http.StatusTooManyRequests, fmt.Sprintf("Sandbox '%s' reached its pause rate limit, please retry in %d seconds", sandboxID, retryAfterSecs))
 
-		return
+		return &api.APIError{Err: err, Code: http.StatusTooManyRequests, ClientMsg: fmt.Sprintf("Sandbox '%s' reached its pause rate limit, please retry in %d seconds", sandboxID, limitErr.retryAfterSeconds())}
 	case errors.Is(err, orchestrator.ErrSandboxLifecycleHeld):
 		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonLifecycleHeld, filesystemOnly)
-		// Released SDKs read a pause 409 as already paused.
-		a.sendAPIStoreError(c, http.StatusServiceUnavailable, fmt.Sprintf("Sandbox '%s' cannot be paused right now because it is busy with another operation, please retry", sandboxID))
 
-		return
+		// Released SDKs read a pause 409 as already paused.
+		return &api.APIError{Err: err, Code: http.StatusServiceUnavailable, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be paused right now because it is busy with another operation, please retry", sandboxID)}
 	case errors.Is(err, sandbox.ErrLockLost):
 		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonStateChanged, filesystemOnly)
-		a.sendAPIStoreError(c, http.StatusServiceUnavailable, fmt.Sprintf("Sandbox '%s' cannot be paused right now because it is busy with another operation, please retry", sandboxID))
 
-		return
+		return &api.APIError{Err: err, Code: http.StatusServiceUnavailable, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be paused right now because it is busy with another operation, please retry", sandboxID)}
 	case errors.Is(err, orchestrator.ErrExecutionChanged):
 		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonStateChanged, filesystemOnly)
-		a.sendAPIStoreError(c, http.StatusConflict, fmt.Sprintf("Sandbox '%s' was resumed while it was being paused, please retry", sandboxID))
 
-		return
+		return &api.APIError{Err: err, Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox '%s' was resumed while it was being paused, please retry", sandboxID)}
 	case errors.Is(err, orchestrator.ErrSandboxNotFound):
 		apiErr := pauseHandleNotRunningSandbox(ctx, a.snapshotCache, sandboxID, teamID)
 		switch apiErr.Code {
@@ -138,14 +163,13 @@ func (a *APIStore) PostSandboxesSandboxIDPause(c *gin.Context, sandboxID api.San
 		default:
 			pause.LogFailure(ctx, sandboxID, teamID.String(), pause.ReasonRequest, filesystemOnly, err)
 		}
-		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
+		apiErr.Err = err
 
-		return
+		return &apiErr
 	case errors.As(err, &transErr):
 		pause.LogFailure(ctx, sandboxID, teamID.String(), pause.ReasonRequest, filesystemOnly, err)
-		a.sendAPIStoreError(c, http.StatusConflict, fmt.Sprintf("Sandbox '%s' cannot be paused while in '%s' state", sandboxID, transErr.CurrentState))
 
-		return
+		return &api.APIError{Err: err, Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be paused while in '%s' state", sandboxID, transErr.CurrentState)}
 	// Reached for a filesystem-only pause, one that asked for a healthy
 	// guest, or a guest that powered off while the probe waited, after the
 	// API restored the sandbox; the node left the VM running, or the disk
@@ -153,45 +177,36 @@ func (a *APIStore) PostSandboxesSandboxIDPause(c *gin.Context, sandboxID api.San
 	// as the disk-only capture of the held guest.
 	case errors.Is(err, orchestrator.PauseRefusedEnvdUnresponsiveError{}):
 		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonEnvdUnresponsive, filesystemOnly)
-		a.sendAPIStoreError(c, http.StatusServiceUnavailable, fmt.Sprintf("Sandbox '%s' cannot be paused right now because the sandbox guest agent is not responding, please retry", sandboxID))
 
-		return
+		return &api.APIError{Err: err, Code: http.StatusServiceUnavailable, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be paused right now because the sandbox guest agent is not responding, please retry", sandboxID)}
 	// Reached only after the API restored the sandbox; the checkpoint that
 	// refused the pause ends on its own, so a plain retry succeeds.
 	case errors.Is(err, orchestrator.PauseRefusedCheckpointInProgressError{}):
 		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonCheckpointInProgress, filesystemOnly)
-		a.sendAPIStoreError(c, http.StatusServiceUnavailable, fmt.Sprintf("Sandbox '%s' cannot be paused right now because it is being snapshotted, please retry", sandboxID))
 
-		return
+		return &api.APIError{Err: err, Code: http.StatusServiceUnavailable, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be paused right now because it is being snapshotted, please retry", sandboxID)}
 	// The API restored the sandbox; the same request will never succeed, a
 	// memory pause will. Not 409: the SDKs read every 409 here as already paused.
 	case errors.Is(err, orchestrator.PauseUnsupportedError{}):
 		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonUnsupported, filesystemOnly)
-		a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("Sandbox '%s' cannot be paused filesystem-only: its guest does not support it, pause it with memory instead", sandboxID))
 
-		return
+		return &api.APIError{Err: err, Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be paused filesystem-only: its guest does not support it, pause it with memory instead", sandboxID)}
 	// Reached only after the API restored the sandbox, so the retry can succeed.
 	case errors.Is(err, orchestrator.PauseQueueExhaustedError{}):
 		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonAdmissionRefused, filesystemOnly)
-		a.sendAPIStoreError(c, http.StatusServiceUnavailable, fmt.Sprintf("Sandbox '%s' cannot be paused right now because its node is busy, please retry", sandboxID))
 
-		return
+		return &api.APIError{Err: err, Code: http.StatusServiceUnavailable, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be paused right now because its node is busy, please retry", sandboxID)}
 	// The sandbox is untouched: another replica, or a retry here, can pause it.
 	case errors.Is(err, orchestrator.ErrDraining):
 		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonDraining, filesystemOnly)
-		a.sendAPIStoreError(c, http.StatusServiceUnavailable, fmt.Sprintf("Sandbox '%s' cannot be paused right now because the server is shutting down, please retry", sandboxID))
 
-		return
+		return &api.APIError{Err: err, Code: http.StatusServiceUnavailable, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be paused right now because the server is shutting down, please retry", sandboxID)}
 	default:
 		pause.LogFailure(ctx, sandboxID, teamID.String(), pause.ReasonRequest, filesystemOnly, err)
 		telemetry.ReportError(ctx, "error pausing sandbox", err)
 
-		a.sendAPIStoreError(c, http.StatusInternalServerError, "Error pausing sandbox")
-
-		return
+		return &api.APIError{Err: err, Code: http.StatusInternalServerError, ClientMsg: "Error pausing sandbox"}
 	}
-
-	c.Status(http.StatusNoContent)
 }
 
 // setPauseMode labels the request metric with what the pause asked for,
@@ -225,6 +240,10 @@ type pauseRateLimitedError struct {
 
 func (e pauseRateLimitedError) Error() string {
 	return fmt.Sprintf("pause rate limit reached, retry in %s", e.retryAfter)
+}
+
+func (e pauseRateLimitedError) retryAfterSeconds() int {
+	return max(int(math.Ceil(e.retryAfter.Seconds())), 1)
 }
 
 // pauseWithinRateLimit checks the rate limit before RemoveSandbox commits the

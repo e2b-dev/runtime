@@ -5,6 +5,7 @@ import (
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
+	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 )
@@ -39,20 +40,18 @@ func createLaunchDarklyUserContext(c *gin.Context) (ldcontext.Context, bool) {
 
 func createLaunchDarklyTeamContext(c *gin.Context) (ldcontext.Context, bool) {
 	team, ok := auth.GetTeamInfo(c)
-	if !ok {
+	if !ok || team == nil {
 		return ldcontext.Context{}, false
 	}
 
-	var contexts []ldcontext.Context
-	if team != nil {
-		contexts = append(contexts, featureflags.TeamContextWithName(team.ID.String(), team.Name))
-		realClusterID := clusters.WithClusterFallback(team.ClusterID)
-		contexts = append(contexts, featureflags.ClusterContext(realClusterID))
-	}
+	return TeamFlagContext(team), true
+}
 
-	if len(contexts) == 0 {
-		return ldcontext.Context{}, false
-	}
-
-	return ldcontext.NewMulti(contexts...), true
+// TeamFlagContext is the feature-flag context of a request on behalf of the
+// team: the team and its cluster.
+func TeamFlagContext(team *types.Team) ldcontext.Context {
+	return ldcontext.NewMulti(
+		featureflags.TeamContextWithName(team.ID.String(), team.Name),
+		featureflags.ClusterContext(clusters.WithClusterFallback(team.ClusterID)),
+	)
 }
