@@ -1194,19 +1194,17 @@ func run(config cfg.Config, opts Options) (success bool) {
 
 	// nfs proxy server
 	if len(config.PersistentVolumeMounts) > 0 {
-		nfsServer, err := newNFSProxyServer(ctx, config, builder, sandboxes)
+		nfsServer, err := NewNFSProxyServer(ctx, config, builder, sandboxes)
 		if err != nil {
 			logger.L().Fatal(ctx, "failed to create nfs proxy", zap.Error(err))
 		}
 		startService("portmapper server", func() error {
-			return nfsServer.portmap.Serve(ctx, nfsServer.portmapLis)
+			return nfsServer.ServePortmapper(ctx)
 		})
-		startService("nfs proxy", func() error {
-			return nfsServer.proxy.Serve(nfsServer.proxyLis)
-		})
+		startService("nfs proxy", nfsServer.ServeNFS)
 		closers = append(closers,
-			closer{"portmapper server", func(context.Context) error { return nfsServer.portmapLis.Close() }},
-			closer{"nfs proxy server", func(context.Context) error { return nfsServer.proxyLis.Close() }},
+			closer{"portmapper server", func(context.Context) error { return nfsServer.ClosePortmapper() }},
+			closer{"nfs proxy server", func(context.Context) error { return nfsServer.CloseNFS() }},
 		)
 	}
 
@@ -1427,21 +1425,24 @@ func run(config cfg.Config, opts Options) (success bool) {
 	return success
 }
 
-type nfsProxyServer struct {
+// NFSProxyServer serves sandbox volumes over NFS. It runs two services, the
+// NFS proxy and the portmapper that points the guest's NFS client at it, each
+// started and stopped on its own.
+type NFSProxyServer struct {
 	portmap    *portmap.Server
 	portmapLis net.Listener
 	proxy      *nfsproxy.Proxy
 	proxyLis   net.Listener
 }
 
-// newNFSProxyServer returns a server ready to start, or closes whatever it
-// opened and returns the error.
-func newNFSProxyServer(
+// NewNFSProxyServer opens the portmapper and NFS proxy ports from
+// config.NetworkConfig. On error, it closes any port it opened.
+func NewNFSProxyServer(
 	ctx context.Context,
 	config cfg.Config,
 	builder *chrooted.Builder,
 	sandboxes *sandbox.Map,
-) (_ *nfsProxyServer, err error) {
+) (_ *NFSProxyServer, err error) {
 	var pmConfig net.ListenConfig
 	portmapLis, err := pmConfig.Listen(ctx, "tcp", fmt.Sprintf(":%d", config.NetworkConfig.PortmapperPort))
 	if err != nil {
@@ -1483,12 +1484,33 @@ func newNFSProxyServer(
 		return nil, fmt.Errorf("failed to create nfs proxy: %w", err)
 	}
 
-	return &nfsProxyServer{
+	return &NFSProxyServer{
 		portmap:    pm,
 		portmapLis: portmapLis,
 		proxy:      proxy,
 		proxyLis:   proxyLis,
 	}, nil
+}
+
+// ServePortmapper serves the portmapper until ClosePortmapper, handling each
+// connection under ctx.
+func (s *NFSProxyServer) ServePortmapper(ctx context.Context) error {
+	return s.portmap.Serve(ctx, s.portmapLis)
+}
+
+// ClosePortmapper closes the portmapper port, which ends ServePortmapper.
+func (s *NFSProxyServer) ClosePortmapper() error {
+	return s.portmapLis.Close()
+}
+
+// ServeNFS serves the NFS proxy until CloseNFS.
+func (s *NFSProxyServer) ServeNFS() error {
+	return s.proxy.Serve(s.proxyLis)
+}
+
+// CloseNFS closes the NFS proxy port, which ends ServeNFS.
+func (s *NFSProxyServer) CloseNFS() error {
+	return s.proxyLis.Close()
 }
 
 func setupBuildStorage(ctx context.Context, limiter *limit.Limiter, orchConfig cfg.Config) (storage.StorageProvider, *localupload.Handler, error) {

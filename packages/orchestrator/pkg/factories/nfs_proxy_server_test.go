@@ -38,7 +38,7 @@ func TestNewNFSProxyServerReleasesPortmapperWhenNFSListenFails(t *testing.T) {
 	config.NetworkConfig.PortmapperPort = freeTCPPort(t)
 	config.NetworkConfig.NFSProxyPort = uint16(busy.Addr().(*net.TCPAddr).Port)
 
-	server, err := newNFSProxyServer(t.Context(), config, chrooted.NewBuilder(config), sandbox.NewSandboxesMap())
+	server, err := NewNFSProxyServer(t.Context(), config, chrooted.NewBuilder(config), sandbox.NewSandboxesMap())
 	require.ErrorContains(t, err, "failed to listen on nfs port")
 	require.Nil(t, server)
 
