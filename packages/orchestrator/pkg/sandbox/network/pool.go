@@ -31,6 +31,10 @@ const (
 	// ReturnDelay is how long we wait before returning a slot to the reused pool,
 	// to let inflight requests on the previous sandbox drain and reduce reuse churn.
 	ReturnDelay = 3 * time.Second
+
+	// SandboxNFSPort is the NFS port a sandbox connects to on the orchestrator
+	// address; the slot redirects it to Config.NFSProxyPort.
+	SandboxNFSPort = 2049
 )
 
 var (

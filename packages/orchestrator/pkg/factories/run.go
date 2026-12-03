@@ -1465,7 +1465,7 @@ func newNFSProxyServer(
 	}()
 
 	pm := portmap.NewPortMap(ctx)
-	pm.RegisterPort(ctx, 2049)
+	pm.RegisterPort(ctx, network.SandboxNFSPort)
 
 	// NewProxy subscribes to sandboxes and registers metrics, neither of
 	// which can be undone, so it runs after everything else that can fail.

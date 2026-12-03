@@ -229,7 +229,7 @@ func (hf *HostFirewall) ensureChains() error {
 	}{
 		{80, hf.config.HyperloopProxyPort},
 		{111, hf.config.PortmapperPort},
-		{2049, hf.config.NFSProxyPort},
+		{network.SandboxNFSPort, hf.config.NFSProxyPort},
 	}
 	for _, svc := range svcRedirects {
 		hf.conn.AddRule(&nftables.Rule{
