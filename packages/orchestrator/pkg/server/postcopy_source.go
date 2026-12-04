@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/peerserver"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
@@ -25,6 +27,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/limit"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
+	"github.com/e2b-dev/infra/packages/shared/pkg/retry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
@@ -38,6 +41,9 @@ const (
 	// attribute read per parent build and file.
 	originCheckTimeout  = 30 * time.Second
 	originCheckParallel = 16
+	// originPollMax caps the wait between probes of a parent's data that a
+	// peer's upload has not stored yet, as the poll of its header does.
+	originPollMax = 5 * time.Second
 	// checkpointPeerKeyTTL is how long the routing entry that tells the
 	// target where the checkpoint is lasts. The target reads it once, at the
 	// restore, which follows the capture within the operation's deadline.
@@ -405,28 +411,147 @@ func (s *Server) checkLayersDurable(ctx context.Context, sbx *sandbox.Sandbox) e
 	if err != nil {
 		return err
 	}
-	memfileHeader, err := sandbox.DurableHeader(ctx, memfile)
-	if err != nil {
-		return err
-	}
-	rootfsHeader, err := sandbox.DurableHeader(ctx, rootfs)
-	if err != nil {
-		return err
-	}
 
-	return s.checkDurableParents(ctx, localParent, memfileHeader, rootfsHeader)
+	return s.awaitDurableParents(ctx, localParent, memfile, rootfs)
+}
+
+// parentLayer is one file of a parent build, the unit of its upload's Wait.
+type parentLayer struct {
+	buildID  uuid.UUID
+	fileType build.DiffType
+}
+
+func (l parentLayer) notDurable() error {
+	return fmt.Errorf("%w: build %s %s", errLayerNotDurable, l.buildID, l.fileType)
+}
+
+// durableParent is a parent layer's data, as a header that maps it
+// describes it: entry is zero when the header says nothing of it.
+type durableParent struct {
+	parentLayer
+
+	entry header.BuildData
 }
 
 // checkDurableParents asks the unwrapped storage provider for every build
 // the headers map, other than own: a local cache or another peer may have a
 // layer that the destination could never fetch later. A build storage does
-// not hold fails with errLayerNotDurable. Any other failure of the check is
-// reported as the check's own, not as a missing layer.
+// not hold fails with errLayerNotDurable at once, cancelling the other
+// probes: a post-copy target runs this while the source is frozen. Any other
+// failure of the check is reported as the check's own, not as a missing layer.
 func (s *Server) checkDurableParents(ctx context.Context, own uuid.UUID, memfile, rootfs *header.Header) error {
 	ctx, cancel := context.WithTimeout(ctx, originCheckTimeout)
 	defer cancel()
-	g, ctx := errgroup.WithContext(ctx)
-	g.SetLimit(originCheckParallel)
+
+	return s.probeDurableParents(ctx, durableParents(own, memfile, rootfs), func(p durableParent, held bool) error {
+		if !held {
+			return p.notDurable()
+		}
+
+		return nil
+	})
+}
+
+// awaitDurableParents is checkDurableParents for the durable headers of a
+// running sandbox's devices, which also waits for a parent whose upload this
+// node knows of: a pause returns before its upload, and a resume on the same
+// node reads the paused build from the cache. The upload's own future, or a
+// peer's upload that this node reads from, says when it ends. The headers
+// are then read again, since the upload swaps in the header that names its
+// data, and every parent they map is checked at the object they now name.
+// A peer's upload can store its header before its data, so that data is
+// probed again until storage holds it or the check runs out of time.
+//
+// A parent that no known upload will store fails with errLayerNotDurable. A
+// failed upload fails the check with the upload's error. One deadline bounds
+// every probe and wait after the first read of the headers.
+func (s *Server) awaitDurableParents(ctx context.Context, own uuid.UUID, memfile, rootfs block.ReadonlyDevice) error {
+	parents, err := durableHeaderParents(ctx, own, memfile, rootfs)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, originCheckTimeout)
+	defer cancel()
+	stored := map[durableParent]bool{}
+	waited := map[parentLayer]sandbox.AncestorVerdict{}
+	backoff := retry.Backoff{Initial: 100 * time.Millisecond, Max: originPollMax, Multiplier: 2}
+	for {
+		var unproved, missing []durableParent
+		for _, p := range parents {
+			if !stored[p] {
+				unproved = append(unproved, p)
+			}
+		}
+		err := s.probeDurableParents(ctx, unproved, func(p durableParent, held bool) error {
+			if held {
+				stored[p] = true
+			} else {
+				missing = append(missing, p)
+			}
+
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if len(missing) == 0 {
+			// An upload that ended as ctx did, or a probe storage answered
+			// anyway, admits nothing once ctx is done.
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("check that storage holds the parents: %w", err)
+			}
+
+			return nil
+		}
+		var unwaited []parentLayer
+		for _, p := range missing {
+			verdict, ok := waited[p.parentLayer]
+			switch {
+			case !ok:
+				unwaited = append(unwaited, p.parentLayer)
+			case verdict != sandbox.VerdictP2PPoll:
+				// The upload this node knows of ended, and storage still
+				// does not hold the data the header names.
+				return p.notDurable()
+			}
+		}
+		if len(unwaited) > 0 {
+			verdicts, err := s.waitForParentUploads(ctx, unwaited)
+			if err != nil {
+				return err
+			}
+			maps.Copy(waited, verdicts)
+		} else if !sleepCtx(ctx, backoff.Next()) {
+			p := missing[0]
+
+			return fmt.Errorf("storage does not hold build %s %s whose upload a peer runs: %w", p.buildID, p.fileType, ctx.Err())
+		}
+		parents, err = durableHeaderParents(ctx, own, memfile, rootfs)
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// durableHeaderParents is durableParents of the durable headers of memfile
+// and rootfs.
+func durableHeaderParents(ctx context.Context, own uuid.UUID, memfile, rootfs block.ReadonlyDevice) ([]durableParent, error) {
+	memfileHeader, err := sandbox.DurableHeader(ctx, memfile)
+	if err != nil {
+		return nil, err
+	}
+	rootfsHeader, err := sandbox.DurableHeader(ctx, rootfs)
+	if err != nil {
+		return nil, err
+	}
+
+	return durableParents(own, memfileHeader, rootfsHeader), nil
+}
+
+// durableParents lists the parents the headers map, other than own, each
+// with what its header says of it.
+func durableParents(own uuid.UUID, memfile, rootfs *header.Header) []durableParent {
+	var parents []durableParent
 	for _, layer := range []struct {
 		header   *header.Header
 		fileType build.DiffType
@@ -436,25 +561,66 @@ func (s *Server) checkDurableParents(ctx context.Context, own uuid.UUID, memfile
 			if seen[m.BuildId] || m.Length == 0 {
 				continue
 			}
-
 			seen[m.BuildId] = true
-			fileType := layer.fileType
-			entry := layer.header.Builds[m.BuildId]
-			g.Go(func() error {
-				err := s.probeDurableParent(ctx, m.BuildId, fileType, entry)
-				switch {
-				case err == nil:
-					return nil
-				case storage.Outcome(err) == storage.OutcomeNotFound:
-					return fmt.Errorf("%w: build %s %s", errLayerNotDurable, m.BuildId, fileType)
-				default:
-					return fmt.Errorf("check that storage holds build %s %s: %w", m.BuildId, fileType, err)
-				}
-			})
+			parents = append(parents, durableParent{parentLayer: parentLayer{buildID: m.BuildId, fileType: layer.fileType}, entry: layer.header.Builds[m.BuildId]})
 		}
 	}
 
+	return parents
+}
+
+// probeDurableParents probes parents in parallel, and reports to probed,
+// one call at a time, whether storage holds each. An error from probed or a failed probe ends the scan at once and
+// cancels the probes still running.
+func (s *Server) probeDurableParents(ctx context.Context, parents []durableParent, probed func(p durableParent, held bool) error) error {
+	var mu sync.Mutex
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(originCheckParallel)
+	for _, p := range parents {
+		g.Go(func() error {
+			err := s.probeDurableParent(ctx, p.buildID, p.fileType, p.entry)
+			if err != nil && storage.Outcome(err) != storage.OutcomeNotFound {
+				return fmt.Errorf("check that storage holds build %s %s: %w", p.buildID, p.fileType, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+
+			return probed(p, err == nil)
+		})
+	}
+
 	return g.Wait()
+}
+
+// waitForParentUploads waits, in parallel, for the uploads of layers, and
+// returns the verdict of each. A layer with no upload this node knows of
+// fails at once with errLayerNotDurable.
+func (s *Server) waitForParentUploads(ctx context.Context, layers []parentLayer) (map[parentLayer]sandbox.AncestorVerdict, error) {
+	var mu sync.Mutex
+	verdicts := make(map[parentLayer]sandbox.AncestorVerdict, len(layers))
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(originCheckParallel)
+	for _, l := range layers {
+		g.Go(func() error {
+			_, verdict, err := s.uploads.Wait(ctx, l.buildID, l.fileType)
+			switch {
+			case err != nil:
+				return fmt.Errorf("wait for the upload of build %s %s: %w", l.buildID, l.fileType, err)
+			case verdict == sandbox.VerdictNoFuture:
+				return l.notDurable()
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			verdicts[l] = verdict
+
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+
+	return verdicts, nil
 }
 
 // probeDurableParent asks storage for the attributes of a parent's data, at

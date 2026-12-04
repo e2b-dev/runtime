@@ -210,6 +210,17 @@ func (lm *layerMark) landed() bool {
 	return UploadOutcome(lm.upload.Load()) == UploadLanded
 }
 
+// RecordedUploadOutcome is how t's own upload ended, as its finish recorded
+// it on the cache entry, and zero while it runs or for an entry without one.
+func RecordedUploadOutcome(t Template) UploadOutcome {
+	m, ok := t.(markable)
+	if !ok {
+		return 0
+	}
+
+	return UploadOutcome(m.mark().upload.Load())
+}
+
 func (t *storageTemplate) layerKind() layerKind { return t.kind }
 
 func (t *storageTemplate) mark() *layerMark { return &t.layerMark }

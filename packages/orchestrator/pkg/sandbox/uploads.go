@@ -112,15 +112,17 @@ const (
 	// verdictEntry: the header came from the local cache entry, after any wait
 	// on the ancestor's upload future.
 	verdictEntry AncestorVerdict = "entry"
-	// verdictNoFuture: no local entry, no upload future and no peer mid-upload.
-	verdictNoFuture AncestorVerdict = "no_future"
+	// VerdictNoFuture: no local entry, no upload future and no peer mid-upload.
+	// Wait also returns it when a locally failed upload's future has expired.
+	VerdictNoFuture AncestorVerdict = "no_future"
 	// verdictFutureNoEntry: the upload future fired successfully but the local
 	// cache entry is gone. The caller keeps an entry the child already carries
 	// and otherwise heals from the stored header without LoadHeader's backfill.
 	verdictFutureNoEntry AncestorVerdict = "future_no_entry"
-	// verdictP2PPoll: the header was polled from remote storage while a peer,
-	// or a local entry still pending its upload, finished it.
-	verdictP2PPoll AncestorVerdict = "p2p_poll"
+	// VerdictP2PPoll: the header was polled from remote storage while a peer,
+	// or a local entry still pending its upload, finished it. Only the header
+	// is known stored: a V3 upload stores its data beside the header, not first.
+	VerdictP2PPoll AncestorVerdict = "p2p_poll"
 	// verdictError: Wait failed, and so does the child's upload.
 	verdictError AncestorVerdict = "error"
 )
@@ -134,10 +136,25 @@ const (
 // SnapshotCacheAncestorStorageFallbackFlag is on, in which case it returns a
 // nil header with verdictFutureNoEntry. A build this node's template cache
 // released returns verdictFutureNoEntry there whatever the flag reads.
+//
+// If this node recorded a failed upload and its future has expired, Wait
+// returns VerdictNoFuture without polling.
 func (u *Uploads) Wait(ctx context.Context, buildID uuid.UUID, t build.DiffType) (*header.Header, AncestorVerdict, error) {
+	if !u.futures.Has(buildID) && u.uploadFailedHere(ctx, buildID) {
+		return nil, VerdictNoFuture, nil
+	}
 	h, verdict, _, err := u.wait(ctx, buildID, t)
 
 	return h, verdict, err
+}
+
+// uploadFailedHere reports whether buildID's cached entry records that its
+// upload on this node failed for good.
+func (u *Uploads) uploadFailedHere(ctx context.Context, buildID uuid.UUID) bool {
+	tpl, release, ok := u.tc.LookupPinned(ctx, buildID.String())
+	defer release()
+
+	return ok && template.RecordedUploadOutcome(tpl) == template.UploadFailed
 }
 
 // wait is Wait, also reporting whether this node's template cache released
@@ -191,7 +208,7 @@ func (u *Uploads) wait(ctx context.Context, buildID uuid.UUID, t build.DiffType)
 	}
 
 	if d == nil && !u.p2p.IsActive(buildID.String()) {
-		return nil, verdictNoFuture, released, nil
+		return nil, VerdictNoFuture, released, nil
 	}
 
 	// P2P mid-upload. Poll remote storage, then swap onto the local device.
@@ -206,7 +223,7 @@ func (u *Uploads) wait(ctx context.Context, buildID uuid.UUID, t build.DiffType)
 		d.SwapHeader(h)
 	}
 
-	return h, verdictP2PPoll, released, nil
+	return h, VerdictP2PPoll, released, nil
 }
 
 // releasedHere reports whether this node's template cache released buildID's
