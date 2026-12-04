@@ -27,7 +27,7 @@ services:
       - "53000:3000"
 
   loki:
-    image: grafana/loki:3.7.10
+    image: grafana/loki:3.7.11
     command: -config.file=/etc/loki/local-config.yaml
     ports:
       - "3100:3100"
