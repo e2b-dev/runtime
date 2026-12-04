@@ -20,6 +20,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
@@ -120,6 +121,7 @@ func TestSetSandboxTimeout(t *testing.T) {
 		require.NotNil(t, apiErr)
 		assert.Equal(t, http.StatusBadRequest, apiErr.Code)
 		assert.Equal(t, "Max instance length exceeded", apiErr.ClientMsg)
+		require.ErrorIs(t, apiErr.Err, sandboxes.ErrMaxLifetimeExceeded)
 	})
 
 	t.Run("an unknown sandbox is not found", func(t *testing.T) {
@@ -300,6 +302,18 @@ func TestPostSandboxesSandboxIDTimeout(t *testing.T) {
 		endTime := f.endTime(t, sandboxID)
 		assert.False(t, endTime.Before(before.Truncate(time.Millisecond)))
 		assert.False(t, endTime.After(after))
+	})
+
+	t.Run("a sandbox past its max lifetime is a bad request", func(t *testing.T) {
+		t.Parallel()
+
+		f := newTimeoutFixture(t)
+		sandboxID := f.started(t, sandbox.StateRunning, time.Now().Add(-2*time.Hour), time.Hour)
+
+		recorder := post(t, f, sandboxID, 60)
+
+		require.Equal(t, http.StatusBadRequest, recorder.Code)
+		assert.JSONEq(t, `{"code":400,"message":"Max instance length exceeded"}`, recorder.Body.String())
 	})
 
 	t.Run("an unknown sandbox is not found", func(t *testing.T) {

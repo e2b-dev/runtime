@@ -39,6 +39,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
+	sharedmiddleware "github.com/e2b-dev/infra/packages/shared/pkg/middleware"
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 	redisreservations "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/reservations/redis"
 	sandboxredis "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/storage/redis"
@@ -236,20 +237,54 @@ func TestSandboxesCoreContext(t *testing.T) {
 func TestSandboxesErrorsFormat(t *testing.T) {
 	t.Parallel()
 
-	require.NoError(t, asError(nil))
+	require.NoError(t, asError(t.Context(), nil))
 
 	clientOnly := &api.APIError{Code: http.StatusNotFound, ClientMsg: "Sandbox sbx not found"}
-	err := asError(clientOnly)
+	err := asError(t.Context(), clientOnly)
 	requireAPIError(t, err, http.StatusNotFound, "Sandbox sbx not found")
 	assert.Contains(t, err.Error(), "Sandbox sbx not found")
 	require.NoError(t, clientOnly.Err)
 
 	cause := errors.New("cause")
-	err = asError(&api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error", Err: cause, Retryable: apierrors.CanRetry})
+	err = asError(t.Context(), &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error", Err: cause, Retryable: apierrors.CanRetry})
 	requireAPIError(t, err, http.StatusInternalServerError, "Error")
 	assert.Equal(t, "cause", err.Error())
 	apiErr, _ := errors.AsType[*api.APIError](err)
 	assert.Equal(t, apierrors.CanRetry, apiErr.Retryable)
+}
+
+func TestSandboxesErrorsAfterTheCallEnded(t *testing.T) {
+	t.Parallel()
+
+	ended, cancel := context.WithTimeoutCause(t.Context(), 0, sharedmiddleware.ErrRequestTimeout)
+	t.Cleanup(cancel)
+	<-ended.Done()
+	live := t.Context()
+
+	tests := []struct {
+		name     string
+		ended    bool
+		apiErr   *api.APIError
+		timedOut bool
+	}{
+		{name: "a server error after the call ended carries its cause", ended: true, apiErr: &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error waiting for sandbox to pause"}, timedOut: true},
+		{name: "a client error after the call ended does not", ended: true, apiErr: &api.APIError{Code: http.StatusNotFound, ClientMsg: "Sandbox sbx not found"}},
+		{name: "a server error in a live call does not", apiErr: &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := live
+			if tt.ended {
+				ctx = ended
+			}
+			apiErr, ok := errors.AsType[*api.APIError](asError(ctx, tt.apiErr))
+			require.True(t, ok)
+			assert.Equal(t, tt.apiErr.ClientMsg, apiErr.ClientMsg)
+			assert.Equal(t, tt.timedOut, errors.Is(apiErr.Err, sharedmiddleware.ErrRequestTimeout))
+		})
+	}
 }
 
 func TestSandboxesPause(t *testing.T) {
@@ -304,6 +339,10 @@ func TestSandboxesPause(t *testing.T) {
 		apiErr, ok := errors.AsType[*api.APIError](err)
 		require.True(t, ok, "%T: %v", err, err)
 		assert.Equal(t, http.StatusTooManyRequests, apiErr.Code)
+		var delayed interface{ RetryAfter() time.Duration }
+		require.ErrorAs(t, apiErr.Err, &delayed)
+		assert.Positive(t, delayed.RetryAfter())
+		assert.Equal(t, time.Duration(delayed.RetryAfter().Seconds())*time.Second, delayed.RetryAfter())
 	})
 }
 
@@ -457,6 +496,7 @@ func TestSandboxesCreate(t *testing.T) {
 		apiErr, ok := errors.AsType[*api.APIError](err)
 		require.True(t, ok, "%T: %v", err, err)
 		assert.Equal(t, http.StatusNotFound, apiErr.Code)
+		require.ErrorIs(t, apiErr.Err, sandboxes.ErrTemplateRefused)
 		assert.Zero(t, start.calls)
 	})
 }

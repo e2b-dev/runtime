@@ -149,7 +149,7 @@ func (o *Orchestrator) reserveStart(ctx context.Context, team *teamtypes.Team, s
 			ClientMsg: fmt.Sprintf(
 				"you have reached the maximum number of concurrent E2B sandboxes (%d). If you need more, "+
 					"please visit 'https://e2b.dev/docs/billing'", limit),
-			Err:       fmt.Errorf("team '%s' has reached the maximum number of sandboxes (%d)", team.ID, limit),
+			Err:       fmt.Errorf("team '%s' has reached the maximum number of sandboxes (%d): %w", team.ID, limit, err),
 			Retryable: apierrors.CanRetry,
 		}
 	case errors.Is(err, sandbox.ErrSandboxKilled):

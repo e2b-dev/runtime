@@ -19,6 +19,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	typesteam "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
@@ -143,7 +144,7 @@ func (a *APIStore) resumeSandbox(ctx context.Context, team *typesteam.Team, sand
 			logger.L().Debug(ctx, "Waiting for sandbox to pause", logger.WithSandboxID(sandboxID))
 			err = backend.WaitForStateChange(ctx, teamID, sandboxID)
 			if errors.Is(err, sandbox.ErrTransitionRestored) {
-				return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox %s is already running", sandboxID)}
+				return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox %s is already running", sandboxID), Err: fmt.Errorf("%w: %w", sandboxes.ErrAlreadyRunning, err)}
 			}
 			if err != nil {
 				telemetry.ReportCriticalError(ctx, "error waiting for sandbox to pause", err,
@@ -151,17 +152,17 @@ func (a *APIStore) resumeSandbox(ctx context.Context, team *typesteam.Team, sand
 					telemetry.WithTeamID(teamID.String()),
 				)
 
-				return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error waiting for sandbox to pause"}
+				return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error waiting for sandbox to pause", Err: err}
 			}
 			// The transition can complete before the wait looks: re-read, a
 			// refused-and-restored pause leaves the sandbox running.
 			if current, getErr := backend.GetSandbox(ctx, teamID, sandboxID); getErr == nil && current.State == sandbox.StateRunning {
-				return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox %s is already running", sandboxID)}
+				return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox %s is already running", sandboxID), Err: fmt.Errorf("resume of '%s' refused after its pause was restored: %w", sandboxID, sandboxes.ErrAlreadyRunning)}
 			}
 		case sandbox.StateKilling:
 			logger.L().Debug(ctx, "Sandbox is being killed, cannot resume", logger.WithSandboxID(sandboxID))
 
-			return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(sandboxID)}
+			return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(sandboxID), Err: fmt.Errorf("resume of '%s' refused: %w", sandboxID, sandbox.ErrSandboxKilled)}
 		case sandbox.StateSnapshotting:
 			return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox snapshot is currently being created for sandbox '%s'", sandboxID)}
 		case sandbox.StateRunning:
@@ -172,7 +173,7 @@ func (a *APIStore) resumeSandbox(ctx context.Context, team *typesteam.Team, sand
 				zap.String("node_id", sandboxData.NodeID),
 			)
 
-			return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox %s is already running", sandboxID)}
+			return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox %s is already running", sandboxID), Err: fmt.Errorf("resume of '%s' refused: %w", sandboxID, sandboxes.ErrAlreadyRunning)}
 		default:
 			telemetry.ReportCriticalError(ctx, "Sandbox is in an unknown state", fmt.Errorf("state: %s", sandboxData.State),
 				telemetry.WithSandboxID(sandboxID),
@@ -197,7 +198,7 @@ func (a *APIStore) resumeSandbox(ctx context.Context, team *typesteam.Team, sand
 			telemetry.WithTeamID(teamID.String()),
 		)
 
-		return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error when getting snapshot"}
+		return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error when getting snapshot", Err: err}
 	}
 
 	if lastSnapshot.Snapshot.TeamID != teamID {

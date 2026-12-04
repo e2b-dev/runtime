@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
@@ -153,10 +155,11 @@ func TestCreateSandboxCore_Errors(t *testing.T) {
 		wantCode int
 		wantMsg  string
 		started  bool
+		refused  bool
 	}{
 		{name: "invalid template reference", template: func(string) string { return "/" }, wantCode: http.StatusBadRequest, wantMsg: "Invalid template reference"},
-		{name: "unknown template", template: func(string) string { return "missing-" + uuid.NewString() }, wantCode: http.StatusNotFound},
-		{name: "unknown tag", template: func(ref string) string { return ref + ":missing" }, wantCode: http.StatusNotFound},
+		{name: "unknown template", template: func(string) string { return "missing-" + uuid.NewString() }, wantCode: http.StatusNotFound, refused: true},
+		{name: "unknown tag", template: func(ref string) string { return ref + ":missing" }, wantCode: http.StatusNotFound, refused: true},
 		{name: "zero timeout", timeout: new(int32(0)), wantCode: http.StatusBadRequest, wantMsg: "Timeout must be greater than 0"},
 		{name: "timeout over the team limit", timeout: new(int32(25 * 3600)), wantCode: http.StatusBadRequest, wantMsg: "Timeout cannot be greater than 24 hours"},
 		{
@@ -185,6 +188,7 @@ func TestCreateSandboxCore_Errors(t *testing.T) {
 			assert.Nil(t, sbx)
 			assert.Equal(t, tt.wantCode, apiErr.Code, apiErr.ClientMsg)
 			assert.Contains(t, apiErr.ClientMsg, tt.wantMsg)
+			assert.Equal(t, tt.refused, errors.Is(apiErr.Err, sandboxes.ErrTemplateRefused))
 			if tt.started {
 				assert.Equal(t, 1, start.calls)
 				assert.Equal(t, apierrors.CanRetry, apiErr.Retryable)

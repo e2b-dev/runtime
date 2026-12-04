@@ -246,6 +246,11 @@ func (e pauseRateLimitedError) retryAfterSeconds() int {
 	return max(int(math.Ceil(e.retryAfter.Seconds())), 1)
 }
 
+// RetryAfter is the Retry-After delay REST sends.
+func (e pauseRateLimitedError) RetryAfter() time.Duration {
+	return time.Duration(e.retryAfterSeconds()) * time.Second
+}
+
 // pauseWithinRateLimit checks the rate limit before RemoveSandbox commits the
 // pause, so a refusal leaves the sandbox running. The pause is pinned to the
 // record the limiter looked at: a request cannot count against, or join, one

@@ -117,6 +117,11 @@ func TestGetSandboxCore(t *testing.T) {
 		require.NotNil(t, apiErr)
 		assert.Equal(t, http.StatusNotFound, apiErr.Code)
 		assert.Equal(t, utils.SandboxNotFoundMsg(sandboxID), apiErr.ClientMsg)
+		require.ErrorIs(t, apiErr.Err, sandbox.ErrSandboxKilled)
+
+		recorder := getSandboxREST(t, f, sandboxID)
+		require.Equal(t, http.StatusNotFound, recorder.Code)
+		assert.Equal(t, utils.SandboxNotFoundMsg(sandboxID), errorMessage(t, recorder))
 	})
 
 	t.Run("an unknown sandbox is not found", func(t *testing.T) {

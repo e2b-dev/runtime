@@ -179,7 +179,7 @@ func (a *APIStore) getSandbox(ctx context.Context, teamInfo *authtypes.Team, id 
 		case sandbox.StateKilling:
 			logger.L().Debug(ctx, "Sandbox is being killed", logger.WithSandboxID(sandboxId))
 
-			return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(id)}
+			return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(id), Err: fmt.Errorf("get of '%s' refused: %w", sandboxId, sandbox.ErrSandboxKilled)}
 		}
 
 		// Sandbox exists and belongs to the team - return running sandbox sbx

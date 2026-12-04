@@ -30,6 +30,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	apiorch "github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	typesteam "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
@@ -184,6 +185,18 @@ type createSandboxParams struct {
 
 // createSandbox runs the shared create flow for the team. Envd access is always secured;
 // the body's secure field is ignored.
+func templateRefusal(apiErr *api.APIError) *api.APIError {
+	if apiErr.Code == http.StatusInternalServerError {
+		apiErr.Retryable = apierrors.CanRetry
+
+		return apiErr
+	}
+	apiErr.Retryable = apierrors.NoRetry
+	apiErr.Err = fmt.Errorf("%w: %w", sandboxes.ErrTemplateRefused, apiErr.Err)
+
+	return apiErr
+}
+
 func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, p createSandboxParams) (*api.Sandbox, *api.APIError) {
 	ctx = apiorch.WithMemoryRoute(ctx, apiorch.MemoryRouteCreate)
 	body := p.NewSandbox
@@ -216,12 +229,8 @@ func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, 
 	if err != nil {
 		apiErr := templatecache.ErrorToAPIError(err, identifier)
 		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when resolving template alias", apiErr.Err, attribute.String("identifier", identifier))
-		apiErr.Retryable = apierrors.NoRetry
-		if apiErr.Code == http.StatusInternalServerError {
-			apiErr.Retryable = apierrors.CanRetry
-		}
 
-		return nil, apiErr
+		return nil, templateRefusal(apiErr)
 	}
 
 	env, build, err := a.templateCache.Get(ctx, aliasInfo.TemplateID, tag, teamInfo.Team.ID, clusterID)
@@ -238,12 +247,8 @@ func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, 
 
 		apiErr := ref.APIError(err)
 		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when getting template", apiErr.Err, telemetry.WithTemplateID(aliasInfo.TemplateID))
-		apiErr.Retryable = apierrors.NoRetry
-		if apiErr.Code == http.StatusInternalServerError {
-			apiErr.Retryable = apierrors.CanRetry
-		}
 
-		return nil, apiErr
+		return nil, templateRefusal(apiErr)
 	}
 
 	telemetry.ReportEvent(ctx, "Checked team access")

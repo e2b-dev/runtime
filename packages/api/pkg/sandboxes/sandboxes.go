@@ -6,6 +6,7 @@ package sandboxes
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,7 +15,13 @@ import (
 // Service runs a team's sandbox lifecycle. Every error is a
 // *httperror.APIError (package
 // github.com/e2b-dev/infra/packages/shared/pkg/apierrors/httperror) carrying
-// the REST status code and the client message.
+// the REST status code and the client message. Its Err wraps
+// ErrTemplateRefused, ErrMaxLifetimeExceeded, ErrAlreadyRunning,
+// sandboxtypes.ErrSandboxKilled (a sandbox being removed) or
+// *sandboxtypes.LimitExceededError (the team's concurrent sandbox limit) for
+// those refusals, and its ErrorCode names placement failures as REST does. An
+// error whose Err implements RetryAfter() time.Duration is retryable after
+// that delay.
 type Service interface {
 	Create(ctx context.Context, teamID uuid.UUID, req CreateSandboxRequest) (Sandbox, error)
 	// Get leaves EnvdAccessToken empty.
@@ -27,6 +34,17 @@ type Service interface {
 	// maximum lifetime, and returns the end time it set.
 	SetTimeout(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (time.Time, error)
 }
+
+// ErrTemplateRefused marks a create refused for its template: not found, not
+// accessible to the team or not available in the team's cluster.
+var ErrTemplateRefused = errors.New("template refused")
+
+// ErrMaxLifetimeExceeded marks a timeout refused because the sandbox is past
+// its maximum lifetime.
+var ErrMaxLifetimeExceeded = errors.New("sandbox max lifetime exceeded")
+
+// ErrAlreadyRunning marks a resume refused because the sandbox is running.
+var ErrAlreadyRunning = errors.New("sandbox already running")
 
 type CreateSandboxRequest struct {
 	TemplateID string

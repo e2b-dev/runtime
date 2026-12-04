@@ -51,7 +51,7 @@ func (s SandboxesService) Create(ctx context.Context, teamID uuid.UUID, req sand
 	defer cancel()
 	ctx, team, apiErr := s.loadTeam(ctx, teamID)
 	if apiErr != nil {
-		return sandboxes.Sandbox{}, asError(apiErr)
+		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
 	params := createSandboxParams{NewSandbox: api.NewSandbox{TemplateID: req.TemplateID}}
 	if req.Timeout > 0 {
@@ -65,7 +65,7 @@ func (s SandboxesService) Create(ctx context.Context, teamID uuid.UUID, req sand
 	}
 	sbx, apiErr := s.store.createSandbox(ctx, team, params)
 	if apiErr != nil {
-		return sandboxes.Sandbox{}, asError(apiErr)
+		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
 
 	return sandboxResult(sbx), nil
@@ -76,11 +76,11 @@ func (s SandboxesService) Get(ctx context.Context, teamID uuid.UUID, sandboxID s
 	defer cancel()
 	ctx, team, apiErr := s.loadTeam(ctx, teamID)
 	if apiErr != nil {
-		return sandboxes.Sandbox{}, asError(apiErr)
+		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
 	detail, apiErr := s.store.getSandbox(ctx, team, sandboxID)
 	if apiErr != nil {
-		return sandboxes.Sandbox{}, asError(apiErr)
+		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
 	var allowPublicAccess *bool
 	if detail.Network != nil {
@@ -88,7 +88,7 @@ func (s SandboxesService) Get(ctx context.Context, teamID uuid.UUID, sandboxID s
 	}
 	trafficAccessToken, apiErr := s.store.accessTokenGenerator.TrafficAccessTokenFor(detail.SandboxID, allowPublicAccess)
 	if apiErr != nil {
-		return sandboxes.Sandbox{}, asError(apiErr)
+		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
 
 	sbx := sandboxDetailResult(detail)
@@ -102,10 +102,10 @@ func (s SandboxesService) Kill(ctx context.Context, teamID uuid.UUID, sandboxID 
 	defer cancel()
 	ctx, _, apiErr := s.loadTeam(ctx, teamID)
 	if apiErr != nil {
-		return asError(apiErr)
+		return asError(ctx, apiErr)
 	}
 
-	return asError(s.store.killSandbox(ctx, teamID, sandboxID))
+	return asError(ctx, s.store.killSandbox(ctx, teamID, sandboxID))
 }
 
 func (s SandboxesService) Pause(ctx context.Context, teamID uuid.UUID, sandboxID string) error {
@@ -113,10 +113,10 @@ func (s SandboxesService) Pause(ctx context.Context, teamID uuid.UUID, sandboxID
 	defer cancel()
 	ctx, _, apiErr := s.loadTeam(ctx, teamID)
 	if apiErr != nil {
-		return asError(apiErr)
+		return asError(ctx, apiErr)
 	}
 
-	return asError(s.store.pauseSandbox(ctx, teamID, sandboxID, pauseOptions{}))
+	return asError(ctx, s.store.pauseSandbox(ctx, teamID, sandboxID, pauseOptions{}))
 }
 
 func (s SandboxesService) Resume(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (sandboxes.Sandbox, error) {
@@ -124,7 +124,7 @@ func (s SandboxesService) Resume(ctx context.Context, teamID uuid.UUID, sandboxI
 	defer cancel()
 	ctx, team, apiErr := s.loadTeam(ctx, teamID)
 	if apiErr != nil {
-		return sandboxes.Sandbox{}, asError(apiErr)
+		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
 	var params resumeSandboxParams
 	if timeout > 0 {
@@ -132,7 +132,7 @@ func (s SandboxesService) Resume(ctx context.Context, teamID uuid.UUID, sandboxI
 	}
 	sbx, apiErr := s.store.resumeSandbox(ctx, team, sandboxID, params)
 	if apiErr != nil {
-		return sandboxes.Sandbox{}, asError(apiErr)
+		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
 
 	return sandboxResult(sbx), nil
@@ -143,11 +143,11 @@ func (s SandboxesService) SetTimeout(ctx context.Context, teamID uuid.UUID, sand
 	defer cancel()
 	ctx, _, apiErr := s.loadTeam(ctx, teamID)
 	if apiErr != nil {
-		return time.Time{}, asError(apiErr)
+		return time.Time{}, asError(ctx, apiErr)
 	}
 	endTime, apiErr := s.store.setSandboxTimeout(ctx, teamID, sandboxID, timeout)
 	if apiErr != nil {
-		return time.Time{}, asError(apiErr)
+		return time.Time{}, asError(ctx, apiErr)
 	}
 
 	return endTime, nil
@@ -183,21 +183,28 @@ func sandboxDetailResult(detail *api.SandboxDetail) sandboxes.Sandbox {
 
 // requestContext bounds a call as the REST API bounds a request.
 func requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeoutCause(ctx, cfg.RequestTimeout, sharedmiddleware.ErrRequestTimeout)
+	return requestContextWithin(ctx, cfg.RequestTimeout)
+}
+
+func requestContextWithin(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeoutCause(ctx, timeout, sharedmiddleware.ErrRequestTimeout)
 }
 
 // asError returns apiErr as an error, nil when apiErr is nil. An error without
-// Err gets its client message as Err, since APIError.Error formats Err.
-func asError(apiErr *api.APIError) error {
+// Err gets its client message as Err, since APIError.Error formats Err. A
+// server error returned after ctx ended carries ctx's cause, which some cores
+// drop.
+func asError(ctx context.Context, apiErr *api.APIError) error {
 	if apiErr == nil {
 		return nil
 	}
-	if apiErr.Err == nil {
-		withErr := *apiErr
+	withErr := *apiErr
+	if withErr.Err == nil {
 		withErr.Err = errors.New(apiErr.ClientMsg)
-
-		return &withErr
+	}
+	if ctx.Err() != nil && apiErr.Code >= http.StatusInternalServerError && !errors.Is(withErr.Err, context.Cause(ctx)) {
+		withErr.Err = errors.Join(withErr.Err, context.Cause(ctx))
 	}
 
-	return apiErr
+	return &withErr
 }
