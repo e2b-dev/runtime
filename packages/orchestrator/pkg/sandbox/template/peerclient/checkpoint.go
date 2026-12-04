@@ -18,6 +18,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/limit"
 	"github.com/e2b-dev/infra/packages/shared/pkg/retry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -42,6 +43,9 @@ var (
 	checkpointReadBytes = utils.Must(meter.Int64Counter("orchestrator.migration.checkpoint.read_bytes",
 		metric.WithDescription("Bytes of migration checkpoint payloads read from the source peer"),
 		metric.WithUnit("By")))
+	checkpointPromotionReopens = utils.Must(meter.Int64Counter("orchestrator.migration.checkpoint.promotion_reopens",
+		metric.WithDescription("Background hugepage streams of a migration checkpoint reopened at demand priority because a guest joined the page"),
+		metric.WithUnit("{reopen}")))
 
 	// checkpointReceiveWait shows what the receive budget costs a range: a
 	// guest waits on the demand ones.
@@ -131,6 +135,9 @@ type CheckpointProvider struct {
 	client    orchestrator.ChunkServiceClient
 	buildID   string
 	bandwidth *CheckpointBandwidth
+	// hugepageMemfile says the checkpoint's memfile is backed by hugepages,
+	// which the chunker fetches a page at a time.
+	hugepageMemfile bool
 }
 
 // NewCheckpointProvider reads buildID, a migration checkpoint, from the peer
@@ -140,6 +147,11 @@ type CheckpointProvider struct {
 func NewCheckpointProvider(owner context.Context, base storage.StorageProvider, client orchestrator.ChunkServiceClient, buildID string, bandwidth *CheckpointBandwidth) *CheckpointProvider {
 	return &CheckpointProvider{StorageProvider: base, ownerDone: owner.Done(), client: client, buildID: buildID, bandwidth: bandwidth}
 }
+
+// UseHugepageMemfile marks the checkpoint's memfile as backed by hugepages:
+// an unpaced background read of it asks for a whole page in one stream. Call
+// before publishing the provider to any readers.
+func (p *CheckpointProvider) UseHugepageMemfile() { p.hugepageMemfile = true }
 
 func (p *CheckpointProvider) OpenBlob(ctx context.Context, path string) (storage.Blob, error) {
 	buildID, name := storage.SplitPath(path)
@@ -326,9 +338,12 @@ type checkpointRangeReader struct {
 
 	// reopen opens a stream of the bytes not yet delivered, under the
 	// context the read was opened with, which every stream of the read
-	// runs under until Close. count records bytes delivered from it.
+	// runs under until Close. count records bytes delivered from it, and
+	// promoted, nil for every other stream, reports that a guest joined the
+	// background page it reads.
 	reopen       func() error
 	count        func(n int)
+	promoted     func() bool
 	cancelStream context.CancelFunc
 	stream       orchestrator.ChunkService_ReadAtBuildSeekableClient
 	cancelOne    context.CancelFunc
@@ -341,7 +356,9 @@ type checkpointRangeReader struct {
 // asks for, and the most one grant of the receive budget covers. The source
 // fixes a stream's priority as it opens, so a read a guest joined takes the
 // guest's priority only at its next stream. A segment is four of the
-// source's messages.
+// source's messages. An unpaced background read of a hugepage memfile asks
+// for a whole page instead, and a guest that joins it gets its priority with
+// a new stream for the rest of the page.
 const checkpointSegment = 256 << 10
 
 // open starts a stream at the first undelivered byte, under the read's
@@ -353,8 +370,13 @@ func (r *checkpointRangeReader) open(ctx context.Context) error {
 	bandwidth := r.seekable.provider.bandwidth
 	paced := bandwidth.paced()
 	end := r.length
+	segment := int64(checkpointSegment)
+	page := !paced && r.seekable.provider.hugepageMemfile && r.seekable.name == storage.MemfileName
+	if page {
+		segment = header.HugepageSize
+	}
 	if paced || storage.IsBackgroundRead(ctx) {
-		end = min(end, r.delivered+checkpointSegment)
+		end = min(end, r.delivered+segment)
 	}
 	if paced {
 		if err := bandwidth.wait(ctx, storage.IsBackgroundRead(ctx), end-r.delivered); err != nil {
@@ -407,6 +429,10 @@ func (r *checkpointRangeReader) open(ctx context.Context) error {
 		r.stream, r.cancelOne, r.segmentEnd = stream, cancel, end
 		attrs := metric.WithAttributes(attribute.String(storage.AttrFileType, r.seekable.name), attribute.Bool("background", background))
 		r.count = func(n int) { checkpointReadBytes.Add(ctx, int64(n), attrs) }
+		r.promoted = nil
+		if page && background {
+			r.promoted = func() bool { return !storage.IsBackgroundRead(ctx) }
+		}
 
 		return nil
 	})
@@ -433,6 +459,17 @@ func (r *checkpointRangeReader) Read(p []byte) (int, error) {
 			if err := r.checkEOF(); err != nil {
 				return 0, err
 			}
+			if err := r.reopen(); err != nil {
+				return 0, err
+			}
+
+			continue
+		}
+		if r.promoted != nil && r.promoted() {
+			// Release the old stream's claim on the source budget before
+			// requesting the remaining bytes at demand priority.
+			checkpointPromotionReopens.Add(context.Background(), 1)
+			r.cancelOne()
 			if err := r.reopen(); err != nil {
 				return 0, err
 			}

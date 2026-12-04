@@ -2,6 +2,7 @@ package peerclient
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
 // fakePeer is the peer that holds a checkpoint, seen through its client.
@@ -37,7 +39,11 @@ type fakePeer struct {
 	// rangesMu orders the requests of concurrent reads.
 	rangesMu sync.Mutex
 	ranges   []*orchestrator.ReadAtBuildSeekableRequest
-	blobs    int
+	// rangeDone close as the range streams end, in ranges' order, and
+	// beforeRange runs as each range stream opens.
+	rangeDone   []<-chan struct{}
+	beforeRange func()
+	blobs       int
 }
 
 // fakeStream shapes one stream. With err or hang it sends cut of the bytes
@@ -123,8 +129,12 @@ func (p *fakePeer) ReadAtBuildSeekable(ctx context.Context, req *orchestrator.Re
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
+	if p.beforeRange != nil {
+		p.beforeRange()
+	}
 	p.rangesMu.Lock()
 	p.ranges = append(p.ranges, req)
+	p.rangeDone = append(p.rangeDone, ctx.Done())
 	p.rangesMu.Unlock()
 	if req.GetName() != storage.MemfileName && req.GetName() != storage.RootfsName {
 		return nil, status.Error(codes.InvalidArgument, "unknown file")
@@ -322,65 +332,166 @@ func TestCheckpointProviderRoutesOnlyItsBuild(t *testing.T) {
 	assert.Equal(t, int64(len(peer.payload)), size)
 }
 
+// A guest that joins a background read gets its priority with the next
+// stream, which reads the rest of the range from the first byte not yet
+// delivered. A segment's stream ends as it began. A hugepage memfile page's
+// stream is given up after the message already received, before the next
+// stream opens. That stream is retried from the same byte, and paced if the
+// receive budget began pacing meanwhile.
 func TestCheckpointBackgroundRangePromotion(t *testing.T) {
 	t.Parallel()
-	cut := int64(checkpointSegment)
-	peer := &fakePeer{payload: checkpointPayload()}
-	size := int64(len(peer.payload))
-	seekable, err := checkpointOf(t, peer).OpenSeekable(t.Context(), memfilePath)
-	require.NoError(t, err)
-	background, promote := storage.WithBackgroundRead(t.Context())
-	reader, _, err := seekable.OpenRangeReader(background, 0, size, nil)
-	require.NoError(t, err)
-	data := make([]byte, size)
-	_, err = io.ReadFull(reader, data[:cut-4096])
-	require.NoError(t, err)
-	promote()
-	_, err = io.ReadFull(reader, data[cut-4096:])
-	require.NoError(t, err)
-	_, err = reader.Close(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, peer.payload, data)
-	require.Len(t, peer.ranges, 2, "the segment under way ends as it began, and one stream reads the rest")
-	assert.True(t, peer.ranges[0].GetBackground())
-	assert.Zero(t, peer.ranges[0].GetOffset())
-	assert.Equal(t, cut, peer.ranges[0].GetLength())
-	assert.False(t, peer.ranges[1].GetBackground())
-	assert.Equal(t, cut, peer.ranges[1].GetOffset())
-	assert.Equal(t, size-cut, peer.ranges[1].GetLength())
+	const page = header.HugepageSize
+	type request struct {
+		offset, length int64
+		background     bool
+	}
+	// The peer sends 1000-byte messages, so when the guest joins a page,
+	// 500 bytes of the fifth message are received and not yet read.
+	bgPage, rest := request{0, page, true}, request{5000, page - 5000, false}
+	var pacedRest []request
+	for off := int64(5000); off < page; off += checkpointSegment {
+		pacedRest = append(pacedRest, request{off, min(checkpointSegment, page-off), false})
+	}
+	for name, tc := range map[string]struct {
+		hugepages      bool
+		length, before int64
+		streams        []fakeStream
+		paceOnPromote  bool
+		want           []request
+	}{
+		"a segment": {
+			length: 1 << 20, before: checkpointSegment - 4096,
+			want: []request{{0, checkpointSegment, true}, {checkpointSegment, 1<<20 - checkpointSegment, false}},
+		},
+		"a hugepage memfile page": {
+			hugepages: true, length: page, before: 4500, want: []request{bgPage, rest},
+		},
+		"a hugepage memfile page whose first demand stream fails": {
+			hugepages: true, length: page, before: 4500, streams: []fakeStream{{}, {err: errPeerUnavailable}},
+			want: []request{bgPage, rest, rest},
+		},
+		"a hugepage memfile page paced after it began": {
+			hugepages: true, length: page, before: 4500, paceOnPromote: true,
+			want: append([]request{bgPage}, pacedRest...),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ended := func(done <-chan struct{}) bool {
+				select {
+				case <-done:
+					return true
+				default:
+					return false
+				}
+			}
+			peer := &fakePeer{payload: bytes.Repeat(checkpointPayload(), 4), streams: tc.streams}
+			bandwidth := NewCheckpointBandwidth()
+			provider := NewCheckpointProvider(t.Context(), storage.NewMockStorageProvider(t), peer, "build-1", bandwidth)
+			if tc.hugepages {
+				provider.UseHugepageMemfile()
+			}
+			seekable, err := provider.OpenSeekable(t.Context(), memfilePath)
+			require.NoError(t, err)
+			background, promote := storage.WithBackgroundRead(t.Context())
+			reader, _, err := seekable.OpenRangeReader(background, 0, tc.length, nil)
+			require.NoError(t, err)
+			data := make([]byte, tc.length)
+			_, err = io.ReadFull(reader, data[:tc.before])
+			require.NoError(t, err)
+			promote()
+			if tc.paceOnPromote {
+				bandwidth.SetBytesPerSecond(1 << 40)
+			}
+			if tc.hugepages {
+				peer.beforeRange = func() {
+					assert.True(t, ended(peer.rangeDone[0]), "the background stream ends before the next opens")
+				}
+			}
+			_, err = io.ReadFull(reader, data[tc.before:])
+			require.NoError(t, err)
+			require.Len(t, peer.rangeDone, len(tc.want))
+			assert.True(t, ended(peer.rangeDone[0]), "the background stream was given up")
+			assert.False(t, ended(peer.rangeDone[len(tc.want)-1]))
+			_, err = reader.Close(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, peer.payload[:tc.length], data)
+			var asked []request
+			for _, req := range peer.ranges {
+				asked = append(asked, request{req.GetOffset(), req.GetLength(), req.GetBackground()})
+			}
+			assert.Equal(t, tc.want, asked)
+		})
+	}
 }
 
-// A paced demand read asks for one segment at a time, so one grant of the
-// budget covers each request, and a broken stream resumes at the first
-// missing byte.
-func TestCheckpointPacedRangeRead(t *testing.T) {
+// A paced read asks for one segment at a time, so one grant of the budget
+// covers each request, and a broken stream resumes at the first missing
+// byte. An unpaced background read asks for one segment at a time too,
+// except for a hugepage memfile, which it asks for a page at a time: the
+// chunker fetches such a memfile a page at a time, so one stream serves each.
+func TestCheckpointRangeSegments(t *testing.T) {
 	t.Parallel()
 
-	const off, length = 4096, 600 << 10
+	const page = header.HugepageSize
 	type request struct{ offset, length int64 }
 	segments := []request{{4096, 262144}, {266240, 262144}, {528384, 90112}}
 	for name, tc := range map[string]struct {
-		streams []fakeStream
-		want    []request
+		unpaced, background, hugepages bool
+		path                           string
+		off, length                    int64
+		streams                        []fakeStream
+		want                           []request
 	}{
 		"one segment per request": {want: segments},
 		"a broken stream resumes for one segment": {
 			streams: []fakeStream{{cut: 5000, err: errPeerUnavailable}},
 			want:    []request{{4096, 262144}, {9096, 262144}, {271240, 262144}, {533384, 85112}},
 		},
+		"a background page of a hugepage memfile takes one stream": {
+			unpaced: true, background: true, hugepages: true, off: page, length: page, want: []request{{page, page}},
+		},
+		"a longer background read of a hugepage memfile asks for a page at a time": {
+			unpaced: true, background: true, hugepages: true, off: 4096, length: 3 << 20,
+			want: []request{{4096, page}, {4096 + page, 1 << 20}},
+		},
+		"a paced background read of a hugepage memfile keeps its segments": {
+			background: true, hugepages: true, want: segments,
+		},
+		"a background read of a memfile with small pages keeps its segments": {
+			unpaced: true, background: true, want: segments,
+		},
+		"a background read of the rootfs keeps its segments": {
+			unpaced: true, background: true, hugepages: true, path: "build-1/" + storage.RootfsName, want: segments,
+		},
+		"a demand read of a hugepage memfile takes one stream": {
+			unpaced: true, hugepages: true, want: []request{{4096, 600 << 10}},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			peer := &fakePeer{payload: checkpointPayload(), streams: tc.streams}
-			provider := NewCheckpointProvider(t.Context(), storage.NewMockStorageProvider(t), peer, "build-1", pacedAt(1<<40))
+			peer := &fakePeer{payload: bytes.Repeat(checkpointPayload(), 4), streams: tc.streams}
+			bandwidth := pacedAt(1 << 40)
+			if tc.unpaced {
+				bandwidth = nil
+			}
+			provider := NewCheckpointProvider(t.Context(), storage.NewMockStorageProvider(t), peer, "build-1", bandwidth)
+			if tc.hugepages {
+				provider.UseHugepageMemfile()
+			}
+			path, off, length := cmp.Or(tc.path, memfilePath), cmp.Or(tc.off, 4096), cmp.Or(tc.length, 600<<10)
+			ctx := t.Context()
+			if tc.background {
+				ctx, _ = storage.WithBackgroundRead(ctx)
+			}
 
-			got, err := readRange(t.Context(), t, provider, memfilePath, off, length)
+			got, err := readRange(ctx, t, provider, path, off, length)
 			require.NoError(t, err)
 			assert.Equal(t, peer.payload[off:off+length], got)
 			var asked []request
 			for _, req := range peer.ranges {
 				asked = append(asked, request{req.GetOffset(), req.GetLength()})
-				assert.False(t, req.GetBackground())
+				assert.Equal(t, tc.background, req.GetBackground())
 			}
 			assert.Equal(t, tc.want, asked)
 		})

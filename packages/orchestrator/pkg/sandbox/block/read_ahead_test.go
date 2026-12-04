@@ -508,7 +508,7 @@ func TestReadAhead_NotForNodeLocalRanges(t *testing.T) {
 
 	u := newRAUpstream(6)
 	c := newRAChunker(t, readAheadFlags(t, 3, 32), storage.RootFSObjectType, u)
-	c.UseNodeLocalRanges()
+	c.UseNodeLocalRanges(false)
 	defer c.Close()
 
 	for idx := range int64(4) {

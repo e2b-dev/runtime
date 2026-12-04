@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -288,7 +289,7 @@ func TestCheckpointCopyWaitsForBothLocalPayloads(t *testing.T) {
 			device, err := sbxtemplate.NewStorage(ctx, store, buildID.String(), fileType, h, provider, metrics)
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, device.Close()) })
-			require.NoError(t, r.allocate(ctx, string(fileType), size, device))
+			require.NoError(t, r.allocate(ctx, string(fileType), size, device, false))
 			path, err := r.payloads[len(r.payloads)-1].diff.CachePath(ctx)
 			require.NoError(t, err)
 			var stat unix.Stat_t
@@ -313,7 +314,7 @@ func TestCheckpointCopyWaitsForBothLocalPayloads(t *testing.T) {
 			assert.Equal(t, want, got)
 		}
 
-		require.NoError(t, r.allocate(ctx, storage.RootfsName, 0, nil))
+		require.NoError(t, r.allocate(ctx, storage.RootfsName, 0, nil, false))
 		require.Empty(t, r.payloads, "an empty payload has no diff to copy")
 		ramBytes := bytes.Repeat([]byte{0xa1}, header.PageSize)
 		diskBytes := append(bytes.Repeat([]byte{0xb2}, header.PageSize), bytes.Repeat([]byte{0xc3}, header.PageSize)...)
@@ -367,6 +368,91 @@ func TestCheckpointCopyWaitsForBothLocalPayloads(t *testing.T) {
 		assertBytes(ram, ramBytes)
 		assertBytes(disk, diskBytes) // Every allowed peer read already ran.
 	})
+}
+
+// The hugepage fetch flag decides once, for the copy, both how this node
+// caches a memfile backed by hugepages and how it asks the source for it.
+// Off, a guest's read takes the 4 MiB chunk it falls in, and the copy reads
+// the rest in 256 KiB background streams. On, a guest's read takes its own
+// page, and the copy reads every other page in one background stream.
+func TestCheckpointHugepageFetchFollowsItsFlag(t *testing.T) {
+	t.Parallel()
+	const page = int64(header.HugepageSize)
+	type request struct {
+		offset, length int64
+		background     bool
+	}
+	var segments []request
+	for off := 2 * page; off < 3*page; off += 256 << 10 {
+		segments = append(segments, request{off, 256 << 10, true})
+	}
+	payload := make([]byte, 3*page)
+	for i := range payload {
+		payload[i] = byte(i*7 + i>>12 + i>>21)
+	}
+	for name, tc := range map[string]struct {
+		on   bool
+		want []request
+	}{
+		"off": {want: append([]request{{0, 2 * page, false}}, segments...)},
+		"on":  {on: true, want: []request{{page, page, false}, {0, page, true}, {2 * page, page, true}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			source := ldtestdata.DataSource()
+			source.Update(source.Flag(featureflags.MigrationCheckpointHugepageFetch.Key()).VariationForAll(tc.on))
+			flags, err := featureflags.NewClientWithDatasource(source)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = flags.Close(t.Context()) })
+			ctx := t.Context()
+
+			buildID := uuid.New()
+			var askedMu sync.Mutex
+			var asked []request
+			peer := orchestratormocks.NewMockChunkServiceClient(t)
+			peer.EXPECT().GetBuildFileSize(mock.Anything, &orchestrator.GetBuildFileSizeRequest{BuildId: buildID.String(), Name: storage.MemfileName}).
+				Return(&orchestrator.GetBuildFileSizeResponse{TotalSize: 3 * page}, nil).Once()
+			peer.EXPECT().ReadAtBuildSeekable(mock.Anything, mock.Anything).RunAndReturn(
+				func(_ context.Context, req *orchestrator.ReadAtBuildSeekableRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[orchestrator.ReadAtBuildSeekableResponse], error) {
+					askedMu.Lock()
+					asked = append(asked, request{req.GetOffset(), req.GetLength(), req.GetBackground()})
+					askedMu.Unlock()
+					stream := orchestratormocks.NewMockChunkService_ReadAtBuildSeekableClient(t)
+					stream.EXPECT().Recv().Return(&orchestrator.ReadAtBuildSeekableResponse{Data: payload[req.GetOffset() : req.GetOffset()+req.GetLength()]}, nil).Once()
+					stream.EXPECT().Recv().Return(nil, io.EOF).Once()
+
+					return stream, nil
+				})
+			provider := peerclient.NewCheckpointProvider(ctx, nil, peer, buildID.String(), peerclient.NewCheckpointBandwidth())
+			h, err := header.NewHeader(&header.Metadata{
+				Version: header.MetadataVersionV5, BuildId: buildID, BaseBuildId: buildID,
+				Size: uint64(len(payload)), BlockSize: uint64(page), Generation: 1,
+			}, nil)
+			require.NoError(t, err)
+			hugepageChunks := (&Server{featureFlags: flags}).useHugepageFetch(ctx, provider, h)
+			assert.Equal(t, tc.on, hugepageChunks)
+
+			store, err := build.NewDiffStore(cfg.Config{}, flags, t.TempDir(), time.Hour, 0)
+			require.NoError(t, err)
+			metrics, err := blockmetrics.NewMetrics(noop.NewMeterProvider())
+			require.NoError(t, err)
+			device, err := sbxtemplate.NewStorage(ctx, store, buildID.String(), build.Memfile, h, provider, metrics)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, device.Close()) })
+			r := &postCopyRestore{buildID: buildID}
+			require.NoError(t, r.allocate(ctx, storage.MemfileName, int64(len(payload)), device, hugepageChunks))
+
+			// A guest reads in the second page before the copy starts.
+			_, err = device.ReadAt(ctx, make([]byte, header.PageSize), page+header.PageSize)
+			require.NoError(t, err)
+			require.True(t, r.copyPayload(ctx, r.payloads[0]))
+			got := make([]byte, len(payload))
+			_, err = device.ReadAt(ctx, got, 0)
+			require.NoError(t, err)
+			assert.Equal(t, payload, got)
+			assert.Equal(t, tc.want, asked, "each byte of the payload was asked for once")
+		})
+	}
 }
 
 func TestRestoreWaitsForCapacityUntilItsDeadline(t *testing.T) {

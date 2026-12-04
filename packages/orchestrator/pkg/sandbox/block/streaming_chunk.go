@@ -18,6 +18,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block/metrics"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
@@ -48,6 +49,9 @@ type Chunker struct {
 
 	readAhead readAhead
 	nodeLocal bool
+	// hugepageChunks has a node-local memfile backed by hugepages fetched a
+	// page at a time.
+	hugepageChunks bool
 }
 
 func NewChunker(
@@ -78,9 +82,12 @@ func NewChunker(
 }
 
 // UseNodeLocalRanges marks the chunker as fetching a node-local diff: one
-// background scanner copies it, so general read-ahead is off. Call before
-// publishing the chunker to any readers.
-func (c *Chunker) UseNodeLocalRanges() { c.nodeLocal = true }
+// background scanner copies it, so general read-ahead is off. With
+// hugepageChunks, a memfile backed by hugepages, it fetches a page at a time.
+// Call before publishing the chunker to any readers.
+func (c *Chunker) UseNodeLocalRanges(hugepageChunks bool) {
+	c.nodeLocal, c.hugepageChunks = true, hugepageChunks
+}
 
 // ReadAt and Slice take {upstream, ft} as a paired snapshot from the caller.
 // The caller is responsible for keeping them consistent.
@@ -476,10 +483,6 @@ func (c *Chunker) releaseSession(s *fetchSession) {
 	}
 }
 
-// locateChunk returns the aligned (offset, length) of the chunk containing off.
-// For compressed data the frame table defines chunk boundaries; for
-// uncompressed data chunks are MemoryChunkSize-aligned (for backwards
-// compatibility) and clamped to file size.
 // storedLen returns how many bytes the chunk at off occupies in storage: its
 // compressed frame, or length itself when the data is uncompressed.
 func storedLen(ft *storage.FrameTable, off, length int64) int64 {
@@ -494,6 +497,12 @@ func storedLen(ft *storage.FrameTable, off, length int64) int64 {
 	return int64(r.Length)
 }
 
+// locateChunk returns the aligned (offset, length) of the chunk containing off.
+// For compressed data the frame table defines chunk boundaries; for
+// uncompressed data chunks are MemoryChunkSize-aligned (for backwards
+// compatibility) and clamped to file size. A node-local memfile fetched in
+// hugepage chunks has one chunk per page, so a guest's fault of one page does
+// not wait for the background copy of the page next to it.
 func (c *Chunker) locateChunk(off int64, ft *storage.FrameTable) (chunkOff, chunkLen int64, err error) {
 	if ft.IsCompressed() {
 		r, err := ft.LocateUncompressed(off)
@@ -504,9 +513,13 @@ func (c *Chunker) locateChunk(off int64, ft *storage.FrameTable) (chunkOff, chun
 		return r.Offset, int64(r.Length), nil
 	}
 
-	chunkOff = (off / storage.MemoryChunkSize) * storage.MemoryChunkSize
+	chunkSize := int64(storage.MemoryChunkSize)
+	if c.hugepageChunks {
+		chunkSize = header.HugepageSize
+	}
+	chunkOff = (off / chunkSize) * chunkSize
 
-	return chunkOff, min(int64(storage.MemoryChunkSize), c.size-chunkOff), nil
+	return chunkOff, min(chunkSize, c.size-chunkOff), nil
 }
 
 func (c *Chunker) Close() error {

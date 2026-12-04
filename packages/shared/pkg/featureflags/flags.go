@@ -467,6 +467,11 @@ var (
 	// disk payload ranges on each target worker. A nonpositive value leaves
 	// them unpaced.
 	MigrationCheckpointReceiveMiBps = NewIntFlag("migration-checkpoint-receive-mibps", 0)
+	// MigrationCheckpointHugepageFetch has a post-copy target fetch a memfile
+	// backed by hugepages a page at a time, and each page the background copy
+	// reads in one unpaced stream. Off, the target fetches 4 MiB chunks, and
+	// the background copy reads them in 256 KiB streams.
+	MigrationCheckpointHugepageFetch = NewBoolFlag("migration-checkpoint-hugepage-fetch", false)
 
 	// DeferRootfsExportFlag moves the rootfs diff seal (the reflink, which forces a
 	// synchronous host->NVMe writeback) off the pause critical path. On the

@@ -524,10 +524,11 @@ func waitTransitionBackoff(ctx context.Context, transErr *storage.PeerTransition
 
 // CreateNodeLocalDiff creates the diff of this file's own build outside the
 // evictable store, for a build no storage holds. The caller sets it on the
-// unpublished template, before any reads may start.
-func (b *File) CreateNodeLocalDiff(ctx context.Context) (Diff, error) {
+// unpublished template, before any reads may start. With hugepageChunks, for
+// a memfile backed by hugepages, the diff is fetched a page at a time.
+func (b *File) CreateNodeLocalDiff(ctx context.Context, hugepageChunks bool) (Diff, error) {
 	buildID := b.Header().Metadata.BuildId
-	diff, err := b.createDiff(ctx, buildID, true)
+	diff, err := b.createDiff(ctx, buildID, true, hugepageChunks)
 	if err != nil {
 		return nil, err
 	}
@@ -575,6 +576,6 @@ func (b *File) getBuild(ctx context.Context, buildID uuid.UUID) (Diff, error) {
 	key := GetDiffStoreKey(buildID.String(), b.fileType)
 
 	return b.store.GetOrCreate(ctx, key, func(ctx context.Context) (Diff, error) {
-		return b.createDiff(ctx, buildID, false)
+		return b.createDiff(ctx, buildID, false, false)
 	})
 }

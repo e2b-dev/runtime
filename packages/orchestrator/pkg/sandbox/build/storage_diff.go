@@ -139,7 +139,7 @@ func newStorageDiff(
 	return d, nil
 }
 
-func (b *File) createDiff(ctx context.Context, buildID uuid.UUID, nodeLocal bool) (Diff, error) {
+func (b *File) createDiff(ctx context.Context, buildID uuid.UUID, nodeLocal, hugepageChunks bool) (Diff, error) {
 	h := b.Header()
 	blockSize := int64(h.Metadata.BlockSize)
 
@@ -268,7 +268,7 @@ func (b *File) createDiff(ctx context.Context, buildID uuid.UUID, nodeLocal bool
 
 	if nodeLocal {
 		// No storage object exists for this layer or could carry a tombstone.
-		d.chunker.UseNodeLocalRanges()
+		d.chunker.UseNodeLocalRanges(hugepageChunks)
 	} else {
 		d.startSoftDeleteCheck(context.WithoutCancel(ctx))
 	}

@@ -38,7 +38,8 @@ import (
 
 const (
 	// copyChunkSize is what the background copy fetches at once: one chunk
-	// of an uncompressed payload, the unit a guest's read fetches too.
+	// of an uncompressed payload, the unit a guest's read fetches too, or two
+	// pages of a memfile fetched a hugepage at a time, one after the other.
 	copyChunkSize = storage.MemoryChunkSize
 	// copyRetryMax caps the wait between retries for capacity, a missing
 	// chunk, or delivery of a confirmation.
@@ -274,6 +275,7 @@ func (s *Server) installCheckpoint(ctx context.Context, buildID uuid.UUID) (_ *p
 	if err != nil {
 		return nil, fmt.Errorf("memfile: %w", err)
 	}
+	hugepageChunks := s.useHugepageFetch(ctx, checkpoint, memfileHeader)
 	rootfsHeader, rootfsSize, err := readCheckpointPayload(ctx, checkpoint, paths.RootfsHeader(), paths.DataFile(storage.RootfsName, storage.CompressionNone))
 	if err != nil {
 		return nil, fmt.Errorf("rootfs: %w", err)
@@ -314,14 +316,14 @@ func (s *Server) installCheckpoint(ctx context.Context, buildID uuid.UUID) (_ *p
 	if err != nil {
 		return nil, fmt.Errorf("memfile: %w", err)
 	}
-	if err := r.allocate(ctx, storage.MemfileName, memfileSize, memfile); err != nil {
+	if err := r.allocate(ctx, storage.MemfileName, memfileSize, memfile, hugepageChunks); err != nil {
 		return nil, fmt.Errorf("memfile: %w", err)
 	}
 	rootfs, err := template.Rootfs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("rootfs: %w", err)
 	}
-	if err := r.allocate(ctx, storage.RootfsName, rootfsSize, rootfs); err != nil {
+	if err := r.allocate(ctx, storage.RootfsName, rootfsSize, rootfs, false); err != nil {
 		return nil, fmt.Errorf("rootfs: %w", err)
 	}
 
@@ -347,10 +349,23 @@ func readCheckpointPayload(ctx context.Context, checkpoint storage.StorageProvid
 	return h, size, nil
 }
 
+// useHugepageFetch reports whether this copy fetches the checkpoint's
+// memfile a hugepage at a time, and if so has the checkpoint's background
+// reads of it ask for a whole page. It decides once, before any read.
+func (s *Server) useHugepageFetch(ctx context.Context, checkpoint *peerclient.CheckpointProvider, memfileHeader *header.Header) bool {
+	if memfileHeader.Metadata.BlockSize != header.HugepageSize || !s.featureFlags.BoolFlag(ctx, featureflags.MigrationCheckpointHugepageFetch) {
+		return false
+	}
+	checkpoint.UseHugepageMemfile()
+
+	return true
+}
+
 // allocate creates the diff of the named payload, which no eviction removes
 // until close, and allocates its file whole, so a copy never runs out of
-// space once the guest runs. An empty payload has no diff.
-func (r *postCopyRestore) allocate(ctx context.Context, name string, size int64, device block.ReadonlyDevice) error {
+// space once the guest runs. An empty payload has no diff. With
+// hugepageChunks the diff is fetched a hugepage at a time.
+func (r *postCopyRestore) allocate(ctx context.Context, name string, size int64, device block.ReadonlyDevice, hugepageChunks bool) error {
 	if size == 0 {
 		return nil
 	}
@@ -358,7 +373,7 @@ func (r *postCopyRestore) allocate(ctx context.Context, name string, size int64,
 	if !ok {
 		return errors.New("the device reads no layers")
 	}
-	diff, err := storageDevice.CreateNodeLocalDiff(ctx)
+	diff, err := storageDevice.CreateNodeLocalDiff(ctx, hugepageChunks)
 	if err != nil {
 		return err
 	}

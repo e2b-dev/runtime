@@ -728,7 +728,7 @@ func TestNodeLocalDiffServesItsBuildOutsideTheStore(t *testing.T) {
 	f := NewFile(h, store, Memfile, provider, m)
 
 	require.False(t, f.NodeLocalDiffPending())
-	_, err = f.CreateNodeLocalDiff(t.Context())
+	_, err = f.CreateNodeLocalDiff(t.Context(), false)
 	require.NoError(t, err)
 	require.True(t, f.NodeLocalDiffPending())
 

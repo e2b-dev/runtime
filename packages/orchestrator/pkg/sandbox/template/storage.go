@@ -157,9 +157,9 @@ func (d *Storage) PageResident(ctx context.Context, off int64) (resident, known 
 var _ block.NodeLocalDevice = (*Storage)(nil)
 
 // CreateNodeLocalDiff creates the node-local diff of this build, before its
-// first reader.
-func (d *Storage) CreateNodeLocalDiff(ctx context.Context) (build.Diff, error) {
-	return d.source.CreateNodeLocalDiff(ctx)
+// first reader, fetched a hugepage at a time with hugepageChunks.
+func (d *Storage) CreateNodeLocalDiff(ctx context.Context, hugepageChunks bool) (build.Diff, error) {
+	return d.source.CreateNodeLocalDiff(ctx, hugepageChunks)
 }
 
 func (d *Storage) NodeLocalDiffPending() bool { return d.source.NodeLocalDiffPending() }

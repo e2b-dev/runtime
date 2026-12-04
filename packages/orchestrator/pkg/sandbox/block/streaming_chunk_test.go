@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
 	"golang.org/x/sync/errgroup"
@@ -715,7 +717,7 @@ func TestNodeLocalChunkDemandJoinsBackgroundFetch(t *testing.T) {
 	opened := make(chan context.Context, 2)
 	probe := nodeLocalSeekableProbe{RangeOpener: upstream, fetchContext: opened}
 	chunker := newTestChunker(t, int64(len(data)))
-	chunker.UseNodeLocalRanges()
+	chunker.UseNodeLocalRanges(false)
 	t.Cleanup(func() { _ = chunker.Close() })
 	t.Cleanup(func() {
 		select {
@@ -784,7 +786,7 @@ func TestNodeLocalChunkLastBlockWaitsForTheStreamsEnd(t *testing.T) {
 			t.Parallel()
 			c := newTestChunker(t, int64(len(data)))
 			if nodeLocal {
-				c.UseNodeLocalRanges()
+				c.UseNodeLocalRanges(false)
 			}
 			defer c.Close()
 
@@ -809,7 +811,7 @@ func TestNodeLocalPrefetchWaitsForChunkCompletion(t *testing.T) {
 	ended := errors.New("stream ended without its status")
 	for _, background := range []bool{true, false} {
 		c := newTestChunker(t, int64(len(data)))
-		c.UseNodeLocalRanges()
+		c.UseNodeLocalRanges(false)
 		ctx := t.Context()
 		if background {
 			ctx, _ = storage.WithBackgroundRead(ctx)
@@ -855,7 +857,7 @@ func TestNodeLocalDemandBudgetSurvivesAnExpiringBackgroundFetch(t *testing.T) {
 				data := makeTestData(testFileSize)
 				upstream := &expiringBackgroundProbe{RangeOpener: &fakeSeekable{data: data}, first: make(chan struct{}), second: make(chan struct{}), delay: retryDelay}
 				c := newTestChunker(t, int64(len(data)))
-				c.UseNodeLocalRanges()
+				c.UseNodeLocalRanges(false)
 				c.fetchTimeout = 60 * time.Millisecond
 				defer c.Close()
 
@@ -885,6 +887,133 @@ func TestNodeLocalDemandBudgetSurvivesAnExpiringBackgroundFetch(t *testing.T) {
 					synctest.Wait()
 				}
 			})
+		})
+	}
+}
+
+// openedRange is a range a chunker asked its upstream for, and whether a
+// background read asked for it.
+type openedRange struct {
+	off, length int64
+	background  bool
+}
+
+// heldPageOpener serves data and records every range it opens. A range at
+// offset 0 opens only once release closes. With err, a range that reaches
+// past failPast ends with err after its bytes.
+type heldPageOpener struct {
+	data     []byte
+	release  chan struct{}
+	failPast int64
+	err      error
+
+	mu     sync.Mutex
+	ranges []openedRange
+}
+
+func (o *heldPageOpener) OpenRangeReader(ctx context.Context, off, length int64, _ *storage.FrameTable) (storage.RangeReader, storage.Source, error) {
+	o.mu.Lock()
+	o.ranges = append(o.ranges, openedRange{off: off, length: length, background: storage.IsBackgroundRead(ctx)})
+	o.mu.Unlock()
+	if off == 0 {
+		<-o.release
+	}
+	r := bytes.NewReader(o.data[off : off+length])
+	if o.err != nil && off+length > o.failPast {
+		return endFailingReader{Reader: r, err: o.err}, storage.SourcePeer, nil
+	}
+
+	return storage.NewRangeReader(io.NopCloser(r)), storage.SourcePeer, nil
+}
+
+// A node-local memfile fetched in hugepage chunks is fetched a page at a
+// time. While the background copy holds the first page in flight, a guest's
+// read of the second page fetches it on its own, and a guest's read of the
+// first page shares the copy's fetch. Without hugepage chunks, and for a
+// stored memfile, the chunks are 4 MiB.
+func TestNodeLocalHugepageMemfileFetchesEachPage(t *testing.T) {
+	t.Parallel()
+	const page = int64(header.HugepageSize)
+	data := makeTestData(2 * header.HugepageSize)
+	for name, tc := range map[string]struct {
+		nodeLocal, hugepageChunks bool
+	}{
+		"node-local in hugepage chunks": {nodeLocal: true, hugepageChunks: true},
+		"node-local in 4 MiB chunks":    {nodeLocal: true},
+		"stored":                        {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				c, err := NewChunker(&featureflags.Client{}, int64(len(data)), page, t.TempDir()+"/cache", newTestMetrics(t), storage.MemfileObjectType, "test-build")
+				require.NoError(t, err)
+				defer c.Close()
+				if tc.nodeLocal {
+					c.UseNodeLocalRanges(tc.hugepageChunks)
+				}
+				upstream := &heldPageOpener{data: data, release: make(chan struct{})}
+				release := sync.OnceFunc(func() { close(upstream.release) })
+				defer release()
+				read := func(ctx context.Context, off, length int64) chan error {
+					done := make(chan error, 1)
+					go func() {
+						got, err := c.Slice(ctx, off, length, upstream, nil)
+						if err == nil && !bytes.Equal(data[off:off+length], got) {
+							err = fmt.Errorf("wrong bytes at %d", off)
+						}
+						done <- err
+					}()
+
+					return done
+				}
+
+				background, _ := storage.WithBackgroundRead(t.Context())
+				copied := read(background, 0, int64(len(data)))
+				synctest.Wait()
+				first := read(t.Context(), header.PageSize, header.PageSize)
+				second := read(t.Context(), page+header.PageSize, header.PageSize)
+				synctest.Wait()
+				assert.Equal(t, tc.hugepageChunks, len(second) == 1, "the second page arrived while the first was in flight")
+				assert.Empty(t, first, "the first page waits for the copy's fetch of it")
+				release()
+				require.NoError(t, <-copied)
+				require.NoError(t, <-first)
+				require.NoError(t, <-second)
+
+				want := []openedRange{{off: 0, length: 2 * page, background: true}}
+				if tc.hugepageChunks {
+					want = []openedRange{{off: 0, length: page, background: true}, {off: page, length: page}}
+				}
+				assert.Equal(t, want, upstream.ranges, "one range for each chunk")
+				assert.True(t, c.IsCached(t.Context(), 0, int64(len(data))))
+			})
+		})
+	}
+}
+
+// When the stream of the second page fails, the background copy's read of
+// both pages fails with it. Only a first page fetched in a chunk of its own
+// is held.
+func TestNodeLocalHugepageChunkFailureKeepsTheEarlierPage(t *testing.T) {
+	t.Parallel()
+	const page = int64(header.HugepageSize)
+	data := makeTestData(2 * header.HugepageSize)
+	ended := errors.New("the stream ended without its status")
+	for name, hugepageChunks := range map[string]bool{"hugepage chunks": true, "4 MiB chunks": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, err := NewChunker(&featureflags.Client{}, int64(len(data)), page, t.TempDir()+"/cache", newTestMetrics(t), storage.MemfileObjectType, "test-build")
+			require.NoError(t, err)
+			defer c.Close()
+			c.UseNodeLocalRanges(hugepageChunks)
+			upstream := &heldPageOpener{data: data, release: make(chan struct{}), failPast: page, err: ended}
+			close(upstream.release)
+
+			background, _ := storage.WithBackgroundRead(t.Context())
+			_, err = c.Slice(background, 0, int64(len(data)), upstream, nil)
+			require.ErrorIs(t, err, ended)
+			assert.Equal(t, hugepageChunks, c.IsCached(t.Context(), 0, page), "the first page is held")
+			assert.False(t, c.IsCached(t.Context(), page, page), "the failed page is not held")
 		})
 	}
 }
