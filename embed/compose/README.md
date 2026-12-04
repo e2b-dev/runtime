@@ -212,7 +212,7 @@ this order; the last applies at any size:
 
 | Limit | Default | What you see when you reach it | To change it |
 |-------|---------|--------------------------------|--------------|
-| Sandboxes the memory pool holds | `HUGEPAGES` times 2 MiB divided by the sandbox's memory: 8 of `base` | a `500: Failed to place sandbox` that names the sandbox's size ([Requirements](#requirements)) | `HUGEPAGES` in `.env` |
+| Sandboxes the memory pool holds | `HUGEPAGES` times 2 MiB divided by the sandbox's memory: 8 of `base` | the create is refused at once with `503: Failed to place sandbox: not enough capacity` ([Requirements](#requirements)) | `HUGEPAGES` in `.env` |
 | Sandboxes the team runs at once | 10 | a 429 whose message says `you have reached the maximum number of concurrent E2B sandboxes (10)` | the database rows below |
 | Sandbox lifetime | 1 hour | `400: Timeout cannot be greater than 1 hours`; a timeout extended later is cut at one hour from the start, without an error | the database rows below |
 | NBD devices | `NBDS_MAX`, 64 | a create waits for a device, then fails ([Everyday commands](#everyday-commands)) | `NBDS_MAX` in `.env`, before the module loads |
@@ -221,7 +221,7 @@ this order; the last applies at any size:
 | Sandboxes starting at once | 3 | the creates past three are retried until one of the three finishes, for up to 70 seconds, then the same 503 | `MAX_STARTING_INSTANCES_PER_NODE` in `.env` |
 
 The JavaScript SDK stops waiting after 60 seconds by default
-(`requestTimeoutMs`), so it reports a timeout in place of those two 503s.
+(`requestTimeoutMs`), so it reports a timeout in place of the last two 503s.
 
 The team's two limits have no setting. They are in the stack's own Postgres:
 one row of defaults, and, on an install upgraded from an early release, a row
