@@ -36,7 +36,7 @@ var (
 	errNodeUnknown     = fmt.Errorf("%w: the node is unknown", errNodeUnavailable)
 )
 
-// migrationNodes allows a source that is ready or draining existing work.
+// migrationNodes allows a ready, standby, draining, or shutting-down source.
 // The target must accept new requests, run in a different process, have
 // a matching CPU, carry requiredLabels when filterByLabels is set, and pass
 // the same memory admission as a create.
@@ -44,7 +44,8 @@ func (o *Orchestrator) migrationNodes(ctx context.Context, sbx sandbox.Sandbox, 
 	source, err := o.migrationNode(sbx.ClusterID, sbx.NodeID, func(n *nodemanager.Node) bool {
 		status := n.Status()
 
-		return status == api.NodeStatusReady || status == api.NodeStatusDraining || status == api.NodeStatusShuttingDown
+		return status == api.NodeStatusReady || status == api.NodeStatusStandby ||
+			status == api.NodeStatusDraining || status == api.NodeStatusShuttingDown
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("source: %w", err)

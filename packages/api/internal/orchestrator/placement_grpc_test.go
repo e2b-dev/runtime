@@ -485,6 +485,19 @@ func TestPlacementTargetFeatureFloor(t *testing.T) {
 	require.NoError(t, move(plain, cpuOld), "a sandbox that needed no gated capability moves anywhere")
 }
 
+func TestPlacementStandbySource(t *testing.T) {
+	t.Parallel()
+	h, service := localPlacementHarness(t)
+	h.node(h.source.ID, api.NodeStatusStandby, nodemanager.WithServiceInstanceID(uuid.NewString()))
+	sbx := h.running(t)
+	client := placementClient(t, service, mtls.Peer{ID: placementCaller, ChainVerified: true}, nil)
+	_, err := client.GetSandboxPlacement(t.Context(), placementpb.GetSandboxPlacementRequest_builder{
+		TeamId: sbx.TeamID.String(), SandboxId: sbx.SandboxID, ExpectedExecutionId: sbx.ExecutionID,
+		ExpectedSourceNodeId: sbx.NodeID, TargetNodeId: h.target.ID,
+	}.Build())
+	require.NoError(t, err)
+}
+
 // Every refusal names its reason: the caller shows it to the operator.
 func TestPlacementRefusals(t *testing.T) {
 	t.Parallel()
@@ -497,6 +510,7 @@ func TestPlacementRefusals(t *testing.T) {
 		"remote":               {codes.FailedPrecondition, "local cluster"},
 		"unknown":              {codes.NotFound, "unknown"},
 		"unhealthy source":     {codes.FailedPrecondition, "is unhealthy"},
+		"standby target":       {codes.FailedPrecondition, "is standby"},
 		"draining target":      {codes.FailedPrecondition, "is draining"},
 		"shutting down target": {codes.FailedPrecondition, "is shutting_down"},
 		"cpu":                  {codes.FailedPrecondition, "CPU differs"},
@@ -519,6 +533,8 @@ func TestPlacementRefusals(t *testing.T) {
 				req.SetTargetNodeId("node-" + uuid.NewString())
 			case "unhealthy source":
 				h.node(h.source.ID, api.NodeStatusUnhealthy, nodemanager.WithServiceInstanceID(uuid.NewString()))
+			case "standby target":
+				h.node(h.target.ID, api.NodeStatusStandby, nodemanager.WithServiceInstanceID(uuid.NewString()))
 			case "draining target":
 				h.node(h.target.ID, api.NodeStatusDraining, nodemanager.WithServiceInstanceID(uuid.NewString()))
 			case "shutting down target":
