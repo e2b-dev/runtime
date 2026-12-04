@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.1 (2026-12-04)
+
+
+### Bug Fixes
+
+* **envd:** count clean page cache as reclaimable for a memory shrink, active or not (94827ec)
+
 ## 0.13.0 (2026-12-03)
 
 
