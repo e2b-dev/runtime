@@ -944,6 +944,7 @@ components:
     SandboxOnTimeout:
       type: string
       description: Action taken when the sandbox times out.
+      default: kill
       enum:
         - kill
         - pause
