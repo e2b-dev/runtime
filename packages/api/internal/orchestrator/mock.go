@@ -17,8 +17,11 @@ func NewTestOrchestrator(nodes ...*nodemanager.Node) *Orchestrator {
 	return o
 }
 
-// NewTestOrchestratorWithStore holds only the given sandbox store, for handler
-// tests that read or claim sandboxes.
-func NewTestOrchestratorWithStore(store *sandbox.Store) *Orchestrator {
-	return &Orchestrator{nodes: smap.New[*nodemanager.Node](), sandboxStore: store}
+// NewTestOrchestratorWithStore holds only the given sandbox store and nodes,
+// for handler tests that read, claim or update sandboxes.
+func NewTestOrchestratorWithStore(store *sandbox.Store, nodes ...*nodemanager.Node) *Orchestrator {
+	o := NewTestOrchestrator(nodes...)
+	o.sandboxStore = store
+
+	return o
 }

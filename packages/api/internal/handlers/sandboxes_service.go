@@ -138,6 +138,21 @@ func (s SandboxesService) Resume(ctx context.Context, teamID uuid.UUID, sandboxI
 	return sandboxResult(sbx), nil
 }
 
+func (s SandboxesService) SetTimeout(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (time.Time, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, _, apiErr := s.loadTeam(ctx, teamID)
+	if apiErr != nil {
+		return time.Time{}, asError(apiErr)
+	}
+	endTime, apiErr := s.store.setSandboxTimeout(ctx, teamID, sandboxID, timeout)
+	if apiErr != nil {
+		return time.Time{}, asError(apiErr)
+	}
+
+	return endTime, nil
+}
+
 func sandboxResult(sbx *api.Sandbox) sandboxes.Sandbox {
 	return sandboxes.Sandbox{
 		SandboxID:          sbx.SandboxID,

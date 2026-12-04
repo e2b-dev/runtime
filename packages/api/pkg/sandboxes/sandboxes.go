@@ -23,6 +23,9 @@ type Service interface {
 	Pause(ctx context.Context, teamID uuid.UUID, sandboxID string) error
 	// Resume resumes a paused sandbox; a zero timeout is the REST default.
 	Resume(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (Sandbox, error)
+	// SetTimeout makes a running sandbox end timeout from now, capped at its
+	// maximum lifetime, and returns the end time it set.
+	SetTimeout(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (time.Time, error)
 }
 
 type CreateSandboxRequest struct {
