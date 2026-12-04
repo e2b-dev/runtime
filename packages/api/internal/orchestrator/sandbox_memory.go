@@ -252,6 +252,18 @@ func (o *Orchestrator) CheckSandboxMemory(
 	return nil
 }
 
+// CheckInheritedSize refuses a create that names no cpuCount or memoryMB when
+// the team cannot start the size the sandbox inherits from build, with the
+// decisions CreateSandbox makes. It records nothing.
+func CheckInheritedSize(ctx context.Context, flags *featureflags.Client, team *teamtypes.Team, build queries.EnvBuild) *api.APIError {
+	if _, _, apiErr := pickSandboxVcpu(ctx, flags, team, build, nil); apiErr != nil {
+		return apiErr
+	}
+	_, _, apiErr := pickSandboxMemory(ctx, flags, team, build, nil, true)
+
+	return apiErr
+}
+
 // BuildStartMemoryMB is the memory a start from a build runs with when it names
 // no size, and whether the API knows it. A build without a memory maximum runs
 // at boot RAM. One with a maximum records the size in start_memory_mb: boot RAM

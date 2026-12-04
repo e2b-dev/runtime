@@ -1,13 +1,10 @@
 package idempotency
 
 import (
-	"fmt"
-
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
-	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 )
 
@@ -36,22 +33,12 @@ func middleware(store store, flags *featureflags.Client) gin.HandlerFunc {
 			return
 		}
 
-		// Both are configuration faults: a retry cannot clear them.
-		retentionSeconds, err := flags.IntFlagWithError(ctx, featureflags.APIIdempotencyTTLSeconds)
-		if err != nil {
-			unavailable(c, err, apierrors.NoRetry)
+		e, apiErr := newExecutor(ctx, store, flags, team.ID.String(), values[0])
+		if apiErr != nil {
+			abort(c, apiErr)
 
 			return
 		}
-		if retentionSeconds <= 0 {
-			unavailable(c, fmt.Errorf("%s must be greater than zero", featureflags.APIIdempotencyTTLSeconds.Key()), apierrors.NoRetry)
-
-			return
-		}
-		c.Set(executorKey{}, &executor{
-			store:            store,
-			key:              recordKey(team.ID.String(), values[0]),
-			retentionSeconds: retentionSeconds,
-		})
+		c.Set(executorKey{}, e)
 	}
 }

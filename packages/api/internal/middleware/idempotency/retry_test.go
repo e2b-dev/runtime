@@ -62,7 +62,7 @@ func TestRetryableOperation(t *testing.T) {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
 			t.Parallel()
 			teamID := uuid.New()
-			key := recordKey(teamID.String(), "key")
+			key := RecordKey(teamID.String(), "key")
 			calls := 0
 			r := operationRouter(t, &redisStore{client: client}, teamID, func(c *gin.Context) *apierrors.APIError {
 				calls++
@@ -202,7 +202,7 @@ func TestRetryableCompletionFailure(t *testing.T) {
 			t.Parallel()
 			s := &redisStore{client: client}
 			teamID := uuid.New()
-			key := recordKey(teamID.String(), "key")
+			key := RecordKey(teamID.String(), "key")
 			calls := 0
 			operation := func(c *gin.Context) *apierrors.APIError {
 				calls++
@@ -241,7 +241,7 @@ func TestUncertainRetryDoesNotReplayPreviousFailure(t *testing.T) {
 			t.Parallel()
 			s := &redisStore{client: client}
 			teamID := uuid.New()
-			key := recordKey(teamID.String(), "key")
+			key := RecordKey(teamID.String(), "key")
 			calls := 0
 			operation := func(c *gin.Context) *apierrors.APIError {
 				calls++
@@ -277,7 +277,7 @@ func TestRetryableReservationOwnership(t *testing.T) {
 	t.Parallel()
 	client := redisutils.SetupInstance(t)
 	s := &redisStore{client: client}
-	key := recordKey(uuid.NewString(), "key")
+	key := RecordKey(uuid.NewString(), "key")
 	deadline := time.Now().Add(time.Minute)
 	_, err := s.reserve(t.Context(), key, "hash", "first", 3600, deadline)
 	require.NoError(t, err)
@@ -317,7 +317,7 @@ func TestRetryMustFitRemainingRetention(t *testing.T) {
 	t.Parallel()
 	client := redisutils.SetupInstance(t)
 	s := &redisStore{client: client}
-	key := recordKey(uuid.NewString(), "key")
+	key := RecordKey(uuid.NewString(), "key")
 	_, err := s.reserve(t.Context(), key, "hash", "first", 3600, time.Now().Add(time.Minute))
 	require.NoError(t, err)
 	failure := cachedResponse{Status: http.StatusServiceUnavailable, Body: []byte("no capacity")}

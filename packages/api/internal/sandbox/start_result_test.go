@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
+	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 )
 
@@ -20,6 +21,7 @@ func TestEncodeDecodeResult_APIErrorRoundTripsAllFields(t *testing.T) {
 		ClientMsg: "Failed to place sandbox: not enough capacity for the requested resources right now, please retry shortly",
 		ErrorCode: "sandbox_capacity_unavailable",
 		Err:       errors.New("no nodes available"),
+		Retryable: apierrors.CanRetry,
 	}
 
 	data, err := encodeResult(sandboxtypes.Sandbox{}, in)
@@ -33,5 +35,6 @@ func TestEncodeDecodeResult_APIErrorRoundTripsAllFields(t *testing.T) {
 	assert.Equal(t, in.Code, out.Code)
 	assert.Equal(t, in.ClientMsg, out.ClientMsg)
 	assert.Equal(t, in.ErrorCode, out.ErrorCode)
+	assert.Equal(t, in.Retryable, out.Retryable)
 	assert.Equal(t, in.Err.Error(), out.Err.Error())
 }

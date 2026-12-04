@@ -15,6 +15,12 @@ func (e *LimitExceededError) Error() string {
 	return fmt.Sprintf("team %s has exceeded the limit", e.TeamID.String())
 }
 
+func (e *LimitExceededError) Is(target error) bool {
+	t, ok := target.(*LimitExceededError)
+
+	return ok && t.TeamID == e.TeamID
+}
+
 var ErrNotFound = errors.New("sandbox not found")
 
 type StartResultMissingError struct {

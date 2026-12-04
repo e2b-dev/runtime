@@ -24,7 +24,7 @@ func TestRedisStore(t *testing.T) {
 
 	t.Run("atomic across instances and fixed retention", func(t *testing.T) {
 		t.Parallel()
-		key := recordKey(uuid.NewString(), "private-key")
+		key := RecordKey(uuid.NewString(), "private-key")
 		require.NotContains(t, key, "private-key")
 		var owners atomic.Int64
 		var winner string
@@ -183,7 +183,7 @@ func TestLegacyRecordsRemainReplayOnly(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			key := recordKey(uuid.NewString(), "key")
+			key := RecordKey(uuid.NewString(), "key")
 			// Legacy hashes have no state field; their retry hints never authorize re-execution.
 			fields := map[string]string{
 				"fingerprint":          "hash",

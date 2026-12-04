@@ -20,6 +20,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
@@ -177,4 +178,32 @@ func TestPostV2SandboxesRetriesSafeFailures(t *testing.T) {
 	assert.Equal(t, "false", replayed.Header().Get(apierrors.ShouldRetryHeader))
 	fresh := request("newkey")
 	assert.Equal(t, http.StatusInternalServerError, fresh.Code, fresh.Body.String())
+}
+
+func TestCreateFingerprintKeepsAnInheritedLocalhostDefaultBesideTheRequest(t *testing.T) {
+	t.Parallel()
+
+	request := sandboxes.CreateSandboxRequest{TemplateID: "base", Key: "inv-1"}
+	tests := []struct {
+		name             string
+		projectLocalhost *bool
+		setsLocalhost    bool
+		want             any
+	}{
+		{name: "no project default is the request", want: request},
+		{name: "an inherited default sits beside the request", projectLocalhost: new(false), want: inheritedLocalhostFingerprint{Request: request, InheritedExposeLocalhostPorts: false}},
+		{name: "a changed inherited default changes the fingerprint", projectLocalhost: new(true), want: inheritedLocalhostFingerprint{Request: request, InheritedExposeLocalhostPorts: true}},
+		{name: "a request that sets the field is the request", projectLocalhost: new(true), setsLocalhost: true, want: request},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			team := &types.Team{
+				Team:            &dbtypes.Team{ID: uuid.New()},
+				ProjectSettings: dbtypes.ProjectSettings{SandboxSettings: dbtypes.SandboxSettings{DefaultExposeLocalhostPorts: test.projectLocalhost}},
+			}
+			assert.Equal(t, test.want, createFingerprint(team, request, test.setsLocalhost))
+		})
+	}
 }

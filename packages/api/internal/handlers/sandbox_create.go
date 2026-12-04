@@ -125,15 +125,7 @@ func (a *APIStore) PostV2Sandboxes(c *gin.Context, _ api.PostV2SandboxesParams) 
 		network.AllowPublicTraffic = new(true)
 		fingerprintBody.Network = &network
 	}
-	// A retry that leaves localhost forwarding to the project must not run under a default
-	// changed since the first attempt, nor match one that asks for the same value itself: an
-	// inherited default is dropped where it cannot apply, while an explicit off is refused there.
-	// The default is therefore recorded beside the request rather than written into it.
-	var fingerprintContent any = fingerprintBody
-	if d := auth.MustGetTeamInfo(c).ProjectSettings.SandboxSettings.DefaultExposeLocalhostPorts; d != nil &&
-		(body.Network == nil || body.Network.ExposeLocalhostPorts == nil) {
-		fingerprintContent = inheritedLocalhostFingerprint{Request: fingerprintBody, InheritedExposeLocalhostPorts: *d}
-	}
+	fingerprintContent := createFingerprint(auth.MustGetTeamInfo(c), fingerprintBody, body.Network != nil && body.Network.ExposeLocalhostPorts != nil)
 
 	idempotency.Execute(c, fingerprintContent, func() *apierrors.APIError {
 		sbx, apiErr := a.createSandbox(c.Request.Context(), auth.MustGetTeamInfo(c), createSandboxParams{
@@ -185,21 +177,32 @@ type createSandboxParams struct {
 	request   requestHooks
 }
 
-// createSandbox runs the shared create flow for the team. Envd access is always secured;
-// the body's secure field is ignored.
 func templateRefusal(apiErr *api.APIError) *api.APIError {
-	if apiErr.Code == http.StatusInternalServerError {
-		apiErr.Retryable = apierrors.CanRetry
+	refusal := *apiErr
+	if refusal.Code == http.StatusInternalServerError {
+		refusal.Retryable = apierrors.CanRetry
 
-		return apiErr
+		return &refusal
 	}
-	apiErr.Retryable = apierrors.NoRetry
-	apiErr.Err = fmt.Errorf("%w: %w", sandboxes.ErrTemplateRefused, apiErr.Err)
+	refusal.Retryable = apierrors.NoRetry
+	refusal.Err = fmt.Errorf("%w: %w", sandboxes.ErrTemplateRefused, apiErr.Err)
 
-	return apiErr
+	return &refusal
 }
 
+// createSandbox runs the shared create flow for the team. Envd access is always secured;
+// the body's secure field is ignored.
 func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, p createSandboxParams) (*api.Sandbox, *api.APIError) {
+	sbx, apiErr := a.startNewSandbox(ctx, teamInfo, p)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+
+	return toAPISandbox(*sbx), nil
+}
+
+// startNewSandbox is createSandbox answering with the started sandbox's record.
+func (a *APIStore) startNewSandbox(ctx context.Context, teamInfo *typesteam.Team, p createSandboxParams) (*sandbox.Sandbox, *api.APIError) {
 	ctx = apiorch.WithMemoryRoute(ctx, apiorch.MemoryRouteCreate)
 	body := p.NewSandbox
 	defaultTimeout := p.defaultTimeout
@@ -215,45 +218,10 @@ func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, 
 
 	telemetry.ReportEvent(ctx, "Parsed body")
 
-	identifier, tag, err := id.ParseName(body.TemplateID)
-	if err != nil {
-		telemetry.ReportError(ctx, "invalid template reference", err)
-
-		return nil, &api.APIError{
-			Code:      http.StatusBadRequest,
-			ClientMsg: fmt.Sprintf("Invalid template reference: %s", err),
-			Retryable: apierrors.NoRetry,
-		}
+	env, build, apiErr := a.resolveTemplate(ctx, teamInfo, body.TemplateID)
+	if apiErr != nil {
+		return nil, apiErr
 	}
-
-	clusterID := clusters.WithClusterFallback(teamInfo.Team.ClusterID)
-	aliasInfo, err := a.templateCache.ResolveAlias(ctx, identifier, teamInfo.Team.Slug)
-	if err != nil {
-		apiErr := templatecache.ErrorToAPIError(err, identifier)
-		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when resolving template alias", apiErr.Err, attribute.String("identifier", identifier))
-
-		return nil, templateRefusal(apiErr)
-	}
-
-	env, build, err := a.templateCache.Get(ctx, aliasInfo.TemplateID, tag, teamInfo.Team.ID, clusterID)
-	if err != nil {
-		visible := aliasInfo.TeamID == teamInfo.Team.ID
-		if metadata, mErr := a.templateCache.GetMetadata(ctx, aliasInfo.TemplateID); mErr == nil {
-			visible = visible || metadata.Public
-		}
-
-		ref := templatecache.TemplateRef{
-			Identifier: aliasInfo.MatchedIdentifier,
-			Visible:    visible,
-		}
-
-		apiErr := ref.APIError(err)
-		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when getting template", apiErr.Err, telemetry.WithTemplateID(aliasInfo.TemplateID))
-
-		return nil, templateRefusal(apiErr)
-	}
-
-	telemetry.ReportEvent(ctx, "Checked team access")
 
 	p.request.set("envID", env.TemplateID)
 	setTemplateNameMetric(ctx, p.request.set, a.featureFlags, env.TemplateID, env.Names)
@@ -339,6 +307,9 @@ func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, 
 	accessToken, tokenErr := a.getEnvdAccessToken(build.EnvdVersion, sandboxID)
 	if tokenErr != nil {
 		telemetry.ReportError(ctx, "secure envd access token error", tokenErr.Err, telemetry.WithSandboxID(sandboxID), telemetry.WithBuildID(build.ID.String()))
+		if tokenErr.Code < http.StatusInternalServerError {
+			tokenErr = templateRefusal(tokenErr)
+		}
 
 		return nil, tokenErr
 	}
@@ -455,7 +426,7 @@ func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, 
 		}, nil
 	}
 
-	sbx, createErr := a.startSandbox(
+	sbx, createErr := a.startSandboxInternal(
 		ctx,
 		sandboxID,
 		timeout,
@@ -469,6 +440,10 @@ func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, 
 		apiorch.WithMemoryMB(body.MemoryMB),
 	)
 	if createErr != nil {
+		if body.CpuCount == nil && body.MemoryMB == nil && apiorch.IsSizeRefusal(createErr) {
+			createErr = templateRefusal(createErr)
+		}
+
 		return nil, createErr
 	}
 
@@ -485,7 +460,74 @@ func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, 
 		)
 	}
 
-	return sbx, nil
+	return &sbx, nil
+}
+
+// resolveTemplate is a create's template lookup and team access check.
+func (a *APIStore) resolveTemplate(ctx context.Context, teamInfo *typesteam.Team, templateRef string) (*api.Template, *queries.EnvBuild, *api.APIError) {
+	identifier, tag, err := id.ParseName(templateRef)
+	if err != nil {
+		telemetry.ReportError(ctx, "invalid template reference", err)
+
+		return nil, nil, &api.APIError{
+			Code:      http.StatusBadRequest,
+			ClientMsg: fmt.Sprintf("Invalid template reference: %s", err),
+			Retryable: apierrors.NoRetry,
+		}
+	}
+
+	clusterID := clusters.WithClusterFallback(teamInfo.Team.ClusterID)
+	aliasInfo, err := a.templateCache.ResolveAlias(ctx, identifier, teamInfo.Team.Slug)
+	if err != nil {
+		apiErr := templatecache.ErrorToAPIError(err, identifier)
+		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when resolving template alias", apiErr.Err, attribute.String("identifier", identifier))
+
+		return nil, nil, templateRefusal(apiErr)
+	}
+
+	tmpl, build, err := a.templateCache.Get(ctx, aliasInfo.TemplateID, tag, teamInfo.Team.ID, clusterID)
+	if err != nil {
+		visible := aliasInfo.TeamID == teamInfo.Team.ID
+		if metadata, mErr := a.templateCache.GetMetadata(ctx, aliasInfo.TemplateID); mErr == nil {
+			visible = visible || metadata.Public
+		}
+
+		ref := templatecache.TemplateRef{
+			Identifier: aliasInfo.MatchedIdentifier,
+			Visible:    visible,
+		}
+
+		apiErr := ref.APIError(err)
+		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when getting template", apiErr.Err, telemetry.WithTemplateID(aliasInfo.TemplateID))
+
+		return nil, nil, templateRefusal(apiErr)
+	}
+
+	telemetry.ReportEvent(ctx, "Checked team access")
+
+	return tmpl, build, nil
+}
+
+// checkTemplate applies the template rules of a create without request options
+// and starts nothing: the template's lookup, its envd's secured access and the
+// size a sandbox inherits from its build.
+func (a *APIStore) checkTemplate(ctx context.Context, teamInfo *typesteam.Team, templateRef string) (*api.Template, *queries.EnvBuild, *api.APIError) {
+	tmpl, build, apiErr := a.resolveTemplate(ctx, teamInfo, templateRef)
+	if apiErr != nil {
+		return nil, nil, apiErr
+	}
+	if apiErr := requireSecureEnvd(build.EnvdVersion); apiErr != nil {
+		if apiErr.Code < http.StatusInternalServerError {
+			apiErr = templateRefusal(apiErr)
+		}
+
+		return nil, nil, apiErr
+	}
+	if apiErr := apiorch.CheckInheritedSize(ctx, a.featureFlags, teamInfo, *build); apiErr != nil {
+		return nil, nil, templateRefusal(apiErr)
+	}
+
+	return tmpl, build, nil
 }
 
 // Preserve the legacy nil network for public creates without network options.
@@ -573,12 +615,25 @@ func projectExposeLocalhostPorts(settings types.SandboxSettings) *bool {
 	return new(*settings.DefaultExposeLocalhostPorts)
 }
 
+// createFingerprint is the idempotency content of a create request. A retry that leaves
+// localhost forwarding to the project must not run under a default changed since the first
+// attempt, nor match one that asks for the same value itself: an inherited default is dropped
+// where it cannot apply, while an explicit off is refused there. The default is therefore
+// recorded beside the request rather than written into it.
+func createFingerprint(team *typesteam.Team, request any, setsExposeLocalhostPorts bool) any {
+	if d := team.ProjectSettings.SandboxSettings.DefaultExposeLocalhostPorts; d != nil && !setsExposeLocalhostPorts {
+		return inheritedLocalhostFingerprint{Request: request, InheritedExposeLocalhostPorts: *d}
+	}
+
+	return request
+}
+
 // inheritedLocalhostFingerprint is the idempotency content of a create that leaves
 // exposeLocalhostPorts to a project with a saved default. Its shape differs from a request
 // body's, so it never matches a request that sets the field itself.
 type inheritedLocalhostFingerprint struct {
-	Request                       api.PostV2SandboxesJSONRequestBody `json:"request"`
-	InheritedExposeLocalhostPorts bool                               `json:"inheritedExposeLocalhostPorts"`
+	Request                       any  `json:"request"`
+	InheritedExposeLocalhostPorts bool `json:"inheritedExposeLocalhostPorts"`
 }
 
 var errExposeLocalhostPortsOffNotSupported = errors.New("network.exposeLocalhostPorts false needs a newer envd")
@@ -847,9 +902,10 @@ func getDBVolumesMap(ctx context.Context, sqlcDB *sqlcdb.Client, teamID uuid.UUI
 	return dbVolumesMap, nil
 }
 
-func (a *APIStore) getEnvdAccessToken(envdVersion *string, sandboxID string) (string, *api.APIError) {
+// requireSecureEnvd refuses a template whose envd cannot serve secured access.
+func requireSecureEnvd(envdVersion *string) *api.APIError {
 	if envdVersion == nil {
-		return "", &api.APIError{
+		return &api.APIError{
 			Code:      http.StatusBadRequest,
 			ClientMsg: "You need to re-build template to allow using secured access. Please visit https://e2b.dev/docs/sandbox/secured-access for more information.",
 			Err:       errors.New("envd version is required during envd access token creation"),
@@ -860,7 +916,7 @@ func (a *APIStore) getEnvdAccessToken(envdVersion *string, sandboxID string) (st
 	// check if the envd version is at least 0.2.0
 	ok, err := sharedUtils.IsGTEVersion(*envdVersion, minEnvdVersionForSecureFlag)
 	if err != nil {
-		return "", &api.APIError{
+		return &api.APIError{
 			Code:      http.StatusInternalServerError,
 			ClientMsg: "error during envd version check",
 			Err:       err,
@@ -868,12 +924,20 @@ func (a *APIStore) getEnvdAccessToken(envdVersion *string, sandboxID string) (st
 		}
 	}
 	if !ok {
-		return "", &api.APIError{
+		return &api.APIError{
 			Code:      http.StatusBadRequest,
 			ClientMsg: "Template is not compatible with secured access. Please visit https://e2b.dev/docs/sandbox/secured-access for more information.",
 			Err:       errors.New("envd version is not supported for secure flag"),
 			Retryable: apierrors.NoRetry,
 		}
+	}
+
+	return nil
+}
+
+func (a *APIStore) getEnvdAccessToken(envdVersion *string, sandboxID string) (string, *api.APIError) {
+	if apiErr := requireSecureEnvd(envdVersion); apiErr != nil {
+		return "", apiErr
 	}
 
 	key, err := a.accessTokenGenerator.GenerateEnvdAccessToken(sandboxID)

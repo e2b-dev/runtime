@@ -63,6 +63,12 @@ func isMemoryRefusal(code string) bool {
 	return false
 }
 
+// IsSizeRefusal reports a refusal of a sandbox's memory size or cpuCount, by
+// the API's check under the start or by the node. No sandbox is created.
+func IsSizeRefusal(apiErr *api.APIError) bool {
+	return isMemoryRefusal(apiErr.ErrorCode) || isCPUCountRefusal(apiErr.ErrorCode)
+}
+
 // isCPUCountRefusal reports a refusal of a cpuCount by the API's check under
 // the start. No sandbox is created.
 func isCPUCountRefusal(code string) bool {
@@ -117,8 +123,7 @@ func StartErrorKeepsRetryHint(apiErr *api.APIError) bool {
 // publishedStartError is what a failed start hands the requests that joined
 // it: errCodeSizedStartFailed when they may start the sandbox again
 // (joinersMayRestart), and the start's own error otherwise. The error reaches
-// them through the start result in the store, which keeps its code and message
-// but not its retry hint.
+// them through the start result in the store.
 func publishedStartError(apiErr *api.APIError, opts createOptions) error {
 	if !joinersMayRestart(apiErr, opts) {
 		return apiErr

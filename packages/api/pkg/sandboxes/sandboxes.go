@@ -19,10 +19,13 @@ import (
 // ErrTemplateRefused, ErrMaxLifetimeExceeded, ErrAlreadyRunning,
 // sandboxtypes.ErrSandboxKilled (a sandbox being removed) or
 // *sandboxtypes.LimitExceededError (the team's concurrent sandbox limit) for
-// those refusals, and its ErrorCode names placement failures as REST does. An
-// error whose Err implements RetryAfter() time.Duration is retryable after
-// that delay.
+// those refusals, and its ErrorCode names placement failures and idempotency
+// conflicts as REST does. An error whose Err implements
+// RetryAfter() time.Duration is retryable after that delay.
 type Service interface {
+	// Create answers a keyed retry's recorded error with its status, client
+	// message, error code and retryability, and an Err that wraps the
+	// refusals above, or the request timeout, that the recorded Err wrapped.
 	Create(ctx context.Context, teamID uuid.UUID, req CreateSandboxRequest) (Sandbox, error)
 	// Get leaves EnvdAccessToken empty.
 	Get(ctx context.Context, teamID uuid.UUID, sandboxID string) (Sandbox, error)
@@ -33,10 +36,14 @@ type Service interface {
 	// SetTimeout makes a running sandbox end timeout from now, capped at its
 	// maximum lifetime, and returns the end time it set.
 	SetTimeout(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (time.Time, error)
+	// CheckTemplate applies a create's template rules to templateRef, as the
+	// create request's templateID, and starts nothing.
+	CheckTemplate(ctx context.Context, teamID uuid.UUID, templateRef string) (Template, error)
 }
 
 // ErrTemplateRefused marks a create refused for its template: not found, not
-// accessible to the team or not available in the team's cluster.
+// accessible to the team, not available in the team's cluster, with an envd
+// too old for secured access, or with a size the team cannot start.
 var ErrTemplateRefused = errors.New("template refused")
 
 // ErrMaxLifetimeExceeded marks a timeout refused because the sandbox is past
@@ -47,15 +54,22 @@ var ErrMaxLifetimeExceeded = errors.New("sandbox max lifetime exceeded")
 var ErrAlreadyRunning = errors.New("sandbox already running")
 
 type CreateSandboxRequest struct {
+	// Key is the team's idempotency key, as the REST Idempotency-Key header
+	// takes it: a retry with the same key and request answers the recorded
+	// result. Empty creates without idempotency.
+	Key        string
 	TemplateID string
 	// Timeout is the sandbox's lifetime; zero is the REST default.
 	Timeout  time.Duration
 	Metadata map[string]string
 	EnvVars  map[string]string
+	// AllowInternetAccess and AllowPublicTraffic are nil for the REST default.
+	AllowInternetAccess *bool
+	AllowPublicTraffic  *bool
 }
 
 // Sandbox is a created, read or resumed sandbox. A field the REST API leaves
-// out is empty.
+// out is empty, except a created sandbox's State and EndTime.
 type Sandbox struct {
 	SandboxID          string
 	TemplateID         string
@@ -74,3 +88,9 @@ const (
 	StateRunning State = "running"
 	StatePaused  State = "paused"
 )
+
+// Template is the template a create would start.
+type Template struct {
+	ID          string
+	EnvdVersion string
+}

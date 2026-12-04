@@ -12,6 +12,8 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/cfg"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware"
+	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
+	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
@@ -53,7 +55,29 @@ func (s SandboxesService) Create(ctx context.Context, teamID uuid.UUID, req sand
 	if apiErr != nil {
 		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
-	params := createSandboxParams{NewSandbox: api.NewSandbox{TemplateID: req.TemplateID}}
+	if req.Key == "" {
+		sbx, apiErr := s.create(ctx, team, req)
+
+		return sbx, asError(ctx, apiErr)
+	}
+	sbx, apiErr := idempotency.Run(ctx, s.store.redisClient, s.store.featureFlags, teamID.String(), req.Key, createFingerprint(team, req, false), func() (sandboxes.Sandbox, *api.APIError) {
+		sbx, apiErr := s.create(ctx, team, req)
+
+		return sbx, withCause(ctx, apiErr)
+	}, createReplayMarkers(teamID)...)
+
+	return sbx, asError(ctx, apiErr)
+}
+
+func createReplayMarkers(teamID uuid.UUID) []error {
+	return []error{sandboxes.ErrTemplateRefused, sandbox.ErrSandboxKilled, &sandbox.LimitExceededError{TeamID: teamID}, sharedmiddleware.ErrRequestTimeout}
+}
+
+func (s SandboxesService) create(ctx context.Context, team *types.Team, req sandboxes.CreateSandboxRequest) (sandboxes.Sandbox, *api.APIError) {
+	params := createSandboxParams{NewSandbox: api.NewSandbox{TemplateID: req.TemplateID, AllowInternetAccess: req.AllowInternetAccess}}
+	if req.AllowPublicTraffic != nil {
+		params.Network = &api.SandboxNetworkConfig{AllowPublicTraffic: req.AllowPublicTraffic}
+	}
 	if req.Timeout > 0 {
 		params.Timeout = new(int32(req.Timeout / time.Second))
 	}
@@ -63,12 +87,14 @@ func (s SandboxesService) Create(ctx context.Context, teamID uuid.UUID, req sand
 	if len(req.EnvVars) > 0 {
 		params.EnvVars = new(api.EnvVars(req.EnvVars))
 	}
-	sbx, apiErr := s.store.createSandbox(ctx, team, params)
+	sbx, apiErr := s.store.startNewSandbox(ctx, team, params)
 	if apiErr != nil {
-		return sandboxes.Sandbox{}, asError(ctx, apiErr)
+		return sandboxes.Sandbox{}, apiErr
 	}
+	result := sandboxResult(toAPISandbox(*sbx))
+	result.State, result.EndTime = sandboxes.StateRunning, sbx.EndTime
 
-	return sandboxResult(sbx), nil
+	return result, nil
 }
 
 func (s SandboxesService) Get(ctx context.Context, teamID uuid.UUID, sandboxID string) (sandboxes.Sandbox, error) {
@@ -153,6 +179,21 @@ func (s SandboxesService) SetTimeout(ctx context.Context, teamID uuid.UUID, sand
 	return endTime, nil
 }
 
+func (s SandboxesService) CheckTemplate(ctx context.Context, teamID uuid.UUID, templateRef string) (sandboxes.Template, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, team, apiErr := s.loadTeam(ctx, teamID)
+	if apiErr != nil {
+		return sandboxes.Template{}, asError(ctx, apiErr)
+	}
+	tmpl, build, apiErr := s.store.checkTemplate(ctx, team, templateRef)
+	if apiErr != nil {
+		return sandboxes.Template{}, asError(ctx, apiErr)
+	}
+
+	return sandboxes.Template{ID: tmpl.TemplateID, EnvdVersion: *build.EnvdVersion}, nil
+}
+
 func sandboxResult(sbx *api.Sandbox) sandboxes.Sandbox {
 	return sandboxes.Sandbox{
 		SandboxID:          sbx.SandboxID,
@@ -190,11 +231,20 @@ func requestContextWithin(ctx context.Context, timeout time.Duration) (context.C
 	return context.WithTimeoutCause(ctx, timeout, sharedmiddleware.ErrRequestTimeout)
 }
 
-// asError returns apiErr as an error, nil when apiErr is nil. An error without
+// asError returns withCause(ctx, apiErr) as an error, nil when apiErr is nil.
+func asError(ctx context.Context, apiErr *api.APIError) error {
+	if apiErr == nil {
+		return nil
+	}
+
+	return withCause(ctx, apiErr)
+}
+
+// withCause returns a copy of apiErr, nil when apiErr is nil. An error without
 // Err gets its client message as Err, since APIError.Error formats Err. A
 // server error returned after ctx ended carries ctx's cause, which some cores
 // drop.
-func asError(ctx context.Context, apiErr *api.APIError) error {
+func withCause(ctx context.Context, apiErr *api.APIError) *api.APIError {
 	if apiErr == nil {
 		return nil
 	}

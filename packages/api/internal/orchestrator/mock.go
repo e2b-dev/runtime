@@ -1,8 +1,14 @@
 package orchestrator
 
 import (
+	"go.opentelemetry.io/otel/metric/noop"
+
+	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
+	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/placement"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 )
 
@@ -22,6 +28,27 @@ func NewTestOrchestrator(nodes ...*nodemanager.Node) *Orchestrator {
 func NewTestOrchestratorWithStore(store *sandbox.Store, nodes ...*nodemanager.Node) *Orchestrator {
 	o := NewTestOrchestrator(nodes...)
 	o.sandboxStore = store
+
+	return o
+}
+
+// NewTestOrchestratorWithNode holds the given sandbox store and one ready
+// local test node, for handler tests that start sandboxes through the
+// orchestrator's create.
+func NewTestOrchestratorWithNode(store *sandbox.Store, flags *featureflags.Client, tokens *sandbox.AccessTokenGenerator) *Orchestrator {
+	o := &Orchestrator{
+		sandboxStore:               store,
+		nodes:                      smap.New[*nodemanager.Node](),
+		placementAlgorithm:         placement.NewBestOfK(placement.DefaultBestOfKConfig()).(*placement.BestOfK),
+		featureFlagsClient:         flags,
+		accessTokenGenerator:       tokens,
+		createdSandboxesCounter:    noop.Int64Counter{},
+		noCeilingPlacementsCounter: noop.Int64Counter{},
+		featureUnsupportedCounter:  noop.Int64Counter{},
+	}
+	node := nodemanager.NewTestNode("node-1", api.NodeStatusReady, 0, 8)
+	node.ClusterID = consts.LocalClusterID
+	o.registerNode(node)
 
 	return o
 }

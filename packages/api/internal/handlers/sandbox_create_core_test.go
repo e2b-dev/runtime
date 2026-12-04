@@ -53,6 +53,14 @@ func (s *coreCreateStart) CreateSandbox(ctx context.Context, sandboxID, _ string
 func newCoreCreateStore(t *testing.T, start *coreCreateStart) (*APIStore, *authtypes.Team, string, string) {
 	t.Helper()
 
+	store, team, _, templateID, ref := newCoreCreateStoreWithDB(t, start)
+
+	return store, team, templateID, ref
+}
+
+func newCoreCreateStoreWithDB(t *testing.T, start *coreCreateStart) (*APIStore, *authtypes.Team, *testutils.Database, string, string) {
+	t.Helper()
+
 	db := testutils.SetupDatabase(t)
 	ctx := t.Context()
 
@@ -86,7 +94,7 @@ func newCoreCreateStore(t *testing.T, start *coreCreateStart) (*APIStore, *autht
 		Limits: &authtypes.TeamLimits{MaxLengthHours: 24},
 	}
 
-	return store, team, templateID, id.WithNamespace(teamSlug, alias)
+	return store, team, db, templateID, id.WithNamespace(teamSlug, alias)
 }
 
 func TestCreateSandboxCore_ZeroParamsUseRESTDefaults(t *testing.T) {
@@ -198,4 +206,23 @@ func TestCreateSandboxCore_Errors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTemplateRefusal_LeavesItsArgumentUnchanged(t *testing.T) {
+	t.Parallel()
+
+	cause := errors.New("too big")
+	for _, code := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+		apiErr := &api.APIError{Code: code, Err: cause, ClientMsg: "refused"}
+		want := *apiErr
+
+		refusal := templateRefusal(apiErr)
+
+		assert.NotSame(t, apiErr, refusal)
+		assert.Equal(t, want, *apiErr)
+		assert.Equal(t, code, refusal.Code)
+		assert.Equal(t, "refused", refusal.ClientMsg)
+		require.ErrorIs(t, refusal.Err, cause)
+	}
+	require.ErrorIs(t, templateRefusal(&api.APIError{Code: http.StatusBadRequest, Err: cause}).Err, sandboxes.ErrTemplateRefused)
 }

@@ -40,7 +40,7 @@ func TestCancellationAfterReservationReleasesUnusedKey(t *testing.T) {
 	s := &redisStore{client: client}
 	flags, _ := testFlags(t, false, 86400)
 	team := uuid.New()
-	key := recordKey(team.String(), "key")
+	key := RecordKey(team.String(), "key")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	calls := 0
@@ -164,7 +164,7 @@ func TestLateReservationCleanupWaitsForRedis(t *testing.T) {
 			})
 			flags, _ := testFlags(t, false, 86400)
 			team := uuid.New()
-			key := recordKey(team.String(), "key")
+			key := RecordKey(team.String(), "key")
 			var calls atomic.Int64
 			handler := func(c *gin.Context) {
 				calls.Add(1)
@@ -277,7 +277,7 @@ func TestReservationReplyFailureReleasesUnusedKey(t *testing.T) {
 			}
 			flags, _ := testFlags(t, false, 86400)
 			team := uuid.New()
-			key := recordKey(team.String(), "key")
+			key := RecordKey(team.String(), "key")
 			calls := 0
 			handler := func(c *gin.Context) {
 				calls++
@@ -315,7 +315,7 @@ func TestRedisReleaseProtectsOtherReservations(t *testing.T) {
 	for _, state := range []string{"missing", "pending", "different owner", "complete", "empty response"} {
 		t.Run(state, func(t *testing.T) {
 			t.Parallel()
-			key := recordKey(uuid.NewString(), "key")
+			key := RecordKey(uuid.NewString(), "key")
 			if state != "missing" {
 				_, err := s.reserve(t.Context(), key, "hash", "owner", 86400, time.Now().Add(time.Minute))
 				require.NoError(t, err)
