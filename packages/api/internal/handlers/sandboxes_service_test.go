@@ -939,19 +939,109 @@ func TestSandboxesTeam(t *testing.T) {
 		requireAPIError(t, NewSandboxesService(f.api).Kill(t.Context(), uuid.New(), sandboxID), http.StatusNotFound, "Team not found")
 	})
 
-	t.Run("a banned or blocked team is served: the caller has verified it", func(t *testing.T) {
-		t.Parallel()
+	for name, tc := range map[string]struct {
+		update string
+		msg    string
+	}{
+		"banned":  {"UPDATE public.teams SET is_banned = true WHERE id = $1", "team is banned"},
+		"blocked": {"UPDATE public.teams SET is_blocked = true, blocked_reason = 'unpaid' WHERE id = $1", "team is blocked: unpaid"},
+	} {
+		t.Run("a "+name+" team is refused to start, extend or pause a sandbox as REST refuses it", func(t *testing.T) {
+			t.Parallel()
 
-		for _, update := range []string{
-			"UPDATE public.teams SET is_banned = true WHERE id = $1",
-			"UPDATE public.teams SET is_blocked = true, blocked_reason = 'unpaid' WHERE id = $1",
-		} {
 			f := newKillFixture(t)
-			sandboxID := f.pausedWithExpiry(t, time.Hour)
-			require.NoError(t, f.db.AuthDB.TestsRawSQL(t.Context(), update, f.teamID))
+			starts := f.resumable(t)
+			var pauseOpts sandbox.RemoveOpts
+			f.api.pauseBackendOverride = pauseBackendStub{opts: &pauseOpts}
+			running := "i" + id.Generate()
+			f.run(t, running)
+			before, err := f.store.Get(t.Context(), f.teamID, running)
+			require.NoError(t, err)
+			paused := f.pausedWithExpiry(t, time.Hour)
+			require.NoError(t, f.db.AuthDB.TestsRawSQL(t.Context(), tc.update, f.teamID))
+			service := NewSandboxesService(f.api)
 
-			require.NoError(t, NewSandboxesService(f.api).Kill(t.Context(), f.teamID, sandboxID), update)
-			assert.True(t, f.resumeBlocked(t, sandboxID), update)
-		}
-	})
+			for _, call := range []struct {
+				route, path string
+				call        func() error
+			}{
+				{"/sandboxes", "/sandboxes", func() error {
+					_, err := service.Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: f.base})
+
+					return err
+				}},
+				{"/sandboxes", "/sandboxes", func() error {
+					_, err := service.Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{Key: "start-1", TemplateID: f.base})
+
+					return err
+				}},
+				{"/sandboxes", "/sandboxes", func() error {
+					_, err := service.CheckTemplate(t.Context(), f.teamID, f.base)
+
+					return err
+				}},
+				{"/sandboxes/:sandboxID/resume", "/sandboxes/" + paused + "/resume", func() error {
+					_, err := service.Resume(t.Context(), f.teamID, paused, 0)
+
+					return err
+				}},
+				{"/sandboxes/:sandboxID/timeout", "/sandboxes/" + running + "/timeout", func() error {
+					_, err := service.SetTimeout(t.Context(), f.teamID, running, 2*time.Hour)
+
+					return err
+				}},
+				{"/sandboxes/:sandboxID/pause", "/sandboxes/" + running + "/pause", func() error {
+					return service.Pause(t.Context(), f.teamID, running)
+				}},
+			} {
+				recorder := restTeamRequest(t, f, http.MethodPost, call.route, call.path)
+				require.Equal(t, http.StatusForbidden, recorder.Code, call.route)
+				err := call.call()
+				requireAPIError(t, err, recorder.Code, errorMessage(t, recorder))
+				requireAPIError(t, err, http.StatusForbidden, tc.msg)
+				apiErr, _ := errors.AsType[*api.APIError](err)
+				require.ErrorIs(t, apiErr.Err, sandboxes.ErrTeamBlocked, call.route)
+			}
+			assert.Zero(t, starts.calls)
+			assert.Zero(t, f.api.redisClient.Exists(t.Context(), idempotency.RecordKey(f.teamID.String(), "start-1")).Val())
+			assert.Zero(t, pauseOpts)
+			after, err := f.store.Get(t.Context(), f.teamID, running)
+			require.NoError(t, err)
+			assert.Equal(t, sandbox.StateRunning, after.State)
+			assert.True(t, after.EndTime.Equal(before.EndTime))
+		})
+
+		t.Run("a "+name+" team is served to kill and read a sandbox", func(t *testing.T) {
+			t.Parallel()
+
+			f := newKillFixture(t)
+			running, _ := f.runWith(t, nil, nil)
+			paused := f.pausedWithExpiry(t, time.Hour)
+			require.NoError(t, f.db.AuthDB.TestsRawSQL(t.Context(), tc.update, f.teamID))
+			service := NewSandboxesService(f.api)
+
+			assert.Equal(t, http.StatusNoContent, restTeamRequest(t, f, http.MethodGet, "/sandboxes/:sandboxID", "/sandboxes/"+running).Code)
+			sbx, err := service.Get(t.Context(), f.teamID, running)
+			require.NoError(t, err)
+			assert.Equal(t, running, sbx.SandboxID)
+
+			assert.Equal(t, http.StatusNoContent, restTeamRequest(t, f, http.MethodDelete, "/sandboxes/:sandboxID", "/sandboxes/"+paused).Code)
+			require.NoError(t, service.Kill(t.Context(), f.teamID, paused))
+			assert.True(t, f.resumeBlocked(t, paused))
+		})
+	}
+}
+
+func restTeamRequest(t *testing.T, f killFixture, method, route, path string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	team, err := f.api.authService.GetTeamByIDIncludingBanned(t.Context(), f.teamID)
+	require.NoError(t, err)
+	r := gin.New()
+	r.Use(func(c *gin.Context) { auth.SetTeamInfoForTest(t, c, team) }, middleware.EnforceBannedTeam(), middleware.EnforceBlockedTeam())
+	r.Handle(method, route, func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	recorder := httptest.NewRecorder()
+	r.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), method, path, nil))
+
+	return recorder
 }

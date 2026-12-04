@@ -1,7 +1,9 @@
 // Package sandboxes is the api's sandbox lifecycle for a binary built on it,
 // for a team the caller names, with the semantics of the REST API. The caller
 // has verified that it may act for the team: the lifecycle checks no team
-// permissions.
+// permissions, except that, as the REST API does, it refuses a banned or
+// blocked team for create, its template check, resume, extend and pause, and
+// serves it for kill and get.
 package sandboxes
 
 import (
@@ -17,7 +19,7 @@ import (
 // github.com/e2b-dev/infra/packages/shared/pkg/apierrors/httperror) carrying
 // the REST status code and the client message. Its Err wraps
 // ErrTemplateRefused, ErrMaxLifetimeExceeded, ErrAlreadyRunning,
-// sandboxtypes.ErrSandboxKilled (a sandbox being removed) or
+// ErrTeamBlocked, sandboxtypes.ErrSandboxKilled (a sandbox being removed) or
 // *sandboxtypes.LimitExceededError (the team's concurrent sandbox limit) for
 // those refusals, and its ErrorCode names placement failures and idempotency
 // conflicts as REST does. An error whose Err implements
@@ -52,6 +54,10 @@ var ErrMaxLifetimeExceeded = errors.New("sandbox max lifetime exceeded")
 
 // ErrAlreadyRunning marks a resume refused because the sandbox is running.
 var ErrAlreadyRunning = errors.New("sandbox already running")
+
+// ErrTeamBlocked marks a create, template check, resume, extend or pause
+// refused because the team is banned or blocked.
+var ErrTeamBlocked = errors.New("team blocked")
 
 type CreateSandboxRequest struct {
 	// Key is the team's idempotency key, as the REST Idempotency-Key header

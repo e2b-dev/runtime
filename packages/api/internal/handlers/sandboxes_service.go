@@ -15,6 +15,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
+	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	sharedmiddleware "github.com/e2b-dev/infra/packages/shared/pkg/middleware"
@@ -48,11 +49,28 @@ func (s SandboxesService) loadTeam(ctx context.Context, teamID uuid.UUID) (conte
 	return featureflags.AddToContext(ctx, middleware.TeamFlagContext(team)), team, nil
 }
 
+// refuseBlockedTeam refuses a banned or blocked team with the status and
+// message the REST API gives it.
+func refuseBlockedTeam(team *types.Team) *api.APIError {
+	err := auth.CheckTeamBanned(*team.Team)
+	if err == nil {
+		err = auth.CheckTeamBlocked(team)
+	}
+	if err == nil {
+		return nil
+	}
+
+	return &api.APIError{Code: http.StatusForbidden, ClientMsg: err.Error(), Err: fmt.Errorf("%w: %w", sandboxes.ErrTeamBlocked, err)}
+}
+
 func (s SandboxesService) Create(ctx context.Context, teamID uuid.UUID, req sandboxes.CreateSandboxRequest) (sandboxes.Sandbox, error) {
 	ctx, cancel := requestContext(ctx)
 	defer cancel()
 	ctx, team, apiErr := s.loadTeam(ctx, teamID)
 	if apiErr != nil {
+		return sandboxes.Sandbox{}, asError(ctx, apiErr)
+	}
+	if apiErr = refuseBlockedTeam(team); apiErr != nil {
 		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
 	if req.Key == "" {
@@ -137,8 +155,11 @@ func (s SandboxesService) Kill(ctx context.Context, teamID uuid.UUID, sandboxID 
 func (s SandboxesService) Pause(ctx context.Context, teamID uuid.UUID, sandboxID string) error {
 	ctx, cancel := requestContext(ctx)
 	defer cancel()
-	ctx, _, apiErr := s.loadTeam(ctx, teamID)
+	ctx, team, apiErr := s.loadTeam(ctx, teamID)
 	if apiErr != nil {
+		return asError(ctx, apiErr)
+	}
+	if apiErr = refuseBlockedTeam(team); apiErr != nil {
 		return asError(ctx, apiErr)
 	}
 
@@ -150,6 +171,9 @@ func (s SandboxesService) Resume(ctx context.Context, teamID uuid.UUID, sandboxI
 	defer cancel()
 	ctx, team, apiErr := s.loadTeam(ctx, teamID)
 	if apiErr != nil {
+		return sandboxes.Sandbox{}, asError(ctx, apiErr)
+	}
+	if apiErr = refuseBlockedTeam(team); apiErr != nil {
 		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
 	var params resumeSandboxParams
@@ -167,8 +191,11 @@ func (s SandboxesService) Resume(ctx context.Context, teamID uuid.UUID, sandboxI
 func (s SandboxesService) SetTimeout(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (time.Time, error) {
 	ctx, cancel := requestContext(ctx)
 	defer cancel()
-	ctx, _, apiErr := s.loadTeam(ctx, teamID)
+	ctx, team, apiErr := s.loadTeam(ctx, teamID)
 	if apiErr != nil {
+		return time.Time{}, asError(ctx, apiErr)
+	}
+	if apiErr = refuseBlockedTeam(team); apiErr != nil {
 		return time.Time{}, asError(ctx, apiErr)
 	}
 	endTime, apiErr := s.store.setSandboxTimeout(ctx, teamID, sandboxID, timeout)
@@ -184,6 +211,9 @@ func (s SandboxesService) CheckTemplate(ctx context.Context, teamID uuid.UUID, t
 	defer cancel()
 	ctx, team, apiErr := s.loadTeam(ctx, teamID)
 	if apiErr != nil {
+		return sandboxes.Template{}, asError(ctx, apiErr)
+	}
+	if apiErr = refuseBlockedTeam(team); apiErr != nil {
 		return sandboxes.Template{}, asError(ctx, apiErr)
 	}
 	tmpl, build, apiErr := s.store.checkTemplate(ctx, team, templateRef)
