@@ -1079,6 +1079,11 @@ var (
 	// a constant and the flag is retired with it.
 	AutoPauseEnvdGraceMs = NewIntFlag("auto-pause-envd-grace-milliseconds", 120000)
 
+	// AutoPauseFilesystemOnlyEnvdKillMs is how long envd may refuse an
+	// expired filesystem-only auto-pause before the evictor kills the sandbox.
+	// Checked only after AutoPauseEnvdGraceMs. Negative never kills.
+	AutoPauseFilesystemOnlyEnvdKillMs = NewIntFlag("auto-pause-filesystem-only-envd-kill-milliseconds", 600000)
+
 	// NodeLocalParentFoldGraceMs is how long a node refuses, retryably, the
 	// snapshots of a sandbox whose node-local parent fold makes no progress,
 	// before it treats the sandbox as one it can never persist: a pause then

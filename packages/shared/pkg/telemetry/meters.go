@@ -80,7 +80,8 @@ const (
 	// (that retry withheld: the record names no execution to pin it to) or
 	// envd_grace_fs_only (that retry withheld: the sweep asks for a
 	// filesystem-only capture, which needs the guest agent, so the sandbox
-	// stays running). The filesystem-only causes are a subset of
+	// stays running) or envd_fs_only_kill (killed past the kill limit). The
+	// filesystem-only causes are a subset of
 	// ApiEvictorFsOnlyAutoPause.
 	ApiEvictorAutoPauseDegraded CounterType = "api.evictor.auto_pause_degraded"
 	SandboxCreateMeterName      CounterType = "api.env.instance.started"
@@ -972,7 +973,7 @@ var counterDesc = map[CounterType]string{
 	SandboxCreateMeterName:                       "Number of currently waiting requests to create a new sandbox",
 	ApiOrchestratorCreatedSandboxes:              "Number of successfully created sandboxes",
 	ApiEvictorFsOnlyAutoPause:                    "Timeout auto-pauses with a filesystem-only policy.",
-	ApiEvictorAutoPauseDegraded:                  "Timeout auto-pauses the evictor answered with a degrade after a node refusal, by cause: filesystem-only for a busy node (admission_refused | overstay_budget), the memory pause retried without requiring a healthy guest agent, so the node takes it and records the miss (envd_grace), or that retry withheld for want of an execution id (envd_grace_withheld) or because the sweep asks for a filesystem-only capture, which needs the guest agent (envd_grace_fs_only).",
+	ApiEvictorAutoPauseDegraded:                  "Timeout auto-pauses the evictor answered with a degrade after a node refusal, by cause: filesystem-only for a busy node (admission_refused | overstay_budget), the memory pause retried without requiring a healthy guest agent, so the node takes it and records the miss (envd_grace), or that retry withheld for want of an execution id (envd_grace_withheld) or because the sweep asks for a filesystem-only capture, which needs the guest agent (envd_grace_fs_only), or the sandbox killed past the kill limit (envd_fs_only_kill).",
 	ApiOrchestratorResumeOriginNodeRemap:         "Number of resume snapshots repointed to the fallback node a previous resume timed out on",
 	ApiOrchestratorSandboxFeatureUnsupported:     "Sandbox creates refused because no orchestrator in the cluster runs a release implementing a capability the request needs, by feature",
 	ApiOrchestratorPauseRefusalRestore:           "Outcomes of restoring a sandbox whose pause the node refused retryably, by outcome and caller.",

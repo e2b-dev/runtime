@@ -1268,7 +1268,8 @@ sequenceDiagram
     grace: its auto-pauses require a healthy guest for `auto-pause-envd-grace-milliseconds`
     from the first refusal, so a hung guest keeps the sandbox running that long, and the first
     sweep past the grace takes the memory snapshot and records it; a filesystem-only auto-pause
-    is never taken past the grace. On the wire the node is strict unless the API says it can
+    is never taken past the grace; once the agent has refused it for
+    `auto-pause-filesystem-only-envd-kill-milliseconds`, the sweep kills the sandbox. On the wire the node is strict unless the API says it can
     persist the mark, so an API from before the mark keeps today's refusal against a newer
     node.
 - **Resume**: same path as creation, but placement prefers the **origin node** — if the snapshot

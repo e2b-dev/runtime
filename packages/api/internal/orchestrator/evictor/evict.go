@@ -352,7 +352,7 @@ func (e *Evictor) evictSandbox(ctx context.Context, sbx sandbox.Sandbox, cause e
 	// to quiesce the rootfs; past the grace the memory pause is retried once
 	// without requiring a healthy guest, so the node takes it and records
 	// the miss. A filesystem-only sweep has no such retry: the sandbox stays
-	// running and the withheld bypass is counted. A guest whose node refused
+	// running until the kill limit, then is killed. A guest whose node refused
 	// the degraded filesystem-only pause as unsupported is never degraded
 	// again.
 	bypassCause := ""
@@ -384,6 +384,29 @@ func (e *Evictor) evictSandbox(ctx context.Context, sbx sandbox.Sandbox, cause e
 			zap.String("cause", bypassCause),
 			zap.Duration("past_expiry", time.Since(sbx.EndTime)),
 		)
+	case degradeCauseEnvdFsOnlyKill:
+		// Without a kill, a sandbox whose envd never recovers runs forever.
+		pause.LogRefused(ctx, sbx.SandboxID, sbx.TeamID.String(), cause.pause, opts.FilesystemOnly)
+		action = sandbox.StateActionKill
+		opts = sandbox.RemoveOpts{
+			Action:            action,
+			Eviction:          true,
+			ExpectExecutionID: sbx.ExecutionID,
+			BeforeEndTime:     cause.beforeEndTime,
+			Reason:            cause.kill,
+		}
+		e.degradedCounter.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("cause", bypassCause),
+			telemetry.WithTeamID(sbx.TeamID.String()),
+		))
+		logger.L().Warn(ctx, "Envd refused the filesystem-only auto-pause past the kill limit, killing the sandbox",
+			logger.WithSandboxID(sbx.SandboxID),
+			logger.WithTeamID(sbx.TeamID.String()),
+			zap.String("cause", bypassCause),
+			zap.String("kill_reason", cause.kill.String()),
+			zap.Duration("past_expiry", time.Since(sbx.EndTime)),
+		)
+		err = e.removeSandbox(context.WithoutCancel(ctx), sbx.TeamID, sbx.SandboxID, opts)
 	case degradeCauseEnvdGraceWithheld:
 		// The retry is pinned to an execution by ExpectExecutionID; without
 		// one it could land on a resumed incarnation, so the sandbox stays.
@@ -484,6 +507,7 @@ const (
 	degradeCauseEnvdGrace         = "envd_grace"
 	degradeCauseEnvdGraceWithheld = "envd_grace_withheld"
 	degradeCauseEnvdGraceFsOnly   = "envd_grace_fs_only"
+	degradeCauseEnvdFsOnlyKill    = "envd_fs_only_kill"
 	degradeCauseFsOnlyUnsupported = "fs_only_unsupported"
 )
 
@@ -541,19 +565,27 @@ func (e *Evictor) degradeCause(ctx context.Context, sbx sandbox.Sandbox, now tim
 // envdBypassCause names the bypass this sweep takes for an envd-refused
 // auto-pause, or "" to hold: a negative grace never bypasses, zero at the first
 // refusal, positive once the guest agent's own episode has lasted that long.
-// A filesystem-only sweep and a record that names no execution are withheld.
+// A record without an execution ID is withheld. A filesystem-only sweep is
+// withheld until the kill limit, then killed.
 func (e *Evictor) envdBypassCause(ctx context.Context, sbx sandbox.Sandbox, fsOnly bool, now time.Time) string {
 	graceMs := e.featureFlags.IntFlag(ctx, featureflags.AutoPauseEnvdGraceMs,
 		featureflags.TeamContext(sbx.TeamID.String()), featureflags.ClusterContext(sbx.ClusterID))
+	refusedFor := now.Sub(sbx.EnvdRefusalEpisodeStart(now))
 	switch {
 	case graceMs < 0:
 		return ""
-	case now.Sub(sbx.EnvdRefusalEpisodeStart(now)) < time.Duration(graceMs)*time.Millisecond:
+	case refusedFor < time.Duration(graceMs)*time.Millisecond:
 		return ""
-	case fsOnly:
-		return degradeCauseEnvdGraceFsOnly
 	case sbx.ExecutionID == "":
 		return degradeCauseEnvdGraceWithheld
+	case fsOnly:
+		killMs := e.featureFlags.IntFlag(ctx, featureflags.AutoPauseFilesystemOnlyEnvdKillMs,
+			featureflags.TeamContext(sbx.TeamID.String()), featureflags.ClusterContext(sbx.ClusterID))
+		if killMs >= 0 && refusedFor >= time.Duration(killMs)*time.Millisecond {
+			return degradeCauseEnvdFsOnlyKill
+		}
+
+		return degradeCauseEnvdGraceFsOnly
 	default:
 		return degradeCauseEnvdGrace
 	}
