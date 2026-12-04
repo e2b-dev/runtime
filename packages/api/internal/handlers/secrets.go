@@ -30,18 +30,20 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/secretsstore"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+	sharedUtils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 // The messages a secrets handler answers with. A caller learns the class of
 // the failure and nothing else.
 const (
-	secretsInvalidRequestMessage = "Invalid secrets request"
-	secretsUnauthorizedMessage   = "You are not authenticated"
-	secretsUnavailableMessage    = "Secrets are not available for this team"
-	secretsNotFoundMessage       = "Secret not found"
-	secretsConflictMessage       = "Secret cannot be modified in its current state"
-	secretsBackendMessage        = "Secrets backend error"
-	secretsBackendTimeoutMessage = "Secrets backend timed out"
+	secretsInvalidRequestMessage        = "Invalid secrets request"
+	secretsUnauthorizedMessage          = "You are not authenticated"
+	secretsUnavailableMessage           = "Secrets are not available for this team"
+	secretsNotFoundMessage              = "Secret not found"
+	secretsConflictMessage              = "Secret cannot be modified in its current state"
+	secretsBackendMessage               = "Secrets backend error"
+	secretsBackendTimeoutMessage        = "Secrets backend timed out"
+	secretsRandomizedUnsupportedMessage = "Secrets backend does not support randomized placeholders"
 )
 
 const (
@@ -101,6 +103,7 @@ func (a *APIStore) PostSecrets(c *gin.Context, _ api.PostSecretsParams) {
 		return
 	}
 
+	randomized := sharedUtils.DerefOrDefault(body.RandomizedPlaceholder, false)
 	request := &managementv1.CreateSecretRequest{
 		ProjectId:           projectID,
 		Name:                name,
@@ -111,36 +114,65 @@ func (a *APIStore) PostSecrets(c *gin.Context, _ api.PostSecretsParams) {
 
 	// The value stays out of the idempotency fingerprint so Redis holds nothing
 	// derived from it; a key reused with a different value replays the first result.
+	// An omitted or false option leaves the fingerprint of an older request unchanged.
 	fingerprint := struct {
-		Name     string              `json:"name"`
-		Metadata *api.SecretMetadata `json:"metadata,omitempty"`
-	}{body.Name, body.Metadata}
+		Name                  string              `json:"name"`
+		Metadata              *api.SecretMetadata `json:"metadata,omitempty"`
+		RandomizedPlaceholder bool                `json:"randomizedPlaceholder,omitempty"`
+	}{body.Name, body.Metadata, randomized}
 
 	idempotency.Execute(c, fingerprint, func() *apierrors.APIError {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), secretsBackendTimeout)
 		defer cancel()
 
-		response, err := client.CreateSecret(ctx, request)
+		backendSecret, err := createSecret(ctx, client, request, randomized)
 		if err != nil {
-			publicError := secretsBackendStatus(err)
-			telemetry.ReportErrorByCode(c.Request.Context(), publicError.Code, "secrets backend call failed", errSecretsBackendCall,
-				attribute.String("rpc.grpc.status_code", status.Code(err).String()),
-			)
+			publicError := reportSecretsBackendError(c.Request.Context(), err)
+			if randomized && status.Code(err) == codes.Unimplemented {
+				publicError.ClientMsg = secretsRandomizedUnsupportedMessage
+				publicError.Retryable = apierrors.NoRetry
+			}
 
 			return publicError
 		}
 
-		secret, ok := secretFromBackend(response.GetSecret())
-		if !ok {
+		secret, ok := secretFromBackend(backendSecret)
+		placeholder := backendSecret.GetPlaceholder()
+		mode := secretPlaceholderMode(secret.Name, placeholder)
+		if !randomized && placeholder == "" {
+			// An older backend can complete a plain create without the field.
+			mode = new(false)
+		}
+		if !ok || mode == nil || *mode != randomized {
 			telemetry.ReportCriticalError(c.Request.Context(), "secrets backend response was unusable", errSecretsBackendResponse)
 
 			return &apierrors.APIError{Code: http.StatusBadGateway, ClientMsg: secretsBackendMessage, Retryable: apierrors.UndefinedRetry}
 		}
 
+		secret.RandomizedPlaceholder = mode
 		c.JSON(http.StatusCreated, secret)
 
 		return nil
 	})
+}
+
+func createSecret(ctx context.Context, client managementv1.SecretManagementServiceClient, request *managementv1.CreateSecretRequest, randomized bool) (*managementv1.Secret, error) {
+	if randomized {
+		// An older backend rejects the method before it can write a name-based secret.
+		response, err := client.CreateSecretWithRandomizedPlaceholder(ctx, &managementv1.CreateSecretWithRandomizedPlaceholderRequest{
+			ProjectId:           request.GetProjectId(),
+			Name:                request.GetName(),
+			Value:               request.GetValue(),
+			Metadata:            request.GetMetadata(),
+			ProjectSecretsLimit: request.GetProjectSecretsLimit(),
+		})
+
+		return response.GetSecret(), err
+	}
+
+	response, err := client.CreateSecret(ctx, request)
+
+	return response.GetSecret(), err
 }
 
 // GetSecrets lists the project's secrets.
@@ -177,6 +209,8 @@ func (a *APIStore) GetSecrets(c *gin.Context, params api.GetSecretsParams) {
 		return
 	}
 
+	// List entries carry metadata only: secretFromBackend never copies a
+	// placeholder, whatever the backend sent.
 	secrets := make([]api.Secret, 0, len(response.GetSecrets()))
 	for _, backendSecret := range response.GetSecrets() {
 		secret, secretOK := secretFromBackend(backendSecret)
@@ -196,11 +230,11 @@ func (a *APIStore) GetSecrets(c *gin.Context, params api.GetSecretsParams) {
 	c.JSON(http.StatusOK, secrets)
 }
 
-// GetSecretsSecretID returns one secret's metadata.
-func (a *APIStore) GetSecretsSecretID(c *gin.Context, secretID api.SecretID) {
+// GetSecretsSecretID returns one secret's metadata and, if requested, its placeholder.
+func (a *APIStore) GetSecretsSecretID(c *gin.Context, secretID api.SecretID, params api.GetSecretsSecretIDParams) {
 	c.Header("Cache-Control", "no-store")
 
-	client, projectID, _, ok := a.secretsBackend(c)
+	client, projectID, team, ok := a.secretsBackend(c)
 	if !ok {
 		return
 	}
@@ -208,6 +242,18 @@ func (a *APIStore) GetSecretsSecretID(c *gin.Context, secretID api.SecretID) {
 	ref, ok := secretRef(secretID)
 	if !ok {
 		a.rejectSecretsRequest(c, "secrets request carries an invalid selector")
+
+		return
+	}
+
+	includePlaceholder := sharedUtils.DerefOrDefault(params.IncludePlaceholder, false)
+	if includePlaceholder && team.ReadOnly() {
+		a.sendAPIStoreError(c, http.StatusForbidden, "Your role on this team is read-only")
+
+		return
+	}
+	if includePlaceholder && ref.GetSecretId() == "" {
+		a.rejectSecretsRequest(c, "secret placeholder request requires a secret ID")
 
 		return
 	}
@@ -225,11 +271,23 @@ func (a *APIStore) GetSecretsSecretID(c *gin.Context, secretID api.SecretID) {
 		return
 	}
 
-	secret, ok := secretFromBackend(response.GetSecret())
+	backendSecret := response.GetSecret()
+	secret, ok := secretFromBackend(backendSecret)
 	if !ok {
 		a.sendSecretsBackendResponseError(c)
 
 		return
+	}
+
+	placeholder := backendSecret.GetPlaceholder()
+	secret.RandomizedPlaceholder = secretPlaceholderMode(secret.Name, placeholder)
+	if includePlaceholder {
+		if secret.RandomizedPlaceholder == nil || secret.SecretID != ref.GetSecretId() {
+			a.sendSecretsBackendResponseError(c)
+
+			return
+		}
+		secret.Placeholder = &placeholder
 	}
 
 	c.JSON(http.StatusOK, secret)
@@ -282,13 +340,15 @@ func (a *APIStore) PostSecretsSecretID(c *gin.Context, secretID api.SecretID) {
 		return
 	}
 
-	secret, ok := secretFromBackend(response.GetSecret())
+	backendSecret := response.GetSecret()
+	secret, ok := secretFromBackend(backendSecret)
 	if !ok {
 		a.sendSecretsBackendResponseError(c)
 
 		return
 	}
 
+	secret.RandomizedPlaceholder = secretPlaceholderMode(secret.Name, backendSecret.GetPlaceholder())
 	c.JSON(http.StatusOK, secret)
 }
 
@@ -406,14 +466,19 @@ func (a *APIStore) rejectSecretsRequest(c *gin.Context, reason string) {
 // gRPC status description is never parsed, logged, or returned. Only its code
 // and the typed quota detail determine the public response.
 func (a *APIStore) sendSecretsBackendError(c *gin.Context, err error) {
-	publicError := secretsBackendStatus(err)
+	publicError := reportSecretsBackendError(c.Request.Context(), err)
 	// Only secret creation declares Should-Retry in the spec.
 	publicError.Retryable = apierrors.UndefinedRetry
-
 	apierrors.SendAPIError(c, publicError)
-	telemetry.ReportErrorByCode(c.Request.Context(), publicError.Code, "secrets backend call failed", errSecretsBackendCall,
+}
+
+func reportSecretsBackendError(ctx context.Context, err error) *apierrors.APIError {
+	publicError := secretsBackendStatus(err)
+	telemetry.ReportErrorByCode(ctx, publicError.Code, "secrets backend call failed", errSecretsBackendCall,
 		attribute.String("rpc.grpc.status_code", status.Code(err).String()),
 	)
+
+	return publicError
 }
 
 // sendSecretsBackendResponseError answers a response the API cannot trust. A
@@ -539,9 +604,10 @@ func secretMetadataValues(metadata *api.SecretMetadata) map[string]string {
 	return values
 }
 
-// secretFromBackend converts a backend secret into the public one, defensively:
-// anything missing, non-canonical or out of range makes the whole response
-// unusable rather than a partially trusted answer.
+// secretFromBackend converts a backend secret into the public metadata,
+// defensively: anything missing, non-canonical or out of range makes the whole
+// response unusable rather than a partially trusted answer. It never copies a
+// placeholder.
 func secretFromBackend(secret *managementv1.Secret) (api.Secret, bool) {
 	if secret == nil {
 		return api.Secret{}, false
@@ -583,6 +649,18 @@ func secretFromBackend(secret *managementv1.Secret) (api.Secret, bool) {
 		CreatedAt:      createdAt,
 		UpdatedAt:      updatedAt,
 	}, true
+}
+
+// An older replica may omit the placeholder even for a protected secret.
+func secretPlaceholderMode(name, placeholder string) *bool {
+	switch {
+	case placeholder == secretsstore.LegacyPlaceholder(name):
+		return new(false)
+	case secretsstore.IsProtectedPlaceholder(placeholder):
+		return new(true)
+	default:
+		return nil
+	}
 }
 
 func secretTimestamp(timestamp *timestamppb.Timestamp) (time.Time, bool) {

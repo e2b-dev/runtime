@@ -261,7 +261,13 @@ image, which E2B Embed runs on port 3001 against the API alone.
   `Cache-Control: no-store`, request bodies are capped at 512 KiB, and values
   at 64 KiB. A create carries the cap on live secrets the backend enforces: `max_secrets` is one
   of the team's limits and resolves with the rest of them in the statement that loads the team (its
-  `project_limits` value, else the deployment's `default_limits`).
+  `project_limits` value, else the deployment's `default_limits`). Set `randomizedPlaceholder`
+  to true on create to request an opaque placeholder. Create, update, list and ordinary reads
+  return metadata. A caller with write access can request the placeholder with
+  `GET /secrets/{secretID}?includePlaceholder=true` using the ID returned at creation.
+  A network rule using a randomized placeholder trims outer spaces and tabs from the configured
+  header value. The proxy substitutes the secret only when the request supplies that header once
+  and the full value matches. Sandbox details omit those headers.
 - **Sandbox events and webhooks**: `/events/sandboxes` reads a team's sandbox lifecycle events,
   and `/events/webhooks` manages the webhook subscriptions those events are delivered to, along
   with each subscription's delivery attempts and delivery statistics. The API stores none of

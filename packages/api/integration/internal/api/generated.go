@@ -1756,6 +1756,9 @@ type NewSecret struct {
 	// Name Name of the secret, unique within the project. Names are lower-cased before storage and returned in that canonical form; the sec_ prefix is reserved for secret identifiers.
 	Name string `json:"name"`
 
+	// RandomizedPlaceholder Give the secret a randomized placeholder instead of its name reference. The secret keeps it until it is deleted, and updates cannot change it. Omitted or false keeps the name reference.
+	RandomizedPlaceholder *bool `json:"randomizedPlaceholder,omitempty"`
+
 	// Value Runtime marker stored as the secret's first version. The runtime resolves it to a value at sandbox egress.
 	Value string `json:"value"`
 }
@@ -2386,7 +2389,7 @@ type SandboxNetworkRule struct {
 
 // SandboxNetworkTransform Transformations applied to matching egress requests before forwarding.
 type SandboxNetworkTransform struct {
-	// Headers HTTP headers to inject or override in matching requests. An existing header with the same name is replaced. Values are plain strings; secret resolution happens client-side before sending to the API.
+	// Headers HTTP headers to inject or override in matching requests. An existing header with the same name is replaced. A value may contain secret placeholders, which the egress proxy resolves when it forwards the request. A value that contains a randomized placeholder (${e2b.secrets.v2.<random>}) is applied only to a request that sends this header with exactly the configured value, and the header is removed from any other request. The API trims spaces and tabs from the ends of the configured value before matching. The value must not reference a workload identity token, and its header name must not repeat in the domain's rules in any letter case. The API stores the complete value and sends it to the sandbox's node, which compares it with the header of the request. Sandbox details omit the header.
 	Headers *map[string]string `json:"headers,omitempty"`
 }
 
@@ -2516,7 +2519,7 @@ type SandboxesWithMetrics struct {
 	Sandboxes map[string]SandboxMetric `json:"sandboxes"`
 }
 
-// Secret Metadata of a secret. It never carries the secret value.
+// Secret Secret metadata. A single-secret read can also return the placeholder when explicitly requested. The secret value is never returned.
 type Secret struct {
 	// CreatedAt Time when the secret was created
 	CreatedAt time.Time `json:"createdAt"`
@@ -2529,6 +2532,12 @@ type Secret struct {
 
 	// Name Name of the secret, unique within the project
 	Name string `json:"name"`
+
+	// Placeholder String that stands for the secret in sandbox environment variables and in network rule headers. A secret created without randomizedPlaceholder returns its name reference, ${e2b.secrets.<name>}. A secret created with it returns its randomized placeholder, ${e2b.secrets.v2.<random>}, and resolves only through it, never through its name. Treat a randomized placeholder like a credential. Returned only for a read by secret ID with includePlaceholder=true.
+	Placeholder *string `json:"placeholder,omitempty"`
+
+	// RandomizedPlaceholder Whether the secret uses a randomized placeholder. Omitted when the mode is unavailable.
+	RandomizedPlaceholder *bool `json:"randomizedPlaceholder,omitempty"`
 
 	// SecretID Identifier of the secret
 	SecretID string `json:"secretID"`
@@ -3664,6 +3673,12 @@ type PostSecretsParams struct {
 	// request returns 503; Should-Retry tells whether to retry with the same key. After the
 	// retention period expires, the key can start a new operation.
 	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
+}
+
+// GetSecretsSecretIDParams defines parameters for GetSecretsSecretID.
+type GetSecretsSecretIDParams struct {
+	// IncludePlaceholder Include the placeholder in the response. Requires a secret ID and write access to the project.
+	IncludePlaceholder *bool `form:"includePlaceholder,omitempty" json:"includePlaceholder,omitempty"`
 }
 
 // GetSnapshotsParams defines parameters for GetSnapshots.
@@ -5285,10 +5300,10 @@ type ClientInterface interface {
 
 	// GetSecretsSecretID Get a secret
 	//
-	// Get one secret's metadata, selected by identifier or name.
+	// Get one secret's metadata by ID or name. To retrieve its placeholder, use the ID returned at creation.
 	//
 	// Corresponds with GET /secrets/{secretID} (the `GetSecretsSecretID` operationId).
-	GetSecretsSecretID(ctx context.Context, secretID SecretID, reqEditors ...RequestEditorFn) (*http.Response, error)
+	GetSecretsSecretID(ctx context.Context, secretID SecretID, params *GetSecretsSecretIDParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// PostSecretsSecretIDWithBody Update a secret
 	//
@@ -7306,11 +7321,11 @@ func (c *Client) DeleteSecretsSecretID(ctx context.Context, secretID SecretID, r
 
 // GetSecretsSecretID Get a secret
 //
-// Get one secret's metadata, selected by identifier or name.
+// Get one secret's metadata by ID or name. To retrieve its placeholder, use the ID returned at creation.
 //
 // Corresponds with GET /secrets/{secretID} (the `GetSecretsSecretID` operationId).
-func (c *Client) GetSecretsSecretID(ctx context.Context, secretID SecretID, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewGetSecretsSecretIDRequest(c.Server, secretID)
+func (c *Client) GetSecretsSecretID(ctx context.Context, secretID SecretID, params *GetSecretsSecretIDParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetSecretsSecretIDRequest(c.Server, secretID, params)
 	if err != nil {
 		return nil, err
 	}
@@ -11553,7 +11568,7 @@ func NewDeleteSecretsSecretIDRequest(server string, secretID SecretID) (*http.Re
 }
 
 // NewGetSecretsSecretIDRequest constructs an http.Request for the GetSecretsSecretID method
-func NewGetSecretsSecretIDRequest(server string, secretID SecretID) (*http.Request, error) {
+func NewGetSecretsSecretIDRequest(server string, secretID SecretID, params *GetSecretsSecretIDParams) (*http.Request, error) {
 	var err error
 
 	var pathParam0 string
@@ -11576,6 +11591,33 @@ func NewGetSecretsSecretIDRequest(server string, secretID SecretID) (*http.Reque
 	queryURL, err := serverURL.Parse(operationPath)
 	if err != nil {
 		return nil, err
+	}
+
+	if params != nil {
+		// queryValues collects non-styled parameters (passthrough, JSON)
+		// that are safe to round-trip through url.Values.Encode().
+		queryValues := queryURL.Query()
+		// rawQueryFragments collects pre-encoded query fragments from
+		// styled parameters, preserving literal commas as delimiters
+		// per the OpenAPI spec (e.g. "color=blue,black,brown").
+		var rawQueryFragments []string
+
+		if params.IncludePlaceholder != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "includePlaceholder", *params.IncludePlaceholder, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "boolean", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if encoded := queryValues.Encode(); encoded != "" {
+			rawQueryFragments = append(rawQueryFragments, encoded)
+		}
+		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
 	}
 
 	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
@@ -16012,12 +16054,12 @@ type ClientWithResponsesInterface interface {
 
 	// GetSecretsSecretIDWithResponse Get a secret
 	//
-	// Get one secret's metadata, selected by identifier or name.
+	// Get one secret's metadata by ID or name. To retrieve its placeholder, use the ID returned at creation.
 	//
 	// Returns a wrapper object for the known response body format(s).
 	//
 	// Corresponds with GET /secrets/{secretID} (the `GetSecretsSecretID` operationId).
-	GetSecretsSecretIDWithResponse(ctx context.Context, secretID SecretID, reqEditors ...RequestEditorFn) (*GetSecretsSecretIDResponse, error)
+	GetSecretsSecretIDWithResponse(ctx context.Context, secretID SecretID, params *GetSecretsSecretIDParams, reqEditors ...RequestEditorFn) (*GetSecretsSecretIDResponse, error)
 
 	// PostSecretsSecretIDWithBodyWithResponse Update a secret
 	//
@@ -28088,13 +28130,13 @@ func (c *ClientWithResponses) DeleteSecretsSecretIDWithResponse(ctx context.Cont
 
 // GetSecretsSecretIDWithResponse Get a secret
 //
-// Get one secret's metadata, selected by identifier or name.
+// Get one secret's metadata by ID or name. To retrieve its placeholder, use the ID returned at creation.
 //
 // Returns a wrapper object for the known response body format(s).
 //
 // Corresponds with GET /secrets/{secretID} (the `GetSecretsSecretID` operationId).
-func (c *ClientWithResponses) GetSecretsSecretIDWithResponse(ctx context.Context, secretID SecretID, reqEditors ...RequestEditorFn) (*GetSecretsSecretIDResponse, error) {
-	rsp, err := c.GetSecretsSecretID(ctx, secretID, reqEditors...)
+func (c *ClientWithResponses) GetSecretsSecretIDWithResponse(ctx context.Context, secretID SecretID, params *GetSecretsSecretIDParams, reqEditors ...RequestEditorFn) (*GetSecretsSecretIDResponse, error) {
+	rsp, err := c.GetSecretsSecretID(ctx, secretID, params, reqEditors...)
 	if err != nil {
 		return nil, err
 	}

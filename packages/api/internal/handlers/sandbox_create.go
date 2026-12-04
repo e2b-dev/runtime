@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -30,6 +31,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	apiorch "github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	typesteam "github.com/e2b-dev/infra/packages/auth/pkg/types"
@@ -386,15 +388,12 @@ func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, 
 				}
 			}
 
-			canonical, err := sandbox_network.ParseEgressProxyConfig(apiEgressProxyToConfig(ep))
-			if err != nil {
-				telemetry.ReportError(ctx, "invalid egress proxy config", err, telemetry.WithSandboxID(sandboxID))
+			canonical, apiErr := parseAPIEgressProxyConfig(ep)
+			if apiErr != nil {
+				telemetry.ReportError(ctx, "invalid egress proxy config", apiErr.Err, telemetry.WithSandboxID(sandboxID))
+				apiErr.Retryable = apierrors.NoRetry
 
-				return nil, &api.APIError{
-					Code:      http.StatusBadRequest,
-					ClientMsg: fmt.Sprintf("Invalid egress proxy config: %s", err),
-					Retryable: apierrors.NoRetry,
-				}
+				return nil, apiErr
 			}
 
 			apiorch.ApplyValidatedEgressProxy(network.Egress, canonical)
@@ -947,7 +946,7 @@ func apiRulesToDBRules(apiRules *map[string][]api.SandboxNetworkRule) map[string
 
 			if r.Transform != nil {
 				dbRule.Transform = &types.SandboxNetworkTransform{
-					Headers: sharedUtils.DerefOrDefault(r.Transform.Headers, nil),
+					Headers: normalizeProtectedHeaders(sharedUtils.DerefOrDefault(r.Transform.Headers, nil)),
 				}
 			}
 
@@ -960,28 +959,57 @@ func apiRulesToDBRules(apiRules *map[string][]api.SandboxNetworkRule) map[string
 	return dbRules
 }
 
-// apiEgressProxyToConfig maps the API egress proxy object onto the validation
-// input. It does no checking of its own; ValidateEgressProxy owns that.
-func apiEgressProxyToConfig(ep *api.SandboxEgressProxyConfig) *sandbox_network.EgressProxyConfig {
-	if ep == nil {
-		return nil
+// HTTP parsing removes outer spaces and tabs before the proxy matches a protected header.
+func normalizeProtectedHeaders(headers map[string]string) map[string]string {
+	var normalized map[string]string
+	for name, value := range headers {
+		trimmed := strings.Trim(value, " \t")
+		if trimmed == value || !utils.ContainsRandomizedPlaceholder(value) {
+			continue
+		}
+
+		if normalized == nil {
+			normalized = maps.Clone(headers)
+		}
+		normalized[name] = trimmed
+	}
+	if normalized != nil {
+		return normalized
 	}
 
+	return headers
+}
+
+func parseAPIEgressProxyConfig(ep *api.SandboxEgressProxyConfig) (*sandbox_network.EgressProxyConfig, *api.APIError) {
 	cfg := &sandbox_network.EgressProxyConfig{
 		Address:  ep.Address,
 		Username: sharedUtils.DerefOrDefault(ep.Username, ""),
 		Password: sharedUtils.DerefOrDefault(ep.Password, ""),
 	}
-
+	values := []string{cfg.Address, cfg.Username, cfg.Password}
 	if t := ep.Tls; t != nil {
 		cfg.TLS = &sandbox_network.EgressProxyTLSConfig{
 			Enabled:    t.Enabled,
 			ServerName: sharedUtils.DerefOrDefault(t.ServerName, ""),
 			CACert:     sharedUtils.DerefOrDefault(t.CaCert, ""),
 		}
+		values = append(values, cfg.TLS.ServerName, cfg.TLS.CACert)
 	}
 
-	return cfg
+	if slices.ContainsFunc(values, utils.ContainsRandomizedPlaceholder) {
+		return nil, misplacedNetworkPlaceholder("egressProxy")
+	}
+
+	canonical, err := sandbox_network.ParseEgressProxyConfig(cfg)
+	if err != nil {
+		return nil, &api.APIError{
+			Code:      http.StatusBadRequest,
+			Err:       err,
+			ClientMsg: fmt.Sprintf("Invalid egress proxy config: %s", err),
+		}
+	}
+
+	return canonical, nil
 }
 
 func validateNetworkConfig(ctx context.Context, featureFlags featureFlagsClient, teamID uuid.UUID, envdVersion string, limits networkRuleLimits, network *api.SandboxNetworkConfig) *api.APIError {
@@ -1027,6 +1055,10 @@ func validateNetworkConfig(ctx context.Context, featureFlags featureFlagsClient,
 	}
 
 	if maskRequestHost := network.MaskRequestHost; maskRequestHost != nil {
+		if utils.ContainsRandomizedPlaceholder(*maskRequestHost) {
+			return misplacedNetworkPlaceholder("maskRequestHost")
+		}
+
 		hostname, _, err := splitHostPortOptional(*maskRequestHost)
 		if err != nil {
 			return &api.APIError{
@@ -1074,6 +1106,10 @@ func validateNetworkConfig(ctx context.Context, featureFlags featureFlagsClient,
 // - when allowOut contains domains, denyOut must include 0.0.0.0/0
 func validateEgressRules(allowOut, denyOut []string) *api.APIError {
 	for _, cidr := range denyOut {
+		if utils.ContainsRandomizedPlaceholder(cidr) {
+			return misplacedNetworkPlaceholder("denyOut")
+		}
+
 		if !sandbox_network.IsSpecifiedIPOrCIDR(cidr) {
 			return &api.APIError{
 				Code:      http.StatusBadRequest,
@@ -1104,6 +1140,10 @@ func validateEgressRules(allowOut, denyOut []string) *api.APIError {
 				ClientMsg: ErrMsgDomainsRequireBlockAll,
 			}
 		}
+
+		if slices.ContainsFunc(allowedDomains, utils.ContainsRandomizedPlaceholder) {
+			return misplacedNetworkPlaceholder("allowOut")
+		}
 	}
 
 	return nil
@@ -1121,6 +1161,10 @@ func validateDNSServers(dnsServers *[]string) *api.APIError {
 	}
 
 	for _, server := range servers {
+		if utils.ContainsRandomizedPlaceholder(server) {
+			return misplacedNetworkPlaceholder("dnsServers")
+		}
+
 		addr, err := netip.ParseAddr(server)
 		if err != nil || !addr.Is4() || addr.IsUnspecified() {
 			return &api.APIError{
@@ -1132,6 +1176,12 @@ func validateDNSServers(dnsServers *[]string) *api.APIError {
 	}
 
 	return nil
+}
+
+func misplacedNetworkPlaceholder(field string) *api.APIError {
+	message := field + " cannot contain a randomized secret placeholder"
+
+	return &api.APIError{Code: http.StatusBadRequest, Err: errors.New(message), ClientMsg: message}
 }
 
 // networkRuleLimits holds the per-team network rule limits read from feature flags.
@@ -1196,6 +1246,15 @@ func validateNetworkRules(ctx context.Context, featureFlags featureFlagsClient, 
 			}
 		}
 
+		// A misplaced placeholder is a credential, so the domain is not repeated.
+		if utils.ContainsRandomizedPlaceholder(domain) {
+			return &api.APIError{
+				Code:      http.StatusBadRequest,
+				Err:       errors.New("rule domain contains a randomized secret placeholder"),
+				ClientMsg: "Rule domain must be a domain name, not a secret placeholder.",
+			}
+		}
+
 		if len(domain) > maxNetworkRuleDomainLen {
 			return &api.APIError{
 				Code:      http.StatusBadRequest,
@@ -1236,6 +1295,8 @@ func validateNetworkRules(ctx context.Context, featureFlags featureFlagsClient, 
 		}
 
 		markerSeen := make(map[string]struct{})
+		headerProtection := make(map[string]bool)
+		duplicateProtectedHeader := false
 		for _, rule := range domainRules {
 			if rule.Transform == nil {
 				continue
@@ -1259,11 +1320,13 @@ func validateNetworkRules(ctx context.Context, featureFlags featureFlagsClient, 
 					}
 				}
 
+				// The name is left out: a placeholder put there by mistake is what
+				// makes it invalid.
 				if !httpguts.ValidHeaderFieldName(name) {
 					return &api.APIError{
 						Code:      http.StatusBadRequest,
-						Err:       fmt.Errorf("header name %q in rule for domain %q contains invalid characters", name, domain),
-						ClientMsg: fmt.Sprintf("Header name %q in rule for domain %q must contain only valid HTTP token characters.", name, domain),
+						Err:       fmt.Errorf("header name in rule for domain %q contains invalid characters", domain),
+						ClientMsg: fmt.Sprintf("Header names in rule for domain %q must contain only valid HTTP token characters.", domain),
 					}
 				}
 
@@ -1300,11 +1363,32 @@ func validateNetworkRules(ctx context.Context, featureFlags featureFlagsClient, 
 					}
 				}
 
+				protected, identity := false, false
 				for _, placeholder := range placeholders {
-					if placeholder.Kind == networktransform.PlaceholderCustomerSecret {
+					switch placeholder.Kind {
+					case networktransform.PlaceholderCustomerSecret, networktransform.PlaceholderProtectedCustomerSecret:
 						markerSeen[placeholder.Name] = struct{}{}
+						protected = protected || placeholder.Kind == networktransform.PlaceholderProtectedCustomerSecret
+					case networktransform.PlaceholderIdentityToken:
+						identity = true
 					}
 				}
+
+				if protected && identity {
+					return &api.APIError{
+						Code:      http.StatusBadRequest,
+						Err:       fmt.Errorf("header %q in rule for domain %q combines a randomized secret placeholder with an identity token", name, domain),
+						ClientMsg: "Network transform header cannot combine a randomized secret placeholder with a workload identity token.",
+					}
+				}
+
+				// A protected header authorizes one exact value for a case-insensitive name.
+				header := strings.ToLower(name)
+				if wasProtected, seen := headerProtection[header]; seen && (wasProtected || protected) {
+					duplicateProtectedHeader = true
+				}
+				headerProtection[header] = protected
+
 				if len(markerSeen) > networktransform.MaxMarkerNames {
 					return &api.APIError{
 						Code:      http.StatusBadRequest,
@@ -1312,6 +1396,14 @@ func validateNetworkRules(ctx context.Context, featureFlags featureFlagsClient, 
 						ClientMsg: fmt.Sprintf("Rule domain %q references more than %d secrets.", domain, networktransform.MaxMarkerNames),
 					}
 				}
+			}
+		}
+
+		if duplicateProtectedHeader {
+			return &api.APIError{
+				Code:      http.StatusBadRequest,
+				Err:       fmt.Errorf("header names in rules for domain %q repeat ignoring case with a randomized secret placeholder", domain),
+				ClientMsg: fmt.Sprintf("Header names in rules for domain %q must be unique ignoring case when a value has a randomized secret placeholder.", domain),
 			}
 		}
 	}

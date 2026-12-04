@@ -84,6 +84,9 @@ func dbNetworkConfigToAPI(network *dbtypes.SandboxNetworkConfig) *api.SandboxNet
 						var h *map[string]string
 						if r.Transform.Headers != nil {
 							clone := maps.Clone(r.Transform.Headers)
+							maps.DeleteFunc(clone, func(_, value string) bool {
+								return utils.ContainsRandomizedPlaceholder(value)
+							})
 							h = &clone
 						}
 						apiRule.Transform = &api.SandboxNetworkTransform{

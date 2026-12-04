@@ -347,6 +347,61 @@ func TestDBNetworkConfigToAPI_EgressProxy(t *testing.T) {
 	})
 }
 
+func TestGetSandboxesSandboxIDOmitsRandomizedPlaceholderHeaders(t *testing.T) {
+	t.Parallel()
+
+	store, redisClient := newSandboxGetTestStore(t)
+	storage, err := sandboxredis.NewStorage(redisClient, noop.NewMeterProvider())
+	require.NoError(t, err)
+	teamID := uuid.New()
+	marker := fakeRandomizedPlaceholder("read")
+	headers := map[string]string{
+		"X-Legacy":      "${e2b.secrets.legacy}",
+		"X-Identity":    "${e2b.identity.tokens.workload}",
+		"Authorization": "Bearer " + marker + ":${e2b.secrets.legacy}",
+		"X-Malformed":   "${e2b.secrets.v2.synthetic}",
+	}
+	network := &dbtypes.SandboxNetworkConfig{Egress: &dbtypes.SandboxNetworkEgressConfig{
+		Rules: map[string][]dbtypes.SandboxNetworkRule{
+			"api.example.com":  {{Transform: &dbtypes.SandboxNetworkTransform{Headers: headers}}},
+			"only.example.com": {{Transform: &dbtypes.SandboxNetworkTransform{Headers: map[string]string{"X-Token": marker}}}},
+			"bare.example.com": {{Transform: &dbtypes.SandboxNetworkTransform{}}},
+		},
+	}}
+	now := time.Now()
+	require.NoError(t, storage.Add(t.Context(), sandbox.Sandbox{
+		SandboxID: "runningprotected", ExecutionID: uuid.NewString(), TeamID: teamID, TemplateID: "template",
+		StartTime: now, EndTime: now.Add(time.Hour), MaxInstanceLength: time.Hour,
+		ClusterID: consts.LocalClusterID, State: sandbox.StateRunning, Network: network,
+	}))
+	seedPausedSnapshot(t, redisClient, nil, queries.Snapshot{
+		SandboxID: "pausedprotected", TeamID: teamID, BaseEnvID: "template",
+		Config: &dbtypes.PausedSandboxConfig{Network: network},
+	})
+
+	for _, id := range []string{"runningprotected", "pausedprotected"} {
+		t.Run(id, func(t *testing.T) {
+			t.Parallel()
+
+			body, raw := getSandboxBody(t, store, teamID, authtypes.TeamRoleMember, id)
+			var detail api.SandboxNetworkConfig
+			require.NoError(t, json.Unmarshal(body["network"], &detail))
+			require.NotNil(t, detail.Rules)
+			rules := *detail.Rules
+			assert.Equal(t, new(map[string]string{"X-Legacy": headers["X-Legacy"], "X-Identity": headers["X-Identity"]}),
+				rules["api.example.com"][0].Transform.Headers)
+			assert.Equal(t, new(map[string]string{}), rules["only.example.com"][0].Transform.Headers)
+			assert.Nil(t, rules["bare.example.com"][0].Transform.Headers)
+			requireNoSentinel(t, "sandbox detail", raw, "${e2b.secrets.v2.")
+		})
+	}
+
+	// Filtering a stored rule must not remove headers from the configuration used by the sandbox.
+	dbNetworkConfigToAPI(network)
+	assert.Contains(t, headers["Authorization"], marker)
+	assert.Contains(t, headers["X-Malformed"], "${e2b.secrets.v2.")
+}
+
 // GET returns the stored list, so callers can see which servers are allowed.
 // An empty list is shown as [], and an unset one is left out.
 func TestDBNetworkConfigToAPI_DnsServers(t *testing.T) {
