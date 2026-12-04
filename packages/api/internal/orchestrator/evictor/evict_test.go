@@ -298,6 +298,7 @@ func TestEvictSandbox_DegradeDecision(t *testing.T) {
 
 	refusal := fmt.Errorf("failed to auto pause sandbox: %w", sandbox.PauseQueueExhaustedError{})
 	hung := fmt.Errorf("failed to auto pause sandbox: %w", sandbox.PauseRefusedEnvdUnresponsiveError{})
+	poweredOff := fmt.Errorf("failed to auto pause sandbox: %w", sandbox.PauseRefusedGuestPoweredOffError{})
 
 	// request is what one removeSandbox call asked the node for: the kind,
 	// and whether a hung guest must refuse it (strict).
@@ -563,6 +564,23 @@ func TestEvictSandbox_DegradeDecision(t *testing.T) {
 
 		assert.Equal(t, []request{fsOnly}, requests, "a filesystem-only capture of a hung guest cannot quiesce the rootfs; no unprobed retry, and never a memory capture the customer did not ask for")
 		assert.Equal(t, map[string]int64{"envd_grace_fs_only": 1}, degraded)
+	})
+
+	t.Run("a powered-off guest is paused again at once, with no envd bypass", func(t *testing.T) {
+		t.Parallel()
+
+		for _, sw := range []sweep{
+			{graceMs: ms(60000), envdRefusedFor: 5 * time.Second, memoryErr: poweredOff},
+			{graceMs: ms(1000), envdRefusedFor: 5 * time.Second, memoryErr: poweredOff},
+		} {
+			requests, degraded := run(t, sw)
+			assert.Equal(t, []request{memory, memory}, requests, "the node captures the held disk on the retry")
+			assert.Empty(t, degraded)
+		}
+
+		requests, degraded := run(t, sweep{graceMs: ms(1000), envdRefusedFor: 5 * time.Second, fsOnlyAutoPause: true, fsOnlyErr: poweredOff})
+		assert.Equal(t, []request{fsOnly, fsOnly}, requests)
+		assert.Empty(t, degraded)
 	})
 
 	t.Run("a stale envd episode is a fresh one for the grace", func(t *testing.T) {

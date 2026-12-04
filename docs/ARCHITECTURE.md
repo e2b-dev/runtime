@@ -1408,7 +1408,9 @@ sequenceDiagram
   the API runs its timeout action early, a kill with reason `guest_poweroff` or a pause the node
   captures disk-only (every pause of a held guest is that capture, one that requires a healthy
   guest included: there is no agent to probe and no memory for the unresponsive mark), recording
-  the captured kind on the build. A process that took the device
+  the captured kind on the build. A pause whose envd probe finds the guest powered off is
+  refused like an unresponsive agent, with an extra `GUEST_POWERED_OFF` detail, so the eviction
+  sweep pauses again at once, which the node takes as the disk-only capture. A process that took the device
   itself is held even after the flag is turned off, so a rollback never costs its disk; a
   restored process that sent no declaration does not count, even when its snapshot's guest still
   has the device, and reads the flag at the power-off. A checkpoint

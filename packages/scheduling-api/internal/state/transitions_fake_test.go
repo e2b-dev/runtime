@@ -291,6 +291,7 @@ func TestWaitForTransitionOutcomes(t *testing.T) {
 		{"restored without a refusal", restored(nil), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "", ""},
 		{"restored checkpoint", restored(sandboxtypes.PauseRefusedCheckpointInProgressError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "checkpoint_in_progress", ""},
 		{"restored envd", restored(sandboxtypes.PauseRefusedEnvdUnresponsiveError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "envd_unresponsive", ""},
+		{"restored power-off", restored(sandboxtypes.PauseRefusedGuestPoweredOffError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "guest_powered_off", ""},
 		{"restored unsupported", restored(sandboxtypes.PauseUnsupportedError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "unsupported", ""},
 		{"failed", &sandboxtypes.TransitionFailedError{Message: "boom"}, statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_FAILED, "", "boom"},
 		{"another team", sandboxtypes.ErrNotFound, statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_NOT_FOUND, "", ""},

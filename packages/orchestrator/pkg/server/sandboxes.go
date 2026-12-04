@@ -1641,7 +1641,7 @@ func (s *Server) admitEnvd(ctx context.Context, sbx *sandbox.Sandbox, rpc string
 	// disk, not gone: the retryable refusal keeps the record for the
 	// disk-only pause that follows, whatever the caller allows.
 	if sbx.GuestPoweredOff() {
-		return refuse(envdProbePoweredOff, envdUnresponsiveStatus(sbx.Runtime.SandboxID).Err())
+		return refuse(envdProbePoweredOff, guestPoweredOffStatus(sbx.Runtime.SandboxID).Err())
 	}
 	// An in-place checkpoint keeps the entry listed with the guest frozen,
 	// so its marker is read first. Cleanup keeps the entry until its end,
@@ -4232,6 +4232,23 @@ func envdUnresponsiveStatus(sandboxID string) *status.Status {
 	st := status.Newf(codes.ResourceExhausted, "sandbox '%s' guest agent is not responding, please retry", sandboxID)
 	withDetails, err := st.WithDetails(&orchestrator.UserError{
 		Code:       orchestrator.UserErrorCode_ENVD_UNRESPONSIVE,
+		Message:    st.Message(),
+		HttpStatus: http.StatusServiceUnavailable,
+	})
+	if err != nil {
+		return st
+	}
+
+	return withDetails
+}
+
+// guestPoweredOffStatus is envdUnresponsiveStatus with a second detail saying
+// the guest powered off, so an API that knows the detail pauses again for the
+// disk-only capture and an older one reads the refusal as before.
+func guestPoweredOffStatus(sandboxID string) *status.Status {
+	st := envdUnresponsiveStatus(sandboxID)
+	withDetails, err := st.WithDetails(&orchestrator.UserError{
+		Code:       orchestrator.UserErrorCode_GUEST_POWERED_OFF,
 		Message:    st.Message(),
 		HttpStatus: http.StatusServiceUnavailable,
 	})

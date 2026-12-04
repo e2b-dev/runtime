@@ -359,6 +359,11 @@ func (e *Evictor) evictSandbox(ctx context.Context, sbx sandbox.Sandbox, cause e
 	if action == sandbox.StateActionPause && errors.Is(err, sandbox.PauseQueueExhaustedError{}) &&
 		!errors.Is(err, sandbox.PauseRefusedCheckpointInProgressError{}) {
 		switch {
+		case errors.Is(err, sandbox.PauseRefusedGuestPoweredOffError{}):
+			// Not a hung agent. The node captures a powered-off guest's disk
+			// without probing it, so the same pause lands on a retry.
+			pause.LogRefused(ctx, sbx.SandboxID, sbx.TeamID.String(), cause.pause, opts.FilesystemOnly)
+			err = e.removeSandbox(context.WithoutCancel(ctx), sbx.TeamID, sbx.SandboxID, opts)
 		case errors.Is(err, sandbox.PauseRefusedEnvdUnresponsiveError{}):
 			bypassCause = e.envdBypassCause(ctx, sbx, opts.FilesystemOnly, time.Now())
 		case !opts.FilesystemOnly && !e.refusedFilesystemOnly(sbx):

@@ -53,6 +53,10 @@ const (
 	// again, not on a retry, so the API leaves the node out of its next sample.
 	// A capacity refusal carries no detail and is retried as before.
 	UserErrorCode_NODE_NOT_ACCEPTING_SANDBOXES UserErrorCode = 12
+	// Sent beside ENVD_UNRESPONSIVE when the guest powered off while the probe
+	// waited. The node keeps its disk and captures it on the next pause without
+	// a probe, so the sandbox must not be killed for the refusal.
+	UserErrorCode_GUEST_POWERED_OFF UserErrorCode = 13
 )
 
 // Enum value maps for UserErrorCode.
@@ -70,6 +74,7 @@ var (
 		10: "CHECKPOINT_IN_PROGRESS",
 		11: "ENVD_UNRESPONSIVE",
 		12: "NODE_NOT_ACCEPTING_SANDBOXES",
+		13: "GUEST_POWERED_OFF",
 	}
 	UserErrorCode_value = map[string]int32{
 		"UNKNOWN_USER_ERROR_CODE":             0,
@@ -84,6 +89,7 @@ var (
 		"CHECKPOINT_IN_PROGRESS":              10,
 		"ENVD_UNRESPONSIVE":                   11,
 		"NODE_NOT_ACCEPTING_SANDBOXES":        12,
+		"GUEST_POWERED_OFF":                   13,
 	}
 )
 
@@ -1911,7 +1917,7 @@ const file_volume_proto_rawDesc = "" +
 	"\x04_gid\"6\n" +
 	"\x12UpdatePathResponse\x12 \n" +
 	"\x05entry\x18\x01 \x01(\v2\n" +
-	".EntryInfoR\x05entry*\xcb\x02\n" +
+	".EntryInfoR\x05entry*\xe2\x02\n" +
 	"\rUserErrorCode\x12\x1b\n" +
 	"\x17UNKNOWN_USER_ERROR_CODE\x10\x00\x12\x12\n" +
 	"\x0ePATH_NOT_FOUND\x10\x01\x12\x17\n" +
@@ -1925,7 +1931,8 @@ const file_volume_proto_rawDesc = "" +
 	"\x16CHECKPOINT_IN_PROGRESS\x10\n" +
 	"\x12\x15\n" +
 	"\x11ENVD_UNRESPONSIVE\x10\v\x12 \n" +
-	"\x1cNODE_NOT_ACCEPTING_SANDBOXES\x10\f*i\n" +
+	"\x1cNODE_NOT_ACCEPTING_SANDBOXES\x10\f\x12\x15\n" +
+	"\x11GUEST_POWERED_OFF\x10\r*i\n" +
 	"\bFileType\x12\x19\n" +
 	"\x15FILE_TYPE_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eFILE_TYPE_FILE\x10\x01\x12\x17\n" +

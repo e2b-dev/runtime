@@ -31,6 +31,7 @@ type (
 	RestoredTransitionError               = sandboxtypes.RestoredTransitionError
 	RestoreOpts                           = sandboxtypes.RestoreOpts
 	PauseRefusedEnvdUnresponsiveError     = sandboxtypes.PauseRefusedEnvdUnresponsiveError
+	PauseRefusedGuestPoweredOffError      = sandboxtypes.PauseRefusedGuestPoweredOffError
 )
 
 // State constants.

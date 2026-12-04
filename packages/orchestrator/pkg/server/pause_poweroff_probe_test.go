@@ -54,6 +54,7 @@ func TestPause_PowerOffDuringTheProbeKeepsTheHeldSandbox(t *testing.T) {
 
 			_, err := s.Pause(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: sbx.Runtime.SandboxID, AllowEnvdUnresponsive: c.allow})
 			requireEnvdUnresponsive(t, err)
+			assert.NotNil(t, guestPoweredOffDetail(t, err), "the API must not take the power-off for a hung agent")
 			live, ok := s.sandboxFactory.Sandboxes.Get(sbx.Runtime.SandboxID)
 			require.True(t, ok, "the held sandbox stays live for the pause that follows")
 			assert.Same(t, sbx, live)
@@ -106,6 +107,7 @@ func TestPause_ExitDuringTheProbeBeforeTheHoldIsRetryableWithTheHoldFlagOn(t *te
 
 	_, err := s.Pause(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: sbx.Runtime.SandboxID})
 	requireEnvdUnresponsive(t, err)
+	assert.Nil(t, guestPoweredOffDetail(t, err), "an exit with no power-off hold is not a power-off")
 	live, ok := s.sandboxFactory.Sandboxes.Get(sbx.Runtime.SandboxID)
 	require.True(t, ok, "the exited execution stays listed until the lifecycle decides")
 	assert.Same(t, sbx, live)

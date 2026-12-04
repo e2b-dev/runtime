@@ -134,6 +134,8 @@ var refusalClasses = []struct {
 	refusal error
 }{
 	{"checkpoint_in_progress", PauseRefusedCheckpointInProgressError{}},
+	// Before envd_unresponsive, which it also matches.
+	{"guest_powered_off", PauseRefusedGuestPoweredOffError{}},
 	{"envd_unresponsive", PauseRefusedEnvdUnresponsiveError{}},
 	{"unsupported", PauseUnsupportedError{}},
 }
@@ -178,6 +180,25 @@ func (PauseRefusedEnvdUnresponsiveError) Is(target error) bool {
 	_, ok := target.(PauseQueueExhaustedError)
 
 	return ok
+}
+
+// PauseRefusedGuestPoweredOffError is PauseRefusedEnvdUnresponsiveError for a
+// guest that powered off while the probe waited. It matches that error, so
+// every caller that does not tell the two apart treats it the same. The node
+// keeps the disk and captures it on the next pause without a probe.
+type PauseRefusedGuestPoweredOffError struct{}
+
+func (PauseRefusedGuestPoweredOffError) Error() string {
+	return "The sandbox guest powered off"
+}
+
+func (PauseRefusedGuestPoweredOffError) Is(target error) bool {
+	switch target.(type) {
+	case PauseRefusedEnvdUnresponsiveError, PauseQueueExhaustedError:
+		return true
+	default:
+		return false
+	}
 }
 
 // PauseUnsupportedError is a node's refusal of a pause the sandbox's guest
