@@ -71,6 +71,32 @@ func (s SandboxesService) Create(ctx context.Context, teamID uuid.UUID, req sand
 	return sandboxResult(sbx), nil
 }
 
+func (s SandboxesService) Get(ctx context.Context, teamID uuid.UUID, sandboxID string) (sandboxes.Sandbox, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, team, apiErr := s.loadTeam(ctx, teamID)
+	if apiErr != nil {
+		return sandboxes.Sandbox{}, asError(apiErr)
+	}
+	detail, apiErr := s.store.getSandbox(ctx, team, sandboxID)
+	if apiErr != nil {
+		return sandboxes.Sandbox{}, asError(apiErr)
+	}
+	var allowPublicAccess *bool
+	if detail.Network != nil {
+		allowPublicAccess = detail.Network.AllowPublicTraffic
+	}
+	trafficAccessToken, apiErr := s.store.accessTokenGenerator.TrafficAccessTokenFor(detail.SandboxID, allowPublicAccess)
+	if apiErr != nil {
+		return sandboxes.Sandbox{}, asError(apiErr)
+	}
+
+	sbx := sandboxDetailResult(detail)
+	sbx.TrafficAccessToken = trafficAccessToken
+
+	return sbx, nil
+}
+
 func (s SandboxesService) Kill(ctx context.Context, teamID uuid.UUID, sandboxID string) error {
 	ctx, cancel := requestContext(ctx)
 	defer cancel()
@@ -120,7 +146,24 @@ func sandboxResult(sbx *api.Sandbox) sandboxes.Sandbox {
 		EnvdAccessToken:    sharedUtils.FromPtr(sbx.EnvdAccessToken),
 		TrafficAccessToken: sharedUtils.FromPtr(sbx.TrafficAccessToken),
 		Domain:             sharedUtils.FromPtr(sbx.Domain),
+		State:              sandboxes.StateRunning,
 	}
+}
+
+func sandboxDetailResult(detail *api.SandboxDetail) sandboxes.Sandbox {
+	sbx := sandboxes.Sandbox{
+		SandboxID:   detail.SandboxID,
+		TemplateID:  detail.TemplateID,
+		EnvdVersion: detail.EnvdVersion,
+		Domain:      sharedUtils.FromPtr(detail.Domain),
+		State:       sandboxes.State(detail.State),
+		Metadata:    sharedUtils.FromPtr(detail.Metadata),
+	}
+	if detail.State != api.Paused {
+		sbx.EndTime = detail.EndAt
+	}
+
+	return sbx
 }
 
 // requestContext bounds a call as the REST API bounds a request.

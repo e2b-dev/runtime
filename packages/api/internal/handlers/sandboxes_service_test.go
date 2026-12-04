@@ -34,6 +34,8 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
+	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
+	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
@@ -69,6 +71,7 @@ type killFixture struct {
 	expiryFixture
 
 	storage *holdRefusalStorage
+	team    *authtypes.Team
 }
 
 func newKillFixture(t *testing.T) killFixture {
@@ -90,7 +93,13 @@ func newKillFixture(t *testing.T) killFixture {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, authService.Close(context.WithoutCancel(t.Context()))) })
 
+	tokens, err := sandbox.NewAccessTokenGenerator("test-seed")
+	require.NoError(t, err)
 	teamID := testutils.CreateTestTeam(t, db)
+	team, err := authService.GetTeamByID(t.Context(), teamID)
+	require.NoError(t, err)
+	// Tests change the team after the fixture; the service must read it again.
+	require.NoError(t, authService.InvalidateTeamCache(t.Context(), teamID))
 
 	return killFixture{
 		expiryFixture: expiryFixture{
@@ -104,11 +113,13 @@ func newKillFixture(t *testing.T) killFixture {
 				templateCache:         templatecache.NewTemplateCache(db.SqlcClient, redisClient),
 				snapshotCache:         snapshotcache.NewSnapshotCache(db.SqlcClient, redisClient),
 				snapshotBuildQuerySem: sem,
+				accessTokenGenerator:  tokens,
 			},
 			teamID: teamID,
 			base:   testutils.CreateTestTemplate(t, db, teamID),
 		},
 		storage: storage,
+		team:    team,
 	}
 }
 
@@ -198,8 +209,7 @@ func TestSandboxesCoreContext(t *testing.T) {
 
 	f := newKillFixture(t)
 	sandboxID := f.held(t)
-	team, err := f.api.authService.GetTeamByID(t.Context(), f.teamID)
-	require.NoError(t, err)
+	team := f.team
 	source := ldtestdata.DataSource()
 	source.Update(source.Flag(featureflags.LocalhostForwardingControlFlag.Key()).VariationForAll(false).VariationForKey(featureflags.TeamKind, f.teamID.String(), true))
 	source.Update(source.Flag(featureflags.NodesSchedulingAPIFlag.Key()).VariationForAll(false).VariationForKey(featureflags.ClusterKind, clusters.WithClusterFallback(team.ClusterID).String(), true))
@@ -235,9 +245,11 @@ func TestSandboxesErrorsFormat(t *testing.T) {
 	require.NoError(t, clientOnly.Err)
 
 	cause := errors.New("cause")
-	err = asError(&api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error", Err: cause})
+	err = asError(&api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error", Err: cause, Retryable: apierrors.CanRetry})
 	requireAPIError(t, err, http.StatusInternalServerError, "Error")
 	assert.Equal(t, "cause", err.Error())
+	apiErr, _ := errors.AsType[*api.APIError](err)
+	assert.Equal(t, apierrors.CanRetry, apiErr.Retryable)
 }
 
 func TestSandboxesPause(t *testing.T) {
@@ -319,6 +331,7 @@ func TestSandboxesResume(t *testing.T) {
 		sbx, err := NewSandboxesService(f.api).Resume(t.Context(), f.teamID, sandboxID, 10*time.Minute)
 		require.NoError(t, err)
 		assert.Equal(t, sandboxID, sbx.SandboxID)
+		assert.Equal(t, sandboxes.StateRunning, sbx.State)
 		require.Equal(t, 1, starts.calls)
 		assert.True(t, starts.isResume)
 		assert.Equal(t, 10*time.Minute, starts.timeout)
@@ -393,6 +406,7 @@ func TestSandboxesCreate(t *testing.T) {
 		assert.True(t, strings.HasPrefix(sbx.SandboxID, InstanceIDPrefix))
 		assert.Equal(t, templateID, sbx.TemplateID)
 		assert.Equal(t, "0.5.0", sbx.EnvdVersion)
+		assert.Equal(t, sandboxes.StateRunning, sbx.State)
 		assert.Equal(t, 2*time.Minute, start.timeout)
 		assert.Equal(t, map[string]string{"owner": "seam"}, start.data.Metadata)
 		assert.Equal(t, map[string]string{"FOO": "bar"}, start.data.EnvVars)
@@ -458,12 +472,12 @@ func TestSandboxResult(t *testing.T) {
 		{
 			name: "absent optional fields are empty",
 			in:   &api.Sandbox{SandboxID: "isandbox", TemplateID: "base", EnvdVersion: "0.5.0"},
-			want: sandboxes.Sandbox{SandboxID: "isandbox", TemplateID: "base", EnvdVersion: "0.5.0"},
+			want: sandboxes.Sandbox{SandboxID: "isandbox", TemplateID: "base", EnvdVersion: "0.5.0", State: sandboxes.StateRunning},
 		},
 		{
 			name: "present optional fields are copied",
 			in:   &api.Sandbox{SandboxID: "isandbox", EnvdAccessToken: new("envd"), TrafficAccessToken: new("traffic"), Domain: new("example.test")},
-			want: sandboxes.Sandbox{SandboxID: "isandbox", EnvdAccessToken: "envd", TrafficAccessToken: "traffic", Domain: "example.test"},
+			want: sandboxes.Sandbox{SandboxID: "isandbox", EnvdAccessToken: "envd", TrafficAccessToken: "traffic", Domain: "example.test", State: sandboxes.StateRunning},
 		},
 	}
 	for _, tt := range tests {
@@ -478,10 +492,8 @@ func TestSandboxResult(t *testing.T) {
 func deleteSandbox(t *testing.T, f killFixture, sandboxID string) *httptest.ResponseRecorder {
 	t.Helper()
 
-	team, err := f.api.authService.GetTeamByID(t.Context(), f.teamID)
-	require.NoError(t, err)
 	r := gin.New()
-	r.Use(func(c *gin.Context) { auth.SetTeamInfoForTest(t, c, team) }, middleware.EnforceBlockedTeam())
+	r.Use(func(c *gin.Context) { auth.SetTeamInfoForTest(t, c, f.team) }, middleware.EnforceBlockedTeam())
 	r.DELETE("/sandboxes/:sandboxID", func(c *gin.Context) { f.api.DeleteSandboxesSandboxID(c, c.Param("sandboxID")) })
 	recorder := httptest.NewRecorder()
 	r.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/sandboxes/"+sandboxID, nil))

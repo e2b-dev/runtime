@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -123,18 +124,28 @@ func dbNetworkConfigToAPI(network *dbtypes.SandboxNetworkConfig) *api.SandboxNet
 }
 
 func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
-	ctx := c.Request.Context()
-
 	teamInfo := auth.MustGetTeamInfo(c)
+
+	detail, apiErr := a.getSandbox(c.Request.Context(), teamInfo, id)
+	if apiErr != nil {
+		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
+
+		return
+	}
+
+	sendSandboxDetail(c, teamInfo, *detail)
+}
+
+// getSandbox returns the team's running or paused sandbox as
+// GET /sandboxes/{sandboxID} does, before the read-only redaction.
+func (a *APIStore) getSandbox(ctx context.Context, teamInfo *authtypes.Team, id string) (*api.SandboxDetail, *api.APIError) {
 	team := teamInfo.Team
 
 	telemetry.ReportEvent(ctx, "get sandbox")
 
 	sandboxId, err := utils.ShortID(id)
 	if err != nil {
-		a.sendAPIStoreError(c, http.StatusBadRequest, "Invalid sandbox ID")
-
-		return
+		return nil, &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Invalid sandbox ID", Err: err}
 	}
 
 	var sbxDomain *string
@@ -142,9 +153,8 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 		cluster, ok := a.clusters.GetClusterById(*team.ClusterID)
 		if !ok {
 			telemetry.ReportCriticalError(ctx, fmt.Sprintf("cluster with ID '%s' not found", *team.ClusterID), nil)
-			a.sendAPIStoreError(c, http.StatusInternalServerError, fmt.Sprintf("cluster with id %s not found", *team.ClusterID))
 
-			return
+			return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("cluster with id %s not found", *team.ClusterID)}
 		}
 
 		sbxDomain = cluster.SandboxDomain
@@ -156,9 +166,8 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 		// Check if sandbox belongs to the team
 		if sbx.TeamID != team.ID {
 			telemetry.ReportCriticalError(ctx, fmt.Sprintf("sandbox '%s' doesn't belong to team '%s'", sandboxId, team.ID.String()), nil)
-			a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(id))
 
-			return
+			return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(id)}
 		}
 
 		state := api.Running
@@ -169,9 +178,8 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 		// Sandbox is being stopped or already is stopped, user can't work with it anymore
 		case sandbox.StateKilling:
 			logger.L().Debug(ctx, "Sandbox is being killed", logger.WithSandboxID(sandboxId))
-			a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(id))
 
-			return
+			return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(id)}
 		}
 
 		// Sandbox exists and belongs to the team - return running sandbox sbx
@@ -203,9 +211,7 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 			sandbox.Metadata = &meta
 		}
 
-		sendSandboxDetail(c, teamInfo, sandbox)
-
-		return
+		return &sandbox, nil
 	}
 
 	// If sandbox not found try to get the latest snapshot
@@ -214,22 +220,19 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 	if err != nil {
 		if errors.Is(err, snapshotcache.ErrSnapshotNotFound) {
 			telemetry.ReportError(ctx, "snapshot not found", err, telemetry.WithSandboxID(sandboxId))
-			a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(id))
 
-			return
+			return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(id), Err: err}
 		}
 
 		telemetry.ReportCriticalError(ctx, "error getting last snapshot", err)
-		a.sendAPIStoreError(c, http.StatusInternalServerError, "Error getting sandbox")
 
-		return
+		return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error getting sandbox", Err: err}
 	}
 
 	if lastSnapshot.Snapshot.TeamID != team.ID {
 		telemetry.ReportError(ctx, fmt.Sprintf("snapshot for sandbox '%s' doesn't belong to team '%s'", sandboxId, team.ID.String()), nil)
-		a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(id))
 
-		return
+		return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(id)}
 	}
 
 	memoryMB := pausedSandboxMemoryMB(lastSnapshot.EnvBuild.RamMb, lastSnapshot.EnvBuild.MaxRamMb, lastSnapshot.EnvBuild.StartMemoryMb)
@@ -256,9 +259,8 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 		key, err := a.accessTokenGenerator.GenerateEnvdAccessToken(lastSnapshot.Snapshot.SandboxID)
 		if err != nil {
 			telemetry.ReportError(ctx, "error generating sandbox access token", err)
-			a.sendAPIStoreError(c, http.StatusInternalServerError, fmt.Sprintf("error generating sandbox access token: %s", err))
 
-			return
+			return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("error generating sandbox access token: %s", err), Err: err}
 		}
 
 		sbxAccessToken = &key
@@ -311,7 +313,7 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 		sandbox.Metadata = &metadata
 	}
 
-	sendSandboxDetail(c, teamInfo, sandbox)
+	return &sandbox, nil
 }
 
 // sendSandboxDetail answers a running or a paused sandbox. A read-only member

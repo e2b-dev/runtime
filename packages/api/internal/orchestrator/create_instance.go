@@ -459,17 +459,15 @@ func (o *Orchestrator) CreateSandbox(
 
 	var trafficAccessToken *string = nil
 	network := sbxData.Network
-	if network != nil && network.Ingress != nil && network.Ingress.AllowPublicAccess != nil && !*network.Ingress.AllowPublicAccess {
-		accessToken, err := o.accessTokenGenerator.GenerateTrafficAccessToken(sandboxID)
-		if err != nil {
-			return sandbox.Sandbox{}, &api.APIError{
-				Code:      http.StatusInternalServerError,
-				ClientMsg: "Failed to create traffic access token",
-				Err:       fmt.Errorf("failed to create traffic access token for sandbox %s: %w", sandboxID, err),
-				Retryable: apierrors.CanRetry,
-			}
-		}
-
+	var allowPublicAccess *bool
+	if network != nil && network.Ingress != nil {
+		allowPublicAccess = network.Ingress.AllowPublicAccess
+	}
+	accessToken, apiErr := o.accessTokenGenerator.TrafficAccessTokenFor(sandboxID, allowPublicAccess)
+	if apiErr != nil {
+		return sandbox.Sandbox{}, apiErr
+	}
+	if accessToken != "" {
 		trafficAccessToken = &accessToken
 	}
 
