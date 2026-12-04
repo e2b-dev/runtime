@@ -630,6 +630,14 @@ var (
 	// (iam.tokens) per team during beta.
 	SandboxIamTokensFlag = NewBoolFlag("enable-sandbox-iam-tokens", env.IsDevelopment())
 
+	// SandboxRunAnalyticsEventFlag reports a team's sandbox run to product
+	// analytics as one created_instance event sent when the run ends, carrying
+	// the run's duration and end action, instead of a created_instance event
+	// at the start and a closed_instance event at the end. Read once per
+	// start; the run's record keeps the choice, so changing the flag mid-run
+	// neither loses nor doubles a report.
+	SandboxRunAnalyticsEventFlag = NewBoolFlag("sandbox-run-analytics-event", false)
+
 	// ResizableTemplatesFlag lets a team pass maxCpuCount on a template build.
 	// Off, a request carrying the field is refused.
 	ResizableTemplatesFlag = NewBoolFlag("resizable-templates", env.IsDevelopment())

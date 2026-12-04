@@ -277,7 +277,7 @@ func (s *SandboxPlacementService) ResolveExecutionHold(ctx context.Context, req 
 		removed, err = store.RemoveHeldExecution(ctx, hold)
 		switch {
 		case err == nil:
-			go s.orchestrator.analyticsRemove(context.WithoutCancel(ctx), removed, sandbox.StateActionKill)
+			s.orchestrator.reportSandboxRemoved(context.WithoutCancel(ctx), removed, sandbox.StateActionKill)
 		case errors.Is(err, sandbox.ErrNotFound):
 			err = nil
 		case errors.Is(err, sandbox.ErrNotHeld):

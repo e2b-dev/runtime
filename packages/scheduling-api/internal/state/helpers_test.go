@@ -122,6 +122,7 @@ func fullRecord(teamID uuid.UUID, sandboxID string) sandboxtypes.Sandbox {
 	str := func(s string) *string { return &s }
 	yes := true
 	pausedTTL := 90 * time.Minute
+	executionID := uuid.NewString()
 
 	return sandboxtypes.Sandbox{
 		SandboxID:                  sandboxID,
@@ -129,7 +130,7 @@ func fullRecord(teamID uuid.UUID, sandboxID string) sandboxtypes.Sandbox {
 		ClientID:                   "client",
 		Alias:                      str("alias"),
 		Domain:                     str("example.test"),
-		ExecutionID:                uuid.NewString(),
+		ExecutionID:                executionID,
 		TeamID:                     teamID,
 		BuildID:                    uuid.New(),
 		BaseTemplateID:             "base-template",
@@ -197,6 +198,11 @@ func fullRecord(teamID uuid.UUID, sandboxID string) sandboxtypes.Sandbox {
 		State:              sandboxtypes.StateRunning,
 		LifecycleHold:      "hold",
 		LifecycleHoldUntil: 1,
+		RunAnalytics: &sandboxtypes.RunAnalytics{
+			ExecutionID: executionID,
+			StartedAt:   at(5 * time.Minute),
+			Properties:  map[string]any{"lang": "python", "resume": true},
+		},
 	}
 }
 

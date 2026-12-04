@@ -221,6 +221,24 @@ func TestSandboxEventIsKeyedBySandbox(t *testing.T) {
 	assert.Equal(t, false, capture.Properties[processPersonProfileKey])
 }
 
+// An event reported after it took place keeps its own time, and keeps the
+// same distinct ID and team as one reported as it happens.
+func TestSandboxEventAtKeepsItsTimestamp(t *testing.T) {
+	t.Parallel()
+
+	recorder := &captureRecorder{}
+	p := newTestPosthogClient(t, recorder, teamIdentifyTTL)
+	startedAt := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+
+	p.CreateAnalyticsSandboxEventAt(t.Context(), "team-uuid", "sbx-id", "created_instance", posthog.NewProperties(), startedAt, "exec-uuid")
+
+	capture := recorder.capture(t)
+	assert.Equal(t, startedAt, capture.Timestamp)
+	assert.Equal(t, "exec-uuid", capture.Uuid)
+	assert.Equal(t, "sandbox_sbx-id", capture.DistinctId)
+	assert.Equal(t, "team-uuid", capture.Groups[teamGroup])
+}
+
 func TestEventCarriesCluster(t *testing.T) {
 	t.Parallel()
 

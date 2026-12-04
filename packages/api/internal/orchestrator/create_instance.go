@@ -813,6 +813,8 @@ func (o *Orchestrator) CreateSandbox(
 		}
 	}
 
+	sbx.RunAnalytics = o.runAnalytics(ctx, sbx, creationMeta)
+
 	err = o.sandboxStore.Add(ctx, sbx, &creationMeta)
 	if err != nil {
 		telemetry.ReportError(ctx, "failed to add sandbox to store", err)

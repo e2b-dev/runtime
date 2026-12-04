@@ -19,6 +19,8 @@ type (
 	RemoveOpts  = sandboxtypes.RemoveOpts
 	Hold        = sandboxtypes.Hold
 
+	RunAnalytics = sandboxtypes.RunAnalytics
+
 	TransitionEffect = sandboxtypes.TransitionEffect
 	StateTransition  = sandboxtypes.StateTransition
 

@@ -169,6 +169,26 @@ type Sandbox struct {
 	// ErrLifecycleHeld.
 	LifecycleHold      string `json:"lifecycleHold,omitempty"`
 	LifecycleHoldUntil int64  `json:"lifecycleHoldUntil,omitempty"`
+
+	// RunAnalytics holds what the start of this run would have reported to
+	// product analytics, for a run whose start is reported together with its
+	// end. Nil means the start was reported when it happened.
+	RunAnalytics *RunAnalytics `json:"runAnalytics,omitempty"`
+}
+
+// RunAnalytics is the part of a run's start report that the stored record
+// does not otherwise keep: the caller's SDK details from the request and the
+// start's own measurements. Any API replica may end the run, so it travels
+// with the record.
+type RunAnalytics struct {
+	// ExecutionID is the run these values belong to. A record of a later run
+	// that still carries them must not report them as its own.
+	ExecutionID string `json:"executionID"`
+	// StartedAt is when the start would have been reported, used as the
+	// time of the combined report.
+	StartedAt time.Time `json:"startedAt"`
+	// Properties are the start-only properties, as they would have been sent.
+	Properties map[string]any `json:"properties,omitempty"`
 }
 
 // TotalMemoryMB is the memory the sandbox runs with. RamMB is boot RAM, and
