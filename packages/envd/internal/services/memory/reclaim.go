@@ -28,21 +28,37 @@ func CgroupUsage(paths []string) (uint64, error) {
 	return total, nil
 }
 
-// CgroupInactiveFile is the inactive_file of the cgroups at paths together, in bytes: page cache the
-// kernel drops cheaply. Unlike memory.stat's file, it leaves out tmpfs and shared memory, which sit
-// on the anonymous lists and cannot be dropped.
-func CgroupInactiveFile(paths []string) (uint64, error) {
-	var total uint64
+// PageCache is the page cache of the user and PTY cgroups together, in bytes.
+type PageCache struct {
+	// Clean is their active and inactive file pages less those dirty or under writeback. The kernel
+	// drops clean file pages without writing anything, and a virtio-mem unplug drops them itself in
+	// the ranges it takes, active or not. Unlike memory.stat's file, the file lists leave out tmpfs
+	// and shared memory, which sit on the anonymous lists and cannot be dropped.
+	Clean uint64
+	// Mapped is their page cache mapped into a process (file_mapped): program text, libraries and
+	// mmapped files, which fault back in on every touch once dropped. It includes mapped shared
+	// memory, so it is an upper bound on the mapped part of Clean.
+	Mapped uint64
+}
+
+// CgroupPageCache reads the page cache of the cgroups at paths from their memory.stat.
+func CgroupPageCache(paths []string) (PageCache, error) {
+	var total PageCache
 	for _, path := range paths {
 		stat, err := Meminfo(filepath.Join(path, "memory.stat"))
 		if err != nil {
-			return 0, fmt.Errorf("read memory.stat of %s: %w", path, err)
+			return PageCache{}, fmt.Errorf("read memory.stat of %s: %w", path, err)
 		}
-		v, ok := stat["inactive_file"]
-		if !ok {
-			return 0, fmt.Errorf("memory.stat of %s has no inactive_file", path)
+		var file, unclean, mapped uint64
+		for key, sum := range map[string]*uint64{"active_file": &file, "inactive_file": &file, "file_dirty": &unclean, "file_writeback": &unclean, "file_mapped": &mapped} {
+			v, ok := stat[key]
+			if !ok {
+				return PageCache{}, fmt.Errorf("memory.stat of %s has no %s", path, key)
+			}
+			*sum += v
 		}
-		total += v
+		total.Clean += file - min(unclean, file)
+		total.Mapped += mapped
 	}
 
 	return total, nil
@@ -139,21 +155,32 @@ func ReclaimBounded(path string, want, chunk int64, budget time.Duration, readMe
 	return asked, nil
 }
 
+// MappedOutsideUsed is the part of the cgroups' mapped page cache that WorkloadUsed does not count:
+// all of it without swap, none of it with swap, where every page cache page stays counted.
+func MappedOutsideUsed(mapped uint64, meminfo map[string]uint64) uint64 {
+	if meminfo["SwapTotal"] > 0 {
+		return 0
+	}
+
+	return mapped
+}
+
 // WorkloadUsed is the memory the guest's workload needs resident, in bytes, for a host deciding how
 // far it may shrink the guest: the larger of what the user and PTY cgroups hold (cgroupCurrent, less
-// their inactive page cache, cgroupInactiveFile) and what the whole guest has in use (MemTotal less
+// their clean page cache, cgroupCleanFile) and what the whole guest has in use (MemTotal less
 // MemAvailable), plus what is swapped out, which comes back into memory when it is touched. The
 // guest-wide figure covers processes in cgroups envd does not manage, the ones a customer creates
 // and the root cgroup included; MemAvailable already counts the page cache and slab the kernel can
-// reclaim, so they are not counted as in use. Active page cache stays counted, so a shrink keeps
-// room for the files the workload reads. A guest with swap keeps its inactive page cache counted
-// too: under the unplug's pressure its kernel may swap the processes out rather than drop it.
-func WorkloadUsed(cgroupCurrent, cgroupInactiveFile uint64, meminfo map[string]uint64) uint64 {
+// reclaim, so they are not counted as in use. Clean page cache is not counted even when active: the
+// unplug drops it, and the worst a dropped file costs is a read from disk. Dirty page cache stays
+// counted, since it has to be written back before it can go. A guest with swap keeps its page cache
+// counted too: under the unplug's pressure its kernel may swap the processes out rather than drop it.
+func WorkloadUsed(cgroupCurrent, cgroupCleanFile uint64, meminfo map[string]uint64) uint64 {
 	guest := meminfo["MemTotal"] - min(meminfo["MemAvailable"], meminfo["MemTotal"])
 	swapped := meminfo["SwapTotal"] - min(meminfo["SwapFree"], meminfo["SwapTotal"])
 	cgroups := cgroupCurrent
 	if meminfo["SwapTotal"] == 0 {
-		cgroups -= min(cgroupInactiveFile, cgroupCurrent)
+		cgroups -= min(cgroupCleanFile, cgroupCurrent)
 	}
 
 	return max(cgroups, guest) + swapped

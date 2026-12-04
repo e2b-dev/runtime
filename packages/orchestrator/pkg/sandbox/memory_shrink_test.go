@@ -353,6 +353,36 @@ func TestMemoryShrinkFloorMB(t *testing.T) {
 	assert.Equal(t, int64(0), memoryShrinkFloorMB(reading, 2048, 0), "an idle guest can unplug the whole region")
 }
 
+func TestMemoryShrinkMappedUnfitBytes(t *testing.T) {
+	t.Parallel()
+	const mib = int64(1) << 20
+
+	for name, tc := range map[string]struct {
+		keptMB int64
+		mapped int64
+		want   int64
+	}{
+		"the mapped pages still fit":                      {keptMB: 2048, mapped: 1500 * mib, want: 0},
+		"part of the mapped pages no longer fits":         {keptMB: 1024, mapped: 1500 * mib, want: 772 * mib},
+		"never more than the mapped pages":                {keptMB: 0, mapped: 1500 * mib, want: 1500 * mib},
+		"a shrink that unplugged nothing dropped nothing": {keptMB: 4096, mapped: 1500 * mib, want: 0},
+		"an envd that does not report mapped pages":       {keptMB: 0, mapped: 0, want: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := memoryShrinkResult{
+				readMB:        4096,
+				memTotalBytes: 6000 * mib,
+				usedBytes:     2000 * mib,
+				reserveBytes:  200 * mib,
+				mappedBytes:   tc.mapped,
+				keptMB:        tc.keptMB,
+			}
+			assert.Equal(t, tc.want, r.mappedUnfitBytes())
+		})
+	}
+}
+
 func TestMemoryShrinkTargetMB(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, int64(512), memoryShrinkTargetMB(512, 44, 2048), "the floor below the ask leaves the ask")

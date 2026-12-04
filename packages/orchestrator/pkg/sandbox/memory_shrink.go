@@ -31,6 +31,7 @@ var (
 	memoryShrinkUnpluggedHist  = utils.Must(telemetry.GetHistogram(meter, telemetry.SandboxMemoryShrinkUnpluggedHistogramName))
 	memoryShrinkShortfallHist  = utils.Must(telemetry.GetHistogram(meter, telemetry.SandboxMemoryShrinkShortfallHistogramName))
 	memoryShrinkReclaimedHist  = utils.Must(telemetry.GetHistogram(meter, telemetry.SandboxMemoryShrinkReclaimedHistogramName))
+	memoryShrinkMappedHist     = utils.Must(telemetry.GetHistogram(meter, telemetry.SandboxMemoryShrinkMappedUnfitHistogramName))
 	memoryShrinkReleasedHist   = utils.Must(telemetry.GetHistogram(meter, telemetry.SandboxMemoryShrinkReleasedHistogramName))
 	memoryShrinkReleaseDurHist = utils.Must(telemetry.GetHistogram(meter, telemetry.SandboxMemoryShrinkReleaseDurationHistogramName))
 )
@@ -210,6 +211,10 @@ type memoryShrinkResult struct {
 	memTotalBytes  int64
 	reclaimedBytes int64
 	reclaimError   string
+	// mappedBytes is the user and PTY cgroups' mapped page cache, and readMB the plugged size envd
+	// read memTotalBytes at.
+	mappedBytes int64
+	readMB      int64
 
 	envd   time.Duration
 	unplug time.Duration
@@ -252,6 +257,7 @@ func (s *Sandbox) completeMemoryShrink(ctx context.Context) {
 		attribute.Bool("release_started", r.release),
 		attribute.Int64("used_bytes", r.usedBytes),
 		attribute.Int64("reclaimed_bytes", r.reclaimedBytes),
+		attribute.Int64("mapped_unfit_bytes", r.mappedUnfitBytes()),
 		attribute.Int64("total_ms", r.total.Milliseconds()),
 	}
 	span.SetAttributes(attrs...)
@@ -273,6 +279,8 @@ func (s *Sandbox) completeMemoryShrink(ctx context.Context) {
 		zap.Int64("guest_mem_total_bytes", r.memTotalBytes),
 		zap.Int64("reclaimed_bytes", r.reclaimedBytes),
 		zap.String("reclaim_error", r.reclaimError),
+		zap.Int64("guest_mapped_bytes", r.mappedBytes),
+		zap.Int64("mapped_unfit_bytes", r.mappedUnfitBytes()),
 		zap.Int64("envd_ms", r.envd.Milliseconds()),
 		zap.Int64("unplug_ms", r.unplug.Milliseconds()),
 		zap.Int64("settle_ms", r.settle.Milliseconds()),
@@ -313,6 +321,21 @@ func (s *Sandbox) recordMemoryShrink(ctx context.Context, r memoryShrinkResult) 
 	if r.reclaimedBytes > 0 {
 		memoryShrinkReclaimedHist.Record(ctx, r.reclaimedBytes)
 	}
+	if unfit := r.mappedUnfitBytes(); unfit > 0 {
+		memoryShrinkMappedHist.Record(ctx, unfit, metric.WithAttributes(outcome))
+	}
+}
+
+// mappedUnfitBytes is how much of the guest's mapped page cache no longer fits beside what its
+// workload uses at the kept size. The floor does not count clean mapped pages, so a shrink may
+// drop them; a process that keeps touching them then faults them back in from disk.
+func (r memoryShrinkResult) mappedUnfitBytes() int64 {
+	if r.mappedBytes <= 0 || r.keptMB >= r.readMB {
+		return 0
+	}
+	keptTotal := r.memTotalBytes - (r.readMB-r.keptMB)<<20
+
+	return min(max(r.usedBytes+r.reserveBytes+r.mappedBytes-keptTotal, 0), r.mappedBytes)
 }
 
 // shrinkOnColdBoot hands a shrink the start never ran, because its guest reset before envd
@@ -418,6 +441,7 @@ func (s *Sandbox) shrinkMemory(ctx context.Context, sh *memoryShrink) (r memoryS
 	}
 	r.usedBytes, r.reserveBytes, r.memTotalBytes = reading.Used, reading.Reserve, reading.MemTotal
 	r.reclaimedBytes, r.reclaimError = reading.Reclaimed, reading.ReclaimError
+	r.mappedBytes, r.readMB = reading.Mapped, status.PluggedMB
 
 	marginMB := int64(featureflags.MemoryShrinkMarginMB.Fallback())
 	if s.featureFlags != nil {

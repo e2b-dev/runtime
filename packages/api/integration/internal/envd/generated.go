@@ -198,6 +198,9 @@ type MemoryReclaimResult struct {
 	// ElapsedMs Wall-clock time of the call, in milliseconds
 	ElapsedMs *int64 `json:"elapsedMs,omitempty"`
 
+	// Mapped The user and PTY cgroups' page cache mapped into a process (memory.stat's file_mapped), in bytes - program text, libraries and mmapped files, which fault back in on every touch once dropped - that used does not count, so all of it without swap and 0 on a guest with swap, where used counts every page cache page; it includes mapped shared memory, so it is an upper bound
+	Mapped *int64 `json:"mapped,omitempty"`
+
 	// MemTotal MemTotal now, in bytes
 	MemTotal int64 `json:"memTotal"`
 
@@ -210,7 +213,7 @@ type MemoryReclaimResult struct {
 	// Reserve What envd's limit holds back from MemTotal now, in bytes; at a smaller size it holds back no more
 	Reserve int64 `json:"reserve"`
 
-	// Used What the guest's workload needs resident, in bytes, after the reclaim - the larger of the user and PTY cgroups' memory.current less their inactive page cache (kept on a guest with swap) and the guest's MemTotal less MemAvailable, plus swapped-out memory
+	// Used What the guest's workload needs resident, in bytes, after the reclaim - the larger of the user and PTY cgroups' memory.current less their clean page cache, active or inactive (kept on a guest with swap) and the guest's MemTotal less MemAvailable, plus swapped-out memory
 	Used int64 `json:"used"`
 }
 

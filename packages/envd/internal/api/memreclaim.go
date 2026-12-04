@@ -68,7 +68,7 @@ func (a *API) PostMemoryReclaim(w http.ResponseWriter, r *http.Request, params P
 
 		return
 	}
-	inactiveFile, err := memory.CgroupInactiveFile(paths)
+	cache, err := memory.CgroupPageCache(paths)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err)
 
@@ -80,7 +80,7 @@ func (a *API) PostMemoryReclaim(w http.ResponseWriter, r *http.Request, params P
 
 		return
 	}
-	used := memory.WorkloadUsed(cgroupUsed, inactiveFile, meminfo)
+	used := memory.WorkloadUsed(cgroupUsed, cache.Clean, meminfo)
 	memTotal, err := host.MemTotal()
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err)
@@ -97,13 +97,15 @@ func (a *API) PostMemoryReclaim(w http.ResponseWriter, r *http.Request, params P
 	if before > cgroupUsed {
 		reclaimed = int64(before - cgroupUsed)
 	}
+	mapped := int64(memory.MappedOutsideUsed(cache.Mapped, meminfo))
 	elapsedMs := time.Since(start).Milliseconds()
 
 	logger.Info().
 		Uint64("mem_total", memTotal).
 		Uint64("used", used).
 		Uint64("cgroup_used", cgroupUsed).
-		Uint64("cgroup_inactive_file", inactiveFile).
+		Uint64("cgroup_clean_file", cache.Clean).
+		Uint64("cgroup_mapped_file", cache.Mapped).
 		Uint64("swapped", meminfo["SwapTotal"]-min(meminfo["SwapFree"], meminfo["SwapTotal"])).
 		Uint64("reserve", reserve).
 		Int64("reclaimed", reclaimed).
@@ -116,6 +118,7 @@ func (a *API) PostMemoryReclaim(w http.ResponseWriter, r *http.Request, params P
 		Used:         int64(used),
 		Reserve:      int64(reserve),
 		Reclaimed:    &reclaimed,
+		Mapped:       &mapped,
 		ElapsedMs:    &elapsedMs,
 		ReclaimError: &reclaimErr,
 	}

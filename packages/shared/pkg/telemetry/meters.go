@@ -585,6 +585,10 @@ const (
 	// SandboxMemoryShrinkReclaimedHistogramName is how much page cache envd reclaimed for a
 	// shrink.
 	SandboxMemoryShrinkReclaimedHistogramName HistogramType = "orchestrator.sandbox.memory_shrink.reclaimed"
+	// SandboxMemoryShrinkMappedUnfitHistogramName is how much of the guest's mapped page cache a
+	// shrink left no room for beside what its workload uses, by outcome; a process touching it
+	// faults it back in from disk.
+	SandboxMemoryShrinkMappedUnfitHistogramName HistogramType = "orchestrator.sandbox.memory_shrink.mapped_unfit"
 	// SandboxMemoryShrinkReleasedHistogramName and SandboxMemoryShrinkReleaseDurationHistogramName
 	// are how many bytes of huge pages a release gave back to the node and how long it took,
 	// by outcome.
@@ -1430,6 +1434,7 @@ var histogramDesc = map[HistogramType]string{
 	SandboxMemoryShrinkUnpluggedHistogramName:         "Memory a start's shrink unplugged from the guest, by outcome",
 	SandboxMemoryShrinkShortfallHistogramName:         "Memory a start's shrink kept above the size asked for, by outcome",
 	SandboxMemoryShrinkReclaimedHistogramName:         "Page cache envd reclaimed in the guest before a shrink unplugged",
+	SandboxMemoryShrinkMappedUnfitHistogramName:       "Mapped page cache a shrink left no room for beside the workload, by outcome",
 	SandboxMemoryShrinkReleasedHistogramName:          "Huge pages a release gave back to the node after a shrink, by outcome",
 	SandboxMemoryShrinkReleaseDurationHistogramName:   "Time a release of an unplugged slot's huge pages took after a shrink, by outcome",
 	SandboxMemoryResizePlugHistogramName:              "Time a start that changed its plugged memory waited for Firecracker to report the requested memory plugged (or gave up), by outcome and start_type",
@@ -1542,6 +1547,7 @@ var histogramUnits = map[HistogramType]string{
 	SandboxMemoryShrinkUnpluggedHistogramName:         "{By}",
 	SandboxMemoryShrinkShortfallHistogramName:         "{By}",
 	SandboxMemoryShrinkReclaimedHistogramName:         "{By}",
+	SandboxMemoryShrinkMappedUnfitHistogramName:       "{By}",
 	SandboxMemoryShrinkReleasedHistogramName:          "{By}",
 	SandboxMemoryShrinkReleaseDurationHistogramName:   "ms",
 	SandboxMemoryResizePlugHistogramName:              "ms",

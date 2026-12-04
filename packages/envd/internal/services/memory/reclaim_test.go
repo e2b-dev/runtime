@@ -46,17 +46,23 @@ func TestCgroupUsage(t *testing.T) {
 	}
 }
 
-func TestCgroupInactiveFile(t *testing.T) {
+func TestCgroupPageCache(t *testing.T) {
 	t.Parallel()
 
+	const full = "active_file %d\ninactive_file %d\nfile_dirty %d\nfile_writeback %d\nfile_mapped %d\n"
 	for name, tc := range map[string]struct {
 		stats   []string // one memory.stat per cgroup; "" leaves the file out
-		want    uint64
+		want    PageCache
 		wantErr bool
 	}{
-		"the cgroups' inactive page cache adds up": {stats: []string{"anon 4096\nfile 8192\ninactive_file 2048\nshmem 1024\n", "inactive_file 512\n"}, want: 2048 + 512},
-		"a cgroup without memory.stat":             {stats: []string{""}, wantErr: true},
-		"a memory.stat without inactive_file":      {stats: []string{"anon 4096\n"}, wantErr: true},
+		"active and inactive page cache both count":   {stats: []string{"anon 4096\nfile 8192\nshmem 1024\n" + fmt.Sprintf(full, 3072, 2048, 0, 0, 0)}, want: PageCache{Clean: 3072 + 2048}},
+		"the cgroups add up":                          {stats: []string{fmt.Sprintf(full, 1024, 0, 0, 0, 256), fmt.Sprintf(full, 0, 512, 0, 0, 128)}, want: PageCache{Clean: 1024 + 512, Mapped: 256 + 128}},
+		"dirty and writeback pages are not clean":     {stats: []string{fmt.Sprintf(full, 3072, 2048, 1024, 512, 0)}, want: PageCache{Clean: 3072 + 2048 - 1024 - 512}},
+		"more dirty than file pages counts nothing":   {stats: []string{fmt.Sprintf(full, 512, 0, 1024, 0, 0)}, want: PageCache{}},
+		"mapped pages stay clean and are reported":    {stats: []string{fmt.Sprintf(full, 3072, 0, 0, 0, 2048)}, want: PageCache{Clean: 3072, Mapped: 2048}},
+		"a cgroup without memory.stat":                {stats: []string{""}, wantErr: true},
+		"a memory.stat without the dirty page counts": {stats: []string{"active_file 1024\ninactive_file 512\nfile_mapped 0\n"}, wantErr: true},
+		"a memory.stat without file_mapped":           {stats: []string{"active_file 1024\ninactive_file 512\nfile_dirty 0\nfile_writeback 0\n"}, wantErr: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -69,7 +75,7 @@ func TestCgroupInactiveFile(t *testing.T) {
 				paths = append(paths, dir)
 			}
 
-			got, err := CgroupInactiveFile(paths)
+			got, err := CgroupPageCache(paths)
 			if tc.wantErr {
 				require.Error(t, err)
 
@@ -224,6 +230,23 @@ func TestReclaimBoundedKeepsItsBudget(t *testing.T) {
 
 // The floor's figure covers what the user and PTY cgroups miss: a workload in a cgroup envd does not
 // manage shows up in the guest-wide use, and swapped-out memory is added on top.
+func TestMappedOutsideUsed(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		swapTotal uint64
+		want      uint64
+	}{
+		"without swap no mapped page is counted": {swapTotal: 0, want: 1024},
+		"with swap every mapped page is counted": {swapTotal: 512, want: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, MappedOutsideUsed(1024, map[string]uint64{"SwapTotal": tc.swapTotal}))
+		})
+	}
+}
+
 func TestWorkloadUsed(t *testing.T) {
 	t.Parallel()
 	const mib = uint64(1) << 20
@@ -232,22 +255,22 @@ func TestWorkloadUsed(t *testing.T) {
 	}
 
 	for name, tc := range map[string]struct {
-		cgroups  uint64
-		inactive uint64
-		meminfo  map[string]uint64
-		want     uint64
+		cgroups uint64
+		clean   uint64
+		meminfo map[string]uint64
+		want    uint64
 	}{
 		"the user and PTY cgroups hold the most":              {cgroups: 600 * mib, meminfo: meminfo(4048, 3800, 0, 0), want: 600 * mib},
-		"their inactive page cache is not in use":             {cgroups: 600 * mib, inactive: 400 * mib, meminfo: meminfo(4048, 3800, 0, 0), want: 248 * mib},
-		"a guest with swap keeps it counted":                  {cgroups: 600 * mib, inactive: 400 * mib, meminfo: meminfo(4048, 3800, 1024, 1024), want: 600 * mib},
-		"inactive page cache above the usage counts nothing":  {cgroups: 100 * mib, inactive: 200 * mib, meminfo: map[string]uint64{}, want: 0},
+		"their clean page cache is not in use":                {cgroups: 600 * mib, clean: 400 * mib, meminfo: meminfo(4048, 3800, 0, 0), want: 248 * mib},
+		"a guest with swap keeps it counted":                  {cgroups: 600 * mib, clean: 400 * mib, meminfo: meminfo(4048, 3800, 1024, 1024), want: 600 * mib},
+		"page cache above the usage counts nothing":           {cgroups: 100 * mib, clean: 200 * mib, meminfo: map[string]uint64{}, want: 0},
 		"a customer cgroup counts through the guest-wide use": {cgroups: 100 * mib, meminfo: meminfo(4048, 1248, 0, 0), want: 2800 * mib},
 		"swapped-out memory comes back when touched":          {cgroups: 100 * mib, meminfo: meminfo(4048, 1248, 1024, 512), want: (2800 + 512) * mib},
 		"a meminfo without the fields counts the cgroups":     {cgroups: 100 * mib, meminfo: map[string]uint64{}, want: 100 * mib},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tc.want, WorkloadUsed(tc.cgroups, tc.inactive, tc.meminfo))
+			assert.Equal(t, tc.want, WorkloadUsed(tc.cgroups, tc.clean, tc.meminfo))
 		})
 	}
 }
