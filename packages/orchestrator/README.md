@@ -145,6 +145,8 @@ Automatically set in local mode. Set before running to override:
 - `FIRECRACKER_VERSIONS_DIR` - Firecracker versions dir (local: `{storage}/fc-versions`, prod: `/fc-versions`)
 - `ORCHESTRATOR_BASE_PATH` - Base orchestrator data (local: `{storage}/orchestrator`, prod: `/orchestrator`)
 - `SANDBOX_DIR` - Sandbox working dir (default: `/fc-vm`)
+- `BASE_IMAGE_REGISTRY_PROXY_URL` - HTTP proxy for base image pulls (default: unset). An `http://` URL. When set, every base image pull (including the configured Docker Hub mirror and ECR token exchanges) goes through it, loopback names included, in place of `HTTP_PROXY` and `HTTPS_PROXY`, and pulls fail when the proxy is unreachable. Meant for a proxy that refuses private, loopback and link-local destinations, such as Stripe's Smokescreen.
+- `E2B_TLS_REGISTRY_PROXY_CLIENT_MODE`, `E2B_TLS_REGISTRY_PROXY_EXPECT`, `E2B_TLS_REGISTRY_PROXY_SERVER_NAME` - Mutual TLS on the connection to that proxy, as for the other client hops: `on` presents the workload's certificate to the proxy and verifies the proxy's SPIFFE ID and DNS name (default: off). The certificate is presented to the proxy only, never to a registry.
 
 ## Limitations
 

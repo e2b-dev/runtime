@@ -62,6 +62,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service/machineinfo"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/startupreclaim"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/constants"
 	tmplserver "github.com/e2b-dev/infra/packages/orchestrator/pkg/template/server"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/volumes"
@@ -756,6 +757,10 @@ func run(config cfg.Config, opts Options) (success bool) {
 		logger.L().Fatal(ctx, "invalid mutual TLS configuration for the peer hop", zap.Error(err))
 	}
 	peersCreds := mtls.NewClientCredentials(peersHop)
+	registryProxyHop, err := tlsProcess.Hop("registry-proxy", "", config.TLS.RegistryProxy)
+	if err != nil {
+		logger.L().Fatal(ctx, "invalid mutual TLS configuration for the registry proxy hop", zap.Error(err))
+	}
 
 	// Not a service and no closer: pacing stays in force through the sandbox
 	// drain and ends with the process.
@@ -1261,6 +1266,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 			persistence,
 			buildPersistence,
 			uploads,
+			oci.WithProxy(config.BaseImageRegistryProxyURL, registryProxyHop),
 		)
 		if err != nil {
 			logger.L().Fatal(ctx, "failed to create template manager", zap.Error(err))

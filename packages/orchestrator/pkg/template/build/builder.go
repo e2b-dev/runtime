@@ -26,6 +26,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/commands"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/envd"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/layer"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/metrics"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/phases"
@@ -37,7 +38,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/phases/user"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/storage/cache"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
-	"github.com/e2b-dev/infra/packages/shared/pkg/dockerhub"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	orchestratorgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -54,17 +54,17 @@ var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/tem
 type Builder struct {
 	logger logger.Logger
 
-	config              cfg.BuilderConfig
-	sandboxFactory      *sandbox.Factory
-	templateStorage     storage.StorageProvider
-	buildStorage        storage.StorageProvider
-	dockerhubRepository dockerhub.RemoteRepository
-	proxy               *proxy.SandboxProxy
-	sandboxes           *sandbox.Map
-	templateCache       *sbxtemplate.Cache
-	metrics             *metrics.BuildMetrics
-	featureFlags        *featureflags.Client
-	uploads             *sandbox.Uploads
+	config          cfg.BuilderConfig
+	sandboxFactory  *sandbox.Factory
+	templateStorage storage.StorageProvider
+	buildStorage    storage.StorageProvider
+	imagePuller     *oci.Puller
+	proxy           *proxy.SandboxProxy
+	sandboxes       *sandbox.Map
+	templateCache   *sbxtemplate.Cache
+	metrics         *metrics.BuildMetrics
+	featureFlags    *featureflags.Client
+	uploads         *sandbox.Uploads
 }
 
 func NewBuilder(
@@ -74,7 +74,7 @@ func NewBuilder(
 	sandboxFactory *sandbox.Factory,
 	templateStorage storage.StorageProvider,
 	buildStorage storage.StorageProvider,
-	dockerhubRepository dockerhub.RemoteRepository,
+	imagePuller *oci.Puller,
 	proxy *proxy.SandboxProxy,
 	sandboxes *sandbox.Map,
 	templateCache *sbxtemplate.Cache,
@@ -82,18 +82,18 @@ func NewBuilder(
 	uploads *sandbox.Uploads,
 ) *Builder {
 	return &Builder{
-		config:              config,
-		logger:              logger,
-		featureFlags:        featureFlags,
-		sandboxFactory:      sandboxFactory,
-		templateStorage:     templateStorage,
-		buildStorage:        buildStorage,
-		dockerhubRepository: dockerhubRepository,
-		proxy:               proxy,
-		sandboxes:           sandboxes,
-		templateCache:       templateCache,
-		metrics:             buildMetrics,
-		uploads:             uploads,
+		config:          config,
+		logger:          logger,
+		featureFlags:    featureFlags,
+		sandboxFactory:  sandboxFactory,
+		templateStorage: templateStorage,
+		buildStorage:    buildStorage,
+		imagePuller:     imagePuller,
+		proxy:           proxy,
+		sandboxes:       sandboxes,
+		templateCache:   templateCache,
+		metrics:         buildMetrics,
+		uploads:         uploads,
 	}
 }
 
@@ -370,7 +370,7 @@ func runBuild(
 		builder.logger,
 		builder.proxy,
 		templateStorage,
-		builder.dockerhubRepository,
+		builder.imagePuller,
 		layerExecutor,
 		index,
 		builder.metrics,

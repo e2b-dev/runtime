@@ -6,6 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,13 +30,20 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/filesystem"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/dockerhub"
+	templatemanager "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/mtls"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/units"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci")
+
+// ErrRegistryProxyUnavailable identifies failures dialing or completing mutual
+// TLS with the configured base-image registry proxy, as distinct from proxy
+// destination denials or registry errors.
+var ErrRegistryProxyUnavailable = errors.New("configured registry proxy is unavailable")
 
 // ImageTooLargeError is returned when the uncompressed Docker image exceeds the maximum filesystem size.
 type ImageTooLargeError struct {
@@ -73,11 +83,23 @@ func wrapImagePullError(ctx context.Context, err error, imageRef string) error {
 	}
 
 	proxyAccessDenied := errors.Is(err, dockerhub.ErrRepositoryAccessDenied)
-	logger.L().Warn(ctx, "failed to pull image", zap.String("image_ref", imageRef), zap.Bool("dockerhub_proxy_access_denied", proxyAccessDenied), zap.Error(err))
+	proxyUnavailable := errors.Is(err, ErrRegistryProxyUnavailable)
+	logger.L().Warn(
+		ctx,
+		"failed to pull image",
+		zap.String("image_ref", imageRef),
+		zap.Bool("dockerhub_proxy_access_denied", proxyAccessDenied),
+		zap.Bool("registry_proxy_unavailable", proxyUnavailable),
+		zap.Error(err),
+	)
 
 	if proxyAccessDenied {
 		// Keep the classification without exposing registry-controlled error details.
 		return fmt.Errorf("failed to pull image '%s': %w", imageRef, dockerhub.ErrRepositoryAccessDenied)
+	}
+
+	if proxyUnavailable {
+		return fmt.Errorf("failed to pull image '%s': %w", imageRef, ErrRegistryProxyUnavailable)
 	}
 
 	// Check for transport errors with specific error codes from the registry API
@@ -103,7 +125,102 @@ func wrapImagePullError(ctx context.Context, err error, imageRef string) error {
 	return fmt.Errorf("failed to pull image '%s': unable to retrieve image from registry", imageRef)
 }
 
-func GetPublicImage(ctx context.Context, dockerhubRepository dockerhub.RemoteRepository, tag string, authProvider auth.RegistryAuthProvider) (containerregistry.Image, error) {
+type Puller struct {
+	dockerhubRepository dockerhub.RemoteRepository
+	transport           http.RoundTripper
+}
+
+type PullerOption func(*Puller)
+
+// NewProxyTransport builds an http.Transport that sends every request through
+// proxyURL (including loopback hosts that ProxyFromEnvironment skips), using
+// hop for proxy mTLS when configured. Failures dialing or handshaking with the
+// proxy itself wrap ErrRegistryProxyUnavailable.
+func NewProxyTransport(proxyURL *url.URL, hop mtls.ClientConfig) *http.Transport {
+	if proxyURL == nil {
+		return nil
+	}
+
+	base, ok := remote.DefaultTransport.(*http.Transport)
+	if !ok || base == nil {
+		base = http.DefaultTransport.(*http.Transport)
+	}
+	t := base.Clone()
+	if hop.Name != "" {
+		t = mtls.NewHTTPTransport(hop, base)
+		// Hop disables HTTP/2 for direct HTTP/1.1 calls; keep base's setting
+		// for the tunneled TLS connection to the registry.
+		t.ForceAttemptHTTP2 = base.ForceAttemptHTTP2
+	}
+	t.Proxy = http.ProxyURL(proxyURL)
+
+	// With t.Proxy set, net/http invokes t.DialContext exclusively to reach the
+	// proxy (TCP dial plus proxy mTLS handshake when hop is configured); proxy
+	// policy denials (407) and registry errors occur after DialContext succeeds.
+	dial := t.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, err
+			}
+
+			return nil, fmt.Errorf("%w: %w", ErrRegistryProxyUnavailable, err)
+		}
+
+		return conn, nil
+	}
+
+	return t
+}
+
+// WithTransport sets the HTTP RoundTripper used for client registry pulls.
+func WithTransport(tr http.RoundTripper) PullerOption {
+	if tr == nil {
+		return func(*Puller) {}
+	}
+
+	return func(p *Puller) { p.transport = tr }
+}
+
+// WithProxy routes client registry pulls through proxyURL (including loopback
+// hosts that ProxyFromEnvironment skips), using hop for proxy mTLS when
+// configured.
+func WithProxy(proxyURL *url.URL, hop mtls.ClientConfig) PullerOption {
+	if proxyURL == nil {
+		return func(*Puller) {}
+	}
+
+	return WithTransport(NewProxyTransport(proxyURL, hop))
+}
+
+func NewPuller(dockerhubRepository dockerhub.RemoteRepository, opts ...PullerOption) *Puller {
+	p := &Puller{dockerhubRepository: dockerhubRepository}
+	for _, opt := range opts {
+		opt(p)
+	}
+
+	return p
+}
+
+// Transport returns the configured proxy transport, or nil when direct pulls are used.
+func (p *Puller) Transport() http.RoundTripper {
+	return p.transport
+}
+
+func isConfiguredMirror(repo dockerhub.RemoteRepository) bool {
+	if repo == nil {
+		return false
+	}
+	_, isNoop := repo.(*dockerhub.NoopRemoteRepository)
+
+	return !isNoop
+}
+
+func (p *Puller) Pull(ctx context.Context, tag string, registry *templatemanager.FromImageRegistry) (containerregistry.Image, error) {
 	ctx, span := tracer.Start(ctx, "pull-public-docker-image")
 	defer span.End()
 
@@ -114,10 +231,8 @@ func GetPublicImage(ctx context.Context, dockerhubRepository dockerhub.RemoteRep
 
 	platform := DefaultPlatform()
 
-	// When no auth provider is provided and the image is from the default registry
-	// use docker remote repository proxy with cached images
-	if authProvider == nil && ref.Context().RegistryStr() == name.DefaultRegistry {
-		img, err := dockerhubRepository.GetImage(ctx, tag, platform)
+	if registry == nil && ref.Context().RegistryStr() == name.DefaultRegistry && isConfiguredMirror(p.dockerhubRepository) {
+		img, err := p.dockerhubRepository.GetImage(ctx, tag, platform)
 		if err != nil {
 			return nil, wrapImagePullError(ctx, err, tag)
 		}
@@ -133,12 +248,21 @@ func GetPublicImage(ctx context.Context, dockerhubRepository dockerhub.RemoteRep
 	}
 
 	// Build options
-	opts := []remote.Option{remote.WithPlatform(platform)}
+	opts := []remote.Option{remote.WithPlatform(platform), remote.WithContext(ctx)}
+	var authHTTPClient *http.Client
+	if p.transport != nil {
+		opts = append(opts, remote.WithTransport(p.transport))
+		authHTTPClient = &http.Client{Transport: p.transport}
+	}
 
 	// Use the auth provider if provided
-	if authProvider != nil {
+	if authProvider := auth.NewAuthProvider(registry, authHTTPClient); authProvider != nil {
 		authOption, err := authProvider.GetAuthOption(ctx)
 		if err != nil {
+			if errors.Is(err, ErrRegistryProxyUnavailable) {
+				return nil, wrapImagePullError(ctx, err, tag)
+			}
+
 			return nil, fmt.Errorf("error getting auth option: %w", err)
 		}
 		if authOption != nil {
@@ -475,7 +599,17 @@ func getDirSize(ctx context.Context, dir string) (int64, error) {
 func verifyImagePlatform(ctx context.Context, img containerregistry.Image, platform containerregistry.Platform, imageRef string) error {
 	config, err := img.ConfigFile()
 	if err != nil {
-		logger.L().Warn(ctx, "failed to get image config file", zap.String("image_ref", imageRef), zap.Error(err))
+		proxyUnavailable := errors.Is(err, ErrRegistryProxyUnavailable)
+		logger.L().Warn(
+			ctx,
+			"failed to get image config file",
+			zap.String("image_ref", imageRef),
+			zap.Bool("registry_proxy_unavailable", proxyUnavailable),
+			zap.Error(err),
+		)
+		if proxyUnavailable {
+			return fmt.Errorf("failed to inspect image '%s': %w", imageRef, ErrRegistryProxyUnavailable)
+		}
 
 		return fmt.Errorf("failed to inspect image '%s': unable to retrieve image metadata from registry", imageRef)
 	}

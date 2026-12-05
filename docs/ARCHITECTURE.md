@@ -1580,6 +1580,15 @@ steps. Resize disk grows the quiescent rootfs on the host; the other non-cached 
 Firecracker VM and their pause-diffs become layers. The optimize phase records which memory pages a
 fresh resume touches, producing prefetch hints that speed up future sandbox starts.
 
+When `BASE_IMAGE_REGISTRY_PROXY_URL` is set, the builder sends every base-image pull (including the
+configured Docker Hub mirror and ECR authorization token requests) through that HTTP `CONNECT` proxy
+in place of `HTTP_PROXY`/`HTTPS_PROXY`, without falling back to direct connections when the proxy is
+unreachable (dial and handshake failures to the proxy are classified as internal errors rather than
+user errors). Setting `E2B_TLS_REGISTRY_PROXY_CLIENT_MODE=on` enables mutual TLS on the
+`registry-proxy` client hop using the builder's workload certificate and verifying the proxy's SPIFFE
+identity (`E2B_TLS_REGISTRY_PROXY_EXPECT`) and DNS name (`E2B_TLS_REGISTRY_PROXY_SERVER_NAME`),
+while TLS to the upstream registry remains end-to-end inside the tunnel.
+
 A build FROM a template follows the guest profile that claims the parent's guest OS attribute
 (`pkg/sandbox/guest`; the default profile is the Linux guest and changes nothing). A profile's
 `TemplateBuild` can render the recipe steps into its own guest commands, skip phases (user,
@@ -1640,7 +1649,9 @@ flowchart TB
   backend the code still carries).
 - **Sandbox nodes** run the orchestrator directly on the host (it needs root for Firecracker,
   namespaces, NBD, cgroups), configured with hugepages and local template caches. Autoscaled.
-- **Build nodes** run the same binary in template-manager mode.
+- **Build nodes** run the same binary in template-manager mode, optionally routing base-image pulls
+  through an in-cluster egress HTTP proxy over mutual TLS (`BASE_IMAGE_REGISTRY_PROXY_URL` and the
+  `registry-proxy` client hop).
 - PostgreSQL is external (connection string via secrets); Redis is a managed service or a
   single in-cluster instance; ClickHouse runs on its own nodes.
 - Observability: everything exports OTel; the collector fans out to ClickHouse (product metrics)

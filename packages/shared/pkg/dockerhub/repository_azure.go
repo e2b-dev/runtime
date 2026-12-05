@@ -3,6 +3,7 @@ package dockerhub
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -16,9 +17,10 @@ import (
 type AzureRemoteRepository struct {
 	repositoryURL string
 	authToken     *acr.Authenticator
+	transport     http.RoundTripper
 }
 
-func NewAzureRemoteRepository(_ context.Context, repositoryURL string) (*AzureRemoteRepository, error) {
+func NewAzureRemoteRepository(_ context.Context, repositoryURL string, opts ...Option) (*AzureRemoteRepository, error) {
 	// Explicit scheme check: the name package parses "https://host/repo" into
 	// registry "https:" without error, even under strict validation.
 	if strings.Contains(repositoryURL, "://") {
@@ -40,9 +42,12 @@ func NewAzureRemoteRepository(_ context.Context, repositoryURL string) (*AzureRe
 		return nil, err
 	}
 
+	cfg := applyRepoOptions(opts)
+
 	return &AzureRemoteRepository{
 		repositoryURL: repositoryURL,
 		authToken:     authenticator,
+		transport:     cfg.transport,
 	}, nil
 }
 
@@ -57,11 +62,20 @@ func (g *AzureRemoteRepository) GetImage(ctx context.Context, tag string, platfo
 		return nil, fmt.Errorf("invalid image reference: %w", err)
 	}
 
-	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuth(g.authToken), remote.WithPlatform(platform))
+	remoteOpts := []remote.Option{
+		remote.WithContext(ctx),
+		remote.WithAuth(g.authToken),
+		remote.WithPlatform(platform),
+	}
+	if g.transport != nil {
+		remoteOpts = append(remoteOpts, remote.WithTransport(g.transport))
+	}
+
+	img, err := remote.Image(ref, remoteOpts...)
 	if acr.IsUnauthorized(err) {
 		// The cached ACR token can go dead mid-TTL (role rotated); retry once with a fresh one.
 		g.authToken.Invalidate()
-		img, err = remote.Image(ref, remote.WithContext(ctx), remote.WithAuth(g.authToken), remote.WithPlatform(platform))
+		img, err = remote.Image(ref, remoteOpts...)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("error pulling image: %w", err)

@@ -40,6 +40,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/tcpfirewall"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/metrics"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/dockerhub"
@@ -278,7 +279,7 @@ func newTestInfra(t *testing.T, ctx context.Context) *testInfra {
 	ti.builder = build.NewBuilder(
 		builderConfig, l, flags, factory,
 		persistenceTemplate, persistenceBuild,
-		dockerhubRepo, sandboxProxy, sandboxes, templateCache, buildMetrics,
+		oci.NewPuller(dockerhubRepo), sandboxProxy, sandboxes, templateCache, buildMetrics,
 		nil,
 	)
 

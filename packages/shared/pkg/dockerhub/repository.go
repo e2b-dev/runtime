@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -37,12 +38,35 @@ type RemoteRepository interface {
 	Close() error
 }
 
-func GetRemoteRepository(ctx context.Context) (RemoteRepository, error) {
+type repoOptions struct {
+	transport http.RoundTripper
+}
+
+// Option configures a RemoteRepository.
+type Option func(*repoOptions)
+
+// WithTransport sets the HTTP RoundTripper used for registry and blob pulls.
+func WithTransport(rt http.RoundTripper) Option {
+	return func(o *repoOptions) { o.transport = rt }
+}
+
+func applyRepoOptions(opts []Option) repoOptions {
+	var cfg repoOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	return cfg
+}
+
+func GetRemoteRepository(ctx context.Context, opts ...Option) (RemoteRepository, error) {
 	provider := RemoteRepositoryProvider(env.GetEnv(storageProviderEnv, string(DefaultRegistryProvider)))
 
 	dockerRemoteRepositoryURL := env.GetEnv(storageRemoteRepositoryURL, "")
 	if dockerRemoteRepositoryURL == "" {
-		return NewNoopRemoteRepository(), nil
+		return NewNoopRemoteRepository(opts...), nil
 	}
 
 	setupCtx, setupCtxCancel := context.WithTimeout(ctx, setupTimeout)
@@ -50,13 +74,13 @@ func GetRemoteRepository(ctx context.Context) (RemoteRepository, error) {
 
 	switch provider {
 	case AWSStorageProvider:
-		return NewAWSRemoteRepository(setupCtx, dockerRemoteRepositoryURL)
+		return NewAWSRemoteRepository(setupCtx, dockerRemoteRepositoryURL, opts...)
 	case GCPStorageProvider:
-		return NewGCPRemoteRepository(setupCtx, dockerRemoteRepositoryURL)
+		return NewGCPRemoteRepository(setupCtx, dockerRemoteRepositoryURL, opts...)
 	case AzureStorageProvider:
-		return NewAzureRemoteRepository(setupCtx, dockerRemoteRepositoryURL)
+		return NewAzureRemoteRepository(setupCtx, dockerRemoteRepositoryURL, opts...)
 	case LocalStorageProvider:
-		return NewNoopRemoteRepository(), nil
+		return NewNoopRemoteRepository(opts...), nil
 	}
 
 	return nil, fmt.Errorf("unknown dockerhub remote repository provider: %s", provider)

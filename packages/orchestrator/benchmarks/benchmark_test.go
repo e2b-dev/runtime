@@ -36,6 +36,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/tcpfirewall"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build"
 	buildconfig "github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/metrics"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/dockerhub"
@@ -269,7 +270,7 @@ func BenchmarkBaseImageLaunch(b *testing.B) {
 		sandboxFactory,
 		persistenceTemplate,
 		persistenceBuild,
-		dockerhubRepository,
+		oci.NewPuller(dockerhubRepository),
 		sandboxProxy,
 		sandboxes,
 		templateCache,

@@ -13,10 +13,10 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildcontext"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/rootfs"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/phases"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/phases/base/distro"
-	"github.com/e2b-dev/infra/packages/shared/pkg/dockerhub"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/units"
@@ -29,7 +29,7 @@ func constructLayerFilesFromOCI(
 	phaseMetadata phases.PhaseMeta,
 	// The base build ID can be different from the final requested template build ID.
 	baseBuildID string,
-	dockerhubRepository dockerhub.RemoteRepository,
+	imagePuller *oci.Puller,
 	featureFlags *featureflags.Client,
 	rootfsPath string,
 ) (r *block.Local, m block.ReadonlyDevice, c containerregistry.Config, e error) {
@@ -38,7 +38,7 @@ func constructLayerFilesFromOCI(
 
 	// Create a rootfs file
 	rtfs := rootfs.New(
-		dockerhubRepository,
+		imagePuller,
 		buildContext,
 		featureFlags,
 	)
