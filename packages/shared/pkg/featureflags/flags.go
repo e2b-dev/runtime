@@ -636,7 +636,7 @@ var (
 	// at the start and a closed_instance event at the end. Read once per
 	// start; the run's record keeps the choice, so changing the flag mid-run
 	// neither loses nor doubles a report.
-	SandboxRunAnalyticsEventFlag = NewBoolFlag("sandbox-run-analytics-event", false)
+	SandboxRunAnalyticsEventFlag = NewBoolFlag("sandbox-run-analytics-event", true)
 
 	// ResizableTemplatesFlag lets a team pass maxCpuCount on a template build.
 	// Off, a request carrying the field is refused.

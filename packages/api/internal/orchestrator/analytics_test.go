@@ -420,6 +420,11 @@ func TestRunAnalyticsFollowsTheTeamFlag(t *testing.T) {
 	assert.Nil(t, o.runAnalytics(t.Context(), sandbox.Sandbox{TeamID: off, ExecutionID: uuid.NewString()}, meta))
 	assert.Nil(t, (&Orchestrator{}).runAnalytics(t.Context(), sandbox.Sandbox{TeamID: on}, meta), "no flag client reports the start as it happens")
 
+	defaultFlags, err := featureflags.NewClientWithDatasource(ldtestdata.DataSource())
+	require.NoError(t, err)
+	defaultOrch := &Orchestrator{featureFlagsClient: defaultFlags, posthogClient: posthogClient}
+	assert.NotNil(t, defaultOrch.runAnalytics(t.Context(), sandbox.Sandbox{TeamID: off, ExecutionID: uuid.NewString()}, meta), "unset flag defaults to one event per run")
+
 	executionID := uuid.NewString()
 	run := o.runAnalytics(t.Context(), sandbox.Sandbox{TeamID: on, ExecutionID: executionID}, meta)
 	require.NotNil(t, run)
