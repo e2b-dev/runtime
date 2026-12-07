@@ -151,12 +151,12 @@ func (noopAuthService) LookupAPIKey(context.Context, string) (*authtypes.Team, *
 	panic("unexpected API key lookup")
 }
 
-func (noopAuthService) ValidateAuthProviderToken(context.Context, *gin.Context, string) (uuid.UUID, *sharedauth.APIError) {
-	return uuid.Nil, nil
+func (noopAuthService) LookupAuthProviderUser(context.Context, string) (uuid.UUID, *sharedauth.APIError) {
+	panic("unexpected auth provider token lookup")
 }
 
-func (noopAuthService) ValidateAuthProviderTeam(context.Context, *gin.Context, string) (*authtypes.Team, *sharedauth.APIError) {
-	return nil, nil
+func (noopAuthService) LookupAuthProviderTeam(context.Context, uuid.UUID, string) (*authtypes.Team, *sharedauth.APIError) {
+	panic("unexpected auth provider team lookup")
 }
 
 func (noopAuthService) GetTeamByID(context.Context, uuid.UUID) (*authtypes.Team, error) {

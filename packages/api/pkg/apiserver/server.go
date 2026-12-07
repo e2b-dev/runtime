@@ -39,6 +39,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/ratelimit"
 	"github.com/e2b-dev/infra/packages/api/internal/oauth"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
+	"github.com/e2b-dev/infra/packages/api/pkg/identity"
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
@@ -132,6 +133,9 @@ type Runtime struct {
 	// Sandboxes is the api's sandbox lifecycle, answering as the REST API does
 	// for a team the caller has verified.
 	Sandboxes sandboxes.Service
+	// Identity resolves the public API's credentials as the REST API
+	// does.
+	Identity identity.Service
 }
 
 func NewGinServer(ctx context.Context, config cfg.Config, tel *telemetry.Client, l logger.Logger, apiStore *handlers.APIStore, adminJWTVerifier *auth.JWKSVerifier, redisClient redis.UniversalClient, ff *featureflags.Client, swagger *openapi3.T) *http.Server {
@@ -591,6 +595,7 @@ func run(opts Options) int {
 			LookupAPIKeyProject: apiStore.LookupAPIKeyProject,
 			MTLS:                tlsProcess,
 			Sandboxes:           handlers.NewSandboxesService(apiStore),
+			Identity:            handlers.NewIdentityService(apiStore),
 		})
 		if err != nil {
 			l.Fatal(ctx, "failed to hand the runtime to the binary", zap.Error(err))

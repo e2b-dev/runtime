@@ -2,6 +2,7 @@ package authservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -12,6 +13,10 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/cache"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 )
+
+// errIdentityLookupFailed marks a failed identity query, as opposed to a
+// token that does not verify or an identity that does not exist.
+var errIdentityLookupFailed = errors.New("query user identity")
 
 // identityCacheTTL bounds how long a successful (iss, sub) -> user_id lookup
 // is reused without re-querying the database. Negative results (missing rows
@@ -46,7 +51,7 @@ func (l *authIdentityLookup) GetUserIdentity(ctx context.Context, iss, sub strin
 			return uuid.Nil, auth.ErrIdentityNotFound
 		}
 
-		return uuid.Nil, fmt.Errorf("query user identity: %w", err)
+		return uuid.Nil, fmt.Errorf("%w: %w", errIdentityLookupFailed, err)
 	}
 
 	return row.UserID, nil

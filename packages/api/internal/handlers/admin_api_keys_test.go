@@ -269,12 +269,12 @@ func (f fakeAPIKeyAuthService) LookupAPIKey(context.Context, string) (*authtypes
 	panic("unexpected API key lookup")
 }
 
-func (f fakeAPIKeyAuthService) ValidateAuthProviderToken(context.Context, *gin.Context, string) (uuid.UUID, *sharedauth.APIError) {
-	return uuid.Nil, nil
+func (f fakeAPIKeyAuthService) LookupAuthProviderUser(context.Context, string) (uuid.UUID, *sharedauth.APIError) {
+	panic("unexpected auth provider token lookup")
 }
 
-func (f fakeAPIKeyAuthService) ValidateAuthProviderTeam(context.Context, *gin.Context, string) (*authtypes.Team, *sharedauth.APIError) {
-	return nil, nil
+func (f fakeAPIKeyAuthService) LookupAuthProviderTeam(context.Context, uuid.UUID, string) (*authtypes.Team, *sharedauth.APIError) {
+	panic("unexpected auth provider team lookup")
 }
 
 func (f fakeAPIKeyAuthService) GetTeamByID(context.Context, uuid.UUID) (*authtypes.Team, error) {
