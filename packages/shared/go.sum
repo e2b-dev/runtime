@@ -406,10 +406,10 @@ github.com/launchdarkly/go-sdk-events/v3 v3.9.0 h1:mGVKe03b1GV3/r0c/l0wLOk4Kf5aj
 github.com/launchdarkly/go-sdk-events/v3 v3.9.0/go.mod h1:dmhlNVS8zxMyjvQE1eOHMP/rKz0fKtiWn53/Ol+S+IE=
 github.com/launchdarkly/go-semver v1.0.3 h1:agIy/RN3SqeQDIfKkl+oFslEdeIs7pgsJBs3CdCcGQM=
 github.com/launchdarkly/go-semver v1.0.3/go.mod h1:xFmMwXba5Mb+3h72Z+VeSs9ahCvKo2QFUTHRNHVqR28=
-github.com/launchdarkly/go-server-sdk-evaluation/v3 v3.2.1 h1:s3b0YJD9ysGCITINdAEZ6xIXso5QmtYo0nsFSeLBLpU=
-github.com/launchdarkly/go-server-sdk-evaluation/v3 v3.2.1/go.mod h1:keaATR2KmxJmf80vD32/hE6bqJPn/OV7FI41TB+gjkw=
-github.com/launchdarkly/go-server-sdk/v7 v7.23.0 h1:Yn6v13kd8d4GA+R8MuU9MIZ8HWkVHo1zidPewKEiq90=
-github.com/launchdarkly/go-server-sdk/v7 v7.23.0/go.mod h1:6hEuKn/G4bKt3ztLg8dnFKFJX8WpN7kwQ+aFrOYcFZM=
+github.com/launchdarkly/go-server-sdk-evaluation/v3 v3.2.2 h1:2wG38bHy1jo8xbvyMkM/YjiHkBVuWyIMOIzwrsMMTMA=
+github.com/launchdarkly/go-server-sdk-evaluation/v3 v3.2.2/go.mod h1:keaATR2KmxJmf80vD32/hE6bqJPn/OV7FI41TB+gjkw=
+github.com/launchdarkly/go-server-sdk/v7 v7.23.1 h1:+6JTGYDYaBsM7Z4KXOnLx2aWqyvGhtZVqTjpQP0YpBM=
+github.com/launchdarkly/go-server-sdk/v7 v7.23.1/go.mod h1:ihhaV3cmI13u0sHr1IOu5emq4x1hqK5P6V6rmAwoy2g=
 github.com/launchdarkly/go-test-helpers/v3 v3.1.0 h1:E3bxJMzMoA+cJSF3xxtk2/chr1zshl1ZWa0/oR+8bvg=
 github.com/launchdarkly/go-test-helpers/v3 v3.1.0/go.mod h1:Ake5+hZFS/DmIGKx/cizhn5W9pGA7pplcR7xCxWiLIo=
 github.com/leodido/go-urn v1.5.0 h1:pLqT2kq1zpHW/1D18QMjMpdtX7cekxqtJJjg5ANyWw0=
