@@ -19,6 +19,7 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
+	SandboxPlacementService_ListNodeExecutions_FullMethodName   = "/e2b.sandbox.placement.v1.SandboxPlacementService/ListNodeExecutions"
 	SandboxPlacementService_GetSandboxPlacement_FullMethodName  = "/e2b.sandbox.placement.v1.SandboxPlacementService/GetSandboxPlacement"
 	SandboxPlacementService_HoldExecution_FullMethodName        = "/e2b.sandbox.placement.v1.SandboxPlacementService/HoldExecution"
 	SandboxPlacementService_ResolveExecutionHold_FullMethodName = "/e2b.sandbox.placement.v1.SandboxPlacementService/ResolveExecutionHold"
@@ -29,9 +30,10 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
 // SandboxPlacementService lets one authorized, chain-verified coordinator
-// hold a running execution's lifecycle record and move, release or end it.
-// The caller sequences the operation; the API owns the record and checks
-// the execution, source and holding operation at every mutation.
+// list a node's running executions, hold one execution's lifecycle record
+// and move, release or end it. The caller sequences the operation; the API
+// owns the record and checks the execution, source and holding operation at
+// every mutation.
 //
 // Every call is safe to repeat after a lost reply: the same hold again is
 // held, a move that finds the execution on its target and unheld is done, a
@@ -40,6 +42,12 @@ const (
 // the source, ends the record through the ordinary kill: the source does
 // not report a stop it was asked for, so nothing else would.
 type SandboxPlacementServiceClient interface {
+	// Lists the executions the node runs that the API records running there,
+	// in the local cluster. NOT_FOUND for a node the API does not know, and
+	// UNAVAILABLE instead until this API replica has finished discovering the
+	// nodes. A node that cannot be read fails the list, so an outage never
+	// reads as an empty node.
+	ListNodeExecutions(ctx context.Context, in *ListNodeExecutionsRequest, opts ...grpc.CallOption) (*ListNodeExecutionsResponse, error)
 	GetSandboxPlacement(ctx context.Context, in *GetSandboxPlacementRequest, opts ...grpc.CallOption) (*GetSandboxPlacementResponse, error)
 	HoldExecution(ctx context.Context, in *HoldExecutionRequest, opts ...grpc.CallOption) (*HoldExecutionResponse, error)
 	ResolveExecutionHold(ctx context.Context, in *ResolveExecutionHoldRequest, opts ...grpc.CallOption) (*ResolveExecutionHoldResponse, error)
@@ -51,6 +59,16 @@ type sandboxPlacementServiceClient struct {
 
 func NewSandboxPlacementServiceClient(cc grpc.ClientConnInterface) SandboxPlacementServiceClient {
 	return &sandboxPlacementServiceClient{cc}
+}
+
+func (c *sandboxPlacementServiceClient) ListNodeExecutions(ctx context.Context, in *ListNodeExecutionsRequest, opts ...grpc.CallOption) (*ListNodeExecutionsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListNodeExecutionsResponse)
+	err := c.cc.Invoke(ctx, SandboxPlacementService_ListNodeExecutions_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *sandboxPlacementServiceClient) GetSandboxPlacement(ctx context.Context, in *GetSandboxPlacementRequest, opts ...grpc.CallOption) (*GetSandboxPlacementResponse, error) {
@@ -88,9 +106,10 @@ func (c *sandboxPlacementServiceClient) ResolveExecutionHold(ctx context.Context
 // for forward compatibility.
 //
 // SandboxPlacementService lets one authorized, chain-verified coordinator
-// hold a running execution's lifecycle record and move, release or end it.
-// The caller sequences the operation; the API owns the record and checks
-// the execution, source and holding operation at every mutation.
+// list a node's running executions, hold one execution's lifecycle record
+// and move, release or end it. The caller sequences the operation; the API
+// owns the record and checks the execution, source and holding operation at
+// every mutation.
 //
 // Every call is safe to repeat after a lost reply: the same hold again is
 // held, a move that finds the execution on its target and unheld is done, a
@@ -99,6 +118,12 @@ func (c *sandboxPlacementServiceClient) ResolveExecutionHold(ctx context.Context
 // the source, ends the record through the ordinary kill: the source does
 // not report a stop it was asked for, so nothing else would.
 type SandboxPlacementServiceServer interface {
+	// Lists the executions the node runs that the API records running there,
+	// in the local cluster. NOT_FOUND for a node the API does not know, and
+	// UNAVAILABLE instead until this API replica has finished discovering the
+	// nodes. A node that cannot be read fails the list, so an outage never
+	// reads as an empty node.
+	ListNodeExecutions(context.Context, *ListNodeExecutionsRequest) (*ListNodeExecutionsResponse, error)
 	GetSandboxPlacement(context.Context, *GetSandboxPlacementRequest) (*GetSandboxPlacementResponse, error)
 	HoldExecution(context.Context, *HoldExecutionRequest) (*HoldExecutionResponse, error)
 	ResolveExecutionHold(context.Context, *ResolveExecutionHoldRequest) (*ResolveExecutionHoldResponse, error)
@@ -112,6 +137,9 @@ type SandboxPlacementServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedSandboxPlacementServiceServer struct{}
 
+func (UnimplementedSandboxPlacementServiceServer) ListNodeExecutions(context.Context, *ListNodeExecutionsRequest) (*ListNodeExecutionsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListNodeExecutions not implemented")
+}
 func (UnimplementedSandboxPlacementServiceServer) GetSandboxPlacement(context.Context, *GetSandboxPlacementRequest) (*GetSandboxPlacementResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetSandboxPlacement not implemented")
 }
@@ -141,6 +169,24 @@ func RegisterSandboxPlacementServiceServer(s grpc.ServiceRegistrar, srv SandboxP
 		t.testEmbeddedByValue()
 	}
 	s.RegisterService(&SandboxPlacementService_ServiceDesc, srv)
+}
+
+func _SandboxPlacementService_ListNodeExecutions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListNodeExecutionsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxPlacementServiceServer).ListNodeExecutions(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxPlacementService_ListNodeExecutions_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxPlacementServiceServer).ListNodeExecutions(ctx, req.(*ListNodeExecutionsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
 }
 
 func _SandboxPlacementService_GetSandboxPlacement_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -204,6 +250,10 @@ var SandboxPlacementService_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "e2b.sandbox.placement.v1.SandboxPlacementService",
 	HandlerType: (*SandboxPlacementServiceServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "ListNodeExecutions",
+			Handler:    _SandboxPlacementService_ListNodeExecutions_Handler,
+		},
 		{
 			MethodName: "GetSandboxPlacement",
 			Handler:    _SandboxPlacementService_GetSandboxPlacement_Handler,

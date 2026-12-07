@@ -57,11 +57,15 @@ type SnapshotCacheInvalidator interface {
 }
 
 type Orchestrator struct {
-	httpClient                    *http.Client
-	nodeDiscovery                 servicediscovery.Discoverer
-	sandboxStore                  *sandbox.Store
-	sandboxEvictor                *evictor.Evictor
-	nodes                         *smap.Map[*nodemanager.Node]
+	httpClient     *http.Client
+	nodeDiscovery  servicediscovery.Discoverer
+	sandboxStore   *sandbox.Store
+	sandboxEvictor *evictor.Evictor
+	nodes          *smap.Map[*nodemanager.Node]
+	// nodesSynced is set once a node sync finished discovering the nodes.
+	// Until then a node missing from nodes may only be one this replica has
+	// not seen yet.
+	nodesSynced                   atomic.Bool
 	placementAlgorithm            *placement.BestOfK
 	featureFlagsClient            *featureflags.Client
 	analytics                     *analyticscollector.Analytics

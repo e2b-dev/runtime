@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -499,4 +500,38 @@ func TestGetOrConnectNode_LocalRegistryOwnershipSkipsTheNodePlane(t *testing.T) 
 			assert.Equal(t, tt.wantCalls, discovery.calls.Load())
 		})
 	}
+}
+
+// toggledDiscovery fails to list instances while err is set.
+type toggledDiscovery struct {
+	err atomic.Pointer[error]
+}
+
+func (d *toggledDiscovery) ListInstances(context.Context) ([]servicediscovery.Instance, error) {
+	if err := d.err.Load(); err != nil {
+		return nil, *err
+	}
+
+	return nil, nil
+}
+
+func (d *toggledDiscovery) Start(context.Context) {}
+
+func (d *toggledDiscovery) Stop(context.Context) {}
+
+// A replica counts its node list as complete only after a sync whose
+// discovery succeeded: a failed one may have missed a running node.
+func TestNodeSyncRecordsSuccessfulDiscovery(t *testing.T) {
+	t.Parallel()
+
+	discovery := &toggledDiscovery{}
+	unavailable := errors.New("discovery unavailable")
+	discovery.err.Store(&unavailable)
+	o := &Orchestrator{nodes: smap.New[*nodemanager.Node](), nodeDiscovery: discovery, clusters: clusters.NewTestPool(), tel: telemetry.NewNoopClient()}
+
+	o.syncNodesAndRecord(t.Context(), nil, false)
+	assert.False(t, o.nodesSynced.Load())
+	discovery.err.Store(nil)
+	o.syncNodesAndRecord(t.Context(), nil, false)
+	assert.True(t, o.nodesSynced.Load())
 }

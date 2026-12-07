@@ -94,8 +94,9 @@ func (o *Orchestrator) migrationNode(clusterID uuid.UUID, nodeID string, usable 
 	return node, nil
 }
 
-// SandboxPlacementService serves the migration manager's reads and holds of
-// the lifecycle record on the API's internal listener. Only a chain-verified
+// SandboxPlacementService serves the migration manager's reads of a node's
+// executions and its reads and holds of the lifecycle record on the API's
+// internal listener. Only a chain-verified
 // caller on the allow-list is served: the listener alone admits other
 // internal callers, which must not hold or move records.
 type SandboxPlacementService struct {
@@ -159,6 +160,35 @@ func (s *SandboxPlacementService) authorize(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (s *SandboxPlacementService) ListNodeExecutions(ctx context.Context, req *placementpb.ListNodeExecutionsRequest) (*placementpb.ListNodeExecutionsResponse, error) {
+	if err := s.authorize(ctx); err != nil {
+		return nil, err
+	}
+	records, err := s.orchestrator.nodeExecutions(ctx, consts.LocalClusterID, req.GetNodeId())
+	if errors.Is(err, ErrNodeNotFound) && !s.orchestrator.nodesSynced.Load() {
+		// The caller reads an unknown node as one running nothing.
+		return nil, status.Error(codes.Unavailable, "the node list has not been synced yet")
+	}
+	if errors.Is(err, ErrNodeNotFound) {
+		return nil, status.Error(codes.NotFound, "node not found")
+	}
+	if err != nil {
+		logger.L().Error(ctx, "Node executions read failed", logger.WithNodeID(req.GetNodeId()), zap.Error(err))
+
+		return nil, status.Error(codes.Unavailable, "node executions unavailable")
+	}
+	executions := make([]*placementpb.NodeExecution, 0, len(records))
+	for _, sbx := range records {
+		executions = append(executions, placementpb.NodeExecution_builder{
+			TeamId:      sbx.TeamID.String(),
+			SandboxId:   sbx.SandboxID,
+			ExecutionId: sbx.ExecutionID,
+		}.Build())
+	}
+
+	return placementpb.ListNodeExecutionsResponse_builder{Executions: executions}.Build(), nil
 }
 
 func (s *SandboxPlacementService) GetSandboxPlacement(ctx context.Context, req *placementpb.GetSandboxPlacementRequest) (*placementpb.GetSandboxPlacementResponse, error) {

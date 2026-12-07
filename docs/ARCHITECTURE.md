@@ -341,7 +341,11 @@ image, which E2B Embed runs on port 3001 against the API alone.
   a request that pauses, kills or updates the sandbox waits up to 30 seconds for the hold
   to end and is then refused as retryable, a snapshot, a fork, eviction and the node sync
   are refused at once, and reads are served as usual. `ResolveExecutionHold` moves the
-  record to the target, releases it, or ends it. Only a chain-verified caller named in
+  record to the target, releases it, or ends it. `ListNodeExecutions` lists the executions
+  a node runs that the store records running there, for the manager to move every sandbox
+  off a node. It returns NOT_FOUND for an unknown node, UNAVAILABLE instead until the
+  replica's first node sync finished discovering the nodes, and fails when the node cannot
+  be read. Only a chain-verified caller named in
   `E2B_TLS_PLACEMENT_ALLOW` is served; the listener's own allow-list is not enough, since
   client-proxy shares it. Every call is safe to repeat.
 - **Node sandboxes**: admin `GET /nodes/{nodeID}/sandboxes` lists the sandboxes a node runs
