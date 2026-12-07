@@ -39,7 +39,7 @@ const (
 // The service carries canonical data only: the caller sends the identifiers
 // and values it already holds, and both sides validate independently. No
 // response ever carries a secret value. Create, get and update responses carry
-// the secret's request placeholder; list responses never do.
+// the secret's request placeholder. Lists include it when requested.
 //
 // Failures use canonical gRPC codes with fixed descriptions. Only
 // RESOURCE_EXHAUSTED failures carry ManagementErrorDetail, so the API can
@@ -138,7 +138,7 @@ func (c *secretManagementServiceClient) DeleteSecret(ctx context.Context, in *De
 // The service carries canonical data only: the caller sends the identifiers
 // and values it already holds, and both sides validate independently. No
 // response ever carries a secret value. Create, get and update responses carry
-// the secret's request placeholder; list responses never do.
+// the secret's request placeholder. Lists include it when requested.
 //
 // Failures use canonical gRPC codes with fixed descriptions. Only
 // RESOURCE_EXHAUSTED failures carry ManagementErrorDetail, so the API can

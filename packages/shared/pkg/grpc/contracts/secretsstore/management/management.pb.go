@@ -181,7 +181,7 @@ type Secret struct {
 	// the stored "${e2b.secrets.v2.<random>}" marker, which is a credential:
 	// only a request carrying it can have the value injected, and the name no
 	// longer selects the secret for injection. Set on create, get and update
-	// responses, never on a list.
+	// responses and on list entries when requested.
 	Placeholder   string `protobuf:"bytes,7,opt,name=placeholder,proto3" json:"placeholder,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -581,9 +581,11 @@ type ListSecretsRequest struct {
 	// Token returned by the previous page; unset for the first page.
 	NextToken string `protobuf:"bytes,3,opt,name=next_token,json=nextToken,proto3" json:"next_token,omitempty"`
 	// Exact-match metadata filter; every supplied pair must match.
-	Metadata      map[string]string `protobuf:"bytes,4,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Metadata map[string]string `protobuf:"bytes,4,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Set only for callers with write access to the project.
+	IncludePlaceholders bool `protobuf:"varint,5,opt,name=include_placeholders,json=includePlaceholders,proto3" json:"include_placeholders,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *ListSecretsRequest) Reset() {
@@ -642,6 +644,13 @@ func (x *ListSecretsRequest) GetMetadata() map[string]string {
 		return x.Metadata
 	}
 	return nil
+}
+
+func (x *ListSecretsRequest) GetIncludePlaceholders() bool {
+	if x != nil {
+		return x.IncludePlaceholders
+	}
+	return false
 }
 
 type ListSecretsResponse struct {
@@ -1102,14 +1111,15 @@ const file_e2b_secretsstore_management_v1_management_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"o\n" +
 	"-CreateSecretWithRandomizedPlaceholderResponse\x12>\n" +
-	"\x06secret\x18\x01 \x01(\v2&.e2b.secretsstore.management.v1.SecretR\x06secret\"\x83\x02\n" +
+	"\x06secret\x18\x01 \x01(\v2&.e2b.secretsstore.management.v1.SecretR\x06secret\"\xb6\x02\n" +
 	"\x12ListSecretsRequest\x12\x1d\n" +
 	"\n" +
 	"project_id\x18\x01 \x01(\tR\tprojectId\x12\x14\n" +
 	"\x05limit\x18\x02 \x01(\x05R\x05limit\x12\x1d\n" +
 	"\n" +
 	"next_token\x18\x03 \x01(\tR\tnextToken\x12\\\n" +
-	"\bmetadata\x18\x04 \x03(\v2@.e2b.secretsstore.management.v1.ListSecretsRequest.MetadataEntryR\bmetadata\x1a;\n" +
+	"\bmetadata\x18\x04 \x03(\v2@.e2b.secretsstore.management.v1.ListSecretsRequest.MetadataEntryR\bmetadata\x121\n" +
+	"\x14include_placeholders\x18\x05 \x01(\bR\x13includePlaceholders\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"v\n" +

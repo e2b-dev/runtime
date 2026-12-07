@@ -145,6 +145,18 @@ func (b *secretsCreateIdempotencyBackend) create(request *managementv1.CreateSec
 	return &managementv1.CreateSecretResponse{Secret: secret}, nil
 }
 
+func (b *secretsCreateIdempotencyBackend) GetSecret(_ context.Context, request *managementv1.GetSecretRequest) (*managementv1.GetSecretResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	secret, ok := b.secrets[request.GetProjectId()+"/"+request.GetSecret().GetName()]
+	if !ok {
+		return nil, status.Error(codes.NotFound, sentinelBackendMessage)
+	}
+
+	return &managementv1.GetSecretResponse{Secret: secret}, nil
+}
+
 func (b *secretsCreateIdempotencyBackend) createCount() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -306,7 +318,7 @@ func (h *secretsCreateIdempotencyHarness) record(t *testing.T, team *types.Team,
 }
 
 // requireSecretsCreateRecordHidesValue checks that the stored record carries
-// the request only as a digest and the response only as metadata.
+// the request only as a digest and never the value.
 func requireSecretsCreateRecordHidesValue(t *testing.T, h *secretsCreateIdempotencyHarness, team *types.Team, key, value string) {
 	t.Helper()
 
@@ -354,7 +366,7 @@ func TestPostSecretsIdempotencyReplaysFirstVersion(t *testing.T) {
 	require.NoError(t, json.Unmarshal(first.Body.Bytes(), &created))
 	assert.Equal(t, int64(1), created.CurrentVersion)
 	assert.Equal(t, new(false), created.RandomizedPlaceholder)
-	assert.Nil(t, created.Placeholder)
+	assert.Equal(t, new("${e2b.secrets.api-token}"), created.Placeholder, "an older backend's plain create gets the name reference")
 	assert.Equal(t, api.SecretMetadata{"env": "prod", "owner": "ci"}, created.Metadata)
 	assert.Empty(t, first.Header().Values(apierrors.ShouldRetryHeader))
 	require.Equal(t, 1, h.backend.createCount())
@@ -785,7 +797,7 @@ func TestPostSecretsCancellationBeforeDispatch(t *testing.T) {
 	assert.Zero(t, backend.callCount())
 }
 
-func TestPostSecretsIdempotencyProtectedMetadataOnly(t *testing.T) {
+func TestPostSecretsIdempotencyReplaysPlaceholder(t *testing.T) {
 	t.Parallel()
 
 	h := newSecretsCreateIdempotencyHarness(t, time.Minute)
@@ -795,11 +807,24 @@ func TestPostSecretsIdempotencyProtectedMetadataOnly(t *testing.T) {
 	var created api.Secret
 	require.NoError(t, json.Unmarshal(first.Body.Bytes(), &created))
 	require.Equal(t, new(true), created.RandomizedPlaceholder)
-	require.Nil(t, created.Placeholder)
-	requireSecretsCreateRecordHidesValue(t, h, h.teamA, "protected", fakeRandomizedPlaceholder("idem"))
+	require.Equal(t, new(fakeRandomizedPlaceholder("idem")), created.Placeholder)
+	requireSecretsCreateRecordHidesValue(t, h, h.teamA, "protected", sentinelSecretValue)
 
+	read := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/secrets/api-token", nil)
+	read.Header.Set(auth.HeaderAPIKey, secretsCreateTeamAKey)
+	recorder := httptest.NewRecorder()
+	h.router.ServeHTTP(recorder, read)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var got api.Secret
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &got))
+	require.Equal(t, created.Placeholder, got.Placeholder)
+
+	// The replay comes from the stored response, placeholder included, after
+	// the secret is gone and with a different value.
 	h.backend.deleteAll()
 	requireSecretsCreateReplay(t, first, h.post(t, "/secrets", protectedBody, secretsCreateTeamAKey, "protected"))
+	changed := strings.Replace(protectedBody, sentinelSecretValue, "other-value", 1)
+	requireSecretsCreateReplay(t, first, h.post(t, "/secrets", changed, secretsCreateTeamAKey, "protected"))
 	conflict := h.post(t, "/secrets", secretsCreateBody, secretsCreateTeamAKey, "protected")
 	requireSecretsCreateIdempotencyConflict(t, conflict, "idempotency_request_mismatch", "false")
 	require.Equal(t, 1, h.backend.createCount())

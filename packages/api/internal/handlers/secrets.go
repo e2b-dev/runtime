@@ -138,18 +138,21 @@ func (a *APIStore) PostSecrets(c *gin.Context, _ api.PostSecretsParams) {
 
 		secret, ok := secretFromBackend(backendSecret)
 		placeholder := backendSecret.GetPlaceholder()
-		mode := secretPlaceholderMode(secret.Name, placeholder)
 		if !randomized && placeholder == "" {
 			// An older backend can complete a plain create without the field.
-			mode = new(false)
+			placeholder = secretsstore.LegacyPlaceholder(name)
 		}
-		if !ok || mode == nil || *mode != randomized {
+		mode := secretPlaceholderMode(name, placeholder)
+		if !ok || secret.Name != name || mode == nil || *mode != randomized {
 			telemetry.ReportCriticalError(c.Request.Context(), "secrets backend response was unusable", errSecretsBackendResponse)
 
 			return &apierrors.APIError{Code: http.StatusBadGateway, ClientMsg: secretsBackendMessage, Retryable: apierrors.UndefinedRetry}
 		}
 
+		// The idempotency record keeps this response, placeholder included, so
+		// a replay returns it without another backend call.
 		secret.RandomizedPlaceholder = mode
+		secret.Placeholder = &placeholder
 		c.JSON(http.StatusCreated, secret)
 
 		return nil
@@ -179,7 +182,7 @@ func createSecret(ctx context.Context, client managementv1.SecretManagementServi
 func (a *APIStore) GetSecrets(c *gin.Context, params api.GetSecretsParams) {
 	c.Header("Cache-Control", "no-store")
 
-	client, projectID, _, ok := a.secretsBackend(c)
+	client, projectID, team, ok := a.secretsBackend(c)
 	if !ok {
 		return
 	}
@@ -188,7 +191,8 @@ func (a *APIStore) GetSecrets(c *gin.Context, params api.GetSecretsParams) {
 	// size for an absent limit and refuses an excessive one. The spec's
 	// minimum keeps zero and negatives from ever reaching this handler.
 	request := &managementv1.ListSecretsRequest{
-		ProjectId: projectID,
+		ProjectId:           projectID,
+		IncludePlaceholders: !team.ReadOnly(),
 	}
 
 	if params.Limit != nil {
@@ -209,8 +213,6 @@ func (a *APIStore) GetSecrets(c *gin.Context, params api.GetSecretsParams) {
 		return
 	}
 
-	// List entries carry metadata only: secretFromBackend never copies a
-	// placeholder, whatever the backend sent.
 	secrets := make([]api.Secret, 0, len(response.GetSecrets()))
 	for _, backendSecret := range response.GetSecrets() {
 		secret, secretOK := secretFromBackend(backendSecret)
@@ -220,6 +222,13 @@ func (a *APIStore) GetSecrets(c *gin.Context, params api.GetSecretsParams) {
 			return
 		}
 
+		if request.GetIncludePlaceholders() {
+			placeholder := backendSecret.GetPlaceholder()
+			secret.RandomizedPlaceholder = secretPlaceholderMode(secret.Name, placeholder)
+			if secret.RandomizedPlaceholder != nil {
+				secret.Placeholder = &placeholder
+			}
+		}
 		secrets = append(secrets, secret)
 	}
 
@@ -230,7 +239,8 @@ func (a *APIStore) GetSecrets(c *gin.Context, params api.GetSecretsParams) {
 	c.JSON(http.StatusOK, secrets)
 }
 
-// GetSecretsSecretID returns one secret's metadata and, if requested, its placeholder.
+// GetSecretsSecretID returns one secret's metadata and, for a caller with write
+// access, its placeholder.
 func (a *APIStore) GetSecretsSecretID(c *gin.Context, secretID api.SecretID, params api.GetSecretsSecretIDParams) {
 	c.Header("Cache-Control", "no-store")
 
@@ -246,17 +256,13 @@ func (a *APIStore) GetSecretsSecretID(c *gin.Context, secretID api.SecretID, par
 		return
 	}
 
-	includePlaceholder := sharedUtils.DerefOrDefault(params.IncludePlaceholder, false)
-	if includePlaceholder && team.ReadOnly() {
+	required := sharedUtils.DerefOrDefault(params.IncludePlaceholder, false)
+	if required && team.ReadOnly() {
 		a.sendAPIStoreError(c, http.StatusForbidden, "Your role on this team is read-only")
 
 		return
 	}
-	if includePlaceholder && ref.GetSecretId() == "" {
-		a.rejectSecretsRequest(c, "secret placeholder request requires a secret ID")
-
-		return
-	}
+	includePlaceholder := required || (params.IncludePlaceholder == nil && !team.ReadOnly())
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), secretsBackendTimeout)
 	defer cancel()
@@ -282,12 +288,14 @@ func (a *APIStore) GetSecretsSecretID(c *gin.Context, secretID api.SecretID, par
 	placeholder := backendSecret.GetPlaceholder()
 	secret.RandomizedPlaceholder = secretPlaceholderMode(secret.Name, placeholder)
 	if includePlaceholder {
-		if secret.RandomizedPlaceholder == nil || secret.SecretID != ref.GetSecretId() {
+		if !secretMatchesRef(secret, ref) || (required && secret.RandomizedPlaceholder == nil) {
 			a.sendSecretsBackendResponseError(c)
 
 			return
 		}
-		secret.Placeholder = &placeholder
+		if secret.RandomizedPlaceholder != nil {
+			secret.Placeholder = &placeholder
+		}
 	}
 
 	c.JSON(http.StatusOK, secret)
@@ -588,6 +596,16 @@ func secretRef(selector string) (*managementv1.SecretRef, bool) {
 	}
 
 	return &managementv1.SecretRef{Ref: &managementv1.SecretRef_Name{Name: name}}, true
+}
+
+// secretMatchesRef reports whether the backend answered for the secret the
+// selector named. A name selector is already canonical.
+func secretMatchesRef(secret api.Secret, ref *managementv1.SecretRef) bool {
+	if secretID := ref.GetSecretId(); secretID != "" {
+		return secret.SecretID == secretID
+	}
+
+	return secret.Name == ref.GetName()
 }
 
 // secretMetadataValues copies an optional request metadata object into the map

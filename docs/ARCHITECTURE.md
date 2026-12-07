@@ -262,9 +262,15 @@ image, which E2B Embed runs on port 3001 against the API alone.
   at 64 KiB. A create carries the cap on live secrets the backend enforces: `max_secrets` is one
   of the team's limits and resolves with the rest of them in the statement that loads the team (its
   `project_limits` value, else the deployment's `default_limits`). Set `randomizedPlaceholder`
-  to true on create to request an opaque placeholder. Create, update, list and ordinary reads
-  return metadata. A caller with write access can request the placeholder with
-  `GET /secrets/{secretID}?includePlaceholder=true` using the ID returned at creation.
+  to true on create to request an opaque placeholder. A create returns the secret's metadata and
+  its placeholder, and an idempotent replay returns that stored response without calling the
+  backend again. `GET /secrets/{secretID}`, by ID or name, also returns the placeholder to a
+  caller with write access unless `includePlaceholder=false`. Read-only roles get metadata only.
+  If the backend returns the selected secret with a missing or unrecognized placeholder,
+  the default lookup returns its metadata. An explicit `includePlaceholder=true` returns HTTP 502 in that case.
+  `GET /secrets` includes recognized placeholders for callers with write access. Entries
+  with a missing or unrecognized placeholder carry only metadata. Viewers receive
+  metadata only, as do callers updating a secret.
   A network rule using a randomized placeholder trims outer spaces and tabs from the configured
   header value. The proxy substitutes the secret only when the request supplies that header once
   and the full value matches. Sandbox details omit those headers.

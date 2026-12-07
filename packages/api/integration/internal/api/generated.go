@@ -2519,7 +2519,7 @@ type SandboxesWithMetrics struct {
 	Sandboxes map[string]SandboxMetric `json:"sandboxes"`
 }
 
-// Secret Secret metadata. A single-secret read can also return the placeholder when explicitly requested. The secret value is never returned.
+// Secret Secret metadata. Creates, reads and lists also return the placeholder to callers with write access. The secret value is never returned.
 type Secret struct {
 	// CreatedAt Time when the secret was created
 	CreatedAt time.Time `json:"createdAt"`
@@ -2533,7 +2533,7 @@ type Secret struct {
 	// Name Name of the secret, unique within the project
 	Name string `json:"name"`
 
-	// Placeholder String that stands for the secret in sandbox environment variables and in network rule headers. A secret created without randomizedPlaceholder returns its name reference, ${e2b.secrets.<name>}. A secret created with it returns its randomized placeholder, ${e2b.secrets.v2.<random>}, and resolves only through it, never through its name. Treat a randomized placeholder like a credential. Returned only for a read by secret ID with includePlaceholder=true.
+	// Placeholder String that stands for the secret in sandbox environment variables and in network rule headers. A secret created without randomizedPlaceholder returns its name reference, ${e2b.secrets.<name>}. A secret created with it returns its randomized placeholder, ${e2b.secrets.v2.<random>}, and resolves only through it, never through its name. Treat a randomized placeholder like a credential. Returned on create, list and single-secret reads for callers with write access. A single-secret read omits it when includePlaceholder is false or the backend does not report it. Updates return metadata only.
 	Placeholder *string `json:"placeholder,omitempty"`
 
 	// RandomizedPlaceholder Whether the secret uses a randomized placeholder. Omitted when the mode is unavailable.
@@ -3677,7 +3677,7 @@ type PostSecretsParams struct {
 
 // GetSecretsSecretIDParams defines parameters for GetSecretsSecretID.
 type GetSecretsSecretIDParams struct {
-	// IncludePlaceholder Include the placeholder in the response. Requires a secret ID and write access to the project.
+	// IncludePlaceholder Whether to include the placeholder. When omitted, the placeholder is included for a caller with write access. false returns metadata only. true requires write access and fails when the backend does not report the placeholder.
 	IncludePlaceholder *bool `form:"includePlaceholder,omitempty" json:"includePlaceholder,omitempty"`
 }
 
@@ -5268,14 +5268,14 @@ type ClientInterface interface {
 
 	// GetSecrets List project secrets
 	//
-	// List the project's secrets. No response carries a secret value.
+	// List the project's secrets. Callers with write access receive each available placeholder. An entry with a missing or unrecognized placeholder contains only metadata. Read-only callers receive metadata only. Secret values are never returned.
 	//
 	// Corresponds with GET /secrets (the `GetSecrets` operationId).
 	GetSecrets(ctx context.Context, params *GetSecretsParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// PostSecretsWithBody Create a secret
 	//
-	// Create a secret by storing a runtime marker as its first version. The response carries metadata only. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result.
+	// Create a secret by storing a runtime marker as its first version. The response carries the secret's metadata and its placeholder, never the value. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result unchanged.
 	//
 	// Takes any type of body and a specified content type.
 	//
@@ -5284,7 +5284,7 @@ type ClientInterface interface {
 
 	// PostSecrets Create a secret
 	//
-	// Create a secret by storing a runtime marker as its first version. The response carries metadata only. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result.
+	// Create a secret by storing a runtime marker as its first version. The response carries the secret's metadata and its placeholder, never the value. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result unchanged.
 	//
 	// Takes a body of the `application/json` content type.
 	//
@@ -5300,7 +5300,7 @@ type ClientInterface interface {
 
 	// GetSecretsSecretID Get a secret
 	//
-	// Get one secret's metadata by ID or name. To retrieve its placeholder, use the ID returned at creation.
+	// Get one secret by ID or name. A caller with write access also receives the placeholder unless includePlaceholder is false. A read-only caller receives metadata only.
 	//
 	// Corresponds with GET /secrets/{secretID} (the `GetSecretsSecretID` operationId).
 	GetSecretsSecretID(ctx context.Context, secretID SecretID, params *GetSecretsSecretIDParams, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -7249,7 +7249,7 @@ func (c *Client) PostSandboxesSandboxIDTimeout(ctx context.Context, sandboxID Sa
 
 // GetSecrets List project secrets
 //
-// List the project's secrets. No response carries a secret value.
+// List the project's secrets. Callers with write access receive each available placeholder. An entry with a missing or unrecognized placeholder contains only metadata. Read-only callers receive metadata only. Secret values are never returned.
 //
 // Corresponds with GET /secrets (the `GetSecrets` operationId).
 func (c *Client) GetSecrets(ctx context.Context, params *GetSecretsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
@@ -7266,7 +7266,7 @@ func (c *Client) GetSecrets(ctx context.Context, params *GetSecretsParams, reqEd
 
 // PostSecretsWithBody Create a secret
 //
-// Create a secret by storing a runtime marker as its first version. The response carries metadata only. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result.
+// Create a secret by storing a runtime marker as its first version. The response carries the secret's metadata and its placeholder, never the value. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result unchanged.
 //
 // Takes any type of body and a specified content type.
 //
@@ -7285,7 +7285,7 @@ func (c *Client) PostSecretsWithBody(ctx context.Context, params *PostSecretsPar
 
 // PostSecrets Create a secret
 //
-// Create a secret by storing a runtime marker as its first version. The response carries metadata only. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result.
+// Create a secret by storing a runtime marker as its first version. The response carries the secret's metadata and its placeholder, never the value. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result unchanged.
 //
 // Takes a body of the `application/json` content type.
 //
@@ -7321,7 +7321,7 @@ func (c *Client) DeleteSecretsSecretID(ctx context.Context, secretID SecretID, r
 
 // GetSecretsSecretID Get a secret
 //
-// Get one secret's metadata by ID or name. To retrieve its placeholder, use the ID returned at creation.
+// Get one secret by ID or name. A caller with write access also receives the placeholder unless includePlaceholder is false. A read-only caller receives metadata only.
 //
 // Corresponds with GET /secrets/{secretID} (the `GetSecretsSecretID` operationId).
 func (c *Client) GetSecretsSecretID(ctx context.Context, secretID SecretID, params *GetSecretsSecretIDParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
@@ -16018,7 +16018,7 @@ type ClientWithResponsesInterface interface {
 
 	// GetSecretsWithResponse List project secrets
 	//
-	// List the project's secrets. No response carries a secret value.
+	// List the project's secrets. Callers with write access receive each available placeholder. An entry with a missing or unrecognized placeholder contains only metadata. Read-only callers receive metadata only. Secret values are never returned.
 	//
 	// Returns a wrapper object for the known response body format(s).
 	//
@@ -16027,7 +16027,7 @@ type ClientWithResponsesInterface interface {
 
 	// PostSecretsWithBodyWithResponse Create a secret
 	//
-	// Create a secret by storing a runtime marker as its first version. The response carries metadata only. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result.
+	// Create a secret by storing a runtime marker as its first version. The response carries the secret's metadata and its placeholder, never the value. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result unchanged.
 	//
 	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -16036,7 +16036,7 @@ type ClientWithResponsesInterface interface {
 
 	// PostSecretsWithResponse Create a secret
 	//
-	// Create a secret by storing a runtime marker as its first version. The response carries metadata only. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result.
+	// Create a secret by storing a runtime marker as its first version. The response carries the secret's metadata and its placeholder, never the value. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result unchanged.
 	//
 	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -16054,7 +16054,7 @@ type ClientWithResponsesInterface interface {
 
 	// GetSecretsSecretIDWithResponse Get a secret
 	//
-	// Get one secret's metadata by ID or name. To retrieve its placeholder, use the ID returned at creation.
+	// Get one secret by ID or name. A caller with write access also receives the placeholder unless includePlaceholder is false. A read-only caller receives metadata only.
 	//
 	// Returns a wrapper object for the known response body format(s).
 	//
@@ -28070,7 +28070,7 @@ func (c *ClientWithResponses) PostSandboxesSandboxIDTimeoutWithResponse(ctx cont
 
 // GetSecretsWithResponse List project secrets
 //
-// List the project's secrets. No response carries a secret value.
+// List the project's secrets. Callers with write access receive each available placeholder. An entry with a missing or unrecognized placeholder contains only metadata. Read-only callers receive metadata only. Secret values are never returned.
 //
 // Returns a wrapper object for the known response body format(s).
 //
@@ -28085,7 +28085,7 @@ func (c *ClientWithResponses) GetSecretsWithResponse(ctx context.Context, params
 
 // PostSecretsWithBodyWithResponse Create a secret
 //
-// Create a secret by storing a runtime marker as its first version. The response carries metadata only. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result.
+// Create a secret by storing a runtime marker as its first version. The response carries the secret's metadata and its placeholder, never the value. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result unchanged.
 //
 // Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 //
@@ -28100,7 +28100,7 @@ func (c *ClientWithResponses) PostSecretsWithBodyWithResponse(ctx context.Contex
 
 // PostSecretsWithResponse Create a secret
 //
-// Create a secret by storing a runtime marker as its first version. The response carries metadata only. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result.
+// Create a secret by storing a runtime marker as its first version. The response carries the secret's metadata and its placeholder, never the value. The value is not part of the Idempotency-Key comparison: reusing a key with a different value replays the first result unchanged.
 //
 // Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 //
@@ -28130,7 +28130,7 @@ func (c *ClientWithResponses) DeleteSecretsSecretIDWithResponse(ctx context.Cont
 
 // GetSecretsSecretIDWithResponse Get a secret
 //
-// Get one secret's metadata by ID or name. To retrieve its placeholder, use the ID returned at creation.
+// Get one secret by ID or name. A caller with write access also receives the placeholder unless includePlaceholder is false. A read-only caller receives metadata only.
 //
 // Returns a wrapper object for the known response body format(s).
 //
