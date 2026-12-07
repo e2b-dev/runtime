@@ -110,6 +110,7 @@ type Server struct {
 	sandboxCrashedCounter     metric.Int64Counter
 	guestRebootsCounter       metric.Int64Counter
 	memoryHotplugRefused      metric.Int64Counter
+	hugePagesRefused          metric.Int64Counter
 	pluggedAboveRequested     metric.Int64Counter
 	guestRebootDuration       metric.Int64Histogram
 	sandboxCheckpointCounter  metric.Int64Counter
@@ -270,6 +271,11 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 		return nil, fmt.Errorf("failed to register memory hotplug refusals counter: %w", err)
 	}
 	server.memoryHotplugRefused = memoryHotplugRefused
+	hugePagesRefused, err := telemetry.GetCounter(meter, telemetry.SandboxHugePagesRefused)
+	if err != nil {
+		return nil, fmt.Errorf("failed to register hugepage refusals counter: %w", err)
+	}
+	server.hugePagesRefused = hugePagesRefused
 	pluggedAboveRequested, err := telemetry.GetCounter(meter, telemetry.SandboxMemoryHotplugPluggedAboveRequested)
 	if err != nil {
 		return nil, fmt.Errorf("failed to register the plugged-above-requested counter: %w", err)

@@ -146,6 +146,12 @@ const (
 	// memory hotplug region or memory request cannot run here, by reason and path; reason=firecracker is a
 	// firecracker-versions line below the hotplug release.
 	SandboxMemoryHotplugRefused CounterType = "orchestrator.sandbox.memory_hotplug.refused"
+	// SandboxHugePagesRefused counts sandbox starts the node's hugepage pool
+	// could not back, by stage: admission (refused before the start for want
+	// of free pages) | guest_memory (mapping the guest memory failed), and
+	// retry: true when a sandbox stopping on the node was returning pages, so
+	// the start was refused for placement to retry here.
+	SandboxHugePagesRefused CounterType = "orchestrator.sandbox.hugepages.refused"
 	// SandboxMemoryResize counts starts that changed a sandbox's plugged memory, by how far
 	// confirmation got (outcome), start_type and stage: start for the bounded wait inside the
 	// start, background for the final outcome of a confirmation the start returned before.
@@ -998,6 +1004,7 @@ var counterDesc = map[CounterType]string{
 	OrchestratorSandboxCrashedCounterName:        "Sandbox executions that ended without a recorded stop reason, labeled by cause (guest_reset/guest_crash/guest_poweroff/clean_exit/exit_error/external_signal/fault/memory_handler_failed/requested_signal/unknown) and by the memory handler's page-copy failure (uffd_copy_error=none/enomem/other)",
 	OrchestratorSandboxGuestRebootsCounterName:   "Guest resets the orchestrator handled, labeled by outcome, guest_os and path",
 	SandboxMemoryHotplugRefused:                  "Sandbox starts and in-place reboots refused because their memory hotplug region or memory request cannot run here, by reason (firecracker|kernel|invalid for the platform; shrink|invalid_request for a requested memory size the sandbox cannot take) and path (start|reboot)",
+	SandboxHugePagesRefused:                      "Sandbox starts the node's hugepage pool could not back, by stage (admission | guest_memory) and retry (true when a stopping sandbox was returning pages, so placement retries this node).",
 	SandboxMemoryHotplugPluggedAboveRequested:    "Pauses that found more memory plugged into a sandbox's hotplug region than it recorded asking for: its recorded size was lost (for example by a rollback to a build that drops memory_hotplug_requested_mb), so the node counts it smaller than it is",
 	SandboxMemoryResize:                          "Sandbox starts that changed their plugged memory, by outcome (settled: confirmed, envd_unsupported, firecracker_error for a permanent refusal, aborted when the sandbox stopped or the start ended, superseded when a shrink at the same start lowered the request; unsettled: plug_timeout, device_inactive, firecracker_unavailable, envd_unconfirmed, envd_mismatch), start_type and stage (start for the bounded wait, background for the final outcome of a confirmation the start returned before)",
 	SandboxMemoryShrink:                          "Sandbox starts asked to shrink their memory, by outcome (reached, floor, partial, nothing_to_unplug, envd_unsupported, envd_unavailable, firecracker_error, invalid_target, deadline, cold_boot, disabled) and start_type (resume, cold_boot)",
@@ -1112,6 +1119,7 @@ var counterUnits = map[CounterType]string{
 	OrchestratorSandboxCrashedCounterName:        "{sandbox}",
 	OrchestratorSandboxGuestRebootsCounterName:   "{reset}",
 	SandboxMemoryHotplugRefused:                  "{sandbox}",
+	SandboxHugePagesRefused:                      "{refusal}",
 	SandboxMemoryHotplugPluggedAboveRequested:    "{pause}",
 	SandboxMemoryResize:                          "{sandbox}",
 	SandboxMemoryShrink:                          "{sandbox}",

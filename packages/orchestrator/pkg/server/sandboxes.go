@@ -4171,12 +4171,19 @@ func volumeRefusal(ctx context.Context, err error) error {
 // create is refused for placement to retry here; otherwise the pool is too
 // small or held by running sandboxes, and the create fails at once with that
 // said. Neither carries the for-good detail: another node may have a larger
-// pool. The chain is logged; the client's message leaves it out.
+// pool. The chain is logged; the client's message leaves it out. The failure
+// is counted with the flag on or off.
 func (s *Server) memoryRefusal(ctx context.Context, err error, ramMB int64, stoppingBefore int, runtime sandboxtypes.RuntimeMetadata) error {
-	if _, ok := errors.AsType[sandbox.GuestMemoryError](err); !ok || !s.featureFlags.BoolFlag(ctx, featureflags.CreateMemoryRefusalFlag) {
+	if _, ok := errors.AsType[sandbox.GuestMemoryError](err); !ok {
+		return nil
+	}
+	if !s.featureFlags.BoolFlag(ctx, featureflags.CreateMemoryRefusalFlag) {
+		s.countHugePagesRefused(ctx, hugePagesRefusedAtGuestMemory, false)
+
 		return nil
 	}
 	stopping := max(stoppingBefore, s.sandboxFactory.Sandboxes.Stopping())
+	s.countHugePagesRefused(ctx, hugePagesRefusedAtGuestMemory, stopping > 0)
 	telemetry.ReportError(ctx, "create refused: guest memory not mappable", err,
 		telemetry.WithSandboxID(runtime.SandboxID),
 		telemetry.WithBuildID(runtime.BuildID),
