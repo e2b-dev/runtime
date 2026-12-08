@@ -68,6 +68,7 @@ func TestServiceInfoReportsOutstandingWork(t *testing.T) {
 
 			info := testInfo()
 			info.Roles = roles
+			info.Capabilities = []string{"edition"}
 			listener := bufconn.Listen(1 << 20)
 			server := grpc.NewServer()
 			infoService := NewInfoService(info, sandbox.NewSandboxesMap(), metrics.NewHostMetrics(), nil)
@@ -113,6 +114,7 @@ func TestServiceInfoReportsOutstandingWork(t *testing.T) {
 			if name != "builder" {
 				wantCapabilities = append(wantCapabilities, "egress-proxy-endpoint-admission")
 			}
+			wantCapabilities = append(wantCapabilities, "edition")
 			require.Equal(t, wantCapabilities, response.GetCapabilities())
 		})
 	}
