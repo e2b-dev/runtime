@@ -47,6 +47,12 @@ const (
 	// capacity (the node is full, or its start slots are taken). Placement
 	// retries each one.
 	ApiOrchestratorCreateRefusals CounterType = "api.orchestrator.create_refusals"
+	// ApiOrchestratorPlacementFailures counts sandbox placements that ended
+	// without a node, by reason: hugepages (a node's hugepage pool was full) |
+	// memory_limit (the placement memory limits turned the nodes with room
+	// away) | capacity (any other shortage) | timeout | no_compatible_node |
+	// feature_unsupported | create_failed | other.
+	ApiOrchestratorPlacementFailures CounterType = "api.orchestrator.placement.failures"
 	// ApiOrchestratorPlacementsWithoutHugepageCeiling counts hugepage sandboxes
 	// placed under a hugepage limit on a node the limit could not bound, by
 	// node.id and reason: no_capacity (the orchestrator reports no pool
@@ -985,6 +991,7 @@ var counterDesc = map[CounterType]string{
 	ApiOrchestratorPauseRefusalRestore:           "Outcomes of restoring a sandbox whose pause the node refused retryably, by outcome and caller.",
 	ApiOrchestratorNetworkUpdateUnstored:         "Network updates a node applied that the store failed to record.",
 	ApiOrchestratorCreateRefusals:                "Sandbox creates a node refused before starting them, by cause: status | capacity.",
+	ApiOrchestratorPlacementFailures:             "Sandbox placements that ended without a node, by reason (hugepages | memory_limit | capacity | timeout | no_compatible_node | feature_unsupported | create_failed | other).",
 	ApiSandboxListReads:                          "Sandbox list requests by team and by how the team's store read was served: disabled | read | shared | hit.",
 	ApiTemplateListCapExceeded:                   "Unpaginated template list requests refused because the team has more templates than the cap, by team.",
 	ApiSandboxPausedExpirySwept:                  "Expired paused sandboxes the expiry sweep visited, by outcome: deleted | would_delete | skipped_live | skipped_refreshed | failed.",
@@ -1100,6 +1107,7 @@ var counterUnits = map[CounterType]string{
 	ApiOrchestratorPauseRefusalRestore:           "{pause}",
 	ApiOrchestratorNetworkUpdateUnstored:         "{update}",
 	ApiOrchestratorCreateRefusals:                "{refusal}",
+	ApiOrchestratorPlacementFailures:             "{placement}",
 	ApiSandboxListReads:                          "{request}",
 	ApiTemplateListCapExceeded:                   "{request}",
 	ApiSandboxPausedExpirySwept:                  "{sandbox}",
