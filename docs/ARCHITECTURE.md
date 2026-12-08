@@ -741,7 +741,8 @@ Key mechanisms (all under `pkg/sandbox/`):
   and logs. They identify stale requests, not a secret credential or new auth policy.
 - **Sandbox proxy** (:5007, `pkg/proxy/`): reverse-proxies incoming traffic from client-proxy to
   the sandbox's slot IP and requested port over HTTP or configured HTTPS, enforcing per-sandbox
-  traffic access tokens through the shared ingress policy. HTTPS backends may use self-signed certificates.
+  traffic access tokens through the shared ingress policy, which removes the validated
+  `E2b-Traffic-Access-Token` header before forwarding to the guest. HTTPS backends may use self-signed certificates.
   It refuses a full-router sandbox with 503 `sandbox_feature_unsupported` before dialing the
   slot.
   Each admitted lifecycle owns its proxy handlers and backend sockets, including pending dials
@@ -1108,7 +1109,7 @@ sequenceDiagram
         API-->>CP: orchestrator IP and network placement (after resume), or 409 / 503 + Retry-After to the client
     end
     CP->>OP: forward to http://nodeIP:5007
-    OP->>OP: lookup sandbox, check traffic access token
+    OP->>OP: lookup sandbox, check traffic access token, remove E2b-Traffic-Access-Token
     OP->>E: http://slotIP:3000 (via veth/tap into VM)
     E-->>U: response
 ```

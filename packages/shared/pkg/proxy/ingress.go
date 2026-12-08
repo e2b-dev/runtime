@@ -66,6 +66,7 @@ func ResolveIngress(r *http.Request, lookup func(sandboxID string, port uint64) 
 		if subtle.ConstantTimeCompare([]byte(supplied), []byte(token)) != 1 {
 			return nil, NewErrInvalidTrafficAccessToken(id, trafficAccessTokenHeader)
 		}
+		r.Header.Del(trafficAccessTokenHeader)
 	}
 	d := target.Destination
 	d.SandboxId, d.SandboxPort = id, port
