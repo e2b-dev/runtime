@@ -62,3 +62,26 @@ func healthStatus(t *testing.T, store *APIStore) int {
 
 	return recorder.Code
 }
+
+func TestStartupReadySignalsOnlyBeforeDrain(t *testing.T) {
+	t.Parallel()
+
+	ready := &APIStore{startupReady: make(chan struct{})}
+	ready.markStartupReady()
+	ready.markStartupReady()
+	require.True(t, isClosed(ready.StartupReady()))
+
+	drained := &APIStore{startupReady: make(chan struct{})}
+	drained.BeginDrain()
+	drained.markStartupReady()
+	require.False(t, isClosed(drained.StartupReady()))
+}
+
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}

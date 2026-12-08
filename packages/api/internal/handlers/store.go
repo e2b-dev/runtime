@@ -90,6 +90,7 @@ type sandboxLifecycleReader interface {
 
 type APIStore struct {
 	startupState atomic.Uint32
+	startupReady chan struct{}
 	config       cfg.Config
 	posthog      *analyticscollector.PosthogClient
 	Telemetry    *telemetry.Client
@@ -386,6 +387,7 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 	}
 
 	a := &APIStore{
+		startupReady:          make(chan struct{}),
 		config:                config,
 		orchestrator:          orch,
 		pauseLimiter:          pauseLimiter,
@@ -624,7 +626,14 @@ func (a *APIStore) GetHealth(c *gin.Context) {
 }
 
 func (a *APIStore) markStartupReady() {
-	a.startupState.CompareAndSwap(startupStateStarting, startupStateReady)
+	if a.startupState.CompareAndSwap(startupStateStarting, startupStateReady) && a.startupReady != nil {
+		close(a.startupReady)
+	}
+}
+
+// StartupReady is closed when startup finishes before a drain begins.
+func (a *APIStore) StartupReady() <-chan struct{} {
+	return a.startupReady
 }
 
 // BeginDrain permanently marks this API instance unhealthy. Startup completion

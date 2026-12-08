@@ -584,6 +584,14 @@ func run(opts Options) int {
 		internalOptions = append(internalOptions, e2bgrpc.WithStreamInterceptors(opts.InternalStreamGuard))
 	}
 	grpcServer := e2bgrpc.NewGRPCServer(tel, internalOptions...)
+	internalHealth := registerInternalHealth(grpcServer)
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-apiStore.StartupReady():
+			internalHealth.SetReady()
+		}
+	}()
 	placementpb.RegisterSandboxPlacementServiceServer(grpcServer, apiStore.SandboxPlacementService(placementCallers))
 	proxygrpc.RegisterSandboxServiceServer(grpcServer, handlers.NewSandboxService(apiStore, false, nil))
 	if opts.Runtime != nil {
@@ -738,6 +746,7 @@ func run(opts Options) int {
 		// This is a bit of a hack, but this way we can properly propagate
 		// the health status to the load balancer.
 		apiStore.BeginDrain()
+		internalHealth.Shutdown()
 
 		// Stop the outbox now, alongside the drains below. A job still running
 		// when the process exits stays running until River rescues it 45
@@ -777,6 +786,7 @@ func run(opts Options) int {
 		// stuck stream would block past Nomad's kill_timeout. Fall back to
 		// Stop() after the budget elapses.
 		drainWG.Go(func() {
+			internalHealth.StopWatches()
 			if !e2bgrpc.GracefulStopWithTimeout(grpcServer, shutdownTimeout) {
 				l.Warn(ctx, "internal gRPC forced stop after graceful timeout", zap.Duration("budget", shutdownTimeout))
 			}
