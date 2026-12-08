@@ -65,6 +65,15 @@ type Runtime struct {
 	FeatureFlags *featureflags.Client
 	// MTLS is the proxy's mutual TLS process, for a service's own client hops.
 	MTLS *mtls.Process
+	// RouterTransport wraps the transport of traffic to a Router's ingress
+	// endpoint (a SandboxRoute with an ExecutionID) with the router hop's
+	// mutual TLS.
+	RouterTransport func(*http.Transport) *http.Transport
+	// LookupSandbox returns the route of a running sandbox from the catalog
+	// the proxy routes with: ErrSandboxNotFound when it holds none,
+	// ErrSandboxRouteUnavailable when its record names no usable route. It
+	// never resumes a paused sandbox.
+	LookupSandbox func(ctx context.Context, sandboxID string) (SandboxRoute, error)
 }
 
 // Run runs the proxy and exits the process with its exit code.
@@ -245,10 +254,12 @@ func run(opts Options) int {
 
 	if opts.Runtime != nil {
 		closeRuntime, err := opts.Runtime(signalCtx, Runtime{
-			Tel:          tel,
-			Logger:       l,
-			FeatureFlags: featureFlagsClient,
-			MTLS:         tlsProcess,
+			Tel:             tel,
+			Logger:          l,
+			FeatureFlags:    featureFlagsClient,
+			MTLS:            tlsProcess,
+			RouterTransport: routerHop,
+			LookupSandbox:   lookupSandbox(catalog, config.OrchestratorProxyPort),
 		})
 		if err != nil {
 			l.Error(ctx, "Failed to hand the runtime to the binary", zap.Error(err))
