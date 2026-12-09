@@ -974,6 +974,30 @@ paths:
           description: Internal server error
           schema:
             $ref: "#/definitions/Error"
+    patch:
+      summary: Updates the guest TX rate limiter of the vsock device. Post-boot only.
+      description:
+        Updates the rate limiter applied to packets the guest transmits on the
+        vsock device. Missing fields are left unchanged.
+      operationId: patchGuestVsock
+      parameters:
+        - name: body
+          in: body
+          description: A subset of the guest vsock properties
+          required: true
+          schema:
+            $ref: "#/definitions/PartialVsock"
+      responses:
+        204:
+          description: Vsock updated
+        400:
+          description: Vsock cannot be updated due to bad input
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
 
 definitions:
   Balloon:
@@ -1770,6 +1794,16 @@ definitions:
       tx_rate_limiter:
         $ref: "#/definitions/RateLimiter"
 
+  PartialVsock:
+    type: object
+    description:
+      Defines a partial vsock device structure, used to update the guest TX
+      rate limiter after microvm start. Rate limiter state is not saved in
+      snapshots; set it again after loading one.
+    properties:
+      tx_rate_limiter:
+        $ref: "#/definitions/RateLimiter"
+
   RateLimiter:
     type: object
     description:
@@ -2023,6 +2057,8 @@ definitions:
       uds_path:
         type: string
         description: Path to UNIX domain socket, used to proxy vsock connections.
+      tx_rate_limiter:
+        $ref: "#/definitions/RateLimiter"
       vsock_id:
         type: string
         description:

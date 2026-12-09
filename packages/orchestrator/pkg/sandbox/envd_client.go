@@ -29,6 +29,10 @@ const envdReadMaxBytes = 1 << 20
 // envdBodyMaxBytes caps a status or error body read from envd.
 const envdBodyMaxBytes = 64 << 10
 
+// envdHeaderMaxBytes caps the response headers envd may send; the guest writes
+// them, and the transport default is 10 MiB.
+const envdHeaderMaxBytes = 64 << 10
+
 // ErrEnvdBodyTooLarge is a status or error body from envd over envdBodyMaxBytes.
 var ErrEnvdBodyTooLarge = fmt.Errorf("envd response body is over %d KiB", envdBodyMaxBytes>>10)
 

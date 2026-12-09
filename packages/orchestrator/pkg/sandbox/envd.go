@@ -415,7 +415,7 @@ func (s *Sandbox) doRequestWithInfiniteRetries(
 
 		attempts.count++
 		var phase attemptPhase
-		reqCtx, cancel := context.WithTimeout(phase.trace(ctx), s.internalConfig.EnvdInitRequestTimeout)
+		reqCtx, cancel := context.WithTimeout(phase.trace(s.EnvdContext(ctx)), s.internalConfig.EnvdInitRequestTimeout)
 		request, err := initRequest.newHTTPRequest(reqCtx, body)
 		if err != nil {
 			cancel()
@@ -603,7 +603,7 @@ func (s *Sandbox) CaptureEnvdEnvVars(ctx context.Context, timeout time.Duration)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(WithEnvdSandbox(ctx, s), http.MethodGet, s.envdServerURL()+"/envs", nil)
+	req, err := http.NewRequestWithContext(s.EnvdContext(ctx), http.MethodGet, s.envdServerURL()+"/envs", nil)
 	if err != nil {
 		return 0, fmt.Errorf("build env vars request: %w", err)
 	}
@@ -667,7 +667,7 @@ func (s *Sandbox) CallEnvdUpgrade(ctx context.Context, localSrcPath, guestBinPat
 	}
 	defer f.Close()
 
-	req, err := http.NewRequestWithContext(WithEnvdSandbox(ctx, s), http.MethodPost, s.envdServerURL()+"/upgrade", f)
+	req, err := http.NewRequestWithContext(s.EnvdContext(ctx), http.MethodPost, s.envdServerURL()+"/upgrade", f)
 	if err != nil {
 		return false, fmt.Errorf("build upgrade request: %w", err)
 	}
@@ -941,7 +941,7 @@ func (s *Sandbox) doEnvdPost(ctx context.Context, path string, query ...string) 
 	if len(query) > 0 && query[0] != "" {
 		address += "?" + query[0]
 	}
-	req, err := http.NewRequestWithContext(WithEnvdSandbox(ctx, s), http.MethodPost, address, nil)
+	req, err := http.NewRequestWithContext(s.EnvdContext(ctx), http.MethodPost, address, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build %s request: %w", path, err)
 	}
@@ -1008,13 +1008,15 @@ func (s *Sandbox) initEnvd(ctx context.Context, startType StartType, recordMetri
 		loop = envdInitLoopHeld
 	}
 	s.lastEnvdInitLoop.Store(&loop)
-	span.SetAttributes(attribute.String("envd.init.loop", string(loop)))
+	transport := s.envdTransport(ctx)
+	span.SetAttributes(attribute.String("envd.init.loop", string(loop)), attribute.String("envd.transport", transport))
 
 	attributes := []attribute.KeyValue{
 		telemetry.WithEnvdVersion(s.Config.Envd.Version),
 		attribute.Int64("timeout_ms", s.internalConfig.EnvdInitRequestTimeout.Milliseconds()),
 		attribute.String("start_type", string(startType)),
 		attribute.String("loop", string(loop)),
+		attribute.String("transport", transport),
 		s.teamAttr(),
 	}
 

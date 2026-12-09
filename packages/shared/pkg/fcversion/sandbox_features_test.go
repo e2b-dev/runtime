@@ -93,3 +93,26 @@ func TestHasMemoryHotplug(t *testing.T) {
 		assert.Equal(t, tc.want, info.HasMemoryHotplug(), "HasMemoryHotplug(%s)", tc.version)
 	}
 }
+
+// The vsock TX rate limiter needs the release that adds it.
+func TestHasVsockRateLimiter(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		version string
+		want    bool
+	}{
+		{"v1.17-0.5.0", true},
+		{"v1.17-1.0.0", true},
+		{"v1.17-0.4.1", false},
+		{"v1.14-0.3.1", false},
+		{"v1.17.0", false},
+		{"v1.14.1_431f1fc", false},
+	}
+
+	for _, tc := range cases {
+		info, err := New(tc.version)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, info.HasVsockRateLimiter(), "HasVsockRateLimiter(%s)", tc.version)
+	}
+}

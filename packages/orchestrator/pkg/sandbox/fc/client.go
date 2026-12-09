@@ -582,6 +582,31 @@ func (c *apiClient) setCPUConfig(ctx context.Context, tmpl cputemplate.Template)
 	})
 }
 
+// setVsock attaches the virtio-vsock device. Firecracker accepts it before the
+// VM starts only.
+// https://github.com/firecracker-microvm/firecracker/blob/main/docs/vsock.md
+func (c *apiClient) setVsock(ctx context.Context, guestCID int64, udsPath string, txRateLimiter *models.RateLimiter) error {
+	return telemetry.Observe0(ctx, tracer, "set-vsock-fc", func(ctx context.Context) error {
+		_, err := c.client.Operations.PutGuestVsockContext(ctx, &operations.PutGuestVsockParams{
+			Body: &models.Vsock{GuestCid: &guestCID, UdsPath: &udsPath, TxRateLimiter: txRateLimiter},
+		})
+
+		return err
+	})
+}
+
+// setVsockTxRateLimit sets the vsock device's guest TX rate limiter after the
+// VM starts or a snapshot loads. Firecracker does not save it in snapshots.
+func (c *apiClient) setVsockTxRateLimit(ctx context.Context, txRateLimiter *models.RateLimiter) error {
+	return telemetry.Observe0(ctx, tracer, "set-vsock-tx-rate-limit-fc", func(ctx context.Context) error {
+		_, err := c.client.Operations.PatchGuestVsockContext(ctx, &operations.PatchGuestVsockParams{
+			Body: &models.PartialVsock{TxRateLimiter: txRateLimiter},
+		})
+
+		return err
+	})
+}
+
 // https://github.com/firecracker-microvm/firecracker/blob/main/docs/entropy.md#firecracker-implementation
 func (c *apiClient) setEntropyDevice(ctx context.Context) error {
 	return telemetry.Observe0(ctx, tracer, "set-entropy-device-fc", func(ctx context.Context) error {

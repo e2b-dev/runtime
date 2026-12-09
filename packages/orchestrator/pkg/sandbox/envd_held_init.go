@@ -179,7 +179,6 @@ func (s *Sandbox) envdInitConnectTimeout(ctx context.Context) time.Duration {
 type heldInitClient struct {
 	addr           string
 	connectTimeout time.Duration
-	dialer         net.Dialer
 	transport      *http.Transport
 	client         *http.Client
 
@@ -207,11 +206,12 @@ func newHeldInitClient(baseURL string, connectTimeout, budget time.Duration) (*h
 
 	h := &heldInitClient{addr: u.Host, connectTimeout: connectTimeout}
 	h.transport = &http.Transport{
-		DialContext:           h.dialContext,
-		MaxConnsPerHost:       1,
-		MaxIdleConnsPerHost:   1,
-		ExpectContinueTimeout: budget,
-		DisableCompression:    true,
+		DialContext:            h.dialContext,
+		MaxConnsPerHost:        1,
+		MaxIdleConnsPerHost:    1,
+		ExpectContinueTimeout:  budget,
+		DisableCompression:     true,
+		MaxResponseHeaderBytes: envdHeaderMaxBytes,
 	}
 	client := envdHTTPClient(otelhttp.NewTransport(h.transport), 0)
 	h.client = &client
@@ -224,7 +224,7 @@ func (h *heldInitClient) dial(ctx context.Context) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, h.connectTimeout)
 	defer cancel()
 
-	return h.dialer.DialContext(ctx, "tcp", h.addr)
+	return dialEnvd(ctx, "tcp", h.addr)
 }
 
 // handOff makes conn the connection the transport's next dial returns, after closing the
@@ -369,7 +369,7 @@ func (s *Sandbox) doHeldInit(
 		attempts.count++
 
 		dialStart := time.Now()
-		conn, err := h.dial(ctx)
+		conn, err := h.dial(s.EnvdContext(ctx))
 		dialed := time.Since(dialStart)
 		attempts.dialed(dialed)
 		if err != nil {

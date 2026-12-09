@@ -4,10 +4,12 @@ package models
 
 import (
 	"context"
+	stderrors "errors"
 
 	"github.com/go-openapi/errors"
 	"github.com/go-openapi/strfmt"
 	"github.com/go-openapi/swag/jsonutils"
+	"github.com/go-openapi/swag/typeutils"
 	"github.com/go-openapi/validate"
 )
 
@@ -20,6 +22,9 @@ type Vsock struct {
 	// Required: true
 	// Minimum: 3
 	GuestCid *int64 `json:"guest_cid"`
+
+	// tx rate limiter
+	TxRateLimiter *RateLimiter `json:"tx_rate_limiter,omitempty"`
 
 	// Path to UNIX domain socket, used to proxy vsock connections.
 	// Required: true
@@ -34,6 +39,10 @@ func (m *Vsock) Validate(formats strfmt.Registry) error {
 	var res []error
 
 	if err := m.validateGuestCid(formats); err != nil {
+		res = append(res, err)
+	}
+
+	if err := m.validateTxRateLimiter(formats); err != nil {
 		res = append(res, err)
 	}
 
@@ -60,6 +69,29 @@ func (m *Vsock) validateGuestCid(formats strfmt.Registry) error {
 	return nil
 }
 
+func (m *Vsock) validateTxRateLimiter(formats strfmt.Registry) error {
+	if typeutils.IsZero(m.TxRateLimiter) { // not required
+		return nil
+	}
+
+	if m.TxRateLimiter != nil {
+		if err := m.TxRateLimiter.Validate(formats); err != nil {
+			ve := new(errors.Validation)
+			if stderrors.As(err, &ve) {
+				return ve.ValidateName("tx_rate_limiter")
+			}
+			ce := new(errors.CompositeError)
+			if stderrors.As(err, &ce) {
+				return ce.ValidateName("tx_rate_limiter")
+			}
+
+			return err
+		}
+	}
+
+	return nil
+}
+
 func (m *Vsock) validateUdsPath(formats strfmt.Registry) error {
 
 	if err := validate.Required("uds_path", "body", m.UdsPath); err != nil {
@@ -69,8 +101,42 @@ func (m *Vsock) validateUdsPath(formats strfmt.Registry) error {
 	return nil
 }
 
-// ContextValidate validates this vsock based on context it is used
-func (m *Vsock) ContextValidate(_ context.Context, _ strfmt.Registry) error {
+// ContextValidate validate this vsock based on the context it is used
+func (m *Vsock) ContextValidate(ctx context.Context, formats strfmt.Registry) error {
+	var res []error
+
+	if err := m.contextValidateTxRateLimiter(ctx, formats); err != nil {
+		res = append(res, err)
+	}
+
+	if len(res) > 0 {
+		return errors.CompositeValidationError(res...)
+	}
+	return nil
+}
+
+func (m *Vsock) contextValidateTxRateLimiter(ctx context.Context, formats strfmt.Registry) error {
+
+	if m.TxRateLimiter != nil {
+
+		if typeutils.IsZero(m.TxRateLimiter) { // not required
+			return nil
+		}
+
+		if err := m.TxRateLimiter.ContextValidate(ctx, formats); err != nil {
+			ve := new(errors.Validation)
+			if stderrors.As(err, &ve) {
+				return ve.ValidateName("tx_rate_limiter")
+			}
+			ce := new(errors.CompositeError)
+			if stderrors.As(err, &ce) {
+				return ce.ValidateName("tx_rate_limiter")
+			}
+
+			return err
+		}
+	}
+
 	return nil
 }
 

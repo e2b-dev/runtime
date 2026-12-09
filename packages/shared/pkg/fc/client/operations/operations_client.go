@@ -175,6 +175,12 @@ type ClientService interface {
 	// PatchGuestNetworkInterfaceByIDContext updates the rate limiters applied to a network interface post boot only.
 	PatchGuestNetworkInterfaceByIDContext(ctx context.Context, params *PatchGuestNetworkInterfaceByIDParams, opts ...ClientOption) (*PatchGuestNetworkInterfaceByIDNoContent, error)
 
+	// PatchGuestVsock updates the guest t x rate limiter of the vsock device post boot only.
+	PatchGuestVsock(params *PatchGuestVsockParams, opts ...ClientOption) (*PatchGuestVsockNoContent, error)
+
+	// PatchGuestVsockContext updates the guest t x rate limiter of the vsock device post boot only.
+	PatchGuestVsockContext(ctx context.Context, params *PatchGuestVsockParams, opts ...ClientOption) (*PatchGuestVsockNoContent, error)
+
 	// PatchMachineConfiguration partially updates the machine configuration of the VM pre boot only.
 	PatchMachineConfiguration(params *PatchMachineConfigurationParams, opts ...ClientOption) (*PatchMachineConfigurationNoContent, error)
 
@@ -1576,6 +1582,71 @@ func (a *Client) PatchGuestNetworkInterfaceByIDContext(ctx context.Context, para
 	//
 	// a default response is provided: fill this and return an error
 	unexpectedSuccess := result.(*PatchGuestNetworkInterfaceByIDDefault)
+
+	return nil, runtime.NewAPIError("unexpected success response: content available as default response in error", unexpectedSuccess, unexpectedSuccess.Code())
+}
+
+// PatchGuestVsock updates the guest t x rate limiter of the vsock device post boot only.
+//
+// Updates the rate limiter applied to packets the guest transmits on the vsock device. Missing fields are left unchanged..
+//
+// This method does not support injected context.
+// However, timeout and opentracing contexts are honored whenever enabled.
+//
+// If you need to pass a specific context, use [Client.PatchGuestVsockContext] instead.
+func (a *Client) PatchGuestVsock(params *PatchGuestVsockParams, opts ...ClientOption) (*PatchGuestVsockNoContent, error) {
+	var ctx context.Context
+	if params != nil && params.inner.ctx != nil {
+		ctx = params.inner.ctx
+	} else {
+		ctx = context.Background()
+	}
+
+	return a.PatchGuestVsockContext(ctx, params, opts...)
+}
+
+// PatchGuestVsockContext updates the guest t x rate limiter of the vsock device post boot only.
+//
+// Updates the rate limiter applied to packets the guest transmits on the vsock device. Missing fields are left unchanged..
+//
+// Do not use the deprecated [PatchGuestVsockParams.Context] with this method: it would be ignored.
+func (a *Client) PatchGuestVsockContext(ctx context.Context, params *PatchGuestVsockParams, opts ...ClientOption) (*PatchGuestVsockNoContent, error) {
+	// NOTE: parameters are not validated before sending
+	if params == nil {
+		params = NewPatchGuestVsockParams()
+	}
+
+	op := &runtime.ClientOperation{
+		ID:                 "patchGuestVsock",
+		Method:             "PATCH",
+		PathPattern:        "/vsock",
+		ProducesMediaTypes: []string{"application/json"},
+		ConsumesMediaTypes: []string{"application/json"},
+		Schemes:            []string{"http"},
+		Params:             params,
+		Reader:             &PatchGuestVsockReader{formats: a.formats},
+		Client:             params.HTTPClient,
+	}
+
+	for _, opt := range opts {
+		opt(op)
+	}
+
+	result, err := a.transport.SubmitContext(ctx, op)
+	if err != nil {
+		return nil, err
+	}
+
+	// only one success response has to be checked
+	success, ok := result.(*PatchGuestVsockNoContent)
+	if ok {
+		return success, nil
+	}
+
+	// unexpected success response.
+	//
+	// a default response is provided: fill this and return an error
+	unexpectedSuccess := result.(*PatchGuestVsockDefault)
 
 	return nil, runtime.NewAPIError("unexpected success response: content available as default response in error", unexpectedSuccess, unexpectedSuccess.Code())
 }

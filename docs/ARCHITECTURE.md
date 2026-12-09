@@ -784,7 +784,14 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
 - **Public vs. control-plane routes**: the control routes (`/init`, `/collapse`, `/upgrade`, and the
   freeze/thaw hooks) are marked `x-internal: true` in `spec/envd.yaml`, and `/upgrade` — which the spec does not
   describe — is listed alongside them in the orchestrator's `pkg/sandbox/envd`. The orchestrator
-  reaches them over the host network at the sandbox slot IP; the sandbox proxy refuses them with a
+  reaches them over the host network at the sandbox slot IP or, when the sandbox has a vsock
+  device (`envd-vsock-device`, on cold boot; snapshots keep it) and `envd-vsock-transport` is on,
+  over Firecracker's vsock socket; a failed vsock dial falls back to the slot IP within the request
+  deadline (`orchestrator.sandbox.envd.vsock_fallback`). Template builds take the same road. On
+  Firecracker releases with the vsock limiter, an optional guest TX limit from
+  `envd-vsock-tx-throttle-config` goes with the device on cold boot and, since snapshots do not keep
+  it, is set again with `PATCH /vsock` after each snapshot load, before the vCPUs resume; a refused
+  PATCH fails the resume. The sandbox proxy refuses them with a
   404, for every method, so they are not reachable through a sandbox URL. Adding a control route
   therefore means marking it in the spec (`go generate` carries the marker into the proxy's
   rejection list) — otherwise it ships reachable from the internet.

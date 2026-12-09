@@ -207,12 +207,15 @@ type fakeFirecracker struct {
 	calls []string
 	// failResumes is how many vCPU resumes fail before one succeeds.
 	failResumes int
+	// failVsockPatch makes PATCH /vsock fail.
+	failVsockPatch bool
 }
 
 func (f *fakeFirecracker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		State    string `json:"state"`
-		ResumeVM bool   `json:"resume_vm"`
+		State         string          `json:"state"`
+		ResumeVM      bool            `json:"resume_vm"`
+		TxRateLimiter json.RawMessage `json:"tx_rate_limiter"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
@@ -225,9 +228,18 @@ func (f *fakeFirecracker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		call += " resume_vm"
 	case call == "PATCH /vm":
 		call += " " + body.State
+	case call == "PATCH /vsock":
+		call += " limiter=" + string(body.TxRateLimiter)
 	}
 	f.calls = append(f.calls, call)
 
+	if strings.HasPrefix(call, "PATCH /vsock") && f.failVsockPatch {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"fault_message":"vsock update failed"}`))
+
+		return
+	}
 	if call == "PATCH /vm Resumed" && f.failResumes > 0 {
 		f.failResumes--
 		w.Header().Set("Content-Type", "application/json")

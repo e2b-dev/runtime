@@ -28,6 +28,14 @@ var (
 	// a line below it while templates with a memory hotplug region exist: their resumes and cold
 	// boots are refused there.
 	memoryHotplugMinE2B = semver.New(0, 4, 0, "", "")
+	// vsockMinE2B is the first release (v1.17-0.4.0) whose host-side vsock
+	// connects do not block Firecracker's event loop.
+	vsockMinE2B = semver.New(0, 4, 0, "", "")
+	// vsockRateLimiterMinE2B is the first release whose vsock device takes a
+	// guest TX rate limiter: tx_rate_limiter on PUT /vsock, and PATCH /vsock.
+	// An older one ignores the field and refuses the PATCH.
+	// PLACEHOLDER: set the minor to the fork release that ships it.
+	vsockRateLimiterMinE2B = semver.New(0, 5, 0, "", "")
 )
 
 func (v *Info) atLeastE2B(minVersion *semver.Version) bool {
@@ -60,6 +68,18 @@ func (v *Info) HasTscKhzTemplate() bool {
 // virtio-mem hotplug region whose snapshots the orchestrator can export.
 func (v *Info) HasMemoryHotplug() bool {
 	return v.atLeastE2B(memoryHotplugMinE2B)
+}
+
+// HasVsock reports whether this build's release contract includes the
+// virtio-vsock device the host can reach envd through.
+func (v *Info) HasVsock() bool {
+	return v.atLeastE2B(vsockMinE2B)
+}
+
+// HasVsockRateLimiter reports whether the vsock device takes a guest TX rate
+// limiter.
+func (v *Info) HasVsockRateLimiter() bool {
+	return v.atLeastE2B(vsockRateLimiterMinE2B)
 }
 
 func (v *Info) HasFreePageReporting() bool {

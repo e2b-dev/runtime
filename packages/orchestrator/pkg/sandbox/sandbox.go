@@ -120,14 +120,21 @@ var ErrFcProcessExited = errors.New("fc process exited prematurely")
 // ErrMemoryBackendExited is the cancel cause used when the memory backend fails during WaitForEnvd.
 var ErrMemoryBackendExited = errors.New("memory backend exited prematurely")
 
-var sandboxHttpTransport = otelhttp.NewTransport(
-	&http.Transport{
-		DisableKeepAlives: true,
-		ForceAttemptHTTP2: false,
-		// A transparent gunzip would let the body caps count expanded bytes only.
-		DisableCompression: true,
-	},
-)
+// envdHTTPTransport carries every request to envd, over vsock or TCP.
+var envdHTTPTransport = &http.Transport{
+	DialContext: dialEnvd,
+	// dialEnvd picks the sandbox from the request's context, not from the
+	// address, so a pooled connection could carry the next request to the
+	// wrong sandbox. One connection per request keeps every request on the
+	// socket of the sandbox it is for.
+	DisableKeepAlives:      true,
+	ForceAttemptHTTP2:      false,
+	MaxResponseHeaderBytes: envdHeaderMaxBytes,
+	// A transparent gunzip would let the body caps count expanded bytes only.
+	DisableCompression: true,
+}
+
+var sandboxHttpTransport = otelhttp.NewTransport(envdDeadlineTransport{envdHTTPTransport})
 
 // Http client that should be used for requests to sandboxes.
 var sandboxHttpClient = envdHTTPClient(sandboxHttpTransport, 10*time.Second)
@@ -1678,6 +1685,10 @@ func (f *Factory) CreateSandbox(
 	}
 
 	processOptions.ACPIPowerOff = acpiPowerOffFor(ctx, f.featureFlags, runtime, config)
+	processOptions.Vsock = envdVsockDeviceFor(ctx, f.featureFlags, runtime, config, template.Metadata)
+	if processOptions.Vsock {
+		processOptions.VsockTxRateLimit = envdVsockTxRateLimit(ctx, f.featureFlags, runtime, config)
+	}
 	err = fcHandle.Create(
 		ctx,
 		sbxlogger.SandboxMetadata{
@@ -2704,6 +2715,8 @@ func (f *Factory) ResumeSandbox(
 		Recorded:        meta.VcpuCount > 0,
 		RefuseSmallerVM: config.ConfiguredVmVcpus > 0,
 	}
+	// Not behind the device flag: a snapshot keeps its device after the flag goes off.
+	fcHandle.SetVsockTxRateLimit(envdVsockTxRateLimit(ctx, f.featureFlags, runtime, config))
 	guestRestore := fc.GuestOptions{ACPIPowerOff: acpiPowerOffOnRestoreFor(ctx, f.featureFlags, runtime, config)}
 	if target, explicit, ok := restoreMemoryHotplugTarget(meta.MemoryHotplugMB, config.MemoryMB, memoryRequestMB); ok {
 		fcHandle.SetMemoryHotplugTarget(target, explicit)
