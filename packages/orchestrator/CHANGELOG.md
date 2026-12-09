@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.32.0 (2026-12-09)
+
+
+### Features
+
+* **orchestrator:** allow a customer egress proxy on a Router network (9c75424)
+* **orchestrator:** count sandbox starts the hugepage pool refuses (3fc8a2d)
+* **orchestrator:** reach envd over vsock behind flags (f0d9787)
+* **orchestrator:** report the sandbox-migration capability (8d22a70)
+* **orchestrator:** send client base image pulls through a proxy when set (68eb56e)
+
+
+### Bug Fixes
+
+* **deps:** update aws-sdk-go-v2 monorepo (5608701)
+* **deps:** update aws-sdk-go-v2 monorepo (1638364)
+* **deps:** update aws-sdk-go-v2 patch updates (63168e2)
+* **deps:** update module github.com/golang-jwt/jwt/v5 to v5.4.0 (d54eff0)
+* **deps:** update module github.com/launchdarkly/go-server-sdk/v7 to v7.23.1 (040aa84)
+* **deps:** update module github.com/miekg/dns to v1.1.74 (4212926)
+* **deps:** update module github.com/shirou/gopsutil/v4 to v4.26.11 (2588cc1)
+* **envd:** count clean page cache as reclaimable for a memory shrink, active or not (94827ec)
+* **orchestrator,api:** report a guest power-off during the envd probe as its own refusal (f9a7465)
+* **orchestrator:** wait for pending parent uploads before post-copy (cb2bd94)
+
+
+### Performance Improvements
+
+* **orchestrator:** fetch post-copy hugepages independently (0bfffb7)
+
 ## 0.31.0 (2026-12-03)
 
 

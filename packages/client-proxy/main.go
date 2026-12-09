@@ -4,7 +4,7 @@ import "github.com/e2b-dev/infra/packages/proxy/pkg/proxyserver"
 
 var (
 	commitSHA string
-	version   = "0.31.0" // x-release-please-version
+	version   = "0.32.0" // x-release-please-version
 )
 
 func main() {
