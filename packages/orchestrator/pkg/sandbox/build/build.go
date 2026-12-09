@@ -20,7 +20,6 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	blockmetrics "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block/metrics"
-	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
@@ -199,7 +198,11 @@ func (b *File) ReadAt(ctx context.Context, p []byte, off int64) (n int, err erro
 // readAt fills p from the mapped build segments, optionally in parallel.
 // Cache eviction or a peer transition re-resolves and retries.
 func (b *File) readAt(ctx context.Context, p []byte, off int64) (int, error) {
-	maxParallel := b.store.flags.IntFlag(ctx, featureflags.MaxParallelBuildReadSegments)
+	// The parallelism limit is read from the store's cached flag value: this
+	// runs once per page fault on the UFFD serve path, where a LaunchDarkly
+	// evaluation per read is a measurable share of the CPU. Start follows
+	// the flag, so tuning it stays live.
+	maxParallel := int(b.store.maxParallelReadSegments.Load())
 
 	for {
 		// A closed node-local diff is never created again, so a retry over it would
