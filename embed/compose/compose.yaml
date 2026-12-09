@@ -359,6 +359,11 @@ services:
       E2B_ORCHESTRATOR_VERSION: ${E2B_ORCHESTRATOR_VERSION:?fetch the .env that ships beside compose.yaml (README, Install)}
       DEFAULT_KERNEL_VERSION: ${E2B_KERNEL_VERSION:?fetch the .env that ships beside compose.yaml (README, Install)}
       DEFAULT_FIRECRACKER_VERSION: ${E2B_FIRECRACKER_VERSION:?fetch the .env that ships beside compose.yaml (README, Install)}
+      # Creates and resumes resolve a template's release line through this map, not
+      # through DEFAULT_FIRECRACKER_VERSION. Without it the baked default decides, and
+      # a newer default names a binary fetch-artifacts did not install. The key is the
+      # pinned release's line: change it when the pin moves to another line.
+      DEFAULT_FIRECRACKER_VERSIONS: '{"v1.17-0":"${E2B_FIRECRACKER_VERSION:?fetch the .env that ships beside compose.yaml (README, Install)}"}'
     depends_on:
       fetch-artifacts:
         condition: service_completed_successfully
@@ -423,6 +428,7 @@ services:
       AUTH_PROVIDER_CONFIG: '{"jwt":[]}'
       DEFAULT_KERNEL_VERSION: ${E2B_KERNEL_VERSION:?fetch the .env that ships beside compose.yaml (README, Install)}
       DEFAULT_FIRECRACKER_VERSION: ${E2B_FIRECRACKER_VERSION:?fetch the .env that ships beside compose.yaml (README, Install)}
+      DEFAULT_FIRECRACKER_VERSIONS: '{"v1.17-0":"${E2B_FIRECRACKER_VERSION:?fetch the .env that ships beside compose.yaml (README, Install)}"}'
     env_file:
       # optional additional api variables (git-ignored); keys already set above
       # cannot be overridden here — change them in compose.yaml, or for

@@ -358,6 +358,15 @@ ALLOWED = {
     # pod reaches the same host tree through the /host-cgroup mount.
     ("orchestrator", "OL_CGROUP_ROOT"): ("<absent>", "/host-cgroup/e2b"),
 
+    # The release map follows the Firecracker pin on both shapes. Compose
+    # interpolates the pin into the value; the pod expands its own
+    # DEFAULT_FIRECRACKER_VERSION, which comes from the same pin, at start.
+    # "artifact versions equal the pins in compose/.env" holds the pin.
+    ("api", "DEFAULT_FIRECRACKER_VERSIONS"):
+        (None, '{"v1.17-0":"$(DEFAULT_FIRECRACKER_VERSION)"}'),
+    ("orchestrator", "DEFAULT_FIRECRACKER_VERSIONS"):
+        (None, '{"v1.17-0":"$(DEFAULT_FIRECRACKER_VERSION)"}'),
+
     # The SDK variables ready writes have to name an address its reader can
     # reach: localhost for compose, the node's own IP for a pod on the host
     # network. That assignment is the prologue the ready-script test above

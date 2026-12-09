@@ -1473,7 +1473,7 @@ const (
 	// patches, and it restores snapshots taken by every older line. It starts
 	// at 0.4.0 because e2b release numbers rise across lines and v1.14-0
 	// already shipped 0.3.x; the version gates key on that number.
-	DefaultFirecrackerV1_17_0Version = "v1.17-0.4.1"
+	DefaultFirecrackerV1_17_0Version = "v1.17-0.5.0"
 	// New template builds get the current release; existing builds keep
 	// resolving within their own line below (cross-line upgrades are an
 	// operator decision via the firecracker-versions flag, never a baked
