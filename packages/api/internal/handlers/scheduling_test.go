@@ -17,6 +17,7 @@ import (
 	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/resolver"
 
+	"github.com/e2b-dev/infra/packages/api/internal/cfg"
 	reservationpb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/reservation"
 	statepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/state"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/remote"
@@ -110,4 +111,16 @@ func TestSchedulingClientFollowsServingReplicas(t *testing.T) {
 
 	b.setStateServing(healthv1.HealthCheckResponse_SERVING)
 	awaitSchedulingBatch(t, storage, a, b, both)
+}
+
+func TestNewNodeService(t *testing.T) {
+	t.Parallel()
+
+	conn, err := grpc.NewClient("localhost:0", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+
+	require.Nil(t, newNodeService(nil, cfg.ServiceDiscoveryProviderKubernetes))
+	require.Nil(t, newNodeService(conn, cfg.ServiceDiscoveryProviderLocal))
+	require.NotNil(t, newNodeService(conn, cfg.ServiceDiscoveryProviderKubernetes))
 }

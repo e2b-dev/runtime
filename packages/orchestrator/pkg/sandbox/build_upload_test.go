@@ -748,3 +748,24 @@ func TestNewUpload_DropsProvisionalHeader(t *testing.T) {
 		})
 	}
 }
+
+// A snapshot whose header still maps a block to the node-local parent its
+// pause folded refers to a layer only this node holds, and is not uploaded.
+func TestUploadRefusesAHeaderMappingTheNodeLocalParent(t *testing.T) {
+	t.Parallel()
+
+	parent := uuid.New()
+	page := uint64(headers.PageSize)
+	headerOf := func(owner uuid.UUID) *headers.Header {
+		h, err := headers.NewHeader(&headers.Metadata{Version: headers.MetadataVersionV5, BlockSize: page, Size: page, Generation: 1, BuildId: uuid.New()},
+			[]headers.BuildMap{{Offset: 0, Length: page, BuildId: owner}})
+		require.NoError(t, err)
+
+		return h
+	}
+	u := &Upload{snap: &Snapshot{nodeLocalParent: parent}}
+
+	require.ErrorIs(t, u.checkNoNodeLocalParent(build.Memfile, headerOf(parent)), ErrNodeLocalParentInSnapshot)
+	require.NoError(t, u.checkNoNodeLocalParent(build.Rootfs, headerOf(uuid.New())))
+	require.NoError(t, (&Upload{snap: &Snapshot{}}).checkNoNodeLocalParent(build.Memfile, headerOf(parent)), "a sandbox without a node-local parent")
+}

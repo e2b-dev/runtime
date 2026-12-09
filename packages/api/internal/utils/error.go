@@ -14,10 +14,18 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
+// ContainsRandomizedPlaceholder reports whether s carries a randomized secret
+// placeholder, even a malformed one.
+func ContainsRandomizedPlaceholder(s string) bool {
+	return strings.Contains(s, "${e2b.secrets.v2.")
+}
+
 // ErrorHandler answers a request the validator refused. It returns and
 // records the validator's message, never the request body.
 func ErrorHandler(c *gin.Context, message string, statusCode int) {
 	ctx := c.Request.Context()
+
+	message = redactValidationMessage(message)
 
 	errMsg := fmt.Errorf("OpenAPI validation error: %s", message)
 
@@ -56,6 +64,23 @@ func ErrorHandler(c *gin.Context, message string, statusCode int) {
 	}
 
 	c.AbortWithStatusJSON(statusCode, gin.H{"code": statusCode, "message": fmt.Errorf("validation error: %s", message).Error()})
+}
+
+// A schema error can include request keys. Keep the auth prefix used for status selection.
+func redactValidationMessage(message string) string {
+	if !ContainsRandomizedPlaceholder(message) {
+		return message
+	}
+
+	const invalidRequestMessage = "request has an invalid value"
+
+	for _, prefix := range []string{sharedauth.ForbiddenErrPrefix, sharedauth.BlockedErrPrefix, sharedauth.SecurityErrPrefix} {
+		if strings.HasPrefix(message, prefix) {
+			return prefix + invalidRequestMessage
+		}
+	}
+
+	return invalidRequestMessage
 }
 
 // MultiErrorHandler handles wrapped SecurityRequirementsError, so there are no multiple errors returned to the user.

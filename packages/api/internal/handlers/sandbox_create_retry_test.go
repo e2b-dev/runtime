@@ -13,10 +13,10 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
+	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
-	"github.com/e2b-dev/infra/packages/db/pkg/testutils"
-	dbtypes "github.com/e2b-dev/infra/packages/db/pkg/types"
 	redisutils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 )
 
@@ -41,13 +41,13 @@ func TestSandboxCreateRetryTemplateLookup(t *testing.T) {
 			router.POST("/v2/sandboxes", func(c *gin.Context) { store.PostV2Sandboxes(c, api.PostV2SandboxesParams{}) })
 
 			for _, tc := range []struct {
-				body, wantRetry string
-				wantCode        int
-				closeDB         bool
+				body, wantRetry, wantBody string
+				wantCode                  int
+				closeDB                   bool
 			}{
 				{body: `{"templateID":"base","timeout":300.0}`, wantCode: http.StatusBadRequest, wantRetry: "false"},
 				{body: `{"templateID":"/"}`, wantCode: http.StatusBadRequest, wantRetry: "false"},
-				{body: `{"templateID":"missing"}`, wantCode: http.StatusNotFound, wantRetry: "false"},
+				{body: `{"templateID":"missing"}`, wantCode: http.StatusNotFound, wantRetry: "false", wantBody: `{"code":404,"message":"template 'missing' not found"}`},
 				{body: `{"templateID":"uncached"}`, wantCode: http.StatusInternalServerError, wantRetry: "true", closeDB: true},
 			} {
 				if tc.closeDB {
@@ -58,6 +58,9 @@ func TestSandboxCreateRetryTemplateLookup(t *testing.T) {
 				recorder := httptest.NewRecorder()
 				router.ServeHTTP(recorder, req)
 				require.Equal(t, tc.wantCode, recorder.Code, recorder.Body.String())
+				if tc.wantBody != "" {
+					assert.Equal(t, tc.wantBody, recorder.Body.String())
+				}
 				if route.path == "/sandboxes" {
 					assert.NotContains(t, recorder.Result().Header, "Should-Retry")
 				} else {

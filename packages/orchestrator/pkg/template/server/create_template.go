@@ -22,7 +22,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/builderrors"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildlogger"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci/auth"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/cache"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fcversion"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
@@ -121,9 +120,6 @@ func (s *ServerStore) TemplateCreate(ctx context.Context, templateRequest *templ
 	if templateRequest.CacheScope != nil {
 		cacheScope = templateRequest.GetCacheScope()
 	}
-
-	// Create the auth provider using the factory
-	authProvider := auth.NewAuthProvider(cfg.GetFromImageRegistry())
 
 	// TODO: Remove, temporary handling when version is not sent from the API
 	version := templateRequest.GetVersion()
@@ -264,30 +260,30 @@ func (s *ServerStore) TemplateCreate(ctx context.Context, templateRequest *templ
 	freeDiskSizeMB := resolveFreeDiskSizeMB(cfg)
 
 	template := config.TemplateConfig{
-		Version:              version,
-		TeamID:               cfg.GetTeamID(),
-		TemplateID:           cfg.GetTemplateID(),
-		CacheScope:           cacheScope,
-		VCpuCount:            int64(cfg.GetVCpuCount()),
-		MaxVCpuCount:         int64(cfg.GetMaxVCpuCount()),
-		MemoryMB:             int64(cfg.GetMemoryMB()),
-		MaxMemoryMB:          int64(cfg.GetMaxMemoryMB()),
-		StartCmd:             cfg.GetStartCommand(),
-		ReadyCmd:             cfg.GetReadyCommand(),
-		DiskSizeMB:           int64(cfg.GetDiskSizeMB()),
-		FreeDiskSizeMB:       freeDiskSizeMB,
-		HugePages:            hugePages,
-		FreePageReporting:    freePageReporting,
-		FreePageHinting:      freePageHinting,
-		FromImage:            cfg.GetFromImage(),
-		FromTemplate:         cfg.GetFromTemplate(),
-		RegistryAuthProvider: authProvider,
-		Force:                cfg.Force,
-		Steps:                cfg.GetSteps(),
-		KernelVersion:        kernelVersion,
-		FirecrackerVersion:   firecrackerVersion,
-		CmdlineArgs:          cmdlineArgs,
-		CPUTemplate:          cpuTemplate,
+		Version:            version,
+		TeamID:             cfg.GetTeamID(),
+		TemplateID:         cfg.GetTemplateID(),
+		CacheScope:         cacheScope,
+		VCpuCount:          int64(cfg.GetVCpuCount()),
+		MaxVCpuCount:       int64(cfg.GetMaxVCpuCount()),
+		MemoryMB:           int64(cfg.GetMemoryMB()),
+		MaxMemoryMB:        int64(cfg.GetMaxMemoryMB()),
+		StartCmd:           cfg.GetStartCommand(),
+		ReadyCmd:           cfg.GetReadyCommand(),
+		DiskSizeMB:         int64(cfg.GetDiskSizeMB()),
+		FreeDiskSizeMB:     freeDiskSizeMB,
+		HugePages:          hugePages,
+		FreePageReporting:  freePageReporting,
+		FreePageHinting:    freePageHinting,
+		FromImage:          cfg.GetFromImage(),
+		FromTemplate:       cfg.GetFromTemplate(),
+		FromImageRegistry:  cfg.GetFromImageRegistry(),
+		Force:              cfg.Force,
+		Steps:              cfg.GetSteps(),
+		KernelVersion:      kernelVersion,
+		FirecrackerVersion: firecrackerVersion,
+		CmdlineArgs:        cmdlineArgs,
+		CPUTemplate:        cpuTemplate,
 	}
 
 	logs := buildlogger.NewLogEntryLogger()

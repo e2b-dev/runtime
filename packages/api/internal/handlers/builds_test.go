@@ -15,8 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
-	"github.com/e2b-dev/infra/packages/db/pkg/testutils"
-	dbtypes "github.com/e2b-dev/infra/packages/db/pkg/types"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
+	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	sharedUtils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -327,6 +327,50 @@ func TestGetBuild_ReturnsTheBuildWithItsTemplateNames(t *testing.T) {
 	assert.Equal(t, new("step 3 failed"), build.StatusMessage)
 }
 
+func TestBuilds_ReturnSizesAndResizeLimits(t *testing.T) {
+	t.Parallel()
+
+	testDB := testutils.SetupDatabase(t)
+	ctx := t.Context()
+	teamID := testutils.CreateTestTeam(t, testDB)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	templateID := testutils.CreateTestTemplate(t, testDB, teamID)
+	fixed := insertAssignedTestBuild(t, ctx, testDB, templateID, dbtypes.BuildStatusGroupReady, now.Add(-2*time.Hour))
+	resizable := insertAssignedTestBuild(t, ctx, testDB, templateID, dbtypes.BuildStatusGroupReady, now.Add(-time.Hour))
+	setBuildResizeLimits(t, ctx, testDB, resizable, 8, 8192, nil)
+	// A snapshot of a grown sandbox starts at the size it was taken at.
+	grown := insertAssignedTestBuild(t, ctx, testDB, templateID, dbtypes.BuildStatusGroupReady, now)
+	setBuildResizeLimits(t, ctx, testDB, grown, 8, 8192, new(int64(6144)))
+
+	type sizes struct {
+		cpu, memory       int64
+		maxCPU, maxMemory *int64
+	}
+	want := map[uuid.UUID]sizes{
+		fixed:     {cpu: 2, memory: 2048},
+		resizable: {cpu: 2, memory: 2048, maxCPU: new(int64(8)), maxMemory: new(int64(8192))},
+		grown:     {cpu: 2, memory: 6144, maxCPU: new(int64(8)), maxMemory: new(int64(8192))},
+	}
+
+	builds, _ := listBuilds(t, testDB, teamID, api.GetUnstableBuildsParams{})
+	require.Len(t, builds, len(want))
+	for _, build := range builds {
+		got := sizes{build.CpuCount, build.MemoryMB, build.MaxCpuCount, build.MaxMemoryMB}
+		assert.Equal(t, want[build.Id], got, "listed build %s", build.Id)
+	}
+
+	for buildID, w := range want {
+		recorder := serveGetBuild(t, testDB, teamID, buildID.String())
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+
+		var build api.BuildInfo
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &build))
+		got := sizes{build.CpuCount, build.MemoryMB, build.MaxCpuCount, build.MaxMemoryMB}
+		assert.Equal(t, w, got, "build %s", buildID)
+	}
+}
+
 func TestGetBuild_RefusesBuildsItCannotRead(t *testing.T) {
 	t.Parallel()
 
@@ -408,6 +452,13 @@ func setBuildReasonMessage(t *testing.T, ctx context.Context, testDB *testutils.
 
 	err := testDB.SqlcClient.TestsRawSQL(ctx, `UPDATE public.env_builds SET reason = jsonb_build_object('message', $2::text) WHERE id = $1`, buildID, message)
 	require.NoError(t, err, "Failed to set build reason")
+}
+
+func setBuildResizeLimits(t *testing.T, ctx context.Context, testDB *testutils.Database, buildID uuid.UUID, maxVcpu, maxRAMMB int64, startMemoryMB *int64) {
+	t.Helper()
+
+	err := testDB.SqlcClient.TestsRawSQL(ctx, `UPDATE public.env_builds SET max_vcpu = $2, max_ram_mb = $3, start_memory_mb = $4 WHERE id = $1`, buildID, maxVcpu, maxRAMMB, startMemoryMB)
+	require.NoError(t, err, "Failed to set build resize limits")
 }
 
 // insertAssignedTestBuild inserts a build and assigns it to its template, as

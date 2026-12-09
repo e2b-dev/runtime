@@ -37,9 +37,12 @@ const InsertSandboxHostStatQuery = `INSERT INTO sandbox_host_stats
     delta_cgroup_cpu_user_usec,
     delta_cgroup_cpu_system_usec,
     interval_us,
+    guest_memory_measured,
+    guest_memory_held_bytes,
+    delta_guest_memory_held_mib_millis,
     sandbox_type
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 type ClickhouseDelivery struct {
 	batcher     *batcher.Batcher[SandboxHostStat]
@@ -89,6 +92,13 @@ func NewClickhouseHostStatsDelivery(
 	opts batcher.BatcherOptions,
 	featureFlags *featureflags.Client,
 ) (*ClickhouseDelivery, error) {
+	if opts.ShouldRetry == nil {
+		opts.ShouldRetry = chconfig.IsRetryableInsertError
+	}
+	if opts.FailureReason == nil {
+		opts.FailureReason = chconfig.InsertFailureReason
+	}
+
 	delivery := &ClickhouseDelivery{conn: conn, ff: featureFlags, batcherName: opts.Name}
 
 	var err error
@@ -133,6 +143,9 @@ func (c *ClickhouseDelivery) insertSettings(ctx context.Context) clickhouse.Sett
 }
 
 func (c *ClickhouseDelivery) batchInserter(ctx context.Context, stats []SandboxHostStat) error {
+	ctx, cancel := context.WithTimeout(ctx, chconfig.InsertTimeout)
+	defer cancel()
+
 	attrs := trace.WithAttributes(attribute.Int("batch.size", len(stats)))
 	ctx, span := tracer.Start(ctx, "Flush host stats batch to Clickhouse", attrs)
 	defer span.End()
@@ -141,7 +154,7 @@ func (c *ClickhouseDelivery) batchInserter(ctx context.Context, stats []SandboxH
 		ctx = clickhouse.Context(ctx, clickhouse.WithSettings(settings))
 	}
 
-	batch, err := c.conn.PrepareBatch(ctx, InsertSandboxHostStatQuery, driver.WithReleaseConnection())
+	batch, err := chconfig.PrepareBatch(ctx, c.conn, InsertSandboxHostStatQuery)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "prepare batch failed")
@@ -169,6 +182,9 @@ func (c *ClickhouseDelivery) batchInserter(ctx context.Context, stats []SandboxH
 			stat.DeltaCgroupCPUUserUsec,
 			stat.DeltaCgroupCPUSystemUsec,
 			stat.IntervalUs,
+			stat.GuestMemoryMeasured,
+			stat.GuestMemoryHeldBytes,
+			stat.DeltaGuestMemoryHeldMiBMillis,
 			stat.SandboxType,
 		)
 		if err != nil {

@@ -62,6 +62,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service/machineinfo"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/startupreclaim"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/constants"
 	tmplserver "github.com/e2b-dev/infra/packages/orchestrator/pkg/template/server"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/volumes"
@@ -713,7 +714,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		})
 	}
 
-	var closers []closer
+	var closers, logDependencies []closer
 
 	pprofServer := telemetry.NewPprofServer()
 	go func() {
@@ -723,8 +724,8 @@ func run(config cfg.Config, opts Options) (success bool) {
 			logger.L().Error(ctx, "pprof server encountered error", zap.Error(err))
 		}
 	}()
-	// Closers run in reverse order; retain diagnostics through service teardown.
-	closers = append(closers, closer{"pprof server", func(ctx context.Context) error {
+	// Keep diagnostics available through log draining.
+	logDependencies = append(logDependencies, closer{"pprof server", func(ctx context.Context) error {
 		return closePprofServer(ctx, pprofServer)
 	}})
 
@@ -737,7 +738,8 @@ func run(config cfg.Config, opts Options) (success bool) {
 	if err != nil {
 		logger.L().Fatal(ctx, "failed to create feature flags client", zap.Error(err))
 	}
-	closers = append(closers, closer{"feature flags", featureFlags.Close})
+	// Queued writes still resolve their collector through feature flags.
+	logDependencies = append(logDependencies, closer{"feature flags", featureFlags.Close})
 
 	featureFlags.RegisterContextProvider(orchestratorContextProvider(nodeID, commitSHA))
 	featureFlags.RegisterContextProvider(instanceGroupContextProvider(config.InstanceGroupName))
@@ -755,6 +757,10 @@ func run(config cfg.Config, opts Options) (success bool) {
 		logger.L().Fatal(ctx, "invalid mutual TLS configuration for the peer hop", zap.Error(err))
 	}
 	peersCreds := mtls.NewClientCredentials(peersHop)
+	registryProxyHop, err := tlsProcess.Hop("registry-proxy", "", config.TLS.RegistryProxy)
+	if err != nil {
+		logger.L().Fatal(ctx, "invalid mutual TLS configuration for the registry proxy hop", zap.Error(err))
+	}
 
 	// Not a service and no closer: pacing stays in force through the sandbox
 	// drain and ends with the process.
@@ -770,7 +776,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 	// External sandbox logger routes through LaunchDarkly (LogsWriteConfigFlag),
 	// falling back to the fixed collector address. Created here so it can use the
 	// feature flags client.
-	sbxLoggerExternal := sbxlogger.NewLogger(
+	sbxLoggerExternal, drainSandboxLogs := sbxlogger.NewLoggerWithDrain(
 		ctx,
 		tel.LogsProvider,
 		sbxlogger.SandboxLoggerConfig{
@@ -780,13 +786,6 @@ func run(config cfg.Config, opts Options) (success bool) {
 			FeatureFlags:     featureFlags,
 		},
 	)
-	defer func(l logger.Logger) {
-		err := l.Sync()
-		if syncFailed(err) {
-			log.Printf("error while shutting down sandbox logger: %v", err)
-			success = false
-		}
-	}(sbxLoggerExternal)
 	sbxlogger.SetSandboxLoggerExternal(sbxLoggerExternal)
 
 	// gcp concurrent upload limiter
@@ -831,9 +830,13 @@ func run(config cfg.Config, opts Options) (success bool) {
 
 	peerRegistry := peerclient.NopRegistry()
 	peerResolver := peerclient.NopResolver()
+	// checkpointPeers stays nil without a registry: no peer can find a
+	// migration checkpoint this node holds, nor this node one a peer holds.
+	var checkpointPeers peerclient.Resolver
 	if nodeAddress := config.NodeAddress(); redisClient != nil && nodeAddress != nil {
 		peerRegistry = peerclient.NewRedisRegistry(redisClient, *nodeAddress)
 		peerResolver = peerclient.NewResolver(peerRegistry, *nodeAddress, peersCreds)
+		checkpointPeers = peerResolver
 	}
 
 	templateCache, err := template.NewCache(config, featureFlags, persistence, blockMetrics, peerResolver)
@@ -1173,6 +1176,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		PeerRegistry:     peerRegistry,
 		Uploads:          uploads,
 		HostMetrics:      hostMetrics,
+		CheckpointPeers:  checkpointPeers,
 	})
 	if err != nil {
 		logger.L().Fatal(ctx, "failed to create orchestrator server", zap.Error(err))
@@ -1182,7 +1186,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 	}})
 
 	// template manager sandbox logger
-	tmplSbxLoggerExternal := sbxlogger.NewLogger(
+	tmplSbxLoggerExternal, drainTemplateLogs := sbxlogger.NewLoggerWithDrain(
 		ctx,
 		tel.LogsProvider,
 		sbxlogger.SandboxLoggerConfig{
@@ -1192,24 +1196,21 @@ func run(config cfg.Config, opts Options) (success bool) {
 			FeatureFlags:     featureFlags,
 		},
 	)
-	closers = append(closers, closer{
-		"template manager sandbox logger", func(context.Context) error {
-			// Sync returns EINVAL when path is /dev/stdout (for example)
-			if err := tmplSbxLoggerExternal.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) {
-				return err
-			}
-
-			return nil
-		},
-	})
 
 	// nfs proxy server
 	if len(config.PersistentVolumeMounts) > 0 {
-		nfsClosers, err := startNFSProxy(ctx, config, builder, startService, sandboxes)
+		nfsServer, err := NewNFSProxyServer(ctx, config, builder, sandboxes)
 		if err != nil {
-			logger.L().Fatal(ctx, "failed to start nfs proxy", zap.Error(err))
+			logger.L().Fatal(ctx, "failed to create nfs proxy", zap.Error(err))
 		}
-		closers = append(closers, nfsClosers...)
+		startService("portmapper server", func() error {
+			return nfsServer.ServePortmapper(ctx)
+		})
+		startService("nfs proxy", nfsServer.ServeNFS)
+		closers = append(closers,
+			closer{"portmapper server", func(context.Context) error { return nfsServer.ClosePortmapper() }},
+			closer{"nfs proxy server", func(context.Context) error { return nfsServer.CloseNFS() }},
+		)
 	}
 
 	// hyperloop server
@@ -1265,6 +1266,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 			persistence,
 			buildPersistence,
 			uploads,
+			oci.WithProxy(config.BaseImageRegistryProxyURL, registryProxyHop),
 		)
 		if err != nil {
 			logger.L().Fatal(ctx, "failed to create template manager", zap.Error(err))
@@ -1406,55 +1408,75 @@ func run(config cfg.Config, opts Options) (success bool) {
 		}
 	}
 
-	success = runClosers(closeCtx, closers, config.ForceStop, closersDeadline) && success
+	stopProducers := func() {
+		success = runClosers(closeCtx, closers, config.ForceStop, closersDeadline) && success
 
-	logger.L().Info(ctx, "Waiting for services to finish")
-	completed, err := waitBounded(g.Wait, closersDeadline)
-	waited = true
-	if !completed {
-		logger.L().Error(ctx, "services did not finish within the shutdown deadline", zap.Bool("forced", true))
-		success = false
-	} else if shutdownFailed(err) || servicesFailed.Load() {
-		logger.L().Error(ctx, "service group error", zap.Error(err), zap.Bool("service_failed", servicesFailed.Load()))
+		logger.L().Info(ctx, "Waiting for services to finish")
+		completed, err := waitBounded(g.Wait, closersDeadline)
+		waited = true
+		if !completed {
+			logger.L().Error(ctx, "services did not finish within the shutdown deadline", zap.Bool("forced", true))
+			success = false
+		} else if shutdownFailed(err) || servicesFailed.Load() {
+			logger.L().Error(ctx, "service group error", zap.Error(err), zap.Bool("service_failed", servicesFailed.Load()))
+			success = false
+		}
+	}
+	if err := sbxlogger.DrainAfter(closeCtx, stopProducers, drainSandboxLogs, drainTemplateLogs); err != nil {
+		logger.L().Error(ctx, "log drain did not finish", zap.Error(err))
 		success = false
 	}
+	success = runClosers(closeCtx, logDependencies, config.ForceStop, closersDeadline) && success
 
 	return success
 }
 
-func startNFSProxy(
+// NFSProxyServer serves sandbox volumes over NFS. It runs two services, the
+// NFS proxy and the portmapper that points the guest's NFS client at it, each
+// started and stopped on its own.
+type NFSProxyServer struct {
+	portmap    *portmap.Server
+	portmapLis net.Listener
+	proxy      *nfsproxy.Proxy
+	proxyLis   net.Listener
+}
+
+// NewNFSProxyServer opens the portmapper and NFS proxy ports from
+// config.NetworkConfig. On error, it closes any port it opened.
+func NewNFSProxyServer(
 	ctx context.Context,
 	config cfg.Config,
 	builder *chrooted.Builder,
-	startService func(name string, f func() error),
 	sandboxes *sandbox.Map,
-) ([]closer, error) {
-	var closers []closer
-
-	// portmapper listener
+) (_ *NFSProxyServer, err error) {
 	var pmConfig net.ListenConfig
-	pmLis, err := pmConfig.Listen(ctx, "tcp", fmt.Sprintf(":%d", config.NetworkConfig.PortmapperPort))
+	portmapLis, err := pmConfig.Listen(ctx, "tcp", fmt.Sprintf(":%d", config.NetworkConfig.PortmapperPort))
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen on portmapper port: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, portmapLis.Close())
+		}
+	}()
 
-	// portmapper implementation
-	pm := portmap.NewPortMap(ctx)
-	pm.RegisterPort(ctx, 2049)
-	startService("portmapper server", func() error {
-		return pm.Serve(ctx, pmLis)
-	})
-	closers = append(closers, closer{"portmapper server", func(_ context.Context) error { return pmLis.Close() }})
-
-	// nfs proxy listener
 	var nfsConfig net.ListenConfig
-	lis, err := nfsConfig.Listen(ctx, "tcp", fmt.Sprintf(":%d", config.NetworkConfig.NFSProxyPort))
+	proxyLis, err := nfsConfig.Listen(ctx, "tcp", fmt.Sprintf(":%d", config.NetworkConfig.NFSProxyPort))
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen on nfs port: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, proxyLis.Close())
+		}
+	}()
 
-	// nfs proxy implementation
-	nfsServer, err := nfsproxy.NewProxy(ctx, builder, sandboxes, nfscfg.Config{
+	pm := portmap.NewPortMap(ctx)
+	pm.RegisterPort(ctx, network.SandboxNFSPort)
+
+	// NewProxy subscribes to sandboxes and registers metrics, neither of
+	// which can be undone, so it runs after everything else that can fail.
+	proxy, err := nfsproxy.NewProxy(ctx, builder, sandboxes, nfscfg.Config{
 		Logging:           config.NFSProxyLogging,
 		Tracing:           config.NFSProxyTracing,
 		Metrics:           config.NFSProxyMetrics,
@@ -1467,16 +1489,34 @@ func startNFSProxy(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create nfs proxy: %w", err)
 	}
-	startService("nfs proxy", func() error {
-		return nfsServer.Serve(lis)
-	})
-	closers = append(closers, closer{
-		"nfs proxy server", func(_ context.Context) error {
-			return lis.Close()
-		},
-	})
 
-	return closers, nil
+	return &NFSProxyServer{
+		portmap:    pm,
+		portmapLis: portmapLis,
+		proxy:      proxy,
+		proxyLis:   proxyLis,
+	}, nil
+}
+
+// ServePortmapper serves the portmapper until ClosePortmapper, handling each
+// connection under ctx.
+func (s *NFSProxyServer) ServePortmapper(ctx context.Context) error {
+	return s.portmap.Serve(ctx, s.portmapLis)
+}
+
+// ClosePortmapper closes the portmapper port, which ends ServePortmapper.
+func (s *NFSProxyServer) ClosePortmapper() error {
+	return s.portmapLis.Close()
+}
+
+// ServeNFS serves the NFS proxy until CloseNFS.
+func (s *NFSProxyServer) ServeNFS() error {
+	return s.proxy.Serve(s.proxyLis)
+}
+
+// CloseNFS closes the NFS proxy port, which ends ServeNFS.
+func (s *NFSProxyServer) CloseNFS() error {
+	return s.proxyLis.Close()
 }
 
 func setupBuildStorage(ctx context.Context, limiter *limit.Limiter, orchConfig cfg.Config) (storage.StorageProvider, *localupload.Handler, error) {

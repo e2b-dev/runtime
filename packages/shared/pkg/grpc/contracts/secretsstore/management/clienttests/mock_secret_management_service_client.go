@@ -131,6 +131,89 @@ func (_c *MockSecretManagementServiceClient_CreateSecret_Call) RunAndReturn(run 
 	return _c
 }
 
+// CreateSecretWithRandomizedPlaceholder provides a mock function for the type MockSecretManagementServiceClient
+func (_mock *MockSecretManagementServiceClient) CreateSecretWithRandomizedPlaceholder(ctx context.Context, in *management.CreateSecretWithRandomizedPlaceholderRequest, opts ...grpc.CallOption) (*management.CreateSecretWithRandomizedPlaceholderResponse, error) {
+	var tmpRet mock.Arguments
+	if len(opts) > 0 {
+		tmpRet = _mock.Called(ctx, in, opts)
+	} else {
+		tmpRet = _mock.Called(ctx, in)
+	}
+	ret := tmpRet
+
+	if len(ret) == 0 {
+		panic("no return value specified for CreateSecretWithRandomizedPlaceholder")
+	}
+
+	var r0 *management.CreateSecretWithRandomizedPlaceholderResponse
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, *management.CreateSecretWithRandomizedPlaceholderRequest, ...grpc.CallOption) (*management.CreateSecretWithRandomizedPlaceholderResponse, error)); ok {
+		return returnFunc(ctx, in, opts...)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, *management.CreateSecretWithRandomizedPlaceholderRequest, ...grpc.CallOption) *management.CreateSecretWithRandomizedPlaceholderResponse); ok {
+		r0 = returnFunc(ctx, in, opts...)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*management.CreateSecretWithRandomizedPlaceholderResponse)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, *management.CreateSecretWithRandomizedPlaceholderRequest, ...grpc.CallOption) error); ok {
+		r1 = returnFunc(ctx, in, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockSecretManagementServiceClient_CreateSecretWithRandomizedPlaceholder_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CreateSecretWithRandomizedPlaceholder'
+type MockSecretManagementServiceClient_CreateSecretWithRandomizedPlaceholder_Call struct {
+	*mock.Call
+}
+
+// CreateSecretWithRandomizedPlaceholder is a helper method to define mock.On call
+//   - ctx context.Context
+//   - in *management.CreateSecretWithRandomizedPlaceholderRequest
+//   - opts ...grpc.CallOption
+func (_e *MockSecretManagementServiceClient_Expecter) CreateSecretWithRandomizedPlaceholder(ctx any, in any, opts ...any) *MockSecretManagementServiceClient_CreateSecretWithRandomizedPlaceholder_Call {
+	return &MockSecretManagementServiceClient_CreateSecretWithRandomizedPlaceholder_Call{Call: _e.mock.On("CreateSecretWithRandomizedPlaceholder",
+		append([]any{ctx, in}, opts...)...)}
+}
+
+func (_c *MockSecretManagementServiceClient_CreateSecretWithRandomizedPlaceholder_Call) Run(run func(ctx context.Context, in *management.CreateSecretWithRandomizedPlaceholderRequest, opts ...grpc.CallOption)) *MockSecretManagementServiceClient_CreateSecretWithRandomizedPlaceholder_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 *management.CreateSecretWithRandomizedPlaceholderRequest
+		if args[1] != nil {
+			arg1 = args[1].(*management.CreateSecretWithRandomizedPlaceholderRequest)
+		}
+		var arg2 []grpc.CallOption
+		var variadicArgs []grpc.CallOption
+		if len(args) > 2 {
+			variadicArgs = args[2].([]grpc.CallOption)
+		}
+		arg2 = variadicArgs
+		run(
+			arg0,
+			arg1,
+			arg2...,
+		)
+	})
+	return _c
+}
+
+func (_c *MockSecretManagementServiceClient_CreateSecretWithRandomizedPlaceholder_Call) Return(createSecretWithRandomizedPlaceholderResponse *management.CreateSecretWithRandomizedPlaceholderResponse, err error) *MockSecretManagementServiceClient_CreateSecretWithRandomizedPlaceholder_Call {
+	_c.Call.Return(createSecretWithRandomizedPlaceholderResponse, err)
+	return _c
+}
+
+func (_c *MockSecretManagementServiceClient_CreateSecretWithRandomizedPlaceholder_Call) RunAndReturn(run func(ctx context.Context, in *management.CreateSecretWithRandomizedPlaceholderRequest, opts ...grpc.CallOption) (*management.CreateSecretWithRandomizedPlaceholderResponse, error)) *MockSecretManagementServiceClient_CreateSecretWithRandomizedPlaceholder_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // DeleteSecret provides a mock function for the type MockSecretManagementServiceClient
 func (_mock *MockSecretManagementServiceClient) DeleteSecret(ctx context.Context, in *management.DeleteSecretRequest, opts ...grpc.CallOption) (*management.DeleteSecretResponse, error) {
 	var tmpRet mock.Arguments

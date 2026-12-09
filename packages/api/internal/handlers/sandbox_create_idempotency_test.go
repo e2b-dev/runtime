@@ -17,11 +17,12 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
+	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
-	"github.com/e2b-dev/infra/packages/db/pkg/testutils"
-	dbtypes "github.com/e2b-dev/infra/packages/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	sharedmiddleware "github.com/e2b-dev/infra/packages/shared/pkg/middleware"
@@ -33,6 +34,8 @@ func TestPostV2SandboxesSuppliesIdempotencyFields(t *testing.T) {
 	for _, test := range []struct {
 		name            string
 		projectDefault  *bool
+		projectLocal    *bool
+		retryLocal      *bool
 		first           string
 		retry           string
 		wantRetryStatus int
@@ -57,6 +60,26 @@ func TestPostV2SandboxesSuppliesIdempotencyFields(t *testing.T) {
 			first: `{"templateID":"/","network":{"allowPublicTraffic":true}}`,
 			retry: `{"templateID":"/","network":{}}`, wantRetryStatus: http.StatusConflict,
 		},
+		{
+			name: "an inherited localhost default does not match an explicit equal value", projectLocal: new(false),
+			first: `{"templateID":"/","network":{}}`,
+			retry: `{"templateID":"/","network":{"exposeLocalhostPorts":false}}`, wantRetryStatus: http.StatusConflict,
+		},
+		{
+			name: "an explicit localhost value does not match an inherited equal default", projectLocal: new(false),
+			first: `{"templateID":"/","network":{"exposeLocalhostPorts":false}}`,
+			retry: `{"templateID":"/","network":{}}`, wantRetryStatus: http.StatusConflict,
+		},
+		{
+			name: "an unchanged localhost default replays", projectLocal: new(false), retryLocal: new(false),
+			first: `{"templateID":"/","network":{}}`,
+			retry: `{"templateID":"/","network":{}}`, wantRetryStatus: http.StatusBadRequest,
+		},
+		{
+			name: "a changed localhost default changes the fingerprint", projectLocal: new(false), retryLocal: new(true),
+			first: `{"templateID":"/","network":{}}`,
+			retry: `{"templateID":"/","network":{}}`, wantRetryStatus: http.StatusConflict,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -69,7 +92,7 @@ func TestPostV2SandboxesSuppliesIdempotencyFields(t *testing.T) {
 			team := &types.Team{
 				Team: &dbtypes.Team{ID: uuid.New()},
 				ProjectSettings: dbtypes.ProjectSettings{
-					SandboxSettings: dbtypes.SandboxSettings{DefaultAllowPublicTraffic: test.projectDefault},
+					SandboxSettings: dbtypes.SandboxSettings{DefaultAllowPublicTraffic: test.projectDefault, DefaultExposeLocalhostPorts: test.projectLocal},
 				},
 			}
 			r := gin.New()
@@ -82,6 +105,9 @@ func TestPostV2SandboxesSuppliesIdempotencyFields(t *testing.T) {
 
 			var original string
 			for i, body := range []string{test.first, test.retry} {
+				if i == 1 && test.retryLocal != nil {
+					team.ProjectSettings.SandboxSettings.DefaultExposeLocalhostPorts = test.retryLocal
+				}
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v2/sandboxes", strings.NewReader(body))
 				req.Header.Set("Content-Type", "application/json")
 				req.Header.Set("Idempotency-Key", "samerequest")
@@ -152,4 +178,32 @@ func TestPostV2SandboxesRetriesSafeFailures(t *testing.T) {
 	assert.Equal(t, "false", replayed.Header().Get(apierrors.ShouldRetryHeader))
 	fresh := request("newkey")
 	assert.Equal(t, http.StatusInternalServerError, fresh.Code, fresh.Body.String())
+}
+
+func TestCreateFingerprintKeepsAnInheritedLocalhostDefaultBesideTheRequest(t *testing.T) {
+	t.Parallel()
+
+	request := sandboxes.CreateSandboxRequest{TemplateID: "base", Key: "inv-1"}
+	tests := []struct {
+		name             string
+		projectLocalhost *bool
+		setsLocalhost    bool
+		want             any
+	}{
+		{name: "no project default is the request", want: request},
+		{name: "an inherited default sits beside the request", projectLocalhost: new(false), want: inheritedLocalhostFingerprint{Request: request, InheritedExposeLocalhostPorts: false}},
+		{name: "a changed inherited default changes the fingerprint", projectLocalhost: new(true), want: inheritedLocalhostFingerprint{Request: request, InheritedExposeLocalhostPorts: true}},
+		{name: "a request that sets the field is the request", projectLocalhost: new(true), setsLocalhost: true, want: request},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			team := &types.Team{
+				Team:            &dbtypes.Team{ID: uuid.New()},
+				ProjectSettings: dbtypes.ProjectSettings{SandboxSettings: dbtypes.SandboxSettings{DefaultExposeLocalhostPorts: test.projectLocalhost}},
+			}
+			assert.Equal(t, test.want, createFingerprint(team, request, test.setsLocalhost))
+		})
+	}
 }

@@ -14,8 +14,8 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/constants"
+	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	teamtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
-	"github.com/e2b-dev/infra/packages/db/queries"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	proxygrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/proxy"
@@ -39,13 +39,17 @@ const (
 
 var memoryMeter = otel.Meter("github.com/e2b-dev/infra/packages/api/internal/orchestrator")
 
-// memoryOverrideCounter counts create and resume requests that name a
-// memoryMB, by outcome: accepted once a node took the start, rejected by the
-// API or the node (with the error code), failed for any other placement error.
-// It also counts the refusal of a size a new sandbox inherits from its build
-// (source=inherited); a request's own size is source=named.
+// memoryOverrideCounter counts each create, resume and connect request that
+// names a memoryMB once, by route and outcome: accepted once a node took a
+// start at that size, rejected by the API or the node (with the error code),
+// failed for any other error, and ignored when a connect did not resume the
+// sandbox itself (it was running, or it joined another request's start), so
+// the size did not apply. ignored is not a refusal: a rate of refusals leaves
+// it out. It also counts the refusal of a size a new sandbox inherits from its
+// build, on create and fork (source=inherited); a request's own size is
+// source=named.
 var memoryOverrideCounter, _ = memoryMeter.Int64Counter("api.sandbox.memory_override",
-	metric.WithDescription("Number of sandbox create and resume requests with an explicit memoryMB, and refusals of an inherited size, by outcome, error code and source"))
+	metric.WithDescription("Number of sandbox create, resume and connect requests with an explicit memoryMB, and refusals of a size inherited on create or fork, by route, outcome (ignored is not a refusal), error code and source"))
 
 // memorySizeUnknownCounter counts starts and pauses of a sandbox whose build
 // has a memory maximum but whose size the API does not know, by path. It
@@ -60,7 +64,12 @@ var memorySizeUnknownCounter, _ = memoryMeter.Int64Counter("api.sandbox.memory_s
 // memory maximum, the size is sent to the orchestrator, which then enforces the
 // number the API accounts and bills. create is a new sandbox, not a resume of
 // the caller's own one (see pickSandboxMemory).
-func resolveSandboxMemory(
+//
+// A requested size below the one the sandbox starts at, which only a team with
+// memory-shrink-at-resume gets past pickSandboxMemory, comes back as shrinkToMB,
+// with memoryMB the size it starts at: the start is placed, sent and recorded at
+// that size, and a node that honours the shrink answers with the size it kept.
+func (o *Orchestrator) resolveSandboxMemory(
 	ctx context.Context,
 	flags *featureflags.Client,
 	team *teamtypes.Team,
@@ -68,8 +77,11 @@ func resolveSandboxMemory(
 	build queries.EnvBuild,
 	requested *int32,
 	create bool,
-) (memoryMB int64, known bool, apiErr *api.APIError) {
+) (memoryMB, shrinkToMB int64, known bool, apiErr *api.APIError) {
 	memoryMB, known, apiErr = pickSandboxMemory(ctx, flags, team, build, requested, create)
+	if apiErr == nil && requested != nil && !create {
+		memoryMB, shrinkToMB = splitShrink(build, memoryMB)
+	}
 	setMemorySpanAttributes(ctx, build, requested)
 	if apiErr == nil && known && build.MaxRamMb != nil {
 		telemetry.SetAttributes(ctx, attribute.Int64("memory.resolved_mb", memoryMB))
@@ -88,16 +100,21 @@ func resolveSandboxMemory(
 				zap.Int64("team_max_memory_mb", team.Limits.MaxRamMb),
 				zap.Stringp("envd_version", build.EnvdVersion),
 			)
-			recordMemoryOverride(ctx, memoryOverrideRejected, apiErr.ErrorCode, memorySourceInherited)
+			o.recordMemoryOverride(ctx, memoryOverrideRejected, apiErr.ErrorCode, memorySourceInherited)
 		}
 
-		return memoryMB, known, apiErr
+		return memoryMB, 0, known, apiErr
 	}
 
 	if apiErr != nil {
-		recordMemoryOverride(ctx, memoryOverrideRejected, apiErr.ErrorCode, memorySourceNamed)
+		o.recordMemoryOverride(ctx, memoryOverrideRejected, apiErr.ErrorCode, memorySourceNamed)
+		countShrinkRefusal(ctx, apiErr, create)
 
-		return 0, false, apiErr
+		return 0, 0, false, apiErr
+	}
+	if shrinkToMB > 0 {
+		recordMemoryShrink(ctx, memoryShrinkAccepted)
+		telemetry.SetAttributes(ctx, attribute.Int64("memory.shrink_to_mb", shrinkToMB))
 	}
 
 	logger.L().Info(ctx, "sandbox memoryMB set by request",
@@ -106,20 +123,111 @@ func resolveSandboxMemory(
 		logger.WithTemplateID(templateID),
 		logger.WithBuildID(build.ID.String()),
 		zap.Int64("memory_mb", memoryMB),
+		zap.Int64("shrink_to_mb", shrinkToMB),
 		zap.Int64p("start_memory_mb", build.StartMemoryMb),
 		zap.Int64("boot_memory_mb", build.RamMb),
 		zap.Int64p("max_memory_mb", build.MaxRamMb),
 	)
 
-	return memoryMB, true, nil
+	return memoryMB, shrinkToMB, true, nil
+}
+
+// splitShrink turns a size below the one the build records for a start into a start at the
+// recorded size and a shrink to the smaller one. A build that records no size starts at boot RAM,
+// below which pickSandboxMemory accepts no size, so it never shrinks.
+func splitShrink(build queries.EnvBuild, memoryMB int64) (startMB, shrinkToMB int64) {
+	current, _ := BuildStartMemoryMB(build.RamMb, build.MaxRamMb, build.StartMemoryMb)
+	if memoryMB < current {
+		return current, memoryMB
+	}
+
+	return memoryMB, 0
+}
+
+// The outcomes api.sandbox.memory_shrink counts: the API accepted a shrink, refused one because
+// memory-shrink-at-resume is off for the team, and what the node did with an accepted one.
+const (
+	memoryShrinkAccepted       = "accepted"
+	memoryShrinkRefusedFlagOff = "refused_flag_off"
+	// memoryShrinkRefusedOnCreate: a create named a size below its template's recorded one, which
+	// only a resume may shrink to.
+	memoryShrinkRefusedOnCreate = "refused_on_create"
+	// memoryShrinkNodeIgnored: the node answered without a kept size, because it predates the
+	// shrink or its shrinking is off; the sandbox runs at the size it started with.
+	memoryShrinkNodeIgnored = "node_ignored"
+	memoryShrinkShrunkFully = "shrunk_fully"
+	// memoryShrinkKeptPaused: the node answered the size the start was sent at, so it did not
+	// shrink at all: the start skipped the envd wait, envd could not take part, the start's
+	// deadline came first, or a cold boot's target was invalid.
+	memoryShrinkKeptPaused = "kept_paused"
+	// memoryShrinkKeptMore: the node kept more than was asked for, at the floor or when its wait ran
+	// out, or because the guest could not report what its processes use.
+	memoryShrinkKeptMore = "kept_more"
+)
+
+// memoryShrinkCounter counts shrinks by outcome; memoryShrinkKeptAboveAsked is how far above the
+// size asked for a node kept a sandbox it shrank.
+var (
+	memoryShrinkCounter, _ = memoryMeter.Int64Counter("api.sandbox.memory_shrink",
+		metric.WithDescription("Starts asked to resume a sandbox with less memory than it paused with, by outcome (accepted, refused_flag_off, refused_on_create, node_ignored, shrunk_fully, kept_more, kept_paused)"),
+		metric.WithUnit("{sandbox}"))
+	memoryShrinkKeptAboveAsked, _ = memoryMeter.Int64Histogram("api.sandbox.memory_shrink.kept_above_asked",
+		metric.WithDescription("How much more memory than asked for a node kept a sandbox it was asked to shrink, by outcome (kept_more, kept_paused)"),
+		metric.WithUnit("MiBy"))
+)
+
+func recordMemoryShrink(ctx context.Context, outcome string) {
+	if memoryShrinkCounter != nil {
+		memoryShrinkCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", outcome)))
+	}
+}
+
+// countShrinkRefusal counts a refusal of a smaller size: on a create, which never shrinks, or on a
+// resume while memory-shrink-at-resume is off.
+func countShrinkRefusal(ctx context.Context, apiErr *api.APIError, create bool) {
+	if apiErr != nil && apiErr.ErrorCode == errCodeSandboxMemoryShrinkUnsupported {
+		if create {
+			recordMemoryShrink(ctx, memoryShrinkRefusedOnCreate)
+
+			return
+		}
+		recordMemoryShrink(ctx, memoryShrinkRefusedFlagOff)
+	}
+}
+
+// shrinkResult is the size a start asked to shrink to shrinkToMB runs with, from the node's answer:
+// the kept size when the node honoured the shrink, else startMB, the size the start was sent at. It
+// counts what the node did.
+func shrinkResult(ctx context.Context, startMB, shrinkToMB int64, response interface{ GetMemoryMb() int64 }, answered bool) int64 {
+	if !answered {
+		recordMemoryShrink(ctx, memoryShrinkNodeIgnored)
+
+		return startMB
+	}
+	kept := response.GetMemoryMb()
+	if kept <= shrinkToMB {
+		recordMemoryShrink(ctx, memoryShrinkShrunkFully)
+	} else {
+		outcome := memoryShrinkKeptMore
+		if kept >= startMB {
+			outcome = memoryShrinkKeptPaused
+		}
+		recordMemoryShrink(ctx, outcome)
+		if memoryShrinkKeptAboveAsked != nil {
+			memoryShrinkKeptAboveAsked.Record(ctx, kept-shrinkToMB, metric.WithAttributes(attribute.String("outcome", outcome)))
+		}
+	}
+	telemetry.SetAttributes(ctx, attribute.Int64("memory.kept_mb", kept))
+
+	return kept
 }
 
 // CheckSandboxMemory refuses a requested memoryMB that the build or the team
-// cannot honour. The resume handler runs it before the start is reserved, for
-// the reason CheckSandboxCPUCount gives. CreateSandbox decides the size again
+// cannot honour. The resume and connect handlers run it before the start is
+// reserved, for the reason CheckSandboxCPUCount gives. CreateSandbox decides the size again
 // from the build it fetches under the reservation; this counts only its
 // refusals.
-func CheckSandboxMemory(
+func (o *Orchestrator) CheckSandboxMemory(
 	ctx context.Context,
 	flags *featureflags.Client,
 	team *teamtypes.Team,
@@ -132,15 +240,28 @@ func CheckSandboxMemory(
 
 	if _, _, apiErr := pickSandboxMemory(ctx, flags, team, build, requested, false); apiErr != nil {
 		setMemorySpanAttributes(ctx, build, requested)
-		recordMemoryOverride(ctx, memoryOverrideRejected, apiErr.ErrorCode, memorySourceNamed)
-		// The resume handler answers this refusal directly; it reaches no other
-		// error report on the span.
+		o.recordMemoryOverride(ctx, memoryOverrideRejected, apiErr.ErrorCode, memorySourceNamed)
+		countShrinkRefusal(ctx, apiErr, false)
+		// The handler answers this refusal directly; it reaches no other error
+		// report on the span.
 		trace.SpanFromContext(ctx).RecordError(apiErr.Err, trace.WithAttributes(attribute.String("error_code", apiErr.ErrorCode)))
 
 		return apiErr
 	}
 
 	return nil
+}
+
+// CheckInheritedSize refuses a create that names no cpuCount or memoryMB when
+// the team cannot start the size the sandbox inherits from build, with the
+// decisions CreateSandbox makes. It records nothing.
+func CheckInheritedSize(ctx context.Context, flags *featureflags.Client, team *teamtypes.Team, build queries.EnvBuild) *api.APIError {
+	if _, _, apiErr := pickSandboxVcpu(ctx, flags, team, build, nil); apiErr != nil {
+		return apiErr
+	}
+	_, _, apiErr := pickSandboxMemory(ctx, flags, team, build, nil, true)
+
+	return apiErr
 }
 
 // BuildStartMemoryMB is the memory a start from a build runs with when it names
@@ -171,16 +292,57 @@ const (
 	memoryOverrideAccepted = "accepted"
 	memoryOverrideRejected = "rejected"
 	memoryOverrideFailed   = "failed"
+	// memoryOverrideIgnored: a connect named a size but did not resume the
+	// sandbox itself (it was running, or it joined another request's start),
+	// so the size did not apply, as memory does not. Not a refusal.
+	memoryOverrideIgnored = "ignored"
 )
 
-func recordMemoryOverride(ctx context.Context, outcome, errorCode, source string) {
-	attrs := []attribute.KeyValue{attribute.String("outcome", outcome), attribute.String("source", source)}
+// The request route a memory decision is counted under.
+const (
+	MemoryRouteCreate  = "create"
+	MemoryRouteFork    = "fork"
+	MemoryRouteResume  = "resume"
+	MemoryRouteConnect = "connect"
+	memoryRouteOther   = "other"
+)
+
+type memoryRouteKey struct{}
+
+// WithMemoryRoute names the route whose memory decisions ctx carries, for the
+// route label on api.sandbox.memory_override.
+func WithMemoryRoute(ctx context.Context, route string) context.Context {
+	return context.WithValue(ctx, memoryRouteKey{}, route)
+}
+
+func memoryRoute(ctx context.Context) string {
+	if route, ok := ctx.Value(memoryRouteKey{}).(string); ok {
+		return route
+	}
+
+	return memoryRouteOther
+}
+
+// RecordConnectMemoryIgnored counts a connect that named memoryMB for a sandbox
+// that was already running, so the size did not apply.
+func (o *Orchestrator) RecordConnectMemoryIgnored(ctx context.Context) {
+	o.recordMemoryOverride(ctx, memoryOverrideIgnored, "", memorySourceNamed)
+}
+
+// recordMemoryOverride counts a memory decision on the orchestrator's counter,
+// the package counter unless one was set; o may be nil.
+func (o *Orchestrator) recordMemoryOverride(ctx context.Context, outcome, errorCode, source string) {
+	attrs := []attribute.KeyValue{attribute.String("outcome", outcome), attribute.String("source", source), attribute.String("route", memoryRoute(ctx))}
 	if errorCode != "" {
 		attrs = append(attrs, attribute.String("error_code", errorCode))
 	}
 	telemetry.ReportEvent(ctx, "sandbox memory override", attrs...)
-	if memoryOverrideCounter != nil {
-		memoryOverrideCounter.Add(ctx, 1, metric.WithAttributes(attrs...))
+	counter := memoryOverrideCounter
+	if o != nil && o.memoryOverrideCounter != nil {
+		counter = o.memoryOverrideCounter
+	}
+	if counter != nil {
+		counter.Add(ctx, 1, metric.WithAttributes(attrs...))
 	}
 }
 
@@ -264,8 +426,11 @@ func reportMemoryRecordMismatch(ctx context.Context, err error, sandboxID string
 
 // pickSandboxMemory is the decision behind resolveSandboxMemory and
 // CheckSandboxMemory, free of logs and counters so both can share it. A
-// sandbox's memory never shrinks: unplugging needs the guest to give the
-// memory back, which a start cannot wait for.
+// sandbox's memory shrinks only when it resumes, and only for a team with
+// memory-shrink-at-resume: the node then keeps whatever the guest did not give
+// back within its wait and reports the size it kept. A create never shrinks: a
+// snapshot template's recorded size would otherwise start the sandbox, past the
+// team limit check a create applies to an inherited size.
 func pickSandboxMemory(
 	ctx context.Context,
 	flags *featureflags.Client,
@@ -316,7 +481,7 @@ func pickSandboxMemory(
 		return 0, false, memoryError(errCodeSandboxMemoryOutOfRange,
 			fmt.Sprintf("memoryMB %d must be the template's memoryMB %d plus a multiple of %d MiB", want, build.RamMb, constants.MemoryHotplugSlotMiB),
 			fmt.Errorf("memoryMB %d is not whole %d MiB slots above %d MiB", want, constants.MemoryHotplugSlotMiB, build.RamMb))
-	case want < current:
+	case want < current && (create || !flags.BoolFlag(ctx, featureflags.MemoryShrinkAtResumeFlag, featureflags.TeamContext(team.ID.String()))):
 		return 0, false, memoryError(errCodeSandboxMemoryShrinkUnsupported,
 			fmt.Sprintf("memoryMB %d is below the sandbox's current %d MiB; a sandbox's memory can only grow", want, current),
 			fmt.Errorf("memoryMB %d requested on a build that starts with %d MiB", want, current))

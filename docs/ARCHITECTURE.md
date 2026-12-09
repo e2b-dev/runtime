@@ -93,9 +93,9 @@ flowchart TB
 | Scheduling API | `packages/scheduling-api` | not deployed yet | gRPC scheduling service; serves the start reservation and sandbox state services on the API's Redis data; the API calls it behind a flag that is off by default |
 
 Supporting packages: `packages/shared` (protos, telemetry, storage clients, feature flags),
-`packages/auth` (authentication library), `packages/db` (Postgres migrations + sqlc queries),
+`packages/auth` (authentication library), `packages/api/internal/db` (Postgres migrations + sqlc queries),
 `packages/clickhouse` (ClickHouse schema + clients), `packages/otel-collector` (collector config),
-`packages/nomad-nodepool-apm` (autoscaler plugin), `packages/local-dev` (local stack).
+`packages/local-dev` (local stack).
 
 ### API (`packages/api`)
 
@@ -121,7 +121,7 @@ image, which E2B Embed runs on port 3001 against the API alone.
   binding a JWT to its intended target. An issuer may omit `audiences` only with no
   `audienceMatchPolicy`; this deliberately disables audience matching while issuer, signature,
   and temporal-claim verification remain required.
-  Backed by an auth DB (Postgres) with a Redis team cache.
+  Backed by an API-owned Postgres store with a Redis team cache. The shared auth library does not query Postgres.
 - **Telemetry names**: `GET /unstable/management/telemetry/names` returns the display names of
   assigned teams, from the regional database, and of clusters not being deleted, from the cluster
   service (none without one). Cluster registration stores the telemetry client ID on the cluster
@@ -235,7 +235,12 @@ image, which E2B Embed runs on port 3001 against the API alone.
   cannot back while a sandbox on that node is still tearing down is refused
   with `ResourceExhausted`, so placement retries the node once the pages are
   back; with nothing tearing down it fails at once and says why. Off, it fails
-  as an internal error and the node is excluded.
+  as an internal error and the node is excluded. With the orchestrator's
+  `create-hugepage-admission` flag on (`CREATE_HUGEPAGE_ADMISSION`), a node
+  whose pool cannot back the guest memory refuses the create before it starts;
+  placement excludes that node without spending one of the create's three
+  attempts, so a burst reaches a node with room, and answers with a capacity
+  error when every node refuses.
 - **State**: writes sandbox records to Redis (source of truth for *running* sandboxes). It does
   not write routing: client-proxy reads the orchestrator-written `sandbox:routing:{id}` (see
   "Sandbox routing records"). Persistent entities (templates, builds, snapshots, teams) live in
@@ -243,17 +248,32 @@ image, which E2B Embed runs on port 3001 against the API alone.
 - **Secrets**: `/secrets` is the only public surface for secret management (create, list, get,
   update, delete). The API authenticates the caller with the customer alternatives above, converts
   the authenticated team UUID to the project UUID the backend knows, checks the `customer-secrets`
-  feature flag, and forwards a metadata-only request over a unary gRPC contract
-  (`e2b.secretsstore.management.v1`) to the secrets store backend named by
-  `SECRETS_STORE_BACKEND_GRPC_ADDRESS`. No caller credential, header or client-supplied tenant
-  crosses that hop, and no response - here or in a log, a span or an error - carries a secret
-  value. What a caller stores is a runtime marker, not a resolved secret; orchestrator-ee resolves
-  a marker to a value at sandbox egress, never here. Without a configured address, or with the flag
-  off, the routes stay registered and answer 403. The handlers mark their responses
+  feature flag, and sends management calls over unary gRPC (`e2b.secretsstore.management.v1`).
+  Hosted projects on the local cluster use the regional backend configured by
+  `SECRETS_STORE_BACKEND_GRPC_ADDRESS`. For a project assigned to a remote cluster, the API reads the cluster record before sending
+  the request. Secret management returns HTTP 403 until the cluster registers its
+  installed Secret Store after apply. Once registered, the API sends calls over TLS with
+  a short-lived project assertion signed with the cluster's dedicated management credential. The edge uses mutual TLS to reach a ready management replica.
+  If placement cannot be confirmed or the activated backend is unreachable, the request fails
+  without writing to regional storage. The API derives project identity from authentication
+  and keeps secret values out of responses, logs, spans and errors. The orchestrator resolves
+  runtime markers at sandbox egress. The handlers mark their responses
   `Cache-Control: no-store`, request bodies are capped at 512 KiB, and values
   at 64 KiB. A create carries the cap on live secrets the backend enforces: `max_secrets` is one
   of the team's limits and resolves with the rest of them in the statement that loads the team (its
-  `project_limits` value, else the deployment's `default_limits`).
+  `project_limits` value, else the deployment's `default_limits`). Set `randomizedPlaceholder`
+  to true on create to request an opaque placeholder. A create returns the secret's metadata and
+  its placeholder, and an idempotent replay returns that stored response without calling the
+  backend again. `GET /secrets/{secretID}`, by ID or name, also returns the placeholder to a
+  caller with write access unless `includePlaceholder=false`. Read-only roles get metadata only.
+  If the backend returns the selected secret with a missing or unrecognized placeholder,
+  the default lookup returns its metadata. An explicit `includePlaceholder=true` returns HTTP 502 in that case.
+  `GET /secrets` includes recognized placeholders for callers with write access. Entries
+  with a missing or unrecognized placeholder carry only metadata. Viewers receive
+  metadata only, as do callers updating a secret.
+  A network rule using a randomized placeholder trims outer spaces and tabs from the configured
+  header value. The proxy substitutes the secret only when the request supplies that header once
+  and the full value matches. Sandbox details omit those headers.
 - **Sandbox events and webhooks**: `/events/sandboxes` reads a team's sandbox lifecycle events,
   and `/events/webhooks` manages the webhook subscriptions those events are delivered to, along
   with each subscription's delivery attempts and delivery statistics. The API stores none of
@@ -264,7 +284,13 @@ image, which E2B Embed runs on port 3001 against the API alone.
   live team row on the primary and hold `FOR SHARE` until the webhook backend answers.
   Project deletion's `FOR UPDATE` waits for that lock. An omitted cluster selects the local one;
   remote webhook writes require the exact project and cluster to match the
-  project's live claim. Without a configured address the routes stay registered and answer 503, so the surface
+  project's live claim. When webhooks are configured, the project deletion transaction enqueues
+  `retire_project_webhooks` alongside sandbox teardown. A `204` confirms that commit. A separate
+  River queue retries retirement over the private webhook connection, so a backend outage does not
+  occupy sandbox teardown workers. Subscriptions can still publish until the backend retires them.
+  Published copies are cleared by repair. The row lock orders acknowledged creates against deletion;
+  if a create loses its connection and commits after cleanup, the idempotent retirement can be replayed.
+  Without a configured address the routes stay registered and answer 503, so the surface
   does not depend on how a deployment is wired. A backend failure the caller cannot act on is
   answered with the endpoint's own message; the outcomes that keep their identity are
   not-found, a rejected request, the webhook-count limit, and a timeout. A create or update
@@ -324,9 +350,8 @@ image, which E2B Embed runs on port 3001 against the API alone.
   the operator view that picks a sandbox to migrate. The migration manager decides whether
   a sandbox can move.
 - **Outbox** (`internal/outbox`): a River client on the shared database's `river` schema
-  works jobs that need the orchestrator connections, and one that carries the API's own
-  writes to the cluster service. Its job arguments live in
-  `packages/db/pkg/outbox`. `teardown_team_resources` stops a deleted
+  runs workload teardown and webhook retirement. Its job arguments live in
+  `packages/api/internal/db/pkg/outbox`. `teardown_team_resources` stops a deleted
   team's workloads; the API's own project deletion enqueues it. A
   guard runs first on every attempt: a team that exists and is not blocked fails the attempt,
   and the job retries rather than kill a live team's sandboxes; a missing team row does not
@@ -351,36 +376,23 @@ image, which E2B Embed runs on port 3001 against the API alone.
   point and sweeps again, so work admitted before that eviction cannot outlive it. It
   is not unique: a job already running may have read the team before a later ban, so each ban
   that turns on enqueues its own. An attempt is bounded at 10 minutes; retries and discarding
-  follow the teardown's. `sync_team_cluster_assignment` copies a team's cluster to the
-  cluster service, which records it as a project assignment. Every write of a team's cluster
-  enqueues it: a project deletion in its transaction when a cluster service is configured, and a
-  project upsert that leaves the project on a remote cluster after its
-  commit, because that row is written through the auth pool. A
-  failed enqueue there fails the upsert, so the caller's retry enqueues it. The job reads the
-  team when it runs, under a per-team advisory lock it holds until the cluster service has
-  answered, so two jobs for one team cannot write out of order. An attempt whose database
-  session was lost fails and retries, because the lock went with the session. A live team's
-  cluster is assigned; a team on none, deleted or gone has the recorded one detached. Until
-  that job has run for a detached or deleted team, deleting its cluster answers 503 and not
-  409: the API found no live team on it, so the cluster service's refusal clears on its own.
-  A cluster the cluster service is deleting, or does not know, takes no new team: the sync
-  completes without recording one, since a retry cannot change the answer, and the write that
-  takes the team off the cluster enqueues its own.
-  The job is not unique, and completes without a call when no cluster service is configured.
-  Retries and discarding follow the teardown's. `sweep_team_cluster_assignments` covers the
-  teams no write enqueued a sync for: those assigned before the syncs existed, and a record
-  the cluster service has lost since. With a cluster service configured, River's leader
-  enqueues it when it starts and every hour after. It pages through the live teams on a
-  remote cluster, asks the cluster service for each page's recorded clusters, and enqueues a
-  sync for every team recorded on none or on another; the syncs do the writing, at a lower
-  priority than the syncs a write enqueues. Those syncs, and the sweep itself, are unique
-  while one is open, so a team whose sync keeps failing does not gather a retrying one per
-  sweep. A record held for a team that is no
-  longer on a cluster is not found this way; the write that took the team off enqueued its
-  sync. An attempt is bounded at 10 minutes. Steps report
+  follow the teardown's. `expire_paused_sandboxes` is the API's own periodic job, which River
+  schedules on its elected leader every `PAUSED_EXPIRY_INTERVAL` (default 5m, and once at
+  start). It reads the live snapshots whose `expires_at` had passed when it started, in
+  `PAUSED_EXPIRY_BATCH_SIZE` pages (default 100), and the `paused-sandbox-expiry-mode` flag
+  decides per team what it does with each: nothing (`disabled`, the fallback, which
+  `PAUSED_SANDBOX_EXPIRY_MODE` overrides), log and count it without touching it (`dry_run`), or
+  soft-delete it as `DELETE /sandboxes/{id}` does (`enabled`). It never kills: it takes the
+  sandbox's kill claim only while no run of it is in the store or resuming, and the soft delete
+  checks again that the expiry has passed, since a run that ended after the read restarted the
+  clock. No storage is freed. `api.sandbox.paused_expiry.swept` counts each by outcome. A sweep
+  stops taking sandboxes after 3m15s, within its 4-minute attempt bound, and keeps where it
+  stopped in Redis; the next one, on any replica, resumes there and starts over from the oldest
+  once a sweep reads to the end, so sandboxes it leaves in place cannot hold back the rest. Steps report
   `api.outbox.steps.finished` and `api.outbox.step.duration`; finished jobs report
   `outbox.jobs.finished`, and the backlog reports `outbox.jobs` and `outbox.oldest_*_age`.
-  `OUTBOX_MAX_WORKERS` (default 10) and `OUTBOX_BACKLOG_INTERVAL` (default 30s) configure it;
+  `OUTBOX_MAX_WORKERS` (default 10) controls the default queue. Each replica configured for
+  webhooks also runs one `webhook_retirement` worker. `OUTBOX_BACKLOG_INTERVAL` defaults to 30s;
   shutdown stops it after the sandbox-work drain, before the database and Redis clients close.
 - Reads ClickHouse for sandbox/team metrics endpoints. Sandbox and template-build logs default to
   Loki, with a LaunchDarkly-gated ClickHouse read path (`logs-read-config`) for local-cluster logs
@@ -397,15 +409,19 @@ projection from the owning management service. This endpoint belongs to the API
 and accepts only service JWTs through `AdminJWTAuth`. It locks the team and checks
 that it has not been deleted before applying the projection. The shared `ProjectSettings` type
 contains `SandboxSettings`, with the optional ingress default under
-`sandboxSettings.defaultAllowPublicTraffic`. Storage uses `projection.project_settings`,
-with `revision` and nullable `sandbox_default_allow_public_traffic` in the same row.
+`sandboxSettings.defaultAllowPublicTraffic` and the optional localhost forwarding default under
+`sandboxSettings.defaultExposeLocalhostPorts`. Storage uses `projection.project_settings`,
+with `revision`, nullable `sandbox_default_allow_public_traffic` and nullable
+`sandbox_default_expose_localhost_ports` in the same row.
 The receiver applies both in one guarded upsert. Equal or older revisions cannot
 overwrite it. Clearing stores NULL at a newer revision, retaining the ordering fence.
 Cache invalidation follows commit and is retried on duplicate
 delivery after a cache failure. There is no rollout flag check on accepted delivery.
-Sandbox creation resolves an absent default to true and honors a saved default
-independently of rollout eligibility. New sandboxes can use an older value while
-delivery or cache refresh is pending.
+Sandbox creation resolves an absent default to true and honors a saved public-traffic
+default independently of rollout eligibility. A saved localhost forwarding default applies only
+while the `sandbox-localhost-forwarding-control` flag is on; while it is off, creates forward as
+before the default existed. New sandboxes can use an older value while delivery or
+cache refresh is pending.
 
 The owning management service also drives the project writes under
 `/unstable/management/projects/{projectID}`. Like the settings route, each accepts only service
@@ -487,8 +503,8 @@ may be deleted is the caller's decision. `envs`, `snapshots` and `volumes` refer
 - deletes its memberships and API keys;
 - soft-deletes its templates, snapshot templates and paused-sandbox snapshots the way a template
   deletion does, releasing their aliases and build tracking;
-- enqueues `teardown_team_resources` with `InsertTx` on the outbox's own River client, so the
-  teardown runs exactly when the deletion commits.
+- enqueues `teardown_team_resources` and, when webhooks are configured, `retire_project_webhooks`.
+  If either enqueue fails, the deletion rolls back. Once both commit, the jobs can run independently.
 
 After commit it evicts the deleted keys' auth cache entries best-effort; the team's other cached
 entries refresh or expire on their own. Repeating the call answers 204 and runs every step again,
@@ -524,6 +540,12 @@ answers 404 to the single-team routes and counts as not found in the bulk route.
 in `internal/team`. These routes keep no revision; the next management ban delivery the fence accepts
 replaces what they wrote.
 
+An admin token or service JWT naming a banned team in `X-Team-ID` still resolves it, so an operator
+can inspect and clean up after a ban: such a request reaches the reads a read-only member may make
+and every delete, and any other route answers 403. Nothing it can reach starts a workload, so the
+containment above is not undone. The banned team is read from Postgres on each such request and
+never written to the Redis team cache, whose other readers check the ban only on a miss.
+
 #### Cluster lifecycle (`/unstable/management/clusters`)
 
 The owning management service also drives a replay-safe cluster lifecycle under
@@ -538,12 +560,15 @@ A caller that deletes a cluster's projects before the cluster first lists them w
 assigned to the cluster however it was assigned, leaving out deleted teams, and records the deletion
 with `PUT /unstable/management/clusters/{clusterID}/deletion` before deleting any of them. That
 request has the cluster service record the deletion, returns a conflict while deletion
-protection is on, and succeeds for an absent cluster and on repeat. If the cluster service
-temporarily refuses deletion, both the deletion request and the cluster delete return HTTP 503
-with `Should-Retry: true`. Once deletion is recorded, protection stays off. A project already
-admitted to this cluster may finish creation during the drain; its claim prevents final
-removal. A new remote team checks admission with `CheckProjectCreation` while holding the
-per-cluster advisory lock in the database. The response carries no cluster credentials. The
+protection is on, and succeeds for an absent cluster and on repeat. Cluster deletion returns
+HTTP 409 if the regional API finds a live team referencing the cluster or if the cluster service
+still holds a live project claim for it. If the cluster service is unavailable, both the deletion
+request and the cluster delete return HTTP 503 with `Should-Retry: true`. Once deletion is
+recorded, protection stays off.
+A project already admitted to this cluster may finish creation during the drain; its claim prevents final
+removal. A new remote team must have a live claim on the requested cluster. The API checks
+this with `CheckProjectCreation` while holding the per-cluster advisory lock in the database.
+The response carries no cluster credentials. The
 deletion request takes that lock after recording the drain. Deleting each project clears its
 team's cluster; the caller releases its claim after the deletion is acknowledged.
 The cluster delete then checks deletion protection with the cluster service, and in one
@@ -586,6 +611,17 @@ gRPC services on :5008 (`pkg/server/`, `pkg/service/`, `pkg/template/server/`, `
 - **TemplateService** — `TemplateCreate`, `TemplateBuildStatus`, `TemplateBuildDelete` (template-manager role only).
 - **InfoService** — node identity, roles, capacity, health status (used by API node discovery).
 - **ChunkService / VolumeService** — peer-to-peer template chunk serving; persistent volumes.
+  A chunk read of a build the node holds as a migration checkpoint is served from that
+  checkpoint. On eligible guests the node serves changed RAM directly from the paused
+  guest's memory and changed disk blocks from its flushed NBD overlay. Other guests use
+  packed local checkpoint files. Neither capture path uploads the checkpoint. Like every chunk
+  read, it is admitted by the shared port's listener alone. One limit,
+  `migration-checkpoint-transfer-mibps`, covers every checkpoint byte the node sends, and
+  guest-demand reads go before background copying. The receiving node can also pace the
+  ranges it asks for with `migration-checkpoint-receive-mibps`, shared by every incoming
+  checkpoint and off at zero.
+  `ConfirmCheckpointCopied` records that the destination holds every byte. The node deletes
+  the checkpoint when it is released, after the reads in flight end.
 
 Process shutdown, triggered by `SIGINT`, `SIGTERM`, `SIGUSR1`, or a service failure, moves
 the node to `ShuttingDown` before draining builds and sandboxes. Like `Draining`, this excludes new
@@ -620,6 +656,14 @@ by itself authorize node deletion.
 Admin `/nodes` and `/nodes/{nodeID}` return required `maxSandboxes`, including zero. Admission,
 metrics, and node info share the value refreshed from node-scoped flags every 30 seconds. The
 flag's fallback reads `MAX_SANDBOXES_PER_NODE`.
+
+With the per-cluster flag `nodes-scheduling-api` on and a scheduling-api address set (not with
+the `local` discovery provider), admin
+`GET /nodes`, `GET /nodes/{nodeID}` and `POST /nodes/{nodeID}` read and change nodes through
+scheduling-api's `NodeService`; otherwise they use the API's own node pool. Turning the flag off
+switches back; errors do not fall back automatically. Create counters stay per API replica,
+`GET /nodes/{nodeID}/sandboxes` stays on the API's pool, and a node ID that matches more than one
+node returns 409.
 
 Key mechanisms (all under `pkg/sandbox/`):
 
@@ -758,13 +802,26 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
   the orchestrator swap envd inside a *running* sandbox at resume. It streams the new binary in the
   request body and envd `syscall.Exec`s into it **with the same PID**, carrying the workload's
   stdio/PTY fds, process table, recently-retained exit codes, filesystem watchers, default
-  user/workdir and user environment variables forward via a tmpfs handover blob. The workload
+  user/workdir, user environment variables and the localhost forwarding setting forward via a
+  tmpfs handover blob. The workload
   cgroups stay frozen until the post-upgrade `/init` restores the access token (so no re-adopted
   process runs unauthenticated), and the handover outcome (procs/watchers re-adopted, environment
   variables restored, plus any failures) rides back on that `/init`'s `X-Envd-Handover` header
   for fleet visibility.
-- Scans guest ports and forwards them so any port a user process opens becomes reachable through
-  sandbox URLs. **`pkg/version.go` carries the released version**, maintained by release-please from
+- Scans guest ports and forwards services listening only on loopback onto the sandbox's network
+  interface, so they become reachable through sandbox URLs. `/init`'s `exposeLocalhostPorts: false`
+  turns that off (services bound to all interfaces stay reachable). envd records the setting on
+  the guest's tmpfs, so an envd that restarts in the same boot keeps it, and a freshly booted
+  guest forwards nothing until the host's first `/init`. The orchestrator sends the sandbox's
+  ingress `expose_localhost_ports` on every `/init` to an envd at or above the version that
+  applies it; an older envd is sent nothing and keeps forwarding until its template is rebuilt.
+  The api takes it from the create request's `network.exposeLocalhostPorts` and stores it with the
+  sandbox, so a resume keeps it, and placement sends off only to orchestrators that know the field.
+  It refuses an explicit off for a template whose envd predates the field, and a project default
+  of off does not apply to such a template.
+  Behind the `sandbox-localhost-forwarding-control` flag it accepts off; with the flag off it
+  refuses off. A new sandbox that asked nothing sends on either way.
+  **`pkg/version.go` carries the released version**, maintained by release-please from
   the Conventional Commits merged since the last envd release; do not edit it by hand. The API and
   the orchestrator gate features on the envd version recorded in each template build — the
   orchestrator's held `/init`, the CA bundle each `/init` sends and the network-assign hook read
@@ -839,7 +896,7 @@ answers 408.
 
 | Store | Owner packages | What lives there |
 |---|---|---|
-| **PostgreSQL** | `packages/db` (goose migrations, sqlc) | Durable control-plane state: `teams`, `users`, `default_limits` (the one row of quota defaults), `project_limits` (per-team quota overrides pushed in by the owning service; the team lookups read it in preference to `default_limits`), `envs` (templates), `env_builds` (build rows: vcpu, max_vcpu, ram_mb, max_ram_mb, start_memory_mb, status, versions; `max_vcpu` is NULL for a fixed-size build, else the VM capacity, while `vcpu` is the online count at start; `max_ram_mb` is NULL for a build whose memory cannot grow, else the most memory its sandboxes can grow to, while `ram_mb` is the boot RAM; `start_memory_mb` is the memory a start from the build runs at when it names none, boot RAM for a template build and the paused sandbox's whole size for a snapshot build, NULL when unknown), `env_aliases`, `snapshots` (paused sandboxes), `team_api_keys`, `volumes`, `clusters` (remote cluster records, which the API reaches only through the cluster service) |
+| **PostgreSQL** | `packages/api/internal/db` (goose migrations, sqlc) | Durable control-plane state: `teams`, `users`, `default_limits` (the one row of quota defaults), `project_limits` (per-team quota overrides pushed in by the owning service; the team lookups read it in preference to `default_limits`), `envs` (templates), `env_builds` (build rows: vcpu, max_vcpu, ram_mb, max_ram_mb, start_memory_mb, status, versions; `max_vcpu` is NULL for a fixed-size build, else the VM capacity, while `vcpu` is the online count at start; `max_ram_mb` is NULL for a build whose memory cannot grow, else the most memory its sandboxes can grow to, while `ram_mb` is the boot RAM; `start_memory_mb` is the memory a start from the build runs at when it names none, boot RAM for a template build and the paused sandbox's whole size for a snapshot build, NULL when unknown), `env_aliases`, `snapshots` (paused sandboxes), `team_api_keys`, `volumes`, `clusters` (remote cluster records, which the API reaches only through the cluster service) |
 | **Redis** | API, client-proxy, orchestrator | Ephemeral runtime state: running-sandbox store (source of truth), sandbox→node routing catalog, team/template/snapshot caches, rate limiting, P2P chunk peer registry |
 | **ClickHouse** | `packages/clickhouse` | Time-series/analytics: `metrics_gauge`/`metrics_sum` (written by the OTel collector), `sandbox_events`, `sandbox_host_stats` (written by orchestrator), team metrics, and optionally `sandbox_logs` during the log migration. Read by the API |
 | **Object storage** (GCS/S3/local, `packages/shared/pkg/storage`) | orchestrator, template-manager | Template & snapshot artifacts, keyed by build ID: `{buildID}/memfile`, `{buildID}/rootfs.ext4`, `{buildID}/snapfile`, `{buildID}/metadata.json` + `.header` index files |
@@ -850,8 +907,12 @@ certificate, key and CA bundle and reloads them every minute. Plaintext is
 limited to gRPC health probes. An isolated local run can explicitly set
 `E2B_TLS_GRPC_MODE=off`.
 
-The API's schema lives in `packages/db/migrations`, tracked in PostgreSQL's
-`_migrations` table, and `packages/db/schema/schema.sql` declares the `public`
+Only the API service opens this database at runtime. The API module also owns the
+`cmd/migrate` and `cmd/seed-*` commands and the integration tests that use it
+during setup and validation.
+
+The API's schema lives in `packages/api/internal/db/migrations`, tracked in PostgreSQL's
+`_migrations` table, and `packages/api/internal/db/schema/schema.sql` declares the `public`
 and `projection` schemas those migrations build. This includes `env_defaults`, which migration `20260915204740`
 creates on fresh databases and adopts where it already exists, preserving its data.
 Any existing `_dashboard_migrations` table is retained as historical bookkeeping and
@@ -909,12 +970,25 @@ A missing key, including a team cached before settings existed, keeps public tra
 With no `network` object, a public sandbox stores no network config and a private one stores only
 the ingress setting. Either way a private sandbox gets a traffic access token at create, and
 resume, auto-resume and fork keep the setting saved with the sandbox rather than reading the
-project default again.
+project default again. `network.exposeLocalhostPorts` resolves the same way against
+`DefaultExposeLocalhostPorts`: unset or null takes the project's default, a missing key forwards,
+and with no `network` object a project default stores only the ingress setting. The default is
+dropped, and nothing is stored, while the rollout flag is off and for a template whose envd
+predates the field or has no recorded version, since that envd keeps the ports exposed.
 
 V2 create idempotency keeps the former `allowPublicTraffic: true` fingerprint for an omitted
 flag on unconfigured projects, so retries across API versions still replay. Configured projects
 distinguish omission from an explicit boolean. The first configuration change can make an older
 key return 409 until its idempotency record expires; it does not alter the original sandbox.
+`network.exposeLocalhostPorts` takes the stricter rule: when the project has a saved default, an
+omitted field is fingerprinted with that default recorded beside the request, so a retry after
+the default changed answers 409 rather than creating a sandbox that exposes loopback services
+differently from the first attempt. The inherited default is kept apart from an explicit value,
+because the two can behave differently (the default is dropped where it cannot apply, an
+explicit off is refused there), so a retry that switches between them also answers 409.
+`allowPublicTraffic` keeps the looser rule, where a changed default does not answer 409, because
+its fingerprints predate this change; the localhost field is new, so no existing key relies on
+the looser rule, and a project without a saved default keeps its fingerprints.
 
 How that `/init` reaches envd depends on the envd expected to answer it. Behind the
 `envd-init-held-request` flag, and for an envd at or above 0.10.0, the orchestrator sends one
@@ -1140,7 +1214,19 @@ sequenceDiagram
   admitted and not yet on disk, with the headroom the `pause-admission-disk-headroom-mib`
   flag names left free. The check is off by default; the flag's fallback reads the
   `PAUSE_ADMISSION_DISK_HEADROOM_MIB` environment variable, which is how E2B Embed turns it
-  on. Caller cancellation cannot
+  on. A sandbox restored from a layer only its node holds, a node-local parent, first copies
+  that parent's RAM pages and disk blocks into itself while the guest runs, so the snapshot
+  restores without it. Where the fold meets what any snapshot meets, it answers as that snapshot
+  does. Before it copies, whatever the headroom flag says, it checks that the filesystem can take
+  the parent blocks it still has to copy, with the flag's headroom left free when the flag is on;
+  a short disk is refused as the pause disk check refuses it, and a pause's own disk check runs
+  after the fold. A snapshot that waits for another one's fold is held like one that waits for a
+  checkpoint. A fold that does not finish refuses the snapshot retryably and the next request
+  continues it. A pause kills the sandbox, and a checkpoint answers that it cannot be persisted,
+  when the fold cannot succeed, such as one whose parent's local data is unreadable, or when its
+  own retries have copied nothing for `node-local-parent-fold-grace-milliseconds` (ten minutes by
+  default, negative for never).
+  Snapshot uploads refuse a header that still maps the parent. Caller cancellation cannot
   abandon the snapshot or its RPC result; terminal build-status writes have a separate detached
   ten-second budget. Snapshot uploads and sandbox teardown retain their separate background
   lifetimes. Shutdown drains pauses still in flight — after the HTTP and gRPC drains, before the
@@ -1188,12 +1274,15 @@ sequenceDiagram
     grace: its auto-pauses require a healthy guest for `auto-pause-envd-grace-milliseconds`
     from the first refusal, so a hung guest keeps the sandbox running that long, and the first
     sweep past the grace takes the memory snapshot and records it; a filesystem-only auto-pause
-    is never taken past the grace. On the wire the node is strict unless the API says it can
+    is never taken past the grace; once the agent has refused it for
+    `auto-pause-filesystem-only-envd-kill-milliseconds`, the sweep kills the sandbox. On the wire the node is strict unless the API says it can
     persist the mark, so an API from before the mark keeps today's refusal against a newer
     node.
 - **Resume**: same path as creation, but placement prefers the **origin node** — if the snapshot
   is still in its local cache, resume avoids any object-storage reads. The origin node gets
-  the same hugepage-limit check as any other node, so a full origin is skipped. `Checkpoint` is a
+  the same hugepage-limit check as any other node, so a full origin is skipped. A resume may
+  ask for less memory than the sandbox paused with, which the node honours best effort within
+  the start (see the memory paragraphs under Template build). `Checkpoint` is a
   pause+resume in place used to persist state while keeping the sandbox running.
 - **Post-checkpoint re-init and the pre-pause cut**: after an in-place checkpoint the sandbox
   keeps running, so the orchestrator re-sends `/init` in the background to re-sync the guest
@@ -1326,7 +1415,9 @@ sequenceDiagram
   the API runs its timeout action early, a kill with reason `guest_poweroff` or a pause the node
   captures disk-only (every pause of a held guest is that capture, one that requires a healthy
   guest included: there is no agent to probe and no memory for the unresponsive mark), recording
-  the captured kind on the build. A process that took the device
+  the captured kind on the build. A pause whose envd probe finds the guest powered off is
+  refused like an unresponsive agent, with an extra `GUEST_POWERED_OFF` detail, so the eviction
+  sweep pauses again at once, which the node takes as the disk-only capture. A process that took the device
   itself is held even after the flag is turned off, so a rollback never costs its disk; a
   restored process that sent no declaration does not count, even when its snapshot's guest still
   has the device, and reads the flag at the power-off. A checkpoint
@@ -1412,6 +1503,13 @@ sequenceDiagram
     API->>API: mark build ready in Postgres
 ```
 
+Every API instance polls every build in progress: the instance that started a build polls it at
+once, and a periodic sync picks up the others. An instance that is shutting down stops its
+pollers, and waits for them, before it closes its builder connections and database clients, so a
+build it stops watching stays in progress for another instance to record. Whichever poller
+records a build ready invalidates its template's cached tag lookups, which still name the previous
+ready build.
+
 A template a build creates is private to its team unless the api runs with
 `TEMPLATES_DEFAULT_PUBLIC=true`; then it is public, so any team on the same cluster can start it by
 template ID or `<team-slug>/<alias>`. A rebuild keeps the visibility the template already has.
@@ -1424,22 +1522,35 @@ reports show its VMs, so a burst of builds between reports spreads instead of fo
 A build registered with a max CPU (`maxCpuCount`) is sent only to a template builder at or above
 the release that understands `maxVCpuCount`, and fails if none qualifies. A sandbox from a build
 with a non-null `max_vcpu` is placed only on orchestrators at that release. The pause path copies
-`max_vcpu` from the source build into the snapshot build row. Create and explicit resume
-accept an optional `cpuCount` while the team's `resizable-templates` flag is on. The shared
-start path validates it against the build capacity and the caller's current CPU limit.
+`max_vcpu` from the source build into the snapshot build row. Create, explicit resume and the
+v2 connect accept an optional `cpuCount` while the team's `resizable-templates` flag is on. The
+shared start path validates it against the build capacity and the caller's current CPU limit.
 A resizable build that inherits a count above that limit starts at the limit instead, so
-connect and auto-resume, which cannot name a count, still reach the sandbox. The resume handler
-refuses a `cpuCount` the snapshot or the team cannot honour before the start is reserved,
+auto-resume and a connect without a count still reach the sandbox. The resume and v2 connect
+handlers refuse a `cpuCount` the snapshot or the team cannot honour before the start is reserved,
 so the 400 reaches only the request that named it, never a connect or auto-resume joined
-to the same start. A valid `cpuCount` returns 409 if another start is already in
-flight, since it cannot apply the override to that start. Connect, auto-resume, and fork
-inherit the stored CPU count.
+to the same start. A valid `cpuCount` on create or resume returns 409 if another start is
+already in flight, since it cannot apply the override to that start. On connect, `cpuCount`
+follows `memoryMB` (below): a valid count applies only when that connect resumes the paused
+sandbox, and is ignored when the sandbox is running or the connect joins another start.
+Auto-resume, fork and a connect without `cpuCount` inherit the stored CPU count.
 
 Memory follows the same shape behind the same flag. A build registered with a max memory
 (`maxMemoryMB`, whole 128 MiB slots above `memoryMB`) gets a hotplug region from template
 builders at or above the release that understands it. The build records `max_ram_mb` and, as its
-start size, its boot RAM. Create and explicit resume accept an optional `memoryMB`; memory only
-grows, a size the sandbox already has survives a lowered team limit, and a new sandbox's growth
+start size, its boot RAM. Create, explicit resume and the v2 connect accept an optional
+`memoryMB`. On connect it follows `memory`: for a running sandbox the field is ignored and the
+sandbox keeps its size. For a paused one, the connect first refuses a size the snapshot or the
+team cannot take, as resume does, before it reserves the start, so a refused size never
+holds the start; a valid size then applies only when that connect resumes the sandbox. A connect that meets another start of the sandbox joins it, its size
+ignored and its own timeout applied; only a demanded cold boot of a memory snapshot
+(`memory: false`) is refused with 409 `sandbox_start_in_flight` instead, while `memory: false`
+on a filesystem-only snapshot, which cold-boots anyway, joins like any connect. When a start
+that named a size or count fails before any sandbox was created, because a field it named was
+refused or no node could be found for it, the requests that joined it start the sandbox again on
+their own terms; any other failure reaches them unchanged, so none starts a sandbox that may
+still be being removed. Memory only
+grows, except at a resume (below); a size the sandbox already has survives a lowered team limit, and a new sandbox's growth
 above boot RAM, named or inherited from a snapshot template, is held to the caller's limit. Every
 start from a build with a max memory sends the resolved size as `memory_mb` and is placed only on
 orchestrators at or above the release that plugs it and reserves only boot RAM plus it. A pause
@@ -1447,6 +1558,22 @@ records the sandbox's whole size as the snapshot build's `start_memory_mb`, and 
 `max_ram_mb` from the source build (or from the snapshot's newest build that has one), so the size
 takes effect only when that build is ready. Placement, node accounting and billing count the whole
 size; when it is unknown, placement counts the max memory and billing boot RAM.
+
+A resume or v2 connect of a paused sandbox may name a `memoryMB` below the size it paused with,
+down to the template's `memoryMB`, when the team has the `memory-shrink-at-resume` flag; without
+it, and on any create, a smaller size is refused with 400 `sandbox_memory_shrink_unsupported`.
+Such a start goes out at the paused size in `memory_mb`, with the smaller size in
+`memory_shrink_to_mb`, and placement charges the paused size, which is what the sandbox restores
+at. The shrink is best effort and happens within the start: once envd has reclaimed page cache
+and reported what the workload uses, the node unplugs towards the larger of the size asked for
+and a floor that keeps the workload's memory plus a margin, keeps whatever is still plugged
+(rounded up to a whole slot) when its wait runs out, and answers the size it kept in
+`SandboxCreateResponse.memory_mb`; the unplugged huge pages go back to the node in the
+background. The API records the kept size, so billing, the next pause and the sandbox's info
+follow the memory the guest has, and a later kill releases that size from the node's accounting.
+A node that predates the field, or whose `memory-shrink-wait-milliseconds` flag is 0 (the default
+outside development), runs the sandbox at the paused size and answers none, and that size stays
+on record; so the API and the orchestrator roll out in either order.
 
 The project provisioning system enqueues a base build when a cluster-backed project becomes active.
 The job registers and starts an ordinary base build, then completes when the API accepts it.
@@ -1458,6 +1585,15 @@ resize disk → finalize → optimize. Each layer is hashed and cached, so rebui
 steps. Resize disk grows the quiescent rootfs on the host; the other non-cached phases run in a real
 Firecracker VM and their pause-diffs become layers. The optimize phase records which memory pages a
 fresh resume touches, producing prefetch hints that speed up future sandbox starts.
+
+When `BASE_IMAGE_REGISTRY_PROXY_URL` is set, the builder sends every base-image pull (including the
+configured Docker Hub mirror and ECR authorization token requests) through that HTTP `CONNECT` proxy
+in place of `HTTP_PROXY`/`HTTPS_PROXY`, without falling back to direct connections when the proxy is
+unreachable (dial and handshake failures to the proxy are classified as internal errors rather than
+user errors). Setting `E2B_TLS_REGISTRY_PROXY_CLIENT_MODE=on` enables mutual TLS on the
+`registry-proxy` client hop using the builder's workload certificate and verifying the proxy's SPIFFE
+identity (`E2B_TLS_REGISTRY_PROXY_EXPECT`) and DNS name (`E2B_TLS_REGISTRY_PROXY_SERVER_NAME`),
+while TLS to the upstream registry remains end-to-end inside the tunnel.
 
 A build FROM a template follows the guest profile that claims the parent's guest OS attribute
 (`pkg/sandbox/guest`; the default profile is the Linux guest and changes nothing). A profile's
@@ -1519,7 +1655,9 @@ flowchart TB
   backend the code still carries).
 - **Sandbox nodes** run the orchestrator directly on the host (it needs root for Firecracker,
   namespaces, NBD, cgroups), configured with hugepages and local template caches. Autoscaled.
-- **Build nodes** run the same binary in template-manager mode.
+- **Build nodes** run the same binary in template-manager mode, optionally routing base-image pulls
+  through an in-cluster egress HTTP proxy over mutual TLS (`BASE_IMAGE_REGISTRY_PROXY_URL` and the
+  `registry-proxy` client hop).
 - PostgreSQL is external (connection string via secrets); Redis is a managed service or a
   single in-cluster instance; ClickHouse runs on its own nodes.
 - Observability: everything exports OTel; the collector fans out to ClickHouse (product metrics)
@@ -1546,15 +1684,14 @@ packages/
   db/                   Postgres migrations (goose) + queries (sqlc)
   clickhouse/           ClickHouse schema, batching writers, query clients
   otel-collector/       Collector config
-  nomad-nodepool-apm/   Nomad autoscaler metric and deployment-aware target plugins
   local-dev/            docker-compose local stack + DB seeding
 spec/                   OpenAPI specs (public, edge, hyperloop) — codegen sources
-tests/integration/      Integration tests against a live deployment
+packages/api/integration/      Integration tests against a live deployment
 embed/                  E2B Embed: the whole stack on one machine (Compose, Terraform, Kubernetes)
 ```
 
 Cross-service contracts are all generated: OpenAPI specs in `spec/`, gRPC protos in
-`packages/orchestrator/*.proto` and `packages/envd/spec/`, SQL in `packages/db/queries/`.
+`packages/orchestrator/*.proto` and `packages/envd/spec/`, SQL in `packages/api/internal/db/queries/`.
 Run `make generate` after changing any of them.
 Scheduling contracts exist in this checkout only as generated Go code in
 `packages/shared/pkg/grpc/contracts/scheduling/`; their protos are not part of this checkout, so `make generate`

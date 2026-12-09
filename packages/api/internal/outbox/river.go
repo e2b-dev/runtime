@@ -1,7 +1,8 @@
 // Package outbox works the API's River jobs: the jobs another service enqueues
 // in the shared database for work only the API can do, because it holds the
-// orchestrator connections, and the jobs the API enqueues with its own writes
-// to carry them to another service.
+// orchestrator connections, the jobs the API enqueues with its own writes to
+// carry them to another service, and the API's own periodic expiry sweep of
+// paused sandboxes. River schedules periodic jobs on its elected leader only.
 package outbox
 
 import (
@@ -16,11 +17,11 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivertype"
 
-	dbmodule "github.com/e2b-dev/infra/packages/db"
-	sqlcdb "github.com/e2b-dev/infra/packages/db/client"
-	authdb "github.com/e2b-dev/infra/packages/db/pkg/auth"
-	"github.com/e2b-dev/infra/packages/db/pkg/outbox"
-	clustersgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/clusters/management"
+	dbmodule "github.com/e2b-dev/infra/packages/api/internal/db"
+	authdb "github.com/e2b-dev/infra/packages/api/internal/db/pkg/auth"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/outbox"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	webhooksgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/webhooks/management"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sharedriver"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -35,26 +36,44 @@ const (
 
 	retryFloor = 30 * time.Second
 	retryCap   = 15 * time.Minute
+
+	// softStopTimeout is how long Stop waits for running jobs before it
+	// cancels them. A job cancelled by the stop goes straight back to
+	// available for another replica; one the process outlives stays running
+	// until rescueStuckJobsAfter, and a unique job like the expiry sweep
+	// blocks its own next runs until then. It is shorter than the API's
+	// 75 s outbox stop deadline, which starts with the shutdown.
+	softStopTimeout = 60 * time.Second
 )
 
 type Config struct {
 	MaxWorkers      int
 	BacklogInterval time.Duration
+	// PausedExpiryInterval is how often the expiry sweep runs,
+	// PausedExpiryBatchSize how many expired paused sandboxes it reads at once,
+	// and PausedExpiryConcurrency how many of them it handles at once.
+	PausedExpiryInterval    time.Duration
+	PausedExpiryBatchSize   int32
+	PausedExpiryConcurrency int
+	// SoftStopTimeout is how long Stop lets running jobs finish before it
+	// cancels them; zero means softStopTimeout.
+	SoftStopTimeout time.Duration
 }
 
 type Dependencies struct {
+	Webhooks    webhooksgrpc.WebhookManagementServiceClient
 	Pool        *pgxpool.Pool
 	Sandboxes   teamSandboxes
 	Containment teamContainer
 	TeamCache   teamCache
 	Teams       *authdb.Client
-	// DB reads the teams' clusters.
-	DB *sqlcdb.Client
-	// Clusters is nil without a cluster service.
-	Clusters  clustersgrpc.ClusterServiceClient
-	Logger    logger.Logger
-	Telemetry *telemetry.Client
-	Config    Config
+	// PausedExpiry, when set, schedules the expiry sweep, which FeatureFlags
+	// gate per team.
+	PausedExpiry pausedSandboxExpirer
+	FeatureFlags *featureflags.Client
+	Logger       logger.Logger
+	Telemetry    *telemetry.Client
+	Config       Config
 }
 
 type River struct {
@@ -66,6 +85,15 @@ func New(deps Dependencies) (*River, error) {
 	steps := sharedriver.NewSteps(deps.Telemetry, deps.Logger, sharedriver.StepsConfig{MetricPrefix: "api"})
 
 	workers := river.NewWorkers()
+	// The leader rescues jobs from every queue, including ones it does not consume.
+	river.AddWorker(workers, &retireProjectWebhooksWorker{
+		client: deps.Webhooks,
+		steps:  steps.Job(outbox.RetireProjectWebhooks{}.Kind()),
+	})
+	queues := map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: deps.Config.MaxWorkers}}
+	if deps.Webhooks != nil {
+		queues[outbox.WebhookRetirementQueue] = river.QueueConfig{MaxWorkers: 1}
+	}
 	river.AddWorker(workers, &teamResourcesTeardownWorker{
 		sandboxes: deps.Sandboxes,
 		teams:     deps.Teams,
@@ -78,36 +106,44 @@ func New(deps Dependencies) (*River, error) {
 		settle:    containSettleDelay,
 		steps:     steps.Job(outbox.ContainBannedTeam{}.Kind()),
 	})
-	river.AddWorker(workers, &teamClusterAssignmentWorker{
-		db:       deps.DB,
-		clusters: deps.Clusters,
-		steps:    steps.Job(outbox.SyncTeamClusterAssignment{}.Kind()),
-	})
-	sweep := &teamClusterSweepWorker{
-		db:       deps.DB,
-		clusters: deps.Clusters,
-		pageSize: teamClusterSweepPage,
-		steps:    steps.Job(outbox.SweepTeamClusterAssignments{}.Kind()),
-	}
-	river.AddWorker(workers, sweep)
 
-	// Without a cluster service no team is on a remote cluster to sweep for.
-	var periodicJobs []*river.PeriodicJob
-	if deps.Clusters != nil {
-		periodicJobs = append(periodicJobs, river.NewPeriodicJob(
-			river.PeriodicInterval(teamClusterSweepInterval),
-			func() (river.JobArgs, *river.InsertOpts) { return outbox.SweepTeamClusterAssignments{}, nil },
-			// A new leader starts the interval over, so a plane that deploys
-			// more often than the interval would otherwise never sweep.
-			&river.PeriodicJobOpts{RunOnStart: true},
-		))
+	kinds := []string{outbox.TeardownTeamResources{}.Kind(), outbox.RetireProjectWebhooks{}.Kind(), outbox.ContainBannedTeam{}.Kind()}
+	var periodic []*river.PeriodicJob
+	if deps.PausedExpiry != nil {
+		meter := deps.Telemetry.MeterProvider.Meter("github.com/e2b-dev/infra/packages/api/internal/outbox")
+		swept, err := telemetry.GetCounter(meter, telemetry.ApiSandboxPausedExpirySwept)
+		if err != nil {
+			return nil, fmt.Errorf("create paused expiry counter: %w", err)
+		}
+		runDuration, err := telemetry.GetHistogram(meter, telemetry.ApiSandboxPausedExpiryRunDuration)
+		if err != nil {
+			return nil, fmt.Errorf("create paused expiry run duration: %w", err)
+		}
+		river.AddWorker(workers, &pausedExpiryWorker{
+			expirer:     deps.PausedExpiry,
+			flags:       deps.FeatureFlags,
+			batchSize:   deps.Config.PausedExpiryBatchSize,
+			concurrency: deps.Config.PausedExpiryConcurrency,
+			swept:       swept,
+			runDuration: runDuration,
+			log:         deps.Logger,
+			softBudget:  expirePausedSandboxesSoftBudget,
+			now:         time.Now,
+		})
+		kinds = append(kinds, expirePausedSandboxesKind)
+		periodic = append(periodic, expirePausedSandboxes(deps.Config.PausedExpiryInterval))
 	}
 
+	stopAfter := deps.Config.SoftStopTimeout
+	if stopAfter <= 0 {
+		stopAfter = softStopTimeout
+	}
 	client, err := river.NewClient(riverpgxv5.New(deps.Pool), &river.Config{
 		Schema:               dbmodule.RiverSchema,
-		Queues:               map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: deps.Config.MaxWorkers}},
+		Queues:               queues,
 		Workers:              workers,
-		PeriodicJobs:         periodicJobs,
+		PeriodicJobs:         periodic,
+		SoftStopTimeout:      stopAfter,
 		Plugins:              []rivertype.Plugin{sharedriver.NewOTelMiddleware(deps.Telemetry)},
 		Middleware:           []rivertype.Middleware{sharedriver.NewOutboxJobTelemetry(deps.Telemetry, deps.Logger)},
 		Logger:               sharedriver.NewLogger(deps.Logger),
@@ -121,12 +157,9 @@ func New(deps Dependencies) (*River, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create river client: %w", err)
 	}
-	// The client is built from its workers, so the sweep gets it afterwards.
-	sweep.jobs = client
-
 	backlog, err := sharedriver.NewBacklog(deps.Pool, deps.Telemetry, deps.Logger, sharedriver.BacklogConfig{
 		Schema:   dbmodule.RiverSchema,
-		Kinds:    []string{outbox.TeardownTeamResources{}.Kind(), outbox.ContainBannedTeam{}.Kind(), outbox.SyncTeamClusterAssignment{}.Kind(), outbox.SweepTeamClusterAssignments{}.Kind()},
+		Kinds:    kinds,
 		Interval: deps.Config.BacklogInterval,
 	})
 	if err != nil {

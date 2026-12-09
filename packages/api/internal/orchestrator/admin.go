@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
+	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	catalog "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-catalog"
 )
@@ -27,35 +28,7 @@ func (o *Orchestrator) AdminNodes(clusterID uuid.UUID) ([]*api.Node, error) {
 			continue
 		}
 
-		meta := n.Metadata()
-		metrics := n.GetAPIMetric()
-		nodeMetrics := n.Metrics()
-		machineInfo := n.MachineInfo()
-		statusInfo := n.StatusInfo()
-		result = append(result, &api.Node{
-			Id:                n.ID,
-			ServiceInstanceID: meta.ServiceInstanceID,
-			ClusterID:         n.ClusterID.String(),
-			MachineInfo: api.MachineInfo{
-				CpuArchitecture: machineInfo.CPUArchitecture,
-				CpuFamily:       machineInfo.CPUFamily,
-				CpuModel:        machineInfo.CPUModel,
-				CpuModelName:    machineInfo.CPUModelName,
-			},
-			Status:               statusInfo.Status,
-			StatusOwner:          optionalOwner(statusInfo.Owner),
-			StatusChangedAt:      statusInfo.ChangedAt,
-			Capabilities:         optionalCapabilities(n.Capabilities()),
-			CreateSuccesses:      n.PlacementMetrics.SuccessCount(),
-			CreateFails:          n.PlacementMetrics.FailsCount(),
-			SandboxStartingCount: int(n.PlacementMetrics.InProgressCount()),
-			SandboxCount:         nodeMetrics.SandboxCount,
-			MaxSandboxes:         nodeMetrics.MaxSandboxes,
-			OutstandingWork:      nodeMetrics.OutstandingWork,
-			Version:              meta.Version,
-			Commit:               meta.Commit,
-			Metrics:              metrics,
-		})
+		result = append(result, nodemanager.APINode(n.ID, n.ClusterID, n.View(), n.CreateCounts()))
 	}
 
 	slices.SortFunc(result, func(i, j *api.Node) int {
@@ -71,54 +44,7 @@ func (o *Orchestrator) AdminNodeDetail(clusterID uuid.UUID, nodeID string) (*api
 		return nil, ErrNodeNotFound
 	}
 
-	meta := n.Metadata()
-	metrics := n.GetAPIMetric()
-	nodeMetrics := n.Metrics()
-	machineInfo := n.MachineInfo()
-	statusInfo := n.StatusInfo()
-
-	node := &api.NodeDetail{
-		Id:                n.ID,
-		ClusterID:         n.ClusterID.String(),
-		ServiceInstanceID: meta.ServiceInstanceID,
-		MachineInfo: api.MachineInfo{
-			CpuArchitecture: machineInfo.CPUArchitecture,
-			CpuFamily:       machineInfo.CPUFamily,
-			CpuModel:        machineInfo.CPUModel,
-			CpuModelName:    machineInfo.CPUModelName,
-		},
-		Status:          statusInfo.Status,
-		StatusOwner:     optionalOwner(statusInfo.Owner),
-		StatusChangedAt: statusInfo.ChangedAt,
-		Capabilities:    optionalCapabilities(n.Capabilities()),
-		CreateSuccesses: n.PlacementMetrics.SuccessCount(),
-		CreateFails:     n.PlacementMetrics.FailsCount(),
-		SandboxCount:    nodeMetrics.SandboxCount,
-		MaxSandboxes:    nodeMetrics.MaxSandboxes,
-		OutstandingWork: nodeMetrics.OutstandingWork,
-		Version:         meta.Version,
-		Commit:          meta.Commit,
-		Metrics:         metrics,
-	}
-
-	return node, nil
-}
-
-// An empty owner or capability list is left out of the JSON.
-func optionalOwner(owner string) *string {
-	if owner == "" {
-		return nil
-	}
-
-	return &owner
-}
-
-func optionalCapabilities(capabilities []string) *[]string {
-	if len(capabilities) == 0 {
-		return nil
-	}
-
-	return &capabilities
+	return nodemanager.APINodeDetail(n.ID, n.ClusterID, n.View(), n.CreateCounts()), nil
 }
 
 // AdminNodeSandboxes lists the sandboxes the node runs that the store

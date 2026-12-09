@@ -1,0 +1,1047 @@
+package handlers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/launchdarkly/go-sdk-common/v3/ldlog"
+	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
+	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric/noop"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/e2b-dev/infra/packages/api/internal/api"
+	"github.com/e2b-dev/infra/packages/api/internal/authservice"
+	snapshotcache "github.com/e2b-dev/infra/packages/api/internal/cache/snapshots"
+	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
+	"github.com/e2b-dev/infra/packages/api/internal/cfg"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
+	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
+	"github.com/e2b-dev/infra/packages/api/internal/middleware"
+	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
+	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
+	"github.com/e2b-dev/infra/packages/api/internal/pauselimit"
+	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	"github.com/e2b-dev/infra/packages/api/internal/utils"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
+	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
+	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
+	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
+	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/id"
+	sharedmiddleware "github.com/e2b-dev/infra/packages/shared/pkg/middleware"
+	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
+	redisreservations "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/reservations/redis"
+	sandboxredis "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/storage/redis"
+	sharedutils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
+)
+
+type holdRefusalStorage struct {
+	sandbox.Storage
+
+	refused  func()
+	removing chan context.Context
+	adds     atomic.Int32
+}
+
+func (s *holdRefusalStorage) Add(ctx context.Context, sbx sandbox.Sandbox) error {
+	s.adds.Add(1)
+
+	return s.Storage.Add(ctx, sbx)
+}
+
+func (s *holdRefusalStorage) BeginRemoving(ctx context.Context, teamID uuid.UUID, sandboxID string, opts sandbox.RemoveOpts) (sandbox.StateTransition, bool, error) {
+	if s.removing != nil {
+		select {
+		case s.removing <- ctx:
+		default:
+		}
+	}
+	transition, alreadyDone, err := s.Storage.BeginRemoving(ctx, teamID, sandboxID, opts)
+	if errors.Is(err, sandbox.ErrLifecycleHeld) && s.refused != nil {
+		s.refused()
+	}
+
+	return transition, alreadyDone, err
+}
+
+type killFixture struct {
+	expiryFixture
+
+	storage *holdRefusalStorage
+	team    *authtypes.Team
+}
+
+func newKillFixture(t *testing.T) killFixture {
+	t.Helper()
+
+	db := testutils.SetupDatabase(t)
+	redisClient := redis_utils.SetupInstance(t)
+	redisStorage, err := sandboxredis.NewStorage(redisClient, noop.NewMeterProvider())
+	require.NoError(t, err)
+	go redisStorage.Start(t.Context())
+	t.Cleanup(func() { redisStorage.Close(context.WithoutCancel(t.Context())) })
+	storage := &holdRefusalStorage{Storage: redisStorage}
+	store := sandbox.NewStore(storage, redisreservations.NewReservationStorage(redisClient, redisStorage.Notifier()), sandbox.Callbacks{
+		AsyncNewlyCreatedSandbox: func(context.Context, sandbox.Sandbox, sandbox.CreationMetadata) {},
+	})
+	sem, err := sharedutils.NewAdjustableSemaphore(10)
+	require.NoError(t, err)
+	authService, err := authservice.NewAuthService(t.Context(), redisClient, db.AuthDB, auth.ProviderConfig{}, http.DefaultClient)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, authService.Close(context.WithoutCancel(t.Context()))) })
+
+	tokens, err := sandbox.NewAccessTokenGenerator("test-seed")
+	require.NoError(t, err)
+	teamID := testutils.CreateTestTeam(t, db)
+	team, err := authService.GetTeamByID(t.Context(), teamID)
+	require.NoError(t, err)
+	// Tests change the team after the fixture; the service must read it again.
+	require.NoError(t, authService.InvalidateTeamCache(t.Context(), teamID))
+
+	return killFixture{
+		expiryFixture: expiryFixture{
+			db:    db,
+			store: store,
+			api: &APIStore{
+				redisClient:           redisClient,
+				authService:           authService,
+				sqlcDB:                db.SqlcClient,
+				orchestrator:          orchestrator.NewTestOrchestratorWithStore(store),
+				templateCache:         templatecache.NewTemplateCache(db.SqlcClient, redisClient),
+				snapshotCache:         snapshotcache.NewSnapshotCache(db.SqlcClient, redisClient),
+				snapshotBuildQuerySem: sem,
+				accessTokenGenerator:  tokens,
+			},
+			teamID: teamID,
+			base:   testutils.CreateTestTemplate(t, db, teamID),
+		},
+		storage: storage,
+		team:    team,
+	}
+}
+
+func (f killFixture) held(t *testing.T) string {
+	t.Helper()
+
+	sandboxID := "i" + id.Generate()
+	f.run(t, sandboxID)
+	sbx, err := f.store.Get(t.Context(), f.teamID, sandboxID)
+	require.NoError(t, err)
+	hold := sandbox.Hold{TeamID: f.teamID, SandboxID: sandboxID, ExecutionID: sbx.ExecutionID, SourceNodeID: sbx.NodeID, ID: uuid.NewString()}
+	require.NoError(t, f.store.HoldExecution(t.Context(), hold, time.Now().Add(time.Hour)))
+
+	return sandboxID
+}
+
+func requireAPIError(t *testing.T, err error, code int, msg string) {
+	t.Helper()
+
+	apiErr, ok := errors.AsType[*api.APIError](err)
+	require.True(t, ok, "%T: %v", err, err)
+	assert.Equal(t, code, apiErr.Code)
+	assert.Equal(t, msg, apiErr.ClientMsg)
+	assert.NotEmpty(t, err.Error())
+}
+
+func TestSandboxesKill(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a paused sandbox is deleted and stays claimed", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		sandboxID := f.pausedWithExpiry(t, time.Hour)
+
+		require.NoError(t, NewSandboxesService(f.api).Kill(t.Context(), f.teamID, sandboxID))
+		assert.True(t, f.resumeBlocked(t, sandboxID))
+		requireAPIError(t, NewSandboxesService(f.api).Kill(t.Context(), f.teamID, sandboxID), http.StatusNotFound, utils.SandboxNotFoundMsg(sandboxID))
+	})
+
+	t.Run("an unknown sandbox is not found", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		sandboxID := "i" + id.Generate()
+
+		requireAPIError(t, NewSandboxesService(f.api).Kill(t.Context(), f.teamID, sandboxID), http.StatusNotFound, utils.SandboxNotFoundMsg(sandboxID))
+	})
+
+	t.Run("another team's sandbox is not found and survives", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		sandboxID := f.pausedWithExpiry(t, time.Hour)
+
+		otherTeamID := testutils.CreateTestTeam(t, f.db)
+
+		requireAPIError(t, NewSandboxesService(f.api).Kill(t.Context(), otherTeamID, sandboxID), http.StatusNotFound, utils.SandboxNotFoundMsg(sandboxID))
+		require.NoError(t, NewSandboxesService(f.api).Kill(t.Context(), f.teamID, sandboxID))
+	})
+
+	t.Run("a held sandbox is a conflict", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		sandboxID := f.held(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		f.storage.refused = sync.OnceFunc(cancel)
+
+		requireAPIError(t, NewSandboxesService(f.api).Kill(ctx, f.teamID, sandboxID), http.StatusConflict, utils.SandboxLifecycleHeldMsg(sandboxID))
+		_, err := f.store.Get(t.Context(), f.teamID, sandboxID)
+		require.NoError(t, err)
+	})
+
+	t.Run("an invalid sandbox ID is a bad request", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+
+		requireAPIError(t, NewSandboxesService(f.api).Kill(t.Context(), f.teamID, "a-b-c"), http.StatusBadRequest, "Invalid sandbox ID")
+	})
+}
+
+func TestSandboxesCoreContext(t *testing.T) {
+	t.Parallel()
+
+	f := newKillFixture(t)
+	sandboxID := f.held(t)
+	team := f.team
+	source := ldtestdata.DataSource()
+	source.Update(source.Flag(featureflags.LocalhostForwardingControlFlag.Key()).VariationForAll(false).VariationForKey(featureflags.TeamKind, f.teamID.String(), true))
+	source.Update(source.Flag(featureflags.NodesSchedulingAPIFlag.Key()).VariationForAll(false).VariationForKey(featureflags.ClusterKind, clusters.WithClusterFallback(team.ClusterID).String(), true))
+	flags, err := featureflags.NewClientWithDatasource(source)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, flags.Close(context.WithoutCancel(t.Context()))) })
+	f.storage.removing = make(chan context.Context, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.storage.refused = sync.OnceFunc(cancel)
+
+	called := time.Now()
+	requireAPIError(t, NewSandboxesService(f.api).Kill(ctx, f.teamID, sandboxID), http.StatusConflict, utils.SandboxLifecycleHeldMsg(sandboxID))
+	returned := time.Now()
+	coreCtx := <-f.storage.removing
+	deadline, ok := coreCtx.Deadline()
+	require.True(t, ok)
+	assert.False(t, deadline.Before(called.Add(cfg.RequestTimeout)))
+	assert.False(t, deadline.After(returned.Add(cfg.RequestTimeout)))
+	assert.True(t, flags.BoolFlag(coreCtx, featureflags.LocalhostForwardingControlFlag))
+	assert.True(t, flags.BoolFlag(coreCtx, featureflags.NodesSchedulingAPIFlag))
+}
+
+func TestSandboxesErrorsFormat(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, asError(t.Context(), nil))
+
+	clientOnly := &api.APIError{Code: http.StatusNotFound, ClientMsg: "Sandbox sbx not found"}
+	err := asError(t.Context(), clientOnly)
+	requireAPIError(t, err, http.StatusNotFound, "Sandbox sbx not found")
+	assert.Contains(t, err.Error(), "Sandbox sbx not found")
+	require.NoError(t, clientOnly.Err)
+
+	cause := errors.New("cause")
+	err = asError(t.Context(), &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error", Err: cause, Retryable: apierrors.CanRetry})
+	requireAPIError(t, err, http.StatusInternalServerError, "Error")
+	assert.Equal(t, "cause", err.Error())
+	apiErr, _ := errors.AsType[*api.APIError](err)
+	assert.Equal(t, apierrors.CanRetry, apiErr.Retryable)
+}
+
+func TestSandboxesErrorsAfterTheCallEnded(t *testing.T) {
+	t.Parallel()
+
+	ended, cancel := context.WithTimeoutCause(t.Context(), 0, sharedmiddleware.ErrRequestTimeout)
+	t.Cleanup(cancel)
+	<-ended.Done()
+	live := t.Context()
+
+	tests := []struct {
+		name     string
+		ended    bool
+		apiErr   *api.APIError
+		timedOut bool
+	}{
+		{name: "a server error after the call ended carries its cause", ended: true, apiErr: &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error waiting for sandbox to pause"}, timedOut: true},
+		{name: "a client error after the call ended does not", ended: true, apiErr: &api.APIError{Code: http.StatusNotFound, ClientMsg: "Sandbox sbx not found"}},
+		{name: "a server error in a live call does not", apiErr: &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := live
+			if tt.ended {
+				ctx = ended
+			}
+			apiErr, ok := errors.AsType[*api.APIError](asError(ctx, tt.apiErr))
+			require.True(t, ok)
+			assert.Equal(t, tt.apiErr.ClientMsg, apiErr.ClientMsg)
+			assert.Equal(t, tt.timedOut, errors.Is(apiErr.Err, sharedmiddleware.ErrRequestTimeout))
+		})
+	}
+}
+
+func TestSandboxesPause(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a running sandbox is paused with a memory snapshot", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		var opts sandbox.RemoveOpts
+		f.api.pauseBackendOverride = pauseBackendStub{opts: &opts}
+
+		require.NoError(t, NewSandboxesService(f.api).Pause(t.Context(), f.teamID, "i"+id.Generate()))
+		assert.Equal(t, sandbox.StateActionPause, opts.Action)
+		assert.True(t, opts.WaitForLifecycleHold)
+		assert.False(t, opts.FilesystemOnly)
+		assert.False(t, opts.RequireEnvdHealthy)
+	})
+
+	t.Run("a paused sandbox is a conflict", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		sandboxID := f.pausedWithExpiry(t, time.Hour)
+
+		requireAPIError(t, NewSandboxesService(f.api).Pause(t.Context(), f.teamID, sandboxID), http.StatusConflict, "Error pausing sandbox - sandbox '"+sandboxID+"' is already paused")
+	})
+
+	t.Run("a rate limit that targets the team applies", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		source := ldtestdata.DataSource()
+		source.Update(source.Flag(featureflags.SandboxPauseRateLimitFlag.Key()).
+			Variations(ldvalue.Null(), ldvalue.CopyArbitraryValue(map[string]int{"limit": 1, "period_s": 60})).
+			FallthroughVariationIndex(0).
+			VariationIndexForKey(featureflags.TeamKind, f.teamID.String(), 1))
+		flags, err := featureflags.NewClientWithDatasource(source)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, flags.Close(context.WithoutCancel(t.Context()))) })
+		f.api.pauseLimiter, err = pauselimit.New(f.api.redisClient, flags, noop.NewMeterProvider())
+		require.NoError(t, err)
+		otherTeamID := testutils.CreateTestTeam(t, f.db)
+		sandboxID := "i" + id.Generate()
+
+		f.api.pauseBackendOverride = runningExecution("first")
+		require.NoError(t, NewSandboxesService(f.api).Pause(t.Context(), otherTeamID, sandboxID))
+		require.NoError(t, NewSandboxesService(f.api).Pause(t.Context(), f.teamID, sandboxID))
+		f.api.pauseBackendOverride = runningExecution("second")
+		require.NoError(t, NewSandboxesService(f.api).Pause(t.Context(), otherTeamID, sandboxID))
+		err = NewSandboxesService(f.api).Pause(t.Context(), f.teamID, sandboxID)
+		apiErr, ok := errors.AsType[*api.APIError](err)
+		require.True(t, ok, "%T: %v", err, err)
+		assert.Equal(t, http.StatusTooManyRequests, apiErr.Code)
+		var delayed interface{ RetryAfter() time.Duration }
+		require.ErrorAs(t, apiErr.Err, &delayed)
+		assert.Positive(t, delayed.RetryAfter())
+		assert.Equal(t, time.Duration(delayed.RetryAfter().Seconds())*time.Second, delayed.RetryAfter())
+	})
+}
+
+func (f killFixture) resumable(t *testing.T) *startRecorder {
+	t.Helper()
+
+	starts := &startRecorder{}
+	f.api.featureFlags = connectMemoryFlags(t, false)
+	f.api.resumeBackendOverride = notFoundResumeBackend{}
+	f.api.createBackendOverride, f.api.templateSpawnCounter = starts, testSpawnCounter(t)
+
+	return starts
+}
+
+func TestSandboxesResume(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a paused sandbox is resumed for the timeout", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		starts := f.resumable(t)
+		sandboxID := f.pausedWithExpiry(t, time.Hour)
+
+		sbx, err := NewSandboxesService(f.api).Resume(t.Context(), f.teamID, sandboxID, 10*time.Minute)
+		require.NoError(t, err)
+		assert.Equal(t, sandboxID, sbx.SandboxID)
+		assert.Equal(t, sandboxes.StateRunning, sbx.State)
+		require.Equal(t, 1, starts.calls)
+		assert.True(t, starts.isResume)
+		assert.Equal(t, 10*time.Minute, starts.timeout)
+	})
+
+	t.Run("a zero timeout is the REST default", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		starts := f.resumable(t)
+		sandboxID := f.pausedWithExpiry(t, time.Hour)
+
+		_, err := NewSandboxesService(f.api).Resume(t.Context(), f.teamID, sandboxID, 0)
+		require.NoError(t, err)
+		assert.Equal(t, sandbox.SandboxTimeoutDefault, starts.timeout)
+	})
+
+	t.Run("an unknown sandbox is not found", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		starts := f.resumable(t)
+		sandboxID := "i" + id.Generate()
+
+		_, err := NewSandboxesService(f.api).Resume(t.Context(), f.teamID, sandboxID, 0)
+		requireAPIError(t, err, http.StatusNotFound, utils.SandboxNotFoundMsg(sandboxID))
+		assert.Equal(t, utils.SandboxNotFoundMsg(sandboxID), err.Error())
+		assert.Zero(t, starts.calls)
+	})
+}
+
+func (f killFixture) creatable(t *testing.T) (*coreCreateStart, string, string) {
+	t.Helper()
+
+	ctx := t.Context()
+	flags, err := featureflags.NewClientWithLogLevel("", "", "", ldlog.Error)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, flags.Close(context.WithoutCancel(ctx))) })
+	tokens, err := sandbox.NewAccessTokenGenerator("test-seed")
+	require.NoError(t, err)
+	start := &coreCreateStart{}
+	f.api.featureFlags, f.api.accessTokenGenerator = flags, tokens
+	f.api.createBackendOverride, f.api.templateSpawnCounter = start, testSpawnCounter(t)
+
+	teamSlug := testutils.GetTeamSlug(t, ctx, f.db, f.teamID)
+	templateID := createTestTemplate(ctx, t, f.db, f.teamID)
+	createTestTemplateAliasWithName(ctx, t, f.db, templateID, "seam-create", &teamSlug)
+	buildID := testutils.CreateTestBuild(t, ctx, f.db, templateID, dbtypes.BuildStatusGroupReady)
+	require.NoError(t, f.db.SqlcClient.TestsRawSQL(ctx, "UPDATE public.env_builds SET envd_version = '0.5.0' WHERE id = $1", buildID))
+	testutils.CreateTestBuildAssignment(t, ctx, f.db, templateID, buildID, id.DefaultTag)
+
+	return start, templateID, id.WithNamespace(teamSlug, "seam-create")
+}
+
+func TestSandboxesCreate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a sandbox is created with the request", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, templateID, ref := f.creatable(t)
+
+		sbx, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{
+			TemplateID: ref,
+			Timeout:    2 * time.Minute,
+			Metadata:   map[string]string{"owner": "seam"},
+			EnvVars:    map[string]string{"FOO": "bar"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, start.calls)
+		assert.True(t, strings.HasPrefix(sbx.SandboxID, InstanceIDPrefix))
+		assert.Equal(t, templateID, sbx.TemplateID)
+		assert.Equal(t, "0.5.0", sbx.EnvdVersion)
+		assert.Equal(t, sandboxes.StateRunning, sbx.State)
+		assert.Equal(t, 2*time.Minute, start.timeout)
+		assert.Equal(t, map[string]string{"owner": "seam"}, start.data.Metadata)
+		assert.Equal(t, map[string]string{"FOO": "bar"}, start.data.EnvVars)
+	})
+
+	t.Run("a zero request takes the REST defaults", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, ref := f.creatable(t)
+
+		_, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: ref})
+		require.NoError(t, err)
+		assert.Equal(t, sandbox.SandboxTimeoutDefault, start.timeout)
+		assert.Nil(t, start.data.Metadata)
+		assert.Nil(t, start.data.EnvVars)
+	})
+
+	t.Run("a project's localhost forwarding default applies when the control flag targets the team", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, templateID, ref := f.creatable(t)
+		require.NoError(t, f.db.SqlcClient.TestsRawSQL(t.Context(), "UPDATE public.env_builds SET envd_version = $2 WHERE id IN (SELECT build_id FROM public.env_build_assignments WHERE env_id = $1)", templateID, sharedutils.MinEnvdVersionForExposeLocalhostPorts))
+		require.NoError(t, f.db.SqlcClient.TestsRawSQL(t.Context(), "INSERT INTO projection.project_settings (project_id, revision, sandbox_default_expose_localhost_ports) VALUES ($1, 1, false)", f.teamID))
+		source := ldtestdata.DataSource()
+		source.Update(source.Flag(featureflags.LocalhostForwardingControlFlag.Key()).VariationForAll(false).VariationForKey(featureflags.TeamKind, f.teamID.String(), true))
+		flags, err := featureflags.NewClientWithDatasource(source)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, flags.Close(context.WithoutCancel(t.Context()))) })
+		f.api.featureFlags = flags
+
+		_, err = NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: ref})
+		require.NoError(t, err)
+		require.NotNil(t, start.data.Network)
+		require.NotNil(t, start.data.Network.Ingress)
+		require.NotNil(t, start.data.Network.Ingress.ExposeLocalhostPorts)
+		assert.False(t, *start.data.Network.Ingress.ExposeLocalhostPorts)
+	})
+
+	t.Run("an unknown template is not found", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, _ := f.creatable(t)
+
+		_, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: "missing-" + uuid.NewString()})
+		apiErr, ok := errors.AsType[*api.APIError](err)
+		require.True(t, ok, "%T: %v", err, err)
+		assert.Equal(t, http.StatusNotFound, apiErr.Code)
+		require.ErrorIs(t, apiErr.Err, sandboxes.ErrTemplateRefused)
+		assert.Zero(t, start.calls)
+	})
+}
+
+func (f killFixture) startable(t *testing.T) (string, *sandbox.AccessTokenGenerator) {
+	t.Helper()
+
+	_, templateID, ref := f.creatable(t)
+	require.NoError(t, f.db.SqlcClient.TestsRawSQL(t.Context(), "UPDATE public.env_builds SET total_disk_size_mb = 1024 WHERE env_id = $1", templateID))
+	f.api.createBackendOverride = nil
+	f.api.orchestrator = orchestrator.NewTestOrchestratorWithNode(f.store, f.api.featureFlags, f.api.accessTokenGenerator)
+
+	return ref, f.api.accessTokenGenerator
+}
+
+func TestSandboxesCreateKey(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a retry with the key and request answers the recorded sandbox and starts nothing", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		ref, _ := f.startable(t)
+		service := NewSandboxesService(f.api)
+		req := sandboxes.CreateSandboxRequest{Key: "start-1", TemplateID: ref, Timeout: 2 * time.Minute, AllowPublicTraffic: new(false)}
+
+		first, err := service.Create(t.Context(), f.teamID, req)
+		require.NoError(t, err)
+		retry, err := service.Create(t.Context(), f.teamID, req)
+		require.NoError(t, err)
+
+		assert.True(t, strings.HasPrefix(first.SandboxID, InstanceIDPrefix))
+		assert.NotEmpty(t, first.EnvdAccessToken)
+		assert.NotEmpty(t, first.TrafficAccessToken)
+		assert.Equal(t, sandboxes.StateRunning, first.State)
+		assert.True(t, first.EndTime.Equal(retry.EndTime), "%s != %s", first.EndTime, retry.EndTime)
+		first.EndTime, retry.EndTime = time.Time{}, time.Time{}
+		assert.Equal(t, first, retry)
+		assert.Equal(t, int32(1), f.storage.adds.Load())
+	})
+
+	t.Run("parallel creates with one key start one sandbox", func(t *testing.T) {
+		t.Parallel()
+
+		const creates = 8
+		f := newKillFixture(t)
+		ref, _ := f.startable(t)
+		service := NewSandboxesService(f.api)
+
+		results := make([]sandboxes.Sandbox, creates)
+		errs := make([]error, creates)
+		var group errgroup.Group
+		for i := range creates {
+			group.Go(func() error {
+				results[i], errs[i] = service.Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{Key: "start-1", TemplateID: ref})
+
+				return nil
+			})
+		}
+		require.NoError(t, group.Wait())
+
+		sandboxID := ""
+		for i, err := range errs {
+			if err != nil {
+				requireIdempotencyError(t, err, http.StatusConflict, "idempotency_in_progress")
+
+				continue
+			}
+			if sandboxID == "" {
+				sandboxID = results[i].SandboxID
+			}
+			assert.Equal(t, sandboxID, results[i].SandboxID)
+		}
+		assert.NotEmpty(t, sandboxID)
+		assert.Equal(t, int32(1), f.storage.adds.Load())
+	})
+
+	t.Run("the key with a different request is a mismatch", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		ref, _ := f.startable(t)
+		service := NewSandboxesService(f.api)
+
+		_, err := service.Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{Key: "start-1", TemplateID: ref})
+		require.NoError(t, err)
+		_, err = service.Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{Key: "start-1", TemplateID: ref, Timeout: time.Minute})
+		requireIdempotencyError(t, err, http.StatusConflict, "idempotency_request_mismatch")
+		assert.Equal(t, int32(1), f.storage.adds.Load())
+	})
+
+	t.Run("a retryable failure runs again", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, ref := f.creatable(t)
+		start.err = &api.APIError{Code: http.StatusServiceUnavailable, ClientMsg: "busy", Err: errors.New("busy"), Retryable: apierrors.CanRetry}
+		service := NewSandboxesService(f.api)
+		req := sandboxes.CreateSandboxRequest{Key: "start-1", TemplateID: ref}
+
+		_, err := service.Create(t.Context(), f.teamID, req)
+		requireAPIError(t, err, http.StatusServiceUnavailable, "busy")
+		start.err = nil
+		_, err = service.Create(t.Context(), f.teamID, req)
+		require.NoError(t, err)
+		assert.Equal(t, 2, start.calls)
+	})
+
+	t.Run("a create after the record expires starts a new sandbox", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		ref, _ := f.startable(t)
+		service := NewSandboxesService(f.api)
+		req := sandboxes.CreateSandboxRequest{Key: "start-1", TemplateID: ref}
+
+		first, err := service.Create(t.Context(), f.teamID, req)
+		require.NoError(t, err)
+		deleted, err := f.api.redisClient.Del(t.Context(), idempotency.RecordKey(f.teamID.String(), "start-1")).Result()
+		require.NoError(t, err)
+		require.Equal(t, int64(1), deleted)
+
+		second, err := service.Create(t.Context(), f.teamID, req)
+		require.NoError(t, err)
+		assert.NotEqual(t, first.SandboxID, second.SandboxID)
+		assert.Equal(t, int32(2), f.storage.adds.Load())
+	})
+
+	t.Run("a retry of a template refusal answers the refusal", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, _ := f.creatable(t)
+		service := NewSandboxesService(f.api)
+		req := sandboxes.CreateSandboxRequest{Key: "start-1", TemplateID: "missing-" + uuid.NewString()}
+
+		_, firstErr := service.Create(t.Context(), f.teamID, req)
+		_, retryErr := service.Create(t.Context(), f.teamID, req)
+
+		for _, err := range []error{firstErr, retryErr} {
+			apiErr, ok := errors.AsType[*api.APIError](err)
+			require.True(t, ok, "%T: %v", err, err)
+			assert.Equal(t, http.StatusNotFound, apiErr.Code)
+			require.ErrorIs(t, apiErr.Err, sandboxes.ErrTemplateRefused)
+		}
+		first, _ := errors.AsType[*api.APIError](firstErr)
+		retry, _ := errors.AsType[*api.APIError](retryErr)
+		assert.Equal(t, first.ClientMsg, retry.ClientMsg)
+		assert.Equal(t, first.ErrorCode, retry.ErrorCode)
+		assert.Equal(t, first.Retryable, retry.Retryable)
+		assert.Zero(t, start.calls)
+	})
+
+	t.Run("an empty key starts a sandbox per create", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		ref, _ := f.startable(t)
+		service := NewSandboxesService(f.api)
+
+		first, err := service.Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: ref})
+		require.NoError(t, err)
+		second, err := service.Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: ref})
+		require.NoError(t, err)
+		assert.NotEqual(t, first.SandboxID, second.SandboxID)
+		assert.Equal(t, int32(2), f.storage.adds.Load())
+	})
+
+	t.Run("a key the REST header refuses is a bad request", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, ref := f.creatable(t)
+
+		for _, key := range []string{"Start-1", "start_1", "start/1", strings.Repeat("k", 256)} {
+			_, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{Key: key, TemplateID: ref})
+			apiErr, ok := errors.AsType[*api.APIError](err)
+			require.True(t, ok, "%T: %v", err, err)
+			assert.Equal(t, http.StatusBadRequest, apiErr.Code, key)
+		}
+		assert.Zero(t, start.calls)
+	})
+
+	t.Run("a keyed create is refused when idempotency is misconfigured", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, ref := f.creatable(t)
+		source := ldtestdata.DataSource()
+		source.Update(source.Flag(featureflags.APIIdempotencyTTLSeconds.Key()).ValueForAll(ldvalue.Int(0)))
+		flags, err := featureflags.NewClientWithDatasource(source)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, flags.Close(context.WithoutCancel(t.Context()))) })
+		f.api.featureFlags = flags
+
+		_, err = NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{Key: "start-1", TemplateID: ref})
+		requireAPIError(t, err, http.StatusServiceUnavailable, "Request result is unavailable; retry with the same Idempotency-Key")
+		apiErr, _ := errors.AsType[*api.APIError](err)
+		assert.Equal(t, apierrors.NoRetry, apiErr.Retryable)
+		assert.Zero(t, start.calls)
+	})
+}
+
+func requireIdempotencyError(t *testing.T, err error, code int, errorCode string) {
+	t.Helper()
+
+	apiErr, ok := errors.AsType[*api.APIError](err)
+	require.True(t, ok, "%T: %v", err, err)
+	assert.Equal(t, code, apiErr.Code)
+	assert.Equal(t, errorCode, apiErr.ErrorCode)
+}
+
+func TestSandboxesCreateNetwork(t *testing.T) {
+	t.Parallel()
+
+	t.Run("public traffic disallowed answers the sandbox's traffic token", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		ref, tokens := f.startable(t)
+
+		sbx, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: ref, AllowPublicTraffic: new(false)})
+		require.NoError(t, err)
+		want, err := tokens.GenerateTrafficAccessToken(sbx.SandboxID)
+		require.NoError(t, err)
+		assert.Equal(t, want, sbx.TrafficAccessToken)
+	})
+
+	t.Run("public traffic allowed answers no traffic token", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		ref, _ := f.startable(t)
+
+		sbx, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: ref, AllowPublicTraffic: new(true)})
+		require.NoError(t, err)
+		assert.Empty(t, sbx.TrafficAccessToken)
+	})
+
+	t.Run("the network options reach the start", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, ref := f.creatable(t)
+
+		_, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: ref, AllowInternetAccess: new(false), AllowPublicTraffic: new(false)})
+		require.NoError(t, err)
+		assert.Equal(t, new(false), start.data.AllowInternetAccess)
+		require.NotNil(t, start.data.Network)
+		assert.Equal(t, new(false), start.data.Network.Ingress.AllowPublicAccess)
+	})
+
+	t.Run("unset network options are the REST default", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, ref := f.creatable(t)
+
+		_, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: ref})
+		require.NoError(t, err)
+		assert.Nil(t, start.data.AllowInternetAccess)
+		assert.Nil(t, start.data.Network)
+	})
+}
+
+func TestSandboxesCheckTemplate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a template resolves and nothing starts", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, templateID, ref := f.creatable(t)
+
+		tmpl, err := NewSandboxesService(f.api).CheckTemplate(t.Context(), f.teamID, ref)
+		require.NoError(t, err)
+		assert.Equal(t, sandboxes.Template{ID: templateID, EnvdVersion: "0.5.0"}, tmpl)
+		assert.Zero(t, start.calls)
+	})
+
+	t.Run("an unknown template is refused as not found", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, _ := f.creatable(t)
+
+		_, err := NewSandboxesService(f.api).CheckTemplate(t.Context(), f.teamID, "missing-"+uuid.NewString())
+		apiErr, ok := errors.AsType[*api.APIError](err)
+		require.True(t, ok, "%T: %v", err, err)
+		assert.Equal(t, http.StatusNotFound, apiErr.Code)
+		require.ErrorIs(t, apiErr.Err, sandboxes.ErrTemplateRefused)
+		assert.Zero(t, start.calls)
+	})
+
+	t.Run("an unknown team is not found", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, ref := f.creatable(t)
+
+		_, err := NewSandboxesService(f.api).CheckTemplate(t.Context(), uuid.New(), ref)
+		requireAPIError(t, err, http.StatusNotFound, "Team not found")
+		assert.Zero(t, start.calls)
+	})
+}
+
+func TestCheckTemplate_InheritedSizeAsCreate(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		build     string
+		errorCode string
+	}{
+		{
+			name:      "an inherited memory above the team limit",
+			build:     "UPDATE public.env_builds SET ram_mb = 1024, max_ram_mb = 4096, start_memory_mb = 3072, envd_version = '0.11.0' WHERE env_id IN (SELECT id FROM public.envs WHERE team_id = $1)",
+			errorCode: "sandbox_memory_team_limit",
+		},
+		{
+			name:      "an inherited cpuCount above the template's maximum",
+			build:     "UPDATE public.env_builds SET vcpu = 4, max_vcpu = 2 WHERE env_id IN (SELECT id FROM public.envs WHERE team_id = $1)",
+			errorCode: "sandbox_cpu_count_out_of_range",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newKillFixture(t)
+			ref, _ := f.startable(t)
+			require.NoError(t, f.db.SqlcClient.TestsRawSQL(t.Context(), tt.build, f.teamID))
+			team := *f.team
+			limits := *team.Limits
+			limits.MaxRamMb = 2048
+			team.Limits = &limits
+
+			_, _, checkErr := f.api.checkTemplate(t.Context(), &team, ref)
+			_, createErr := f.api.createSandbox(t.Context(), &team, createSandboxParams{NewSandbox: api.NewSandbox{TemplateID: ref}})
+			require.NotNil(t, checkErr)
+			require.NotNil(t, createErr)
+			assert.Equal(t, tt.errorCode, checkErr.ErrorCode, checkErr.ClientMsg)
+			assert.Equal(t, createErr.Code, checkErr.Code)
+			assert.Equal(t, createErr.ClientMsg, checkErr.ClientMsg)
+			assert.Equal(t, createErr.ErrorCode, checkErr.ErrorCode)
+			require.ErrorIs(t, checkErr.Err, sandboxes.ErrTemplateRefused)
+			require.ErrorIs(t, createErr.Err, sandboxes.ErrTemplateRefused)
+			assert.Zero(t, f.storage.adds.Load())
+		})
+	}
+}
+
+func TestSandboxResult(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   *api.Sandbox
+		want sandboxes.Sandbox
+	}{
+		{
+			name: "absent optional fields are empty",
+			in:   &api.Sandbox{SandboxID: "isandbox", TemplateID: "base", EnvdVersion: "0.5.0"},
+			want: sandboxes.Sandbox{SandboxID: "isandbox", TemplateID: "base", EnvdVersion: "0.5.0", State: sandboxes.StateRunning},
+		},
+		{
+			name: "present optional fields are copied",
+			in:   &api.Sandbox{SandboxID: "isandbox", EnvdAccessToken: new("envd"), TrafficAccessToken: new("traffic"), Domain: new("example.test")},
+			want: sandboxes.Sandbox{SandboxID: "isandbox", EnvdAccessToken: "envd", TrafficAccessToken: "traffic", Domain: "example.test", State: sandboxes.StateRunning},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, sandboxResult(tt.in))
+		})
+	}
+}
+
+func deleteSandbox(t *testing.T, f killFixture, sandboxID string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) { auth.SetTeamInfoForTest(t, c, f.team) }, middleware.EnforceBlockedTeam())
+	r.DELETE("/sandboxes/:sandboxID", func(c *gin.Context) { f.api.DeleteSandboxesSandboxID(c, c.Param("sandboxID")) })
+	recorder := httptest.NewRecorder()
+	r.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/sandboxes/"+sandboxID, nil))
+
+	return recorder
+}
+
+func errorMessage(t *testing.T, recorder *httptest.ResponseRecorder) string {
+	t.Helper()
+
+	var apiErr api.Error
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &apiErr))
+
+	return apiErr.Message
+}
+
+func TestDeleteSandboxesSandboxID(t *testing.T) {
+	t.Parallel()
+
+	f := newKillFixture(t)
+	sandboxID := f.pausedWithExpiry(t, time.Hour)
+
+	recorder := deleteSandbox(t, f, sandboxID)
+	require.Equal(t, http.StatusNoContent, recorder.Code)
+	assert.Empty(t, recorder.Body.String())
+	assert.True(t, f.resumeBlocked(t, sandboxID))
+
+	recorder = deleteSandbox(t, f, sandboxID)
+	require.Equal(t, http.StatusNotFound, recorder.Code)
+	assert.Equal(t, utils.SandboxNotFoundMsg(sandboxID), errorMessage(t, recorder))
+
+	recorder = deleteSandbox(t, f, "a-b-c")
+	require.Equal(t, http.StatusBadRequest, recorder.Code)
+}
+
+func TestSandboxesTeam(t *testing.T) {
+	t.Parallel()
+
+	t.Run("an unknown team is not found", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		sandboxID := f.pausedWithExpiry(t, time.Hour)
+
+		requireAPIError(t, NewSandboxesService(f.api).Kill(t.Context(), uuid.New(), sandboxID), http.StatusNotFound, "Team not found")
+	})
+
+	for name, tc := range map[string]struct {
+		update string
+		msg    string
+	}{
+		"banned":  {"UPDATE public.teams SET is_banned = true WHERE id = $1", "team is banned"},
+		"blocked": {"UPDATE public.teams SET is_blocked = true, blocked_reason = 'unpaid' WHERE id = $1", "team is blocked: unpaid"},
+	} {
+		t.Run("a "+name+" team is refused to start, extend or pause a sandbox as REST refuses it", func(t *testing.T) {
+			t.Parallel()
+
+			f := newKillFixture(t)
+			starts := f.resumable(t)
+			var pauseOpts sandbox.RemoveOpts
+			f.api.pauseBackendOverride = pauseBackendStub{opts: &pauseOpts}
+			running := "i" + id.Generate()
+			f.run(t, running)
+			before, err := f.store.Get(t.Context(), f.teamID, running)
+			require.NoError(t, err)
+			paused := f.pausedWithExpiry(t, time.Hour)
+			require.NoError(t, f.db.AuthDB.TestsRawSQL(t.Context(), tc.update, f.teamID))
+			service := NewSandboxesService(f.api)
+
+			for _, call := range []struct {
+				route, path string
+				call        func() error
+			}{
+				{"/sandboxes", "/sandboxes", func() error {
+					_, err := service.Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: f.base})
+
+					return err
+				}},
+				{"/sandboxes", "/sandboxes", func() error {
+					_, err := service.Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{Key: "start-1", TemplateID: f.base})
+
+					return err
+				}},
+				{"/sandboxes", "/sandboxes", func() error {
+					_, err := service.CheckTemplate(t.Context(), f.teamID, f.base)
+
+					return err
+				}},
+				{"/sandboxes/:sandboxID/resume", "/sandboxes/" + paused + "/resume", func() error {
+					_, err := service.Resume(t.Context(), f.teamID, paused, 0)
+
+					return err
+				}},
+				{"/sandboxes/:sandboxID/timeout", "/sandboxes/" + running + "/timeout", func() error {
+					_, err := service.SetTimeout(t.Context(), f.teamID, running, 2*time.Hour)
+
+					return err
+				}},
+				{"/sandboxes/:sandboxID/pause", "/sandboxes/" + running + "/pause", func() error {
+					return service.Pause(t.Context(), f.teamID, running)
+				}},
+			} {
+				recorder := restTeamRequest(t, f, http.MethodPost, call.route, call.path)
+				require.Equal(t, http.StatusForbidden, recorder.Code, call.route)
+				err := call.call()
+				requireAPIError(t, err, recorder.Code, errorMessage(t, recorder))
+				requireAPIError(t, err, http.StatusForbidden, tc.msg)
+				apiErr, _ := errors.AsType[*api.APIError](err)
+				require.ErrorIs(t, apiErr.Err, sandboxes.ErrTeamBlocked, call.route)
+			}
+			assert.Zero(t, starts.calls)
+			assert.Zero(t, f.api.redisClient.Exists(t.Context(), idempotency.RecordKey(f.teamID.String(), "start-1")).Val())
+			assert.Zero(t, pauseOpts)
+			after, err := f.store.Get(t.Context(), f.teamID, running)
+			require.NoError(t, err)
+			assert.Equal(t, sandbox.StateRunning, after.State)
+			assert.True(t, after.EndTime.Equal(before.EndTime))
+		})
+
+		t.Run("a "+name+" team is served to kill and read a sandbox", func(t *testing.T) {
+			t.Parallel()
+
+			f := newKillFixture(t)
+			running, _ := f.runWith(t, nil, nil)
+			paused := f.pausedWithExpiry(t, time.Hour)
+			require.NoError(t, f.db.AuthDB.TestsRawSQL(t.Context(), tc.update, f.teamID))
+			service := NewSandboxesService(f.api)
+
+			assert.Equal(t, http.StatusNoContent, restTeamRequest(t, f, http.MethodGet, "/sandboxes/:sandboxID", "/sandboxes/"+running).Code)
+			sbx, err := service.Get(t.Context(), f.teamID, running)
+			require.NoError(t, err)
+			assert.Equal(t, running, sbx.SandboxID)
+
+			assert.Equal(t, http.StatusNoContent, restTeamRequest(t, f, http.MethodDelete, "/sandboxes/:sandboxID", "/sandboxes/"+paused).Code)
+			require.NoError(t, service.Kill(t.Context(), f.teamID, paused))
+			assert.True(t, f.resumeBlocked(t, paused))
+		})
+	}
+}
+
+func restTeamRequest(t *testing.T, f killFixture, method, route, path string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	team, err := f.api.authService.GetTeamByIDIncludingBanned(t.Context(), f.teamID)
+	require.NoError(t, err)
+	r := gin.New()
+	r.Use(func(c *gin.Context) { auth.SetTeamInfoForTest(t, c, team) }, middleware.EnforceBannedTeam(), middleware.EnforceBlockedTeam())
+	r.Handle(method, route, func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	recorder := httptest.NewRecorder()
+	r.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), method, path, nil))
+
+	return recorder
+}

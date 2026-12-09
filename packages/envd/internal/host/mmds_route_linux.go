@@ -30,7 +30,7 @@ func PinMMDSRoute(ctx context.Context) error {
 	}
 	defer pinMMDSSem.Release(1)
 
-	rule := []string{"-d", "169.254.169.254", "-p", "tcp", "--dport", "80", "-j", "RETURN"}
+	rule := []string{"-d", MMDSAddress, "-p", "tcp", "--dport", "80", "-j", "RETURN"}
 	for _, chain := range []string{"PREROUTING", "OUTPUT"} {
 		// -D fails when the rule is absent (exit 1, expected on first run);
 		// nothing actionable to log.

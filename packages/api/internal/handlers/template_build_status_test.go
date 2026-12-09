@@ -11,9 +11,9 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/clusters"
+	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
+	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
-	dbtypes "github.com/e2b-dev/infra/packages/db/pkg/types"
-	"github.com/e2b-dev/infra/packages/db/queries"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 )
 
@@ -31,7 +31,7 @@ func TestTemplateBuildStatusLogsStayEmptyWithoutABuildVersion(t *testing.T) {
 	require.NoError(t, db.SqlcClient.FinishTemplateBuild(t.Context(), queries.FinishTemplateBuildParams{
 		BuildID: buildID, StatusGroup: dbtypes.BuildStatusGroupReady,
 	}))
-	store.clusters = clusters.NewTestPool(clusters.NewCluster(consts.LocalClusterID, nil, "", nil, nil, &originalClusterLogs{}))
+	store.clusters = clusters.NewTestPool(clusters.NewCluster(consts.LocalClusterID, nil, "", nil, &originalClusterLogs{}))
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)

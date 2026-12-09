@@ -20,6 +20,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/envd"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/metrics"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/cache"
 	"github.com/e2b-dev/infra/packages/shared/pkg/dockerhub"
@@ -76,6 +77,7 @@ func New(
 	templatePersistence storage.StorageProvider,
 	buildPersistence storage.StorageProvider,
 	uploads *sandbox.Uploads,
+	pullerOpts ...oci.PullerOption,
 ) (s *ServerStore, e error) {
 	logger.Info(ctx, "Initializing template manager")
 
@@ -125,7 +127,8 @@ func New(
 		}
 	}()
 
-	dockerhubRepository, err := dockerhub.GetRemoteRepository(ctx)
+	proxyTransport := oci.NewPuller(nil, pullerOpts...).Transport()
+	dockerhubRepository, err := dockerhub.GetRemoteRepository(ctx, dockerhub.WithTransport(proxyTransport))
 	if err != nil {
 		return nil, fmt.Errorf("error getting docker remote repository provider: %w", err)
 	}
@@ -144,7 +147,7 @@ func New(
 		sandboxFactory,
 		templatePersistence,
 		buildPersistence,
-		dockerhubRepository,
+		oci.NewPuller(dockerhubRepository, oci.WithTransport(proxyTransport)),
 		proxy,
 		sandboxFactory.Sandboxes,
 		templateCache,

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -18,19 +19,22 @@ import (
 type AWSRemoteRepository struct {
 	repositoryURL string
 	client        *ecr.Client
+	transport     http.RoundTripper
 }
 
-func NewAWSRemoteRepository(ctx context.Context, repositoryURL string) (*AWSRemoteRepository, error) {
+func NewAWSRemoteRepository(ctx context.Context, repositoryURL string, opts ...Option) (*AWSRemoteRepository, error) {
 	cfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	client := ecr.NewFromConfig(cfg)
+	repoCfg := applyRepoOptions(opts)
 
 	return &AWSRemoteRepository{
 		repositoryURL: repositoryURL,
 		client:        client,
+		transport:     repoCfg.transport,
 	}, nil
 }
 
@@ -50,7 +54,16 @@ func (g *AWSRemoteRepository) GetImage(ctx context.Context, tag string, platform
 		return nil, fmt.Errorf("error getting auth token: %w", err)
 	}
 
-	img, err := remote.Image(ref, remote.WithAuth(authToken), remote.WithPlatform(platform))
+	remoteOpts := []remote.Option{
+		remote.WithContext(ctx),
+		remote.WithAuth(authToken),
+		remote.WithPlatform(platform),
+	}
+	if g.transport != nil {
+		remoteOpts = append(remoteOpts, remote.WithTransport(g.transport))
+	}
+
+	img, err := remote.Image(ref, remoteOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("error pulling image: %w", err)
 	}

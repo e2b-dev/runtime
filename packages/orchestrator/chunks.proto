@@ -44,6 +44,9 @@ message ReadAtBuildSeekableRequest {
   string name = 2;
   int64 offset = 3;
   int64 length = 4;
+  // background marks a read of a migration checkpoint no guest waits on,
+  // which the peer may delay under its bandwidth limit for such reads.
+  bool background = 5;
 }
 
 message ReadAtBuildSeekableResponse {
@@ -64,6 +67,23 @@ message GetBuildBlobResponse {
   PeerAvailability availability = 2;
 }
 
+// ConfirmCheckpointCopiedRequest tells the peer holding a migration
+// checkpoint that the caller holds every byte of it locally, or that the
+// caller's execution of it ended before that.
+message ConfirmCheckpointCopiedRequest {
+  string build_id = 1;
+  // execution_stopped reports that the caller stopped the execution it
+  // restored from the checkpoint before it copied every byte, joined its
+  // reads and saw its VM process end: nothing will read the checkpoint for
+  // it any more.
+  bool execution_stopped = 2;
+}
+
+message ConfirmCheckpointCopiedResponse {}
+
+// A build this peer holds as a migration checkpoint is served from the
+// checkpoint's own files: a failed read of it ends with a status, never with
+// an availability flag.
 service ChunkService {
   // GetBuildFileSize returns the total size of a seekable diff file (memfile, rootfs.ext4).
   rpc GetBuildFileSize(GetBuildFileSizeRequest) returns (GetBuildFileSizeResponse);
@@ -73,4 +93,9 @@ service ChunkService {
   rpc ReadAtBuildSeekable(ReadAtBuildSeekableRequest) returns (stream ReadAtBuildSeekableResponse);
   // GetBuildBlob streams an entire blob file (snapfile, metadata, headers).
   rpc GetBuildBlob(GetBuildBlobRequest) returns (stream GetBuildBlobResponse);
+  // ConfirmCheckpointCopied records that the target copied the migration
+  // checkpoint of the build. A repeat succeeds. A build this peer does not
+  // hold, and did not hold recently, as a checkpoint changes nothing and
+  // fails with FailedPrecondition.
+  rpc ConfirmCheckpointCopied(ConfirmCheckpointCopiedRequest) returns (ConfirmCheckpointCopiedResponse);
 }

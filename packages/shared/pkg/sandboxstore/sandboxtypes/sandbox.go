@@ -97,6 +97,9 @@ type Sandbox struct {
 	TotalDiskSizeMB   int64             `json:"totalDiskSizeMB"`
 	RamMB             int64             `json:"ramMB"`
 	MemoryMB          int64             `json:"memoryMB,omitempty"`
+	// MaxVCpu and MaxMemoryMB are the build's resize limits; 0 for a fixed size.
+	MaxVCpu     int64 `json:"maxVCpu,omitempty"`
+	MaxMemoryMB int64 `json:"maxMemoryMB,omitempty"`
 	// PlacedMemoryMB is the memory placement charged the node when it was more
 	// than TotalMemoryMB: a start whose size the API did not know is charged the
 	// template's maximum. Only node accounting reads it, so a kill releases what
@@ -147,9 +150,9 @@ type Sandbox struct {
 	// PausedTTL is how long the sandbox may stay paused after this run ends
 	// before it expires. Nil means it never expires.
 	PausedTTL *time.Duration `json:"pausedTtl,omitempty"`
-	// PausedTTLStored records that this run was resumed from a snapshot that
-	// had a TTL, so its end must clear the stored expiry even when PausedTTL
-	// was removed during the run.
+	// PausedTTLStored records that the snapshot holds a TTL or expiry from
+	// this run's resume or from a TTL set during it, so its end must clear the
+	// stored expiry even when PausedTTL was removed during the run.
 	PausedTTLStored bool `json:"pausedTtlStored,omitempty"`
 	// NetworkPlacement is the placement the orchestrator returned for this
 	// execution's successful create. Nil means the legacy per-worker network,
@@ -166,6 +169,26 @@ type Sandbox struct {
 	// ErrLifecycleHeld.
 	LifecycleHold      string `json:"lifecycleHold,omitempty"`
 	LifecycleHoldUntil int64  `json:"lifecycleHoldUntil,omitempty"`
+
+	// RunAnalytics holds what the start of this run would have reported to
+	// product analytics, for a run whose start is reported together with its
+	// end. Nil means the start was reported when it happened.
+	RunAnalytics *RunAnalytics `json:"runAnalytics,omitempty"`
+}
+
+// RunAnalytics is the part of a run's start report that the stored record
+// does not otherwise keep: the caller's SDK details from the request and the
+// start's own measurements. Any API replica may end the run, so it travels
+// with the record.
+type RunAnalytics struct {
+	// ExecutionID is the run these values belong to. A record of a later run
+	// that still carries them must not report them as its own.
+	ExecutionID string `json:"executionID"`
+	// StartedAt is when the start would have been reported, used as the
+	// time of the combined report.
+	StartedAt time.Time `json:"startedAt"`
+	// Properties are the start-only properties, as they would have been sent.
+	Properties map[string]any `json:"properties,omitempty"`
 }
 
 // TotalMemoryMB is the memory the sandbox runs with. RamMB is boot RAM, and

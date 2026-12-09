@@ -35,6 +35,12 @@ type SandboxHostStat struct {
 	DeltaCgroupCPUSystemUsec uint64 `ch:"delta_cgroup_cpu_system_usec"`
 	IntervalUs               uint64 `ch:"interval_us"` // microseconds since previous sample
 
+	// GuestMemoryMeasured is false without a page tracker and on the zero baseline row.
+	GuestMemoryMeasured           bool   `ch:"guest_memory_measured"`
+	GuestMemoryHeldBytes          uint64 `ch:"guest_memory_held_bytes"`
+	GuestMemoryHeldMiBMillis      uint64 `ch:"-"` // cumulative; in memory only, the insert persists the delta
+	DeltaGuestMemoryHeldMiBMillis uint64 `ch:"delta_guest_memory_held_mib_millis"`
+
 	SandboxType string `ch:"sandbox_type"` // "sandbox" or "build"
 }
 

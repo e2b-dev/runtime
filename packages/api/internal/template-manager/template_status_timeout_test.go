@@ -12,7 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
-	"github.com/e2b-dev/infra/packages/db/pkg/types"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	templatemanagergrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
@@ -84,7 +84,7 @@ func (c *recordingClient) DeleteBuild(ctx context.Context, _ uuid.UUID, _ string
 	return nil
 }
 
-func (c *recordingClient) SetFinished(ctx context.Context, _ uuid.UUID, _ int64, _, _, _ string) error {
+func (c *recordingClient) SetFinished(ctx context.Context, _ uuid.UUID, _ string, _ int64, _, _, _ string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 

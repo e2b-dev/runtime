@@ -21,15 +21,16 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/e2b-dev/infra/packages/api/internal/authservice"
 	snapshotcache "github.com/e2b-dev/infra/packages/api/internal/cache/snapshots"
 	"github.com/e2b-dev/infra/packages/api/internal/clusters"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
+	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
+	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/oauth"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	sharedauth "github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
-	"github.com/e2b-dev/infra/packages/db/pkg/testutils"
-	dbtypes "github.com/e2b-dev/infra/packages/db/pkg/types"
-	"github.com/e2b-dev/infra/packages/db/queries"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	proxygrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/proxy"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
@@ -57,7 +58,7 @@ func (s *autoResumeBackendStub) HandleExistingSandboxAutoResume(context.Context,
 }
 
 type teamAuthServiceStub struct {
-	sharedauth.Service
+	authservice.Service
 
 	team *authtypes.Team
 	err  error
@@ -274,7 +275,7 @@ func TestResumeSandbox_EdgeCallerSeesOnlyItsOrgsSandboxes(t *testing.T) {
 
 	clusterID := uuid.New()
 	unknownClusterID := uuid.New()
-	pool := clusters.NewTestPool(clusters.NewCluster(clusterID, nil, "org-a", nil, nil, nil))
+	pool := clusters.NewTestPool(clusters.NewCluster(clusterID, nil, "org-a", nil, nil))
 
 	orgMismatch := resumeWith(t, pool, resumeCase{callerOrg: "org-b", policy: dbtypes.SandboxAutoResumeAny, teamClusterID: &clusterID})
 	require.Equal(t, codes.NotFound, orgMismatch.code)

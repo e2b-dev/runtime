@@ -371,6 +371,45 @@ func TestPrefaultInstallsClaimedPage(t *testing.T) {
 	})
 }
 
+// InstallMissing installs only the pages the guest has neither touched nor
+// freed, as Clean source content, and reads each run of them from the source
+// in one call.
+func TestInstallMissingFillsOnlyAbsentPages(t *testing.T) {
+	t.Parallel()
+
+	forEachPageSize(t, func(t *testing.T, pagesize uint64) {
+		t.Helper()
+
+		withRaceContext(t, func(ctx context.Context) {
+			cfg := testConfig{pagesize: pagesize, numberOfPages: 4, removeEnabled: true, sourceDelay: time.Millisecond}
+			h, err := configureCrossProcessTest(ctx, t, cfg)
+			require.NoError(t, err)
+			page := int64(pagesize)
+
+			require.NoError(t, h.executeWrite(ctx, operation{offset: 0, mode: operationModeWrite}))
+			require.NoError(t, h.executeRead(ctx, operation{offset: page, mode: operationModeRead}))
+			require.NoError(t, h.executeRemove(operation{offset: page, mode: operationModeRemove}))
+			require.NoError(t, waitForState(ctx, h, uint64(page), block.Removed))
+			before, _ := stats(t, h)
+
+			installed, err := h.client.InstallMissing(0, 4*page)
+			require.NoError(t, err)
+
+			assert.Equal(t, 2*page, installed, "only the two untouched pages are installed")
+			after, _ := stats(t, h)
+			assert.Equal(t, before.Reads+1, after.Reads, "the untouched pages are read in one call")
+			require.NoError(t, waitForState(ctx, h, 0, block.Dirty))
+			require.NoError(t, waitForState(ctx, h, uint64(page), block.Removed))
+			require.NoError(t, waitForState(ctx, h, uint64(2*page), block.Clean))
+			require.NoError(t, waitForState(ctx, h, uint64(3*page), block.Clean))
+			require.NoError(t, h.executeRead(ctx, operation{offset: 2 * page, mode: operationModeRead}))
+			require.NoError(t, h.executeRead(ctx, operation{offset: 3 * page, mode: operationModeRead}))
+			final, _ := stats(t, h)
+			assert.Equal(t, after.Reads, final.Reads, "the guest reads the installed pages without a fault")
+		})
+	})
+}
+
 // waitEventPending polls until the child's uffd has an unread event.
 func waitEventPending(ctx context.Context, h *testHandler) error {
 	deadline := time.Now().Add(barrierArrivalDeadline)

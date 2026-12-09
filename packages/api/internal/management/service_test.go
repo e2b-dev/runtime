@@ -10,9 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
 
+	"github.com/e2b-dev/infra/packages/api/internal/authservice"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	sharedauth "github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
-	"github.com/e2b-dev/infra/packages/db/pkg/testutils"
 )
 
 func newService(db *testutils.Database) (*Service, *recordingCache) {
@@ -140,10 +141,14 @@ func (c *recordingCache) InvalidateTeamCache(_ context.Context, teamID uuid.UUID
 // implements the two methods it asserts on.
 type noopAuthService struct{}
 
-var _ sharedauth.Service = noopAuthService{}
+var _ authservice.Service = noopAuthService{}
 
 func (noopAuthService) ValidateAPIKey(context.Context, *gin.Context, string) (*authtypes.Team, *sharedauth.APIError) {
 	return nil, nil
+}
+
+func (noopAuthService) LookupAPIKey(context.Context, string) (*authtypes.Team, *sharedauth.APIError) {
+	panic("unexpected API key lookup")
 }
 
 func (noopAuthService) ValidateAuthProviderToken(context.Context, *gin.Context, string) (uuid.UUID, *sharedauth.APIError) {
@@ -155,6 +160,10 @@ func (noopAuthService) ValidateAuthProviderTeam(context.Context, *gin.Context, s
 }
 
 func (noopAuthService) GetTeamByID(context.Context, uuid.UUID) (*authtypes.Team, error) {
+	return nil, nil
+}
+
+func (noopAuthService) GetTeamByIDIncludingBanned(context.Context, uuid.UUID) (*authtypes.Team, error) {
 	return nil, nil
 }
 

@@ -3,6 +3,7 @@
 package peerserver
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -54,4 +55,36 @@ func TestSeekableSource_Stream(t *testing.T) {
 	err = src.Stream(t.Context(), 0, int64(len(data)), sender)
 	require.NoError(t, err)
 	assert.Equal(t, data, sender.data)
+}
+
+func TestCheckpointRAMAndDiskShareMessageQuantum(t *testing.T) {
+	t.Parallel()
+	for _, layout := range []struct {
+		name      string
+		blockSize int64
+	}{
+		{storage.MemfileName, 2 << 20},
+		{storage.RootfsName, 4 << 10},
+	} {
+		t.Run(layout.name, func(t *testing.T) {
+			t.Parallel()
+			quantum := CheckpointPayloadMessageSize
+			data := bytes.Repeat([]byte("payload"), 2*quantum)[:2*quantum+4096]
+			diff := buildmocks.NewMockDiff(t)
+			diff.EXPECT().BlockSize().Return(layout.blockSize)
+			for off := 0; off < len(data); off += quantum {
+				payload := data[off:min(off+quantum, len(data))]
+				diff.EXPECT().ReadAt(mock.Anything, mock.MatchedBy(func(b []byte) bool { return len(b) == len(payload) }), int64(off), (*storage.FrameTable)(nil)).
+					Run(func(_ context.Context, p []byte, _ int64, _ *storage.FrameTable) { copy(p, payload) }).
+					Return(len(payload), nil).Once()
+			}
+			checkpoint := Checkpoint{Memfile: diff, Rootfs: diff}
+			source, err := checkpoint.Seekable(layout.name)
+			require.NoError(t, err)
+			sender := &collectSender{}
+			require.NoError(t, source.Stream(t.Context(), 0, int64(len(data)), sender))
+			require.Equal(t, []int{quantum, quantum, 4096}, sender.sends)
+			require.Equal(t, data, sender.data)
+		})
+	}
 }

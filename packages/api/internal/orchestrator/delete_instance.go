@@ -15,11 +15,11 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
-	"github.com/e2b-dev/infra/packages/db/pkg/dberrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
+	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 	redisreservations "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/reservations/redis"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
@@ -193,7 +193,7 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 
 		if time.Since(sbx.EndTime) > sandbox.StaleCutoff && opts.Action.Effect == sandbox.TransitionExpires {
 			o.sandboxStore.Remove(context.WithoutCancel(ctx), teamID, sandboxID, sbx.ExecutionID)
-			go o.analyticsRemove(context.WithoutCancel(ctx), sbx, opts.Action)
+			o.reportSandboxRemoved(context.WithoutCancel(ctx), sbx, opts.Action)
 		}
 
 		return nil
@@ -219,7 +219,7 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 		}
 		o.stampPausedExpiry(context.WithoutCancel(ctx), sbx)
 		o.sandboxStore.Remove(context.WithoutCancel(ctx), teamID, sandboxID, sbx.ExecutionID)
-		go o.analyticsRemove(context.WithoutCancel(ctx), sbx, opts.Action)
+		o.reportSandboxRemoved(context.WithoutCancel(ctx), sbx, opts.Action)
 	}()
 	err = o.removeSandboxFromNode(ctx, sbx, opts)
 	if err != nil {

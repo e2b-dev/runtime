@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -519,6 +520,23 @@ func TestRebootInPlaceBoundsEachBoot(t *testing.T) {
 		assert.LessOrEqual(t, d, rebootAttemptTimeoutFor(f.old.Config))
 	}
 	require.NoError(t, res.Sandbox.Close(t.Context()))
+	require.NoError(t, f.old.Close(t.Context()))
+}
+
+// The next lifecycle keeps the overlay over a node-local parent, so it
+// takes the parent over: its snapshots must still fold it.
+func TestTakeForRebootHandsOverTheNodeLocalParent(t *testing.T) {
+	f := newRebootFixture(t, time.Now().Add(time.Hour))
+	complete := f.old.SetNodeLocalParent(uuid.New())
+
+	h, err := f.old.takeForReboot(t.Context())
+	require.NoError(t, err)
+	require.Same(t, f.old.localParent.Load(), h.localParent, "the next lifecycle folds the same parent")
+	complete()
+	assert.True(t, h.localParent.independent.Load(), "and learns when the copy completes")
+
+	require.NoError(t, h.releaseSlot(t.Context()))
+	require.NoError(t, h.releaseRootfs(t.Context()))
 	require.NoError(t, f.old.Close(t.Context()))
 }
 

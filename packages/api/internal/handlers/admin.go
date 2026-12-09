@@ -1,11 +1,13 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -13,14 +15,48 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/ginutils"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
+// useNodeService reports whether the cluster's admin node routes go through
+// scheduling-api's node service.
+func (a *APIStore) useNodeService(ctx context.Context, clusterID uuid.UUID) bool {
+	return a.nodeService != nil && a.featureFlags.BoolFlag(ctx, featureflags.NodesSchedulingAPIFlag, featureflags.ClusterContext(clusterID))
+}
+
+// sendNodeRefusal answers the node errors that are the caller's to fix.
+func (a *APIStore) sendNodeRefusal(c *gin.Context, err error) bool {
+	switch {
+	case errors.Is(err, orchestrator.ErrNodeNotFound):
+		c.Status(http.StatusNotFound)
+	case status.Code(err) == codes.FailedPrecondition:
+		a.sendAPIStoreError(c, http.StatusConflict, status.Convert(err).Message())
+	case status.Code(err) == codes.InvalidArgument:
+		a.sendAPIStoreError(c, http.StatusBadRequest, status.Convert(err).Message())
+	default:
+		return false
+	}
+
+	return true
+}
+
 func (a *APIStore) GetNodes(c *gin.Context, params api.GetNodesParams) {
+	ctx := c.Request.Context()
 	clusterID := clusters.WithClusterFallback(params.ClusterID)
-	result, err := a.orchestrator.AdminNodes(clusterID)
+	var result []*api.Node
+	var err error
+	if a.useNodeService(ctx, clusterID) {
+		result, err = a.orchestrator.AdminNodesFromService(ctx, a.nodeService, clusterID)
+	} else {
+		result, err = a.orchestrator.AdminNodes(clusterID)
+	}
 	if err != nil {
+		if a.sendNodeRefusal(c, err) {
+			return
+		}
+
 		telemetry.ReportCriticalError(c.Request.Context(), "error when getting nodes", err)
 		a.sendAPIStoreError(c, http.StatusInternalServerError, "Error when getting nodes")
 
@@ -31,12 +67,17 @@ func (a *APIStore) GetNodes(c *gin.Context, params api.GetNodesParams) {
 }
 
 func (a *APIStore) GetNodesNodeID(c *gin.Context, nodeID api.NodeID, params api.GetNodesNodeIDParams) {
+	ctx := c.Request.Context()
 	clusterID := clusters.WithClusterFallback(params.ClusterID)
-	result, err := a.orchestrator.AdminNodeDetail(clusterID, nodeID)
+	var result *api.NodeDetail
+	var err error
+	if a.useNodeService(ctx, clusterID) {
+		result, err = a.orchestrator.AdminNodeDetailFromService(ctx, a.nodeService, clusterID, nodeID)
+	} else {
+		result, err = a.orchestrator.AdminNodeDetail(clusterID, nodeID)
+	}
 	if err != nil {
-		if errors.Is(err, orchestrator.ErrNodeNotFound) {
-			c.Status(http.StatusNotFound)
-
+		if a.sendNodeRefusal(c, err) {
 			return
 		}
 
@@ -81,13 +122,6 @@ func (a *APIStore) PostNodesNodeID(c *gin.Context, nodeId api.NodeID) {
 	}
 
 	clusterID := clusters.WithClusterFallback(body.ClusterID)
-	node := a.orchestrator.GetNode(clusterID, nodeId)
-	if node == nil {
-		c.Status(http.StatusNotFound)
-
-		return
-	}
-
 	change := nodemanager.StatusChange{Status: body.Status}
 	if body.Owner != nil {
 		change.Owner = *body.Owner
@@ -96,16 +130,20 @@ func (a *APIStore) PostNodesNodeID(c *gin.Context, nodeId api.NodeID) {
 		change.Force = *body.Force
 	}
 
-	err = node.SendStatusChange(ctx, change)
-	if err != nil {
-		if status.Code(err) == codes.FailedPrecondition {
-			a.sendAPIStoreError(c, http.StatusConflict, status.Convert(err).Message())
+	if a.useNodeService(ctx, clusterID) {
+		err = a.orchestrator.SetNodeStatusFromService(ctx, a.nodeService, clusterID, nodeId, change)
+	} else {
+		node := a.orchestrator.GetNode(clusterID, nodeId)
+		if node == nil {
+			c.Status(http.StatusNotFound)
 
 			return
 		}
-		if status.Code(err) == codes.InvalidArgument {
-			a.sendAPIStoreError(c, http.StatusBadRequest, status.Convert(err).Message())
 
+		err = node.SendStatusChange(ctx, change)
+	}
+	if err != nil {
+		if a.sendNodeRefusal(c, err) {
 			return
 		}
 

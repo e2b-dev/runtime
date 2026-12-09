@@ -132,6 +132,17 @@ func NewPosthogClient(ctx context.Context, posthogAPIKey string, opts ...Option)
 	return p, nil
 }
 
+// NewPosthogClientWithClient wraps an existing PostHog client — tests inject a
+// recording client through it.
+func NewPosthogClientWithClient(client posthog.Client, opts ...Option) *PosthogClient {
+	p := newPosthogClient(client, teamIdentifyTTL)
+	for _, opt := range opts {
+		opt(p)
+	}
+
+	return p
+}
+
 // newPosthogClient wraps an enqueuing client. Tests inject a recording client
 // and a short identify TTL through it.
 func newPosthogClient(client posthog.Client, identifyTTL time.Duration) *PosthogClient {
@@ -267,7 +278,17 @@ func (p *PosthogClient) CreateAnalyticsTeamEvent(ctx context.Context, teamID, ev
 // the sandbox, since a team starting sandboxes at a high rate would otherwise
 // concentrate all of its sandbox events on the team's distinct ID.
 func (p *PosthogClient) CreateAnalyticsSandboxEvent(ctx context.Context, teamID, sandboxID, event string, properties posthog.Properties) {
-	p.createAnalyticsEvent(ctx, sandboxDistinctIDPrefix+sandboxID, teamID, event, properties)
+	p.CreateAnalyticsSandboxEventAt(ctx, teamID, sandboxID, event, properties, time.Time{}, "")
+}
+
+// CreateAnalyticsSandboxEventAt sends an event about one sandbox that took
+// place at timestamp rather than now. A zero timestamp means now; a non-empty
+// eventUUID gives PostHog a stable key to deduplicate repeated reports of the
+// same execution.
+func (p *PosthogClient) CreateAnalyticsSandboxEventAt(ctx context.Context, teamID, sandboxID, event string, properties posthog.Properties, timestamp time.Time, eventUUID string) {
+	if err := p.captureAt(sandboxDistinctIDPrefix+sandboxID, teamID, event, properties, timestamp, eventUUID); err != nil {
+		logger.L().Error(ctx, "error when sending event to Posthog", zap.Error(err))
+	}
 }
 
 func (p *PosthogClient) createAnalyticsEvent(ctx context.Context, distinctID, teamID, event string, properties posthog.Properties) {
@@ -279,13 +300,22 @@ func (p *PosthogClient) createAnalyticsEvent(ctx context.Context, distinctID, te
 // capture enqueues an event and returns the error, for a caller that does
 // more than log it.
 func (p *PosthogClient) capture(distinctID, teamID, event string, properties posthog.Properties) error {
+	return p.captureAt(distinctID, teamID, event, properties, time.Time{}, "")
+}
+
+// captureAt is capture for an event that took place at timestamp; the client
+// stamps a zero timestamp with the time it enqueues the event, and generates a
+// random UUID when eventUUID is empty.
+func (p *PosthogClient) captureAt(distinctID, teamID, event string, properties posthog.Properties, timestamp time.Time, eventUUID string) error {
 	if p.cluster != "" {
 		properties = properties.Set(clusterKey, p.cluster)
 	}
 
 	return p.enqueue(posthog.Capture{
+		Uuid:       eventUUID,
 		DistinctId: distinctID,
 		Event:      event,
+		Timestamp:  timestamp,
 		Properties: properties.
 			Set(infraVersionKey, infraVersion).
 			Set(teamIDKey, teamID).

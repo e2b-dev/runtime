@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.13.1 (2026-12-04)
+
+
+### Bug Fixes
+
+* **envd:** count clean page cache as reclaimable for a memory shrink, active or not (94827ec)
+
+## 0.13.0 (2026-12-03)
+
+
+### Features
+
+* **envd:** report what the guest's processes use and reclaim page cache before a shrink (b0c4ae1)
+
+
+### Code Refactoring
+
+* **logs:** query Loki over HTTP with our own client (3267386)
+
+
+### Miscellaneous Chores
+
+* **deps:** update module github.com/go-swagger/go-swagger to v0.36.8 (a0fd9d7)
+* **deps:** update module github.com/oapi-codegen/oapi-codegen/v2 to v2.9.0 (b7e406f)
+
+## 0.12.1 (2026-11-27)
+
+
+### Bug Fixes
+
+* **envd:** move interrupts off a CPU before it goes offline (2026403)
+
+## 0.12.0 (2026-11-27)
+
+
+### Features
+
+* **envd:** let the host turn off localhost port forwarding (c96fee1)
+
+
+### Bug Fixes
+
+* **deps:** update module connectrpc.com/authn to v0.2.0 (06c2e1e)
+* **deps:** update module github.com/grafana/loki/v3 to v3.7.10 (61aa1d6)
+
+## 0.11.1 (2026-11-23)
+
+
+### Bug Fixes
+
+* **deps:** move the workspace to the Go 1.27.4 toolchain (387fa21)
+* **deps:** update module github.com/getkin/kin-openapi to v0.153.0 (bcbbd3b)
+* **deps:** update module github.com/jackc/pgx/v5 to v5.13.0 (7a2996c)
+* **deps:** update module github.com/oapi-codegen/runtime to v1.9.0 (ae142ea)
+* **deps:** update module github.com/pressly/goose/v3 to v3.30.1 (a392e1c)
+* **deps:** update module google.golang.org/api to v0.311.0 (ba4db8a)
+* **envd:** redact process env var values in RPC logs (e01b770)
+
+
+### Dependencies
+
+* **runtime:** refresh Go module dependencies (861ab5b)
+
+
+### Miscellaneous Chores
+
+* **deps:** update module github.com/oapi-codegen/oapi-codegen/v2 to v2.8.2 (d7541ad)
+
 ## 0.11.0 (2026-11-20)
 
 

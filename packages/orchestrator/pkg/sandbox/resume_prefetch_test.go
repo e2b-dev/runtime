@@ -3,13 +3,22 @@
 package sandbox
 
 import (
+	"context"
+	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/prefetch"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
@@ -221,4 +230,77 @@ func TestBuildDiffMemoryPrefetchMappingUnalignedEntry(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, []uint64{0, 1}, got.Indices, "the tail block of a cross-boundary entry must not be dropped")
 	assert.Equal(t, int64(8192), got.BlockSize)
+}
+
+// prefetchMemfile is a memfile whose node-local diff is pending or not. It
+// records whether each prefetch read reached it as a background read.
+type prefetchMemfile struct {
+	block.ReadonlyDevice
+
+	pending bool
+	release chan struct{}
+
+	mu         sync.Mutex
+	background []bool
+}
+
+func (m *prefetchMemfile) NodeLocalDiffPending() bool { return m.pending }
+
+func (m *prefetchMemfile) BlockSize() int64 { return testBlockSize }
+
+func (m *prefetchMemfile) Slice(ctx context.Context, _, length int64) ([]byte, error) {
+	m.mu.Lock()
+	m.background = append(m.background, storage.IsBackgroundRead(ctx))
+	m.mu.Unlock()
+	<-m.release
+
+	return make([]byte, length), nil
+}
+
+// prefaultBackend installs every page an init prefetch copies.
+type prefaultBackend struct {
+	uffd.MemoryBackend
+
+	ready chan struct{}
+}
+
+func (b *prefaultBackend) Ready() chan struct{} { return b.ready }
+
+func (b *prefaultBackend) Prefault(context.Context, int64, []byte) (bool, error) { return true, nil }
+
+// The resume prefetch of a memfile still copied from its peer reads it in the
+// background, through the init trace's prefault and the fetch-only last-cycle
+// run alike, so neither is taken for a guest's fault. Every other memfile is
+// prefetched as before.
+func TestResumePrefetchReadsPendingNodeLocalMemoryInBackground(t *testing.T) {
+	t.Parallel()
+
+	log, err := logger.NewDevelopmentLogger()
+	require.NoError(t, err)
+	ff, err := featureflags.NewClient("", "", "")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ff.Close(context.WithoutCancel(t.Context())) })
+
+	for _, pending := range []bool{true, false} {
+		for _, prefault := range []bool{true, false} {
+			synctest.Test(t, func(t *testing.T) {
+				memfile := &prefetchMemfile{pending: pending, release: make(chan struct{})}
+				backend := &prefaultBackend{ready: make(chan struct{})}
+				close(backend.ready)
+				ctx := resumePrefetchContext(t.Context(), memfile)
+				p := prefetch.New(log, memfile, backend, &metadata.MemoryPrefetchMapping{Indices: []uint64{0, 1, 2}, BlockSize: testBlockSize}, ff)
+				p.Prefault = prefault
+				done := make(chan error, 1)
+				go func() { done <- p.Start(ctx) }()
+				synctest.Wait()
+				assert.Len(t, memfile.background, 3, "both resume paths can fetch all three pages concurrently")
+				close(memfile.release)
+				require.NoError(t, <-done)
+				require.Len(t, memfile.background, 3)
+				for _, background := range memfile.background {
+					assert.Equal(t, pending, background)
+				}
+			})
+		}
+	}
 }

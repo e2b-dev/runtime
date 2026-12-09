@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.31.0 (2026-12-03)
+
+
+### Bug Fixes
+
+* **deps:** update go-redis to v9.24.0 (5c9d15a)
+* **deps:** update module github.com/grafana/loki/v3 to v3.7.10 (61aa1d6)
+* **deps:** update module github.com/launchdarkly/go-sdk-common/v3 to v3.6.0 (8a9edbb)
+* **deps:** update module github.com/launchdarkly/go-server-sdk/v7 to v7.23.0 (5c28b7d)
+
+
+### Miscellaneous Chores
+
+* **deps:** update module github.com/go-swagger/go-swagger to v0.36.8 (a0fd9d7)
+
 ## 0.30.0 (2026-11-06)
 
 

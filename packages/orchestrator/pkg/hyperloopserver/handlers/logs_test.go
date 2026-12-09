@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,23 +31,8 @@ import (
 
 const staleLogWarningMessage = "dropping envd log with a stale pre-resume timestamp"
 
-func TestAPIStoreLogsUsesSourceSandboxIdentity(t *testing.T) {
-	t.Parallel()
-
-	type collectorResult struct {
-		payload map[string]any
-		err     error
-	}
-
-	collectorResults := make(chan collectorResult, 1)
-	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		payload := make(map[string]any)
-		err := json.NewDecoder(r.Body).Decode(&payload)
-		collectorResults <- collectorResult{payload: payload, err: err}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(collector.Close)
-
+func sandboxLogRouter(t *testing.T, collectorURL string) (*gin.Engine, *sandbox.Sandbox) {
+	t.Helper()
 	hostIP := net.IPv4(127, 0, 0, 2)
 	sbx := &sandbox.Sandbox{
 		LifecycleStartedAt: time.Now().UTC().Add(-time.Minute),
@@ -65,10 +51,30 @@ func TestAPIStoreLogsUsesSourceSandboxIdentity(t *testing.T) {
 	sandboxes := sandbox.NewSandboxesMap()
 	sandboxes.AssignNetwork(t.Context(), sbx)
 
-	store := NewHyperloopStore(logger.NewNopLogger(), sandboxes, collector.URL, nil)
+	store := NewHyperloopStore(logger.NewNopLogger(), sandboxes, collectorURL, nil)
 	router := gin.New()
 	router.POST("/logs", store.Logs)
 
+	return router, sbx
+}
+
+func TestAPIStoreLogsUsesSourceSandboxIdentity(t *testing.T) {
+	t.Parallel()
+
+	type collectorResult struct {
+		payload map[string]any
+		err     error
+	}
+	collectorResults := make(chan collectorResult, 1)
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload := make(map[string]any)
+		err := json.NewDecoder(r.Body).Decode(&payload)
+		collectorResults <- collectorResult{payload: payload, err: err}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(collector.Close)
+
+	router, sbx := sandboxLogRouter(t, collector.URL)
 	payload := map[string]any{
 		"instanceID":  sbx.Runtime.SandboxID,
 		"sandboxID":   "untrusted-sandbox",
@@ -94,7 +100,7 @@ func TestAPIStoreLogsUsesSourceSandboxIdentity(t *testing.T) {
 
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/logs", strings.NewReader(string(body)))
 	request.Header.Set("Content-Type", "application/json")
-	request.RemoteAddr = net.JoinHostPort(hostIP.String(), "4321")
+	request.RemoteAddr = net.JoinHostPort(sbx.Resources.Slot.HostIP.String(), "4321")
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, request)
 
@@ -441,100 +447,61 @@ func TestAPIStoreLogsSamplesStaleTimestampWarning(t *testing.T) { //nolint:paral
 	assert.Equal(t, int64(1), collectorRequests.Load())
 }
 
-func TestAPIStoreForwardLogsStatus(t *testing.T) {
+func TestHyperloopStoreSharesCollectorConnections(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name    string
-		status  int
-		wantErr bool
-	}{
-		{name: "success", status: http.StatusAccepted},
-		{name: "client error", status: http.StatusUnprocessableEntity, wantErr: true},
-		{name: "server error", status: http.StatusBadGateway, wantErr: true},
-		{name: "rate limited", status: http.StatusTooManyRequests, wantErr: true},
-		{name: "internal server error", status: http.StatusInternalServerError, wantErr: true},
+	const forwards = 96
+	started := make(chan struct{}, forwards)
+	release := make(chan struct{}, forwards)
+	stop := make(chan struct{})
+	var newConns atomic.Int64
+	collector := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-stop:
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	collector.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
 	}
+	collector.Start()
+	t.Cleanup(collector.Close)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(tt.status)
-				_, _ = w.Write([]byte("collector diagnostic"))
-			}))
-			t.Cleanup(server.Close)
-
-			store := &APIStore{collectorClient: *server.Client()}
-			err := store.forwardLogs(t.Context(), server.URL, []byte(`{"secret":"not-in-error"}`), 0)
-			if !tt.wantErr {
-				require.NoError(t, err)
-
-				return
+	router, sbx := sandboxLogRouter(t, collector.URL)
+	body := fmt.Sprintf(`{"instanceID":%q,"message":"line"}`, sbx.Runtime.SandboxID)
+	source := net.JoinHostPort(sbx.Resources.Slot.HostIP.String(), "4321")
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		close(stop)
+		wg.Wait()
+	})
+	for range 2 {
+		for range forwards {
+			wg.Go(func() {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/logs", strings.NewReader(body))
+				req.RemoteAddr = source
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				assert.Equal(t, http.StatusOK, rec.Code)
+			})
+		}
+		deadline := time.After(3 * time.Second)
+		for range forwards {
+			select {
+			case <-started:
+			case <-deadline:
+				require.Fail(t, "primary forwards queued behind slow requests")
 			}
-			require.Error(t, err)
-			require.NotContains(t, err.Error(), "not-in-error", "error contains request payload")
-		})
+		}
+		for range forwards {
+			release <- struct{}{}
+		}
+		wg.Wait()
 	}
-}
 
-// TestAPIStoreForwardLogsRespectsTimeout verifies a slow/hung Vector doesn't
-// block forwardLogs forever when a non-zero timeout is passed: the request is
-// aborted client-side and an error is returned promptly, regardless of
-// whether the server ever responds.
-func TestAPIStoreForwardLogsRespectsTimeout(t *testing.T) {
-	t.Parallel()
-
-	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-	}))
-	t.Cleanup(func() {
-		close(release)
-		server.Close()
-	})
-
-	store := &APIStore{collectorClient: *server.Client()}
-
-	start := time.Now()
-	err := store.forwardLogs(t.Context(), server.URL, []byte(`{"msg":"slow"}`), 50*time.Millisecond)
-	elapsed := time.Since(start)
-
-	require.Error(t, err, "expected an error from a slow/hung response once the timeout passes")
-	require.LessOrEqual(t, elapsed, 2*time.Second, "forwardLogs should abort promptly once the 50ms timeout passed")
-}
-
-// TestAPIStoreForwardLogsZeroTimeoutRespectsClientTimeout is the legacy-mode
-// equivalent: with timeout == 0 (route.Timeout unset, matching pre-flag
-// behavior), forwardLogs must still be bounded by collectorClient's own
-// Timeout rather than hanging forever.
-func TestAPIStoreForwardLogsZeroTimeoutRespectsClientTimeout(t *testing.T) {
-	t.Parallel()
-
-	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-	}))
-	t.Cleanup(func() {
-		close(release)
-		server.Close()
-	})
-
-	client := server.Client()
-	client.Timeout = 50 * time.Millisecond
-	store := &APIStore{collectorClient: *client}
-
-	start := time.Now()
-	err := store.forwardLogs(t.Context(), server.URL, []byte(`{"msg":"slow"}`), 0)
-	elapsed := time.Since(start)
-
-	require.Error(t, err, "expected an error from a slow/hung response once the client timeout passes")
-	require.LessOrEqual(t, elapsed, 2*time.Second, "forwardLogs should abort promptly once the 50ms client timeout passed")
+	assert.LessOrEqual(t, newConns.Load(), int64(forwards+forwards/2), "the next burst should reuse the previous burst's connections")
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -23,14 +24,17 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
+	sqlcdb "github.com/e2b-dev/infra/packages/api/internal/db/client"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
+	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/fcgate"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	apiorch "github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	"github.com/e2b-dev/infra/packages/api/internal/utils"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
-	sqlcdb "github.com/e2b-dev/infra/packages/db/client"
-	"github.com/e2b-dev/infra/packages/db/pkg/types"
-	"github.com/e2b-dev/infra/packages/db/queries"
+	typesteam "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
@@ -81,8 +85,11 @@ func (a *APIStore) PostSandboxes(c *gin.Context) {
 		return
 	}
 
-	body.Secure = new(true)
-	sbx, apiErr := a.createSandbox(c, body, sandbox.SandboxTimeoutDefault)
+	sbx, apiErr := a.createSandbox(ctx, auth.MustGetTeamInfo(c), createSandboxParams{
+		NewSandbox:     body,
+		defaultTimeout: sandbox.SandboxTimeoutDefault,
+		request:        requestHooks{header: c.Request.Header, setKey: c.Set},
+	})
 	if apiErr != nil {
 		// Only POST /v2/sandboxes exposes Should-Retry.
 		apiErr.Retryable = apierrors.UndefinedRetry
@@ -118,9 +125,15 @@ func (a *APIStore) PostV2Sandboxes(c *gin.Context, _ api.PostV2SandboxesParams) 
 		network.AllowPublicTraffic = new(true)
 		fingerprintBody.Network = &network
 	}
+	fingerprintContent := createFingerprint(auth.MustGetTeamInfo(c), fingerprintBody, body.Network != nil && body.Network.ExposeLocalhostPorts != nil)
 
-	idempotency.Execute(c, fingerprintBody, func() *apierrors.APIError {
-		sbx, apiErr := a.createSandbox(c, newSandboxFromV2(body), sandbox.SandboxTimeoutDefaultV2)
+	idempotency.Execute(c, fingerprintContent, func() *apierrors.APIError {
+		sbx, apiErr := a.createSandbox(c.Request.Context(), auth.MustGetTeamInfo(c), createSandboxParams{
+			NewSandbox:     newSandboxFromV2(body),
+			defaultTimeout: sandbox.SandboxTimeoutDefaultV2,
+			pausedTTL:      pausedTTLDuration(body.PausedRetentionSeconds),
+			request:        requestHooks{header: c.Request.Header, setKey: c.Set},
+		})
 		if apiErr != nil {
 			return apiErr
 		}
@@ -152,75 +165,70 @@ func newSandboxFromV2(body api.NewSandboxV2) api.NewSandbox {
 	}
 }
 
-// createSandbox runs the shared create flow; defaultTimeout applies when the body omits timeout.
-func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTimeout time.Duration) (*api.Sandbox, *api.APIError) {
-	ctx := c.Request.Context()
+// createSandboxParams is a create request. Every field besides the body may be left
+// zero: defaultTimeout then is the v1 default.
+type createSandboxParams struct {
+	api.NewSandbox
 
-	// Get team from context, use TeamContextKey
-	teamInfo := auth.MustGetTeamInfo(c)
+	// defaultTimeout applies when the body omits timeout.
+	defaultTimeout time.Duration
+	// pausedTTL comes from the v2 body only, as only the v2 request carries it.
+	pausedTTL *time.Duration
+	request   requestHooks
+}
 
-	c.Set("teamID", teamInfo.Team.ID.String())
+func templateRefusal(apiErr *api.APIError) *api.APIError {
+	refusal := *apiErr
+	if refusal.Code == http.StatusInternalServerError {
+		refusal.Retryable = apierrors.CanRetry
+
+		return &refusal
+	}
+	refusal.Retryable = apierrors.NoRetry
+	refusal.Err = fmt.Errorf("%w: %w", sandboxes.ErrTemplateRefused, apiErr.Err)
+
+	return &refusal
+}
+
+// createSandbox runs the shared create flow for the team. Envd access is always secured;
+// the body's secure field is ignored.
+func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, p createSandboxParams) (*api.Sandbox, *api.APIError) {
+	sbx, apiErr := a.startNewSandbox(ctx, teamInfo, p)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+
+	return toAPISandbox(*sbx), nil
+}
+
+// startNewSandbox is createSandbox answering with the started sandbox's record.
+func (a *APIStore) startNewSandbox(ctx context.Context, teamInfo *typesteam.Team, p createSandboxParams) (*sandbox.Sandbox, *api.APIError) {
+	ctx = apiorch.WithMemoryRoute(ctx, apiorch.MemoryRouteCreate)
+	body := p.NewSandbox
+	defaultTimeout := p.defaultTimeout
+	if defaultTimeout == 0 {
+		defaultTimeout = sandbox.SandboxTimeoutDefault
+	}
+
+	p.request.set("teamID", teamInfo.Team.ID.String())
 
 	span := trace.SpanFromContext(ctx)
 	traceID := span.SpanContext().TraceID().String()
-	c.Set("traceID", traceID)
+	p.request.set("traceID", traceID)
 
 	telemetry.ReportEvent(ctx, "Parsed body")
 
-	identifier, tag, err := id.ParseName(body.TemplateID)
-	if err != nil {
-		telemetry.ReportError(ctx, "invalid template reference", err)
-
-		return nil, &api.APIError{
-			Code:      http.StatusBadRequest,
-			ClientMsg: fmt.Sprintf("Invalid template reference: %s", err),
-			Retryable: apierrors.NoRetry,
-		}
-	}
-
-	clusterID := clusters.WithClusterFallback(teamInfo.Team.ClusterID)
-	aliasInfo, err := a.templateCache.ResolveAlias(ctx, identifier, teamInfo.Team.Slug)
-	if err != nil {
-		apiErr := templatecache.ErrorToAPIError(err, identifier)
-		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when resolving template alias", apiErr.Err, attribute.String("identifier", identifier))
-		apiErr.Retryable = apierrors.NoRetry
-		if apiErr.Code == http.StatusInternalServerError {
-			apiErr.Retryable = apierrors.CanRetry
-		}
-
+	env, build, apiErr := a.resolveTemplate(ctx, teamInfo, body.TemplateID)
+	if apiErr != nil {
 		return nil, apiErr
 	}
 
-	env, build, err := a.templateCache.Get(ctx, aliasInfo.TemplateID, tag, teamInfo.Team.ID, clusterID)
-	if err != nil {
-		visible := aliasInfo.TeamID == teamInfo.Team.ID
-		if metadata, mErr := a.templateCache.GetMetadata(ctx, aliasInfo.TemplateID); mErr == nil {
-			visible = visible || metadata.Public
-		}
-
-		ref := templatecache.TemplateRef{
-			Identifier: aliasInfo.MatchedIdentifier,
-			Visible:    visible,
-		}
-
-		apiErr := ref.APIError(err)
-		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when getting template", apiErr.Err, telemetry.WithTemplateID(aliasInfo.TemplateID))
-		apiErr.Retryable = apierrors.NoRetry
-		if apiErr.Code == http.StatusInternalServerError {
-			apiErr.Retryable = apierrors.CanRetry
-		}
-
-		return nil, apiErr
-	}
-
-	telemetry.ReportEvent(ctx, "Checked team access")
-
-	c.Set("envID", env.TemplateID)
-	setTemplateNameMetric(ctx, c, a.featureFlags, env.TemplateID, env.Names)
+	p.request.set("envID", env.TemplateID)
+	setTemplateNameMetric(ctx, p.request.set, a.featureFlags, env.TemplateID, env.Names)
 
 	sandboxID := InstanceIDPrefix + id.Generate()
 
-	c.Set("instanceID", sandboxID)
+	p.request.set("instanceID", sandboxID)
 
 	sbxlogger.E(&sbxlogger.SandboxMetadata{
 		SandboxID:  sandboxID,
@@ -296,17 +304,16 @@ func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTim
 		}
 	}
 
-	var envdAccessToken *string = nil
-	if body.Secure != nil && *body.Secure == true {
-		accessToken, tokenErr := a.getEnvdAccessToken(build.EnvdVersion, sandboxID)
-		if tokenErr != nil {
-			telemetry.ReportError(ctx, "secure envd access token error", tokenErr.Err, telemetry.WithSandboxID(sandboxID), telemetry.WithBuildID(build.ID.String()))
-
-			return nil, tokenErr
+	accessToken, tokenErr := a.getEnvdAccessToken(build.EnvdVersion, sandboxID)
+	if tokenErr != nil {
+		telemetry.ReportError(ctx, "secure envd access token error", tokenErr.Err, telemetry.WithSandboxID(sandboxID), telemetry.WithBuildID(build.ID.String()))
+		if tokenErr.Code < http.StatusInternalServerError {
+			tokenErr = templateRefusal(tokenErr)
 		}
 
-		envdAccessToken = &accessToken
+		return nil, tokenErr
 	}
+	envdAccessToken := &accessToken
 
 	iamCfg, iamErr := buildSandboxIam(body.Iam)
 	if iamErr != nil {
@@ -326,6 +333,9 @@ func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTim
 
 	allowInternetAccess := body.AllowInternetAccess
 
+	localhostControl := a.featureFlags.BoolFlag(ctx, featureflags.LocalhostForwardingControlFlag)
+	settings := sandboxSettingsFor(teamInfo.ProjectSettings.SandboxSettings, localhostControl, sharedUtils.DerefOrDefault(build.EnvdVersion, ""))
+
 	var network *types.SandboxNetworkConfig
 	if n := body.Network; n != nil {
 		limits := a.networkRuleLimits(ctx, teamInfo.Team.ID)
@@ -336,7 +346,7 @@ func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTim
 			return nil, err
 		}
 
-		network = sandboxNetworkConfig(n, teamInfo.ProjectSettings.SandboxSettings)
+		network = sandboxNetworkConfig(n, settings)
 
 		if ep := n.EgressProxy; ep != nil {
 			if !a.featureFlags.BoolFlag(ctx, featureflags.BYOPProxyEnabledFlag) {
@@ -349,21 +359,28 @@ func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTim
 				}
 			}
 
-			canonical, err := sandbox_network.ValidateEgressProxy(ctx, apiEgressProxyToConfig(ep), nil)
-			if err != nil {
-				telemetry.ReportError(ctx, "invalid egress proxy config", err, telemetry.WithSandboxID(sandboxID))
+			canonical, apiErr := parseAPIEgressProxyConfig(ep)
+			if apiErr != nil {
+				telemetry.ReportError(ctx, "invalid egress proxy config", apiErr.Err, telemetry.WithSandboxID(sandboxID))
+				apiErr.Retryable = apierrors.NoRetry
 
-				return nil, &api.APIError{
-					Code:      http.StatusBadRequest,
-					ClientMsg: fmt.Sprintf("Invalid egress proxy config: %s", err),
-					Retryable: apierrors.NoRetry,
-				}
+				return nil, apiErr
 			}
 
 			apiorch.ApplyValidatedEgressProxy(network.Egress, canonical)
 		}
 	} else {
-		network = sandboxNetworkConfig(nil, teamInfo.ProjectSettings.SandboxSettings)
+		network = sandboxNetworkConfig(nil, settings)
+	}
+	if apiErr := gateLocalhostForwarding(network, localhostControl); apiErr != nil {
+		telemetry.ReportEvent(ctx, "localhost forwarding off rejected by LocalhostForwardingControlFlag")
+
+		return nil, apiErr
+	}
+	if apiErr := requireEnvdForExposeLocalhostPortsOff(body.Network, sharedUtils.DerefOrDefault(build.EnvdVersion, "")); apiErr != nil {
+		telemetry.ReportEvent(ctx, "exposeLocalhostPorts false refused for a template whose envd predates it")
+
+		return nil, apiErr
 	}
 
 	sbxVolumeMounts, err := convertAPIVolumesToOrchestratorVolumes(
@@ -405,16 +422,17 @@ func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTim
 			VolumeMounts:            sbxVolumeMounts,
 			EnvdAccessToken:         envdAccessToken,
 			Iam:                     iamCfg,
+			PausedTTL:               p.pausedTTL,
 		}, nil
 	}
 
-	sbx, createErr := a.startSandbox(
+	sbx, createErr := a.startSandboxInternal(
 		ctx,
 		sandboxID,
 		timeout,
 		teamInfo,
 		getSandboxData,
-		&c.Request.Header,
+		&p.request.header,
 		false,
 		false,
 		mcp,
@@ -422,6 +440,10 @@ func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTim
 		apiorch.WithMemoryMB(body.MemoryMB),
 	)
 	if createErr != nil {
+		if body.CpuCount == nil && body.MemoryMB == nil && apiorch.IsSizeRefusal(createErr) {
+			createErr = templateRefusal(createErr)
+		}
+
 		return nil, createErr
 	}
 
@@ -432,34 +454,109 @@ func (a *APIStore) createSandbox(c *gin.Context, body api.NewSandbox, defaultTim
 		}
 
 		a.posthog.CreateAnalyticsSandboxEvent(ctx, teamInfo.Team.ID.String(), sandboxID, "sandbox with network transform rules created",
-			a.posthog.GetPackageToPosthogProperties(&c.Request.Header).
+			a.posthog.GetPackageToPosthogProperties(&p.request.header).
 				Set("sandbox_id", sandboxID).
 				Set("domains", domains),
 		)
 	}
 
-	return sbx, nil
+	return &sbx, nil
+}
+
+// resolveTemplate is a create's template lookup and team access check.
+func (a *APIStore) resolveTemplate(ctx context.Context, teamInfo *typesteam.Team, templateRef string) (*api.Template, *queries.EnvBuild, *api.APIError) {
+	identifier, tag, err := id.ParseName(templateRef)
+	if err != nil {
+		telemetry.ReportError(ctx, "invalid template reference", err)
+
+		return nil, nil, &api.APIError{
+			Code:      http.StatusBadRequest,
+			ClientMsg: fmt.Sprintf("Invalid template reference: %s", err),
+			Retryable: apierrors.NoRetry,
+		}
+	}
+
+	clusterID := clusters.WithClusterFallback(teamInfo.Team.ClusterID)
+	aliasInfo, err := a.templateCache.ResolveAlias(ctx, identifier, teamInfo.Team.Slug)
+	if err != nil {
+		apiErr := templatecache.ErrorToAPIError(err, identifier)
+		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when resolving template alias", apiErr.Err, attribute.String("identifier", identifier))
+
+		return nil, nil, templateRefusal(apiErr)
+	}
+
+	tmpl, build, err := a.templateCache.Get(ctx, aliasInfo.TemplateID, tag, teamInfo.Team.ID, clusterID)
+	if err != nil {
+		visible := aliasInfo.TeamID == teamInfo.Team.ID
+		if metadata, mErr := a.templateCache.GetMetadata(ctx, aliasInfo.TemplateID); mErr == nil {
+			visible = visible || metadata.Public
+		}
+
+		ref := templatecache.TemplateRef{
+			Identifier: aliasInfo.MatchedIdentifier,
+			Visible:    visible,
+		}
+
+		apiErr := ref.APIError(err)
+		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when getting template", apiErr.Err, telemetry.WithTemplateID(aliasInfo.TemplateID))
+
+		return nil, nil, templateRefusal(apiErr)
+	}
+
+	telemetry.ReportEvent(ctx, "Checked team access")
+
+	return tmpl, build, nil
+}
+
+// checkTemplate applies the template rules of a create without request options
+// and starts nothing: the template's lookup, its envd's secured access and the
+// size a sandbox inherits from its build.
+func (a *APIStore) checkTemplate(ctx context.Context, teamInfo *typesteam.Team, templateRef string) (*api.Template, *queries.EnvBuild, *api.APIError) {
+	tmpl, build, apiErr := a.resolveTemplate(ctx, teamInfo, templateRef)
+	if apiErr != nil {
+		return nil, nil, apiErr
+	}
+	if apiErr := requireSecureEnvd(build.EnvdVersion); apiErr != nil {
+		if apiErr.Code < http.StatusInternalServerError {
+			apiErr = templateRefusal(apiErr)
+		}
+
+		return nil, nil, apiErr
+	}
+	if apiErr := apiorch.CheckInheritedSize(ctx, a.featureFlags, teamInfo, *build); apiErr != nil {
+		return nil, nil, templateRefusal(apiErr)
+	}
+
+	return tmpl, build, nil
 }
 
 // Preserve the legacy nil network for public creates without network options.
 // Persist private ingress so pause and resume retain it.
 func sandboxNetworkConfig(n *api.SandboxNetworkConfig, settings types.SandboxSettings) *types.SandboxNetworkConfig {
 	projectAllowsPublicTraffic := sharedUtils.DerefOrDefault(settings.DefaultAllowPublicTraffic, types.AllowPublicAccessDefault)
+	localhostForwarding := projectExposeLocalhostPorts(settings)
 	if n == nil {
-		if projectAllowsPublicTraffic {
+		if projectAllowsPublicTraffic && localhostForwarding == nil {
 			return nil
 		}
 
-		return &types.SandboxNetworkConfig{
-			Ingress: &types.SandboxNetworkIngressConfig{AllowPublicAccess: new(false)},
+		ingress := &types.SandboxNetworkIngressConfig{ExposeLocalhostPorts: localhostForwarding}
+		if !projectAllowsPublicTraffic {
+			ingress.AllowPublicAccess = new(false)
 		}
+
+		return &types.SandboxNetworkConfig{Ingress: ingress}
+	}
+	if n.ExposeLocalhostPorts != nil {
+		localhostForwarding = n.ExposeLocalhostPorts
 	}
 
 	return &types.SandboxNetworkConfig{
 		Ingress: &types.SandboxNetworkIngressConfig{
-			AllowPublicAccess: new(sharedUtils.DerefOrDefault(n.AllowPublicTraffic, projectAllowsPublicTraffic)),
-			MaskRequestHost:   n.MaskRequestHost,
-			HTTPSPorts:        sharedUtils.DerefOrDefault(n.HttpsPorts, nil),
+			AllowPublicAccess:    new(sharedUtils.DerefOrDefault(n.AllowPublicTraffic, projectAllowsPublicTraffic)),
+			MaskRequestHost:      n.MaskRequestHost,
+			HTTPSPorts:           sharedUtils.DerefOrDefault(n.HttpsPorts, nil),
+			ExposeLocalhostPorts: localhostForwarding,
 		},
 		Egress: &types.SandboxNetworkEgressConfig{
 			AllowedAddresses: sharedUtils.DerefOrDefault(n.AllowOut, nil),
@@ -467,6 +564,106 @@ func sandboxNetworkConfig(n *api.SandboxNetworkConfig, settings types.SandboxSet
 			Rules:            apiRulesToDBRules(n.Rules),
 			DnsServers:       n.DnsServers,
 		},
+	}
+}
+
+// gateLocalhostForwarding refuses localhost forwarding off while the control is not enabled,
+// rather than store a request a node may not honor, and drops an explicit on, so nothing
+// new reaches the orchestrator.
+func gateLocalhostForwarding(network *types.SandboxNetworkConfig, enabled bool) *api.APIError {
+	if enabled || network == nil || network.Ingress == nil || network.Ingress.ExposeLocalhostPorts == nil {
+		return nil
+	}
+	if !*network.Ingress.ExposeLocalhostPorts {
+		return &api.APIError{
+			Code:      http.StatusBadRequest,
+			ClientMsg: "Setting network.exposeLocalhostPorts to false is not available yet.",
+			Retryable: apierrors.NoRetry,
+		}
+	}
+	network.Ingress.ExposeLocalhostPorts = nil
+
+	return nil
+}
+
+// sandboxSettingsFor drops the project's localhost forwarding default where it cannot
+// apply. While the control is off, creates behave as before the default existed and a
+// rollback of the flag leaves the project usable. For a template whose envd predates the
+// field, or has no recorded version, the ports stay exposed whatever is stored, so the
+// sandbox stores no setting: reads then report what it does, and placement is not limited
+// to orchestrators that honour an off it will never use. An explicit off is still refused,
+// by gateLocalhostForwarding and requireEnvdForExposeLocalhostPortsOff.
+func sandboxSettingsFor(settings types.SandboxSettings, localhostControl bool, envdVersion string) types.SandboxSettings {
+	if !localhostControl || !envdAppliesExposeLocalhostPorts(envdVersion) {
+		settings.DefaultExposeLocalhostPorts = nil
+	}
+
+	return settings
+}
+
+func envdAppliesExposeLocalhostPorts(envdVersion string) bool {
+	return checkEnvdVersionRequirement(envdVersion, sharedUtils.MinEnvdVersionForExposeLocalhostPorts, errExposeLocalhostPortsOffNotSupported) == nil
+}
+
+// projectExposeLocalhostPorts is a copy of the project's default, so the stored
+// sandbox config does not share the cached team's pointer; nil when it has none.
+func projectExposeLocalhostPorts(settings types.SandboxSettings) *bool {
+	if settings.DefaultExposeLocalhostPorts == nil {
+		return nil
+	}
+
+	return new(*settings.DefaultExposeLocalhostPorts)
+}
+
+// createFingerprint is the idempotency content of a create request. A retry that leaves
+// localhost forwarding to the project must not run under a default changed since the first
+// attempt, nor match one that asks for the same value itself: an inherited default is dropped
+// where it cannot apply, while an explicit off is refused there. The default is therefore
+// recorded beside the request rather than written into it.
+func createFingerprint(team *typesteam.Team, request any, setsExposeLocalhostPorts bool) any {
+	if d := team.ProjectSettings.SandboxSettings.DefaultExposeLocalhostPorts; d != nil && !setsExposeLocalhostPorts {
+		return inheritedLocalhostFingerprint{Request: request, InheritedExposeLocalhostPorts: *d}
+	}
+
+	return request
+}
+
+// inheritedLocalhostFingerprint is the idempotency content of a create that leaves
+// exposeLocalhostPorts to a project with a saved default. Its shape differs from a request
+// body's, so it never matches a request that sets the field itself.
+type inheritedLocalhostFingerprint struct {
+	Request                       any  `json:"request"`
+	InheritedExposeLocalhostPorts bool `json:"inheritedExposeLocalhostPorts"`
+}
+
+var errExposeLocalhostPortsOffNotSupported = errors.New("network.exposeLocalhostPorts false needs a newer envd")
+
+// requireEnvdForExposeLocalhostPortsOff refuses a create whose request itself asks for
+// exposeLocalhostPorts false on a template whose envd predates the field, since that envd
+// would keep the ports exposed. A project default of false is not refused: sandboxSettingsFor
+// drops it for such a template, whose sandboxes keep exposing them as before the field existed.
+func requireEnvdForExposeLocalhostPortsOff(requested *api.SandboxNetworkConfig, envdVersion string) *api.APIError {
+	if requested == nil || requested.ExposeLocalhostPorts == nil || *requested.ExposeLocalhostPorts {
+		return nil
+	}
+
+	err := checkEnvdVersionRequirement(envdVersion, sharedUtils.MinEnvdVersionForExposeLocalhostPorts, errExposeLocalhostPortsOffNotSupported)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errExposeLocalhostPortsOffNotSupported) || errors.Is(err, errNoEnvdVersion):
+		return &api.APIError{
+			Code:      http.StatusBadRequest,
+			Err:       err,
+			ClientMsg: err.Error(),
+			Retryable: apierrors.NoRetry,
+		}
+	default:
+		return &api.APIError{
+			Code:      http.StatusInternalServerError,
+			Err:       err,
+			ClientMsg: "internal error while checking the template's envd version",
+		}
 	}
 }
 
@@ -512,6 +709,15 @@ func buildSandboxIam(iam *api.SandboxIam) (*types.SandboxIam, *api.APIError) {
 	}
 
 	return &types.SandboxIam{Tokens: tokens}, nil
+}
+
+// pausedTTLDuration is the TTL the request sets; nil sets none.
+func pausedTTLDuration(seconds *api.SandboxPausedRetentionSeconds) *time.Duration {
+	if seconds == nil {
+		return nil
+	}
+
+	return new(time.Duration(*seconds) * time.Second)
 }
 
 func buildAutoResumeConfig(autoResume *api.SandboxAutoResumeConfig) *types.SandboxAutoResumeConfig {
@@ -696,9 +902,10 @@ func getDBVolumesMap(ctx context.Context, sqlcDB *sqlcdb.Client, teamID uuid.UUI
 	return dbVolumesMap, nil
 }
 
-func (a *APIStore) getEnvdAccessToken(envdVersion *string, sandboxID string) (string, *api.APIError) {
+// requireSecureEnvd refuses a template whose envd cannot serve secured access.
+func requireSecureEnvd(envdVersion *string) *api.APIError {
 	if envdVersion == nil {
-		return "", &api.APIError{
+		return &api.APIError{
 			Code:      http.StatusBadRequest,
 			ClientMsg: "You need to re-build template to allow using secured access. Please visit https://e2b.dev/docs/sandbox/secured-access for more information.",
 			Err:       errors.New("envd version is required during envd access token creation"),
@@ -709,7 +916,7 @@ func (a *APIStore) getEnvdAccessToken(envdVersion *string, sandboxID string) (st
 	// check if the envd version is at least 0.2.0
 	ok, err := sharedUtils.IsGTEVersion(*envdVersion, minEnvdVersionForSecureFlag)
 	if err != nil {
-		return "", &api.APIError{
+		return &api.APIError{
 			Code:      http.StatusInternalServerError,
 			ClientMsg: "error during envd version check",
 			Err:       err,
@@ -717,12 +924,20 @@ func (a *APIStore) getEnvdAccessToken(envdVersion *string, sandboxID string) (st
 		}
 	}
 	if !ok {
-		return "", &api.APIError{
+		return &api.APIError{
 			Code:      http.StatusBadRequest,
 			ClientMsg: "Template is not compatible with secured access. Please visit https://e2b.dev/docs/sandbox/secured-access for more information.",
 			Err:       errors.New("envd version is not supported for secure flag"),
 			Retryable: apierrors.NoRetry,
 		}
+	}
+
+	return nil
+}
+
+func (a *APIStore) getEnvdAccessToken(envdVersion *string, sandboxID string) (string, *api.APIError) {
+	if apiErr := requireSecureEnvd(envdVersion); apiErr != nil {
+		return "", apiErr
 	}
 
 	key, err := a.accessTokenGenerator.GenerateEnvdAccessToken(sandboxID)
@@ -738,12 +953,12 @@ func (a *APIStore) getEnvdAccessToken(envdVersion *string, sandboxID string) (st
 	return key, nil
 }
 
-func setTemplateNameMetric(ctx context.Context, c *gin.Context, ff *featureflags.Client, templateID string, names []string) {
+func setTemplateNameMetric(ctx context.Context, set func(key, value any), ff *featureflags.Client, templateID string, names []string) {
 	trackedTemplates := featureflags.GetTrackedTemplatesSet(ctx, ff)
 
 	// Check template ID first
 	if _, exists := trackedTemplates[templateID]; exists {
-		c.Set(metricTemplateAlias, templateID)
+		set(metricTemplateAlias, templateID)
 
 		return
 	}
@@ -751,14 +966,14 @@ func setTemplateNameMetric(ctx context.Context, c *gin.Context, ff *featureflags
 	// Then check names (namespace/alias format when namespaced)
 	for _, name := range names {
 		if _, exists := trackedTemplates[name]; exists {
-			c.Set(metricTemplateAlias, name)
+			set(metricTemplateAlias, name)
 
 			return
 		}
 	}
 
 	// Fallback to 'other' if no match of tracked templates found
-	c.Set(metricTemplateAlias, "other")
+	set(metricTemplateAlias, "other")
 }
 
 func firstAlias(aliases []string) string {
@@ -795,7 +1010,7 @@ func apiRulesToDBRules(apiRules *map[string][]api.SandboxNetworkRule) map[string
 
 			if r.Transform != nil {
 				dbRule.Transform = &types.SandboxNetworkTransform{
-					Headers: sharedUtils.DerefOrDefault(r.Transform.Headers, nil),
+					Headers: normalizeProtectedHeaders(sharedUtils.DerefOrDefault(r.Transform.Headers, nil)),
 				}
 			}
 
@@ -808,28 +1023,57 @@ func apiRulesToDBRules(apiRules *map[string][]api.SandboxNetworkRule) map[string
 	return dbRules
 }
 
-// apiEgressProxyToConfig maps the API egress proxy object onto the validation
-// input. It does no checking of its own; ValidateEgressProxy owns that.
-func apiEgressProxyToConfig(ep *api.SandboxEgressProxyConfig) *sandbox_network.EgressProxyConfig {
-	if ep == nil {
-		return nil
+// HTTP parsing removes outer spaces and tabs before the proxy matches a protected header.
+func normalizeProtectedHeaders(headers map[string]string) map[string]string {
+	var normalized map[string]string
+	for name, value := range headers {
+		trimmed := strings.Trim(value, " \t")
+		if trimmed == value || !utils.ContainsRandomizedPlaceholder(value) {
+			continue
+		}
+
+		if normalized == nil {
+			normalized = maps.Clone(headers)
+		}
+		normalized[name] = trimmed
+	}
+	if normalized != nil {
+		return normalized
 	}
 
+	return headers
+}
+
+func parseAPIEgressProxyConfig(ep *api.SandboxEgressProxyConfig) (*sandbox_network.EgressProxyConfig, *api.APIError) {
 	cfg := &sandbox_network.EgressProxyConfig{
 		Address:  ep.Address,
 		Username: sharedUtils.DerefOrDefault(ep.Username, ""),
 		Password: sharedUtils.DerefOrDefault(ep.Password, ""),
 	}
-
+	values := []string{cfg.Address, cfg.Username, cfg.Password}
 	if t := ep.Tls; t != nil {
 		cfg.TLS = &sandbox_network.EgressProxyTLSConfig{
 			Enabled:    t.Enabled,
 			ServerName: sharedUtils.DerefOrDefault(t.ServerName, ""),
 			CACert:     sharedUtils.DerefOrDefault(t.CaCert, ""),
 		}
+		values = append(values, cfg.TLS.ServerName, cfg.TLS.CACert)
 	}
 
-	return cfg
+	if slices.ContainsFunc(values, utils.ContainsRandomizedPlaceholder) {
+		return nil, misplacedNetworkPlaceholder("egressProxy")
+	}
+
+	canonical, err := sandbox_network.ParseEgressProxyConfig(cfg)
+	if err != nil {
+		return nil, &api.APIError{
+			Code:      http.StatusBadRequest,
+			Err:       err,
+			ClientMsg: fmt.Sprintf("Invalid egress proxy config: %s", err),
+		}
+	}
+
+	return canonical, nil
 }
 
 func validateNetworkConfig(ctx context.Context, featureFlags featureFlagsClient, teamID uuid.UUID, envdVersion string, limits networkRuleLimits, network *api.SandboxNetworkConfig) *api.APIError {
@@ -875,6 +1119,10 @@ func validateNetworkConfig(ctx context.Context, featureFlags featureFlagsClient,
 	}
 
 	if maskRequestHost := network.MaskRequestHost; maskRequestHost != nil {
+		if utils.ContainsRandomizedPlaceholder(*maskRequestHost) {
+			return misplacedNetworkPlaceholder("maskRequestHost")
+		}
+
 		hostname, _, err := splitHostPortOptional(*maskRequestHost)
 		if err != nil {
 			return &api.APIError{
@@ -922,6 +1170,10 @@ func validateNetworkConfig(ctx context.Context, featureFlags featureFlagsClient,
 // - when allowOut contains domains, denyOut must include 0.0.0.0/0
 func validateEgressRules(allowOut, denyOut []string) *api.APIError {
 	for _, cidr := range denyOut {
+		if utils.ContainsRandomizedPlaceholder(cidr) {
+			return misplacedNetworkPlaceholder("denyOut")
+		}
+
 		if !sandbox_network.IsSpecifiedIPOrCIDR(cidr) {
 			return &api.APIError{
 				Code:      http.StatusBadRequest,
@@ -952,6 +1204,10 @@ func validateEgressRules(allowOut, denyOut []string) *api.APIError {
 				ClientMsg: ErrMsgDomainsRequireBlockAll,
 			}
 		}
+
+		if slices.ContainsFunc(allowedDomains, utils.ContainsRandomizedPlaceholder) {
+			return misplacedNetworkPlaceholder("allowOut")
+		}
 	}
 
 	return nil
@@ -969,6 +1225,10 @@ func validateDNSServers(dnsServers *[]string) *api.APIError {
 	}
 
 	for _, server := range servers {
+		if utils.ContainsRandomizedPlaceholder(server) {
+			return misplacedNetworkPlaceholder("dnsServers")
+		}
+
 		addr, err := netip.ParseAddr(server)
 		if err != nil || !addr.Is4() || addr.IsUnspecified() {
 			return &api.APIError{
@@ -980,6 +1240,12 @@ func validateDNSServers(dnsServers *[]string) *api.APIError {
 	}
 
 	return nil
+}
+
+func misplacedNetworkPlaceholder(field string) *api.APIError {
+	message := field + " cannot contain a randomized secret placeholder"
+
+	return &api.APIError{Code: http.StatusBadRequest, Err: errors.New(message), ClientMsg: message}
 }
 
 // networkRuleLimits holds the per-team network rule limits read from feature flags.
@@ -1044,6 +1310,15 @@ func validateNetworkRules(ctx context.Context, featureFlags featureFlagsClient, 
 			}
 		}
 
+		// A misplaced placeholder is a credential, so the domain is not repeated.
+		if utils.ContainsRandomizedPlaceholder(domain) {
+			return &api.APIError{
+				Code:      http.StatusBadRequest,
+				Err:       errors.New("rule domain contains a randomized secret placeholder"),
+				ClientMsg: "Rule domain must be a domain name, not a secret placeholder.",
+			}
+		}
+
 		if len(domain) > maxNetworkRuleDomainLen {
 			return &api.APIError{
 				Code:      http.StatusBadRequest,
@@ -1084,6 +1359,8 @@ func validateNetworkRules(ctx context.Context, featureFlags featureFlagsClient, 
 		}
 
 		markerSeen := make(map[string]struct{})
+		headerProtection := make(map[string]bool)
+		duplicateProtectedHeader := false
 		for _, rule := range domainRules {
 			if rule.Transform == nil {
 				continue
@@ -1107,11 +1384,13 @@ func validateNetworkRules(ctx context.Context, featureFlags featureFlagsClient, 
 					}
 				}
 
+				// The name is left out: a placeholder put there by mistake is what
+				// makes it invalid.
 				if !httpguts.ValidHeaderFieldName(name) {
 					return &api.APIError{
 						Code:      http.StatusBadRequest,
-						Err:       fmt.Errorf("header name %q in rule for domain %q contains invalid characters", name, domain),
-						ClientMsg: fmt.Sprintf("Header name %q in rule for domain %q must contain only valid HTTP token characters.", name, domain),
+						Err:       fmt.Errorf("header name in rule for domain %q contains invalid characters", domain),
+						ClientMsg: fmt.Sprintf("Header names in rule for domain %q must contain only valid HTTP token characters.", domain),
 					}
 				}
 
@@ -1148,11 +1427,32 @@ func validateNetworkRules(ctx context.Context, featureFlags featureFlagsClient, 
 					}
 				}
 
+				protected, identity := false, false
 				for _, placeholder := range placeholders {
-					if placeholder.Kind == networktransform.PlaceholderCustomerSecret {
+					switch placeholder.Kind {
+					case networktransform.PlaceholderCustomerSecret, networktransform.PlaceholderProtectedCustomerSecret:
 						markerSeen[placeholder.Name] = struct{}{}
+						protected = protected || placeholder.Kind == networktransform.PlaceholderProtectedCustomerSecret
+					case networktransform.PlaceholderIdentityToken:
+						identity = true
 					}
 				}
+
+				if protected && identity {
+					return &api.APIError{
+						Code:      http.StatusBadRequest,
+						Err:       fmt.Errorf("header %q in rule for domain %q combines a randomized secret placeholder with an identity token", name, domain),
+						ClientMsg: "Network transform header cannot combine a randomized secret placeholder with a workload identity token.",
+					}
+				}
+
+				// A protected header authorizes one exact value for a case-insensitive name.
+				header := strings.ToLower(name)
+				if wasProtected, seen := headerProtection[header]; seen && (wasProtected || protected) {
+					duplicateProtectedHeader = true
+				}
+				headerProtection[header] = protected
+
 				if len(markerSeen) > networktransform.MaxMarkerNames {
 					return &api.APIError{
 						Code:      http.StatusBadRequest,
@@ -1160,6 +1460,14 @@ func validateNetworkRules(ctx context.Context, featureFlags featureFlagsClient, 
 						ClientMsg: fmt.Sprintf("Rule domain %q references more than %d secrets.", domain, networktransform.MaxMarkerNames),
 					}
 				}
+			}
+		}
+
+		if duplicateProtectedHeader {
+			return &api.APIError{
+				Code:      http.StatusBadRequest,
+				Err:       fmt.Errorf("header names in rules for domain %q repeat ignoring case with a randomized secret placeholder", domain),
+				ClientMsg: fmt.Sprintf("Header names in rules for domain %q must be unique ignoring case when a value has a randomized secret placeholder.", domain),
 			}
 		}
 	}

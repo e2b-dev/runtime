@@ -39,7 +39,7 @@ you'd like to scale in production, please talk with us at
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/overview-dark.png">
-  <img alt="E2B Embed: the complete E2B runtime on one node, and that node run with Docker Compose, on AWS or GCP, or on Kubernetes" src="docs/overview-light.png" width="100%">
+  <img alt="E2B Embed: the complete E2B runtime on one node, and that node run with Docker Compose, on AWS, GCP or Azure, or on Kubernetes" src="docs/overview-light.png" width="100%">
 </picture>
 
 One node holds the complete E2B runtime. Your application talks to it

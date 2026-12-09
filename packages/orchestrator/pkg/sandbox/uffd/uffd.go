@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net"
 	"os"
 	"sync"
@@ -76,9 +77,9 @@ type Uffd struct {
 }
 
 var (
-	_ MemoryBackend     = (*Uffd)(nil)
-	_ CoWExporter       = (*Uffd)(nil)
-	_ PageStateReporter = (*Uffd)(nil)
+	_ MemoryBackend       = (*Uffd)(nil)
+	_ CoWExporter         = (*Uffd)(nil)
+	_ MemoryUsageReporter = (*Uffd)(nil)
 )
 
 // New builds a UFFD memory backend. lg is required and is expected to carry
@@ -131,6 +132,17 @@ func (u *Uffd) Prefault(ctx context.Context, offset int64, data []byte) (install
 	}
 
 	return handler.Prefault(ctx, offset, data)
+}
+
+// InstallMissing installs the pages of ranges the guest does not have from
+// the memory source (userfaultfd.Userfaultfd.InstallMissing).
+func (u *Uffd) InstallMissing(ctx context.Context, ranges iter.Seq[block.Range]) (int64, error) {
+	handler, err := u.handler.WaitWithContext(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get uffd: %w", err)
+	}
+
+	return handler.InstallMissing(ctx, ranges)
 }
 
 func (u *Uffd) Start(ctx context.Context) error {
@@ -525,15 +537,14 @@ func (u *Uffd) PeekMemfd(_ context.Context) *block.Memfd {
 	return u.memfd.Load()
 }
 
-// PageStateBytes returns the guest memory in each page-tracker state, in
-// bytes, and false until Firecracker has connected.
-func (u *Uffd) PageStateBytes() ([block.NumStates]int64, bool) {
+// MemoryUsage remains available after the handler closes, with its final total.
+func (u *Uffd) MemoryUsage() (block.MemoryUsage, bool) {
 	handler, err := u.handler.Result()
 	if err != nil {
-		return [block.NumStates]int64{}, false
+		return block.MemoryUsage{}, false
 	}
 
-	return handler.PageStateBytes(), true
+	return handler.MemoryUsage(), true
 }
 
 var _ BalloonModeLabeler = (*Uffd)(nil)

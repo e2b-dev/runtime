@@ -33,7 +33,7 @@ func TestCompletionFailureReturnsOriginalResponse(t *testing.T) {
 				t.Parallel()
 				flags, _ := testFlags(t, false, 86400)
 				team := uuid.New()
-				key := recordKey(team.String(), "key")
+				key := RecordKey(team.String(), "key")
 				body := fmt.Sprintf("{\"code\":%d}\n", status)
 				if status == http.StatusCreated {
 					body = "{\"sandboxID\":\"original\",\"envdAccessToken\":\"token\"}\n"
@@ -100,7 +100,7 @@ func TestCompletionOwnershipLossReturnsOriginalResponse(t *testing.T) {
 	s := &redisStore{client: client}
 	flags, _ := testFlags(t, false, 86400)
 	team := uuid.New()
-	key := recordKey(team.String(), "key")
+	key := RecordKey(team.String(), "key")
 	digest, err := fingerprint(jsonRequest(t), validatedRequest(t, flags, validBody))
 	require.NoError(t, err)
 	newResponse := cachedResponse{Status: http.StatusCreated, Body: []byte(`{"sandboxID":"new-owner"}`)}

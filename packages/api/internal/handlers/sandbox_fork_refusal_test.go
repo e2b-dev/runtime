@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -15,11 +16,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
+	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
-	dbtypes "github.com/e2b-dev/infra/packages/db/pkg/types"
+	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	sharedutils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -37,6 +39,10 @@ func (s forkBackendStub) CheckpointSandbox(context.Context, uuid.UUID, string) e
 	return s.checkpointErr
 }
 
+func (s forkBackendStub) CreateSandbox(context.Context, string, string, *authtypes.Team, orchestrator.SandboxDataFetcher, time.Time, time.Time, time.Duration, bool, bool, sandbox.CreationMetadata, ...orchestrator.CreateOption) (sandbox.Sandbox, *api.APIError) {
+	return sandbox.Sandbox{}, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "unexpected fork"}
+}
+
 func postFork(t *testing.T, checkpointErr error) *httptest.ResponseRecorder {
 	t.Helper()
 
@@ -50,8 +56,9 @@ func postFork(t *testing.T, checkpointErr error) *httptest.ResponseRecorder {
 		Limits: &authtypes.TeamLimits{MaxLengthHours: 24, SandboxConcurrency: 10},
 	})
 
-	store := &APIStore{forkBackendOverride: forkBackendStub{checkpointErr: checkpointErr}}
-	store.PostSandboxesSandboxIDFork(ginCtx, sandboxID)
+	backend := forkBackendStub{checkpointErr: checkpointErr}
+	store := &APIStore{forkBackendOverride: backend, createBackendOverride: backend}
+	store.PostSandboxesSandboxIDFork(ginCtx, sandboxID, api.PostSandboxesSandboxIDForkParams{})
 
 	return recorder
 }
@@ -74,6 +81,7 @@ func TestFork_CheckpointInProgressMapsTo503(t *testing.T) {
 
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
 	assert.Contains(t, forkErrorMessage(t, recorder), "being snapshotted, please retry")
+	assert.Empty(t, recorder.Header().Values(apierrors.ShouldRetryHeader), "the refusal can clear, so retry stays undefined")
 }
 
 // A fork refused because the sandbox's guest agent did not answer the node's
@@ -85,6 +93,7 @@ func TestFork_EnvdUnresponsiveMapsTo503(t *testing.T) {
 
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
 	assert.Contains(t, forkErrorMessage(t, recorder), "guest agent is not responding, please retry")
+	assert.Empty(t, recorder.Header().Values(apierrors.ShouldRetryHeader), "the refusal can clear, so retry stays undefined")
 }
 
 // A busy-node refusal keeps its own 503 text.
@@ -95,6 +104,7 @@ func TestFork_RetryableRefusalMapsTo503(t *testing.T) {
 
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
 	assert.Contains(t, forkErrorMessage(t, recorder), "node is busy, please retry")
+	assert.Empty(t, recorder.Header().Values(apierrors.ShouldRetryHeader), "the refusal can clear, so retry stays undefined")
 }
 
 // Anything else is still the generic failure.

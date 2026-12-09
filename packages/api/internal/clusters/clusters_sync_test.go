@@ -12,7 +12,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/e2b-dev/infra/packages/db/pkg/testutils"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	clustersgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/clusters/management"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/clusters/management/clienttests"
@@ -74,7 +74,7 @@ func TestSourceListWithoutAClusterServiceIsTheLocalCluster(t *testing.T) {
 	t.Parallel()
 
 	local := Record{ID: consts.LocalClusterID}
-	records, err := clustersSyncStore{local: &local}.SourceList(t.Context())
+	records, err := clusterSource{local: &local}.list(t.Context())
 
 	require.NoError(t, err)
 	require.Equal(t, []Record{local}, records)

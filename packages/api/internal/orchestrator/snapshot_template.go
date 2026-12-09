@@ -12,15 +12,15 @@ import (
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
+	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/placement"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
-	"github.com/e2b-dev/infra/packages/db/pkg/dberrors"
-	"github.com/e2b-dev/infra/packages/db/pkg/types"
-	"github.com/e2b-dev/infra/packages/db/queries"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
+	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/storageopts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
@@ -462,6 +462,12 @@ func isCheckpointInProgress(err error) bool {
 // sandbox's guest agent did not answer its health probe, by its typed detail.
 func isEnvdUnresponsive(err error) bool {
 	return hasUserErrorCode(err, orchestrator.UserErrorCode_ENVD_UNRESPONSIVE)
+}
+
+// isGuestPoweredOff reports an envd refusal whose guest powered off while
+// the probe waited.
+func isGuestPoweredOff(err error) bool {
+	return hasUserErrorCode(err, orchestrator.UserErrorCode_GUEST_POWERED_OFF)
 }
 
 func hasUserErrorCode(err error, code orchestrator.UserErrorCode) bool {

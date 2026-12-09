@@ -835,6 +835,32 @@ func (c *Cache) getTemplateForBuild(
 	))
 	defer span.End()
 
+	tmpl, err := newTemplateFromStorage(
+		c.config.BuilderConfig,
+		buildID,
+		resolvedHeader(nil),
+		resolvedHeader(nil),
+		c.readPersistence(ctx, isSnapshot, isBuilding),
+		c.blockMetrics,
+		nil,
+		nil,
+		nil,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create template cache from storage: %w", err)
+	}
+
+	return tmpl, nil
+}
+
+// SnapshotProvider is the provider a snapshot's layers are read through.
+func (c *Cache) SnapshotProvider(ctx context.Context) storage.StorageProvider {
+	return c.readPersistence(ctx, true, false)
+}
+
+// readPersistence is the provider a template reads its layers through.
+func (c *Cache) readPersistence(ctx context.Context, isSnapshot, isBuilding bool) storage.StorageProvider {
+	span := trace.SpanFromContext(ctx)
 	persistence := c.persistence
 	// Because of the template caching, if we enable the NFS cache feature flag,
 	// it will start working only for new orchestrators or new builds.
@@ -853,11 +879,25 @@ func (c *Cache) getTemplateForBuild(
 		persistence = peerclient.NewRoutingProvider(persistence, c.peers)
 	}
 
+	return persistence
+}
+
+// FetchNodeLocal builds and fetches the template of buildID, a snapshot no
+// storage holds, through persistence and from the headers the caller read
+// through it. The cache never admits the template, so no lookup of buildID
+// finds it and nothing else reads the build through another provider: the
+// caller owns it and closes it once nothing reads it.
+func (c *Cache) FetchNodeLocal(
+	ctx context.Context,
+	buildID string,
+	persistence storage.StorageProvider,
+	memfileHeader, rootfsHeader *header.Header,
+) (Template, error) {
 	tmpl, err := newTemplateFromStorage(
 		c.config.BuilderConfig,
 		buildID,
-		resolvedHeader(nil),
-		resolvedHeader(nil),
+		resolvedHeader(memfileHeader),
+		resolvedHeader(rootfsHeader),
 		persistence,
 		c.blockMetrics,
 		nil,
@@ -865,8 +905,9 @@ func (c *Cache) getTemplateForBuild(
 		nil,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create template cache from storage: %w", err)
+		return nil, fmt.Errorf("failed to create the node-local template: %w", err)
 	}
+	tmpl.Fetch(ctx, c.buildStore)
 
 	return tmpl, nil
 }

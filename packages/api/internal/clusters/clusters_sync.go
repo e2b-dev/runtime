@@ -8,20 +8,17 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"go.uber.org/zap"
 	"google.golang.org/grpc/credentials"
 
 	"github.com/e2b-dev/infra/packages/api/internal/cfg"
+	"github.com/e2b-dev/infra/packages/api/internal/db/client"
 	clickhouse "github.com/e2b-dev/infra/packages/clickhouse/pkg"
-	"github.com/e2b-dev/infra/packages/db/client"
+	"github.com/e2b-dev/infra/packages/shared/pkg/clusters/pool"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	clustersgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/clusters/management"
-	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs/loki"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
-	"github.com/e2b-dev/infra/packages/shared/pkg/synchronization"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
@@ -36,22 +33,18 @@ type Record struct {
 	Endpoint           string
 	EndpointTls        bool
 	Token              string
+	SecretStoreToken   string
 	SandboxProxyDomain *string
 	AuthOrgID          *string
 }
 
 type Pool struct {
-	tel *telemetry.Client
+	clusters *pool.Pool[Record, *Cluster]
+	source   clusterSource
+	cancel   context.CancelFunc
 
-	clusters        *smap.Map[*Cluster]
-	synchronization *synchronization.Synchronize[Record, *Cluster]
-	store           clustersSyncStore
-
-	cancel           context.CancelFunc
-	lifecycleDone    <-chan struct{}
 	startupReady     chan struct{}
 	startupReadyOnce sync.Once
-	lifecycleMu      *sync.Mutex
 
 	// localInstances carries one token per batch of joins to the local
 	// cluster's registry.
@@ -79,23 +72,12 @@ func NewPool(
 	config cfg.Config,
 	localCreds credentials.TransportCredentials,
 ) (*Pool, error) {
-	clusters := smap.New[*Cluster]()
 	poolCtx, cancel := context.WithCancel(ctx)
-	p := &Pool{
-		tel:            tel,
-		clusters:       clusters,
-		cancel:         cancel,
-		lifecycleDone:  poolCtx.Done(),
-		startupReady:   make(chan struct{}),
-		lifecycleMu:    &sync.Mutex{},
-		localInstances: make(chan struct{}, 1),
-	}
-	p.store = clustersSyncStore{
+	source := clusterSource{
 		config:               config,
 		db:                   db,
 		clusterService:       clusterService,
 		tel:                  tel,
-		clusters:             clusters,
 		local:                localClusterConfig(),
 		localDiscovery:       localDiscovery,
 		queryLogsProvider:    queryLogsProvider,
@@ -103,21 +85,15 @@ func NewPool(
 		sandboxLogsReader:    sandboxLogsReader,
 		featureFlags:         featureFlags,
 		localCreds:           localCreds,
-		onLocalInstance:      p.notifyLocalInstance,
-		activateCluster: func(cluster *Cluster, mode initialSyncMode) error {
-			return p.activateCluster(poolCtx, cluster, mode)
-		},
 	}
-	p.synchronization = synchronization.NewSynchronize("clusters-pool", "Clusters pool", p.store)
+	p := newPool(cancel, source, source.list)
 
-	source := &startupSource{list: p.store.SourceList, local: p.store.local}
+	startup := &startupSource{list: source.list, local: source.local}
 	coordinator := newStartupCoordinator(
 		func(inventoryCtx context.Context) ([]Record, error) {
-			return p.initialInventory(poolCtx, inventoryCtx, source.inventory)
+			return p.initialInventory(inventoryCtx, startup.inventory)
 		},
-		func(attemptCtx context.Context, cluster Record) error {
-			return p.startInitialRemoteCluster(poolCtx, attemptCtx, cluster)
-		},
+		p.startInitialRemoteCluster,
 		p.finishStartup,
 	)
 	go coordinator.Start(poolCtx)
@@ -125,8 +101,28 @@ func NewPool(
 	return p, nil
 }
 
+func newPool(cancel context.CancelFunc, source clusterSource, list func(context.Context) ([]Record, error)) *Pool {
+	p := &Pool{
+		source:         source,
+		cancel:         cancel,
+		startupReady:   make(chan struct{}),
+		localInstances: make(chan struct{}, 1),
+	}
+	p.source.onLocalInstance = p.notifyLocalInstance
+	p.clusters = pool.New(pool.Source[Record, *Cluster]{
+		List:      list,
+		ID:        func(record Record) uuid.UUID { return record.ID },
+		Unchanged: recordUnchanged,
+		Build: func(_ context.Context, record Record) (*Cluster, error) {
+			return p.source.newCluster(record)
+		},
+	})
+
+	return p
+}
+
 func (p *Pool) GetClusterById(id uuid.UUID) (*Cluster, bool) {
-	return p.clusters.Get(id.String())
+	return p.clusters.Get(id)
 }
 
 func (p *Pool) GetClusters() map[string]*Cluster {
@@ -154,29 +150,13 @@ func (p *Pool) StartupReady() <-chan struct{} {
 }
 
 func (p *Pool) Close(ctx context.Context) {
-	p.lifecycleMu.Lock()
+	p.clusters.Close(ctx)
 	p.cancel()
-	p.lifecycleMu.Unlock()
-	p.synchronization.Close()
-
-	wg := &sync.WaitGroup{}
-	for _, cluster := range p.clusters.Items() {
-		wg.Go(func() {
-			logger.L().Info(ctx, "Closing cluster", logger.WithClusterID(cluster.ID))
-			err := cluster.Close(ctx)
-			if err != nil {
-				logger.L().Error(ctx, "Error closing cluster", zap.Error(err), logger.WithClusterID(cluster.ID))
-			}
-		})
-	}
-	wg.Wait()
 }
 
-// SynchronizationStore is an interface that defines methods for synchronizing the clusters pool with the database
-type clustersSyncStore struct {
+type clusterSource struct {
 	db                   *client.Client
 	tel                  *telemetry.Client
-	clusters             *smap.Map[*Cluster]
 	local                *Record
 	localDiscovery       servicediscovery.Discoverer
 	queryMetricsProvider clickhouse.Clickhouse
@@ -185,7 +165,6 @@ type clustersSyncStore struct {
 	featureFlags         *featureflags.Client
 	config               cfg.Config
 	localCreds           credentials.TransportCredentials
-	activateCluster      func(*Cluster, initialSyncMode) error
 	onLocalInstance      func()
 
 	// clusterService is nil when none is configured, which leaves the local
@@ -193,7 +172,7 @@ type clustersSyncStore struct {
 	clusterService clustersgrpc.ClusterServiceClient
 }
 
-func (d clustersSyncStore) SourceList(ctx context.Context) ([]Record, error) {
+func (d clusterSource) list(ctx context.Context) ([]Record, error) {
 	entries := make([]Record, 0)
 	if d.clusterService != nil {
 		remote, err := assignedRemoteClusters(ctx, d.db, d.clusterService)
@@ -211,59 +190,19 @@ func (d clustersSyncStore) SourceList(ctx context.Context) ([]Record, error) {
 	return entries, nil
 }
 
-func (d clustersSyncStore) SourceExists(_ context.Context, s []Record, p *Cluster) bool {
-	for _, item := range s {
-		if item.ID == p.ID {
-			// A replacement deployment keeps its cluster ID but rotates the edge
-			// credential, and a cluster that moves domain changes its endpoint
-			// and sandbox domain. Retire its old clients so the next sync
-			// recreates them.
-			sameDomain := (item.SandboxProxyDomain == nil) == (p.SandboxDomain == nil) &&
-				(item.SandboxProxyDomain == nil || *item.SandboxProxyDomain == *p.SandboxDomain)
+// recordUnchanged reports whether p still serves item. A replacement
+// deployment keeps its cluster ID but rotates the edge credential, and a
+// cluster that moves domain changes its endpoint and sandbox domain; the pool
+// then replaces the cluster, retiring its old clients.
+func recordUnchanged(item Record, p *Cluster) bool {
+	sameDomain := (item.SandboxProxyDomain == nil) == (p.SandboxDomain == nil) &&
+		(item.SandboxProxyDomain == nil || *item.SandboxProxyDomain == *p.SandboxDomain)
 
-			return item.ID == consts.LocalClusterID || (item.Token == p.edgeToken && item.Endpoint == p.endpoint &&
-				item.EndpointTls == p.endpointTLS && sameDomain)
-		}
-	}
-
-	return false
+	return item.ID == consts.LocalClusterID || (item.Token == p.edgeToken && item.SecretStoreToken == p.secretStoreToken && item.Endpoint == p.endpoint &&
+		item.EndpointTls == p.endpointTLS && sameDomain)
 }
 
-func (d clustersSyncStore) PoolList(_ context.Context) []*Cluster {
-	items := make([]*Cluster, 0)
-	for _, item := range d.clusters.Items() {
-		items = append(items, item)
-	}
-
-	return items
-}
-
-func (d clustersSyncStore) PoolExists(_ context.Context, cluster Record) bool {
-	_, found := d.clusters.Get(cluster.ID.String())
-
-	return found
-}
-
-func (d clustersSyncStore) PoolInsert(ctx context.Context, cluster Record) {
-	logger.L().Info(ctx, "Initializing newly discovered cluster", logger.WithClusterID(cluster.ID))
-
-	c, err := d.newCluster(cluster)
-	if err != nil {
-		logger.L().Error(ctx, "Initializing cluster failed", zap.Error(err), logger.WithClusterID(cluster.ID))
-
-		return
-	}
-
-	if err := d.activateCluster(c, syncImmediately); err != nil {
-		logger.L().Info(ctx, "Skipped cluster initialization during shutdown", zap.Error(err), logger.WithClusterID(cluster.ID))
-
-		return
-	}
-
-	logger.L().Info(ctx, "Cluster initialized successfully", logger.WithClusterID(cluster.ID))
-}
-
-func (d clustersSyncStore) newCluster(cluster Record) (*Cluster, error) {
+func (d clusterSource) newCluster(cluster Record) (*Cluster, error) {
 	if cluster.ID == consts.LocalClusterID {
 		return newLocalCluster(d.tel, d.localDiscovery, d.queryMetricsProvider, d.queryLogsProvider, d.sandboxLogsReader, d.featureFlags, d.config, d.localCreds, d.onLocalInstance), nil
 	}
@@ -271,7 +210,7 @@ func (d clustersSyncStore) newCluster(cluster Record) (*Cluster, error) {
 	return newRemoteCluster(d.tel, d.featureFlags, cluster)
 }
 
-func (p *Pool) initialInventory(lifecycleCtx context.Context, ctx context.Context, list func(context.Context) ([]Record, error)) ([]Record, error) {
+func (p *Pool) initialInventory(ctx context.Context, list func(context.Context) ([]Record, error)) ([]Record, error) {
 	clusters, err := list(ctx)
 	if err != nil {
 		return nil, err
@@ -285,11 +224,11 @@ func (p *Pool) initialInventory(lifecycleCtx context.Context, ctx context.Contex
 			continue
 		}
 
-		local, localErr := p.store.newCluster(cluster)
+		local, localErr := p.source.newCluster(cluster)
 		if localErr != nil {
 			return nil, localErr
 		}
-		if err := p.activateCluster(lifecycleCtx, local, syncImmediately); err != nil {
+		if err := p.clusters.Add(ctx, local.ID, local); err != nil {
 			return nil, err
 		}
 	}
@@ -297,8 +236,8 @@ func (p *Pool) initialInventory(lifecycleCtx context.Context, ctx context.Contex
 	return targets, nil
 }
 
-func (p *Pool) startInitialRemoteCluster(lifecycleCtx context.Context, ctx context.Context, cluster Record) error {
-	c, err := p.store.newCluster(cluster)
+func (p *Pool) startInitialRemoteCluster(ctx context.Context, cluster Record) error {
+	c, err := p.source.newCluster(cluster)
 	if err != nil {
 		return err
 	}
@@ -311,7 +250,8 @@ func (p *Pool) startInitialRemoteCluster(lifecycleCtx context.Context, ctx conte
 
 	// The snapshot is already applied, so the periodic loop starts at its first
 	// scheduled tick rather than repeating discovery now.
-	if err := p.activateCluster(lifecycleCtx, c, syncOnNextTick); err != nil {
+	c.initialSync = syncOnNextTick
+	if err := p.clusters.Add(ctx, c.ID, c); err != nil {
 		_ = c.Close(ctx)
 
 		return err
@@ -320,86 +260,10 @@ func (p *Pool) startInitialRemoteCluster(lifecycleCtx context.Context, ctx conte
 	return nil
 }
 
-// activateCluster publishes a constructed cluster: it adds the cluster to the
-// pool and starts the cluster's periodic discovery. Both happen under
-// lifecycleMu, the mutex Close holds while cancelling, so a cluster can never
-// start or become visible after shutdown began. The insert comes first so a
-// registry join reported by the first discovery round finds the cluster in
-// the pool. Callers construct the cluster and run any network calls outside
-// this method, both to keep those off the mutex and because the caller owns
-// the cluster until activation succeeds.
-func (p *Pool) activateCluster(lifecycleCtx context.Context, cluster *Cluster, mode initialSyncMode) error {
-	p.lifecycleMu.Lock()
-	defer p.lifecycleMu.Unlock()
-
-	if err := lifecycleCtx.Err(); err != nil {
-		return err
-	}
-
-	p.clusters.Insert(cluster.ID.String(), cluster)
-	cluster.Start(lifecycleCtx, mode)
-
-	return nil
-}
-
-func (p *Pool) finishStartup(lifecycleCtx context.Context) {
-	p.lifecycleMu.Lock()
-	defer p.lifecycleMu.Unlock()
-
-	if lifecycleCtx.Err() != nil {
-		return
-	}
-
+func (p *Pool) finishStartup(ctx context.Context) {
 	p.startupReadyOnce.Do(func() {
-		close(p.startupReady)
-		go p.synchronization.Start(lifecycleCtx, clustersSyncInterval, clusterSyncTimeout, false)
+		p.clusters.Start(ctx, clustersSyncInterval, clusterSyncTimeout, false, func() { close(p.startupReady) })
 	})
-}
-
-func (d clustersSyncStore) PoolUpdate(_ context.Context, _ *Cluster) {
-	// Clusters pool currently does not do something special during synchronization
-}
-
-// PoolReplace swaps a cluster whose endpoint, TLS setting, sandbox domain or
-// credential changed for one built from its current row, and only then closes
-// the old clients, so GetClusterById finds the cluster throughout the move.
-func (d clustersSyncStore) PoolReplace(ctx context.Context, rows []Record, old *Cluster) bool {
-	for _, row := range rows {
-		if row.ID != old.ID {
-			continue
-		}
-
-		replacement, err := d.newCluster(row)
-		if err != nil {
-			logger.L().Error(ctx, "Initializing changed cluster failed", zap.Error(err), logger.WithClusterID(row.ID))
-
-			return false
-		}
-		if err := d.activateCluster(replacement, syncImmediately); err != nil {
-			logger.L().Info(ctx, "Skipped changed cluster replacement during shutdown", zap.Error(err), logger.WithClusterID(row.ID))
-
-			return false
-		}
-		if err := old.Close(ctx); err != nil {
-			logger.L().Error(ctx, "Error closing replaced cluster", zap.Error(err), logger.WithClusterID(row.ID))
-		}
-		logger.L().Info(ctx, "Replaced changed cluster", logger.WithClusterID(row.ID))
-
-		return true
-	}
-
-	return false
-}
-
-func (d clustersSyncStore) PoolRemove(ctx context.Context, cluster *Cluster) {
-	logger.L().Info(ctx, "Removing cluster from pool", logger.WithClusterID(cluster.ID))
-
-	err := cluster.Close(ctx)
-	if err != nil {
-		logger.L().Error(ctx, "Error during removing cluster from pool", zap.Error(err), logger.WithClusterID(cluster.ID))
-	}
-
-	d.clusters.Remove(cluster.ID.String())
 }
 
 // errClusterList marks a cluster list the cluster service failed to answer.
@@ -442,10 +306,11 @@ func assignedRemoteClusters(ctx context.Context, db *client.Client, clusterServi
 
 func recordFromCluster(id uuid.UUID, cluster *clustersgrpc.Cluster) Record {
 	record := Record{
-		ID:          id,
-		Endpoint:    cluster.GetEndpoint(),
-		EndpointTls: cluster.GetEndpointTls(),
-		Token:       cluster.GetToken(),
+		ID:               id,
+		Endpoint:         cluster.GetEndpoint(),
+		EndpointTls:      cluster.GetEndpointTls(),
+		Token:            cluster.GetToken(),
+		SecretStoreToken: cluster.GetSecretStoreToken(),
 	}
 	if cluster.HasSandboxProxyDomain() {
 		record.SandboxProxyDomain = new(cluster.GetSandboxProxyDomain())

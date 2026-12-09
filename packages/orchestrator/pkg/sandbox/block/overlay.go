@@ -10,6 +10,8 @@ import (
 	"os"
 	"sync/atomic"
 
+	"github.com/RoaringBitmap/roaring/v2"
+
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
@@ -55,6 +57,13 @@ func isCacheClosed(err error) bool {
 }
 
 func (o *Overlay) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	// A rootfs request can span many blocks. Use one deadline across them
+	// while the disk's node-local diff is still fetched from its source.
+	if NodeLocalDiffPending(o.device) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, NodeLocalReadTimeout)
+		defer cancel()
+	}
 	// Snapshot both cache pointers once so a concurrent SwapCache/collapse can't
 	// change the layering mid-read.
 	cache := o.cache.Load()
@@ -167,6 +176,49 @@ func (o *Overlay) FoldSealing() (*Cache, error) {
 	return o.ReleaseSealing(), nil
 }
 
+// FillMissingFromBase copies each block of blocks (block indexes at the
+// overlay's block size) from the base device into the writable cache where
+// the cache does not hold it yet, so the cache no longer depends on the base
+// for them, and returns about how many bytes it copied. A block the guest
+// wrote or zeroed keeps its content, also when the write races the copy. It
+// refuses while a cache is sealing: the copied base blocks would shadow the
+// sealing cache's newer ones. A cache page the disk cannot back fails it with
+// a CacheBackingError.
+func (o *Overlay) FillMissingFromBase(ctx context.Context, blocks *roaring.Bitmap) (int64, error) {
+	if o.sealing.Load() != nil {
+		return 0, errors.New("a previous cache is still sealing")
+	}
+
+	cache := o.cache.Load()
+	var filled int64
+	err := RunFaultSafe(ctx, func() error {
+		var err error
+		filled, err = cache.fillMissing(blocks, func(p []byte, off int64) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			_, err := o.device.ReadAt(ctx, p, off)
+
+			return err
+		})
+
+		return err
+	})
+
+	return filled, cache.backingError(err)
+}
+
+// UncachedBlocks counts the blocks of blocks the writable cache holds
+// nothing for: those FillMissingFromBase would still copy.
+func (o *Overlay) UncachedBlocks(blocks *roaring.Bitmap) (uint64, error) {
+	meta, err := o.cache.Load().DiffMetadata()
+	if err != nil {
+		return 0, err
+	}
+
+	return blocks.GetCardinality() - blocks.AndCardinality(roaring.Or(meta.Dirty, meta.Empty)), nil
+}
+
 // CacheSize reports what the writable cache and, while one is sealing, the
 // sealing cache occupy on disk together: the bytes a rootfs export copies. A
 // cache whose file is already gone counts as nothing.
@@ -196,6 +248,21 @@ func (o *Overlay) EjectCache() (*Cache, error) {
 	}
 
 	return o.cache.Load(), nil
+}
+
+// CanOpenFrozenDiff reports whether all overlay changes are in the writable cache.
+func (o *Overlay) CanOpenFrozenDiff() bool {
+	return !o.cacheEjected.Load() && o.sealing.Load() == nil
+}
+
+// OpenFrozenDiff pins the complete writable cache. The caller must stop writes
+// and keep them stopped until all readers have finished and the diff is closed.
+func (o *Overlay) OpenFrozenDiff() (*FrozenRanges, *header.DiffMetadata, error) {
+	if !o.CanOpenFrozenDiff() {
+		return nil, nil, errors.New("frozen disk requires the complete writable layer")
+	}
+
+	return o.cache.Load().openFrozenDiff()
 }
 
 // ExportDiffInPlace writes the overlay's dirty blocks to `out` without detaching

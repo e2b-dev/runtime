@@ -69,8 +69,11 @@ func TestCreateSandboxRetryBeforeAndAfterCreation(t *testing.T) {
 		wantCode       int
 		wantRetry      apierrors.Retryability
 		wantCreates    int
+		wantLimit      bool
+		wantKilled     bool
 	}{
-		{name: "concurrency limit", reservationErr: &sandbox.LimitExceededError{}, wantCode: http.StatusTooManyRequests, wantRetry: apierrors.CanRetry},
+		{name: "concurrency limit", reservationErr: &sandbox.LimitExceededError{}, wantCode: http.StatusTooManyRequests, wantRetry: apierrors.CanRetry, wantLimit: true},
+		{name: "kill claimed", reservationErr: sandbox.ErrSandboxKilled, wantCode: http.StatusNotFound, wantRetry: apierrors.UndefinedRetry, wantKilled: true},
 		{name: "reservation failure", reservationErr: errors.New("redis unavailable"), wantCode: http.StatusInternalServerError, wantRetry: apierrors.CanRetry},
 		{name: "store failure after successful create", wantCode: http.StatusInternalServerError, wantRetry: apierrors.NoRetry, wantCreates: 1},
 	} {
@@ -85,6 +88,9 @@ func TestCreateSandboxRetryBeforeAndAfterCreation(t *testing.T) {
 			assert.Equal(t, tc.wantCode, apiErr.Code)
 			assert.Equal(t, tc.wantRetry, apiErr.Retryable)
 			assert.Equal(t, tc.wantCreates, client.creates)
+			_, limited := errors.AsType[*sandbox.LimitExceededError](apiErr.Err)
+			assert.Equal(t, tc.wantLimit, limited)
+			assert.Equal(t, tc.wantKilled, errors.Is(apiErr.Err, sandbox.ErrSandboxKilled))
 			if tc.wantCreates > 0 {
 				require.ErrorContains(t, apiErr.Err, "sandbox store unavailable")
 				select {

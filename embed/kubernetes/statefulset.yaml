@@ -60,7 +60,7 @@ spec:
         # --- stores: native sidecars, started in order, each waited for; every
         # probe carries the compose interval, retries and timeout ---
         - name: postgres
-          image: postgres:18.6-alpine
+          image: postgres:18.7-alpine
           restartPolicy: Always
           args: ["-c", "listen_addresses=127.0.0.1"]
           env:
@@ -76,7 +76,7 @@ spec:
             timeoutSeconds: 3
             failureThreshold: 20
         - name: redis
-          image: redis:7.4.6
+          image: redis:7.4.12
           restartPolicy: Always
           # The official image compiles protected mode off; bind loopback explicitly.
           args: ["--bind", "127.0.0.1"]
@@ -104,7 +104,7 @@ spec:
             timeoutSeconds: 3
             failureThreshold: 30
         - name: vector
-          image: timberio/vector:0.51.1-alpine
+          image: timberio/vector:0.62.0-alpine
           restartPolicy: Always
           env:
             - { name: VECTOR_CONFIG, value: /etc/vector/vector.toml }

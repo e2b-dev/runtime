@@ -15,9 +15,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
-	dbtypes "github.com/e2b-dev/infra/packages/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	sharedmiddleware "github.com/e2b-dev/infra/packages/shared/pkg/middleware"
@@ -220,7 +220,7 @@ func TestPanicBeforeResponsePreservesReservation(t *testing.T) {
 	client := redisutils.SetupInstance(t)
 	flags, _ := testFlags(t, false, 86400)
 	team := uuid.New()
-	key := recordKey(team.String(), "key")
+	key := RecordKey(team.String(), "key")
 	sideEffects := 0
 	r := testRouter(t, flags, &redisStore{client: client}, team, time.Minute, func(c *gin.Context) {
 		sideEffects++
@@ -271,6 +271,6 @@ func TestExecuteUsesRequestContent(t *testing.T) {
 	require.Equal(t, http.StatusConflict, changed.Code)
 	invalid := request(t.Context(), r, "/operations", "", []string{"invalid"}, "X-Unserializable", "true")
 	require.Equal(t, http.StatusBadRequest, invalid.Code)
-	require.Zero(t, client.Exists(t.Context(), recordKey(team.ID.String(), "invalid")).Val())
+	require.Zero(t, client.Exists(t.Context(), RecordKey(team.ID.String(), "invalid")).Val())
 	require.Equal(t, 1, calls)
 }

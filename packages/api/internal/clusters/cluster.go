@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"net/http"
 	"sync"
 	"time"
 
@@ -13,21 +12,22 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/e2b-dev/infra/packages/api/internal/cfg"
 	clickhouse "github.com/e2b-dev/infra/packages/clickhouse/pkg"
+	"github.com/e2b-dev/infra/packages/shared/pkg/clusters/edge"
+	"github.com/e2b-dev/infra/packages/shared/pkg/clusters/instances"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
-	api "github.com/e2b-dev/infra/packages/shared/pkg/http/edge"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs/loki"
 	"github.com/e2b-dev/infra/packages/shared/pkg/machineinfo"
+	"github.com/e2b-dev/infra/packages/shared/pkg/secretmanagementauth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
-	"github.com/e2b-dev/infra/packages/shared/pkg/synchronization"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -40,23 +40,26 @@ const (
 )
 
 type Cluster struct {
-	ID            uuid.UUID
-	SandboxDomain *string
-	AuthOrgID     string
-	edgeToken     string
-	endpoint      string
-	endpointTLS   bool
+	ID                uuid.UUID
+	SandboxDomain     *string
+	AuthOrgID         string
+	secretsManagement management.SecretManagementServiceClient
+	secretsConn       *grpc.ClientConn
+	secretStoreToken  string
+	edgeToken         string
+	endpoint          string
+	endpointTLS       bool
 
-	instances       *smap.Map[*Instance]
-	synchronization *synchronization.Synchronize[servicediscovery.Instance, *Instance]
+	instances   *instanceSet
+	initialSync initialSyncMode
 	// builderPick makes choosing a builder and reserving it one step, so
 	// concurrent builds each see the reservations of those placed before them.
 	builderPick sync.Mutex
 	resources   ClusterResource
 
-	// connections are shared by a remote cluster's instances; nil for the
-	// local cluster, whose instances each hold their own.
-	connections *remoteConnections
+	// remote is shared by a remote cluster's instances; nil for the local
+	// cluster, whose instances each hold their own connection.
+	remote *edge.Cluster
 }
 
 var (
@@ -81,6 +84,11 @@ var TemplateMemoryMaximumMinVersion = semver.New(0, 30, 202611091759, "", "")
 // sandbox at its previous size, or reserves the template's whole maximum while
 // the API counts the size it asked for.
 var SandboxMemoryResizeMinVersion = semver.New(0, 30, 202611161749, "", "")
+
+// LocalhostForwardingOffMinVersion is the first orchestrator release that sends a
+// sandbox's expose_localhost_ports to envd. An older one drops the field, and envd keeps
+// forwarding services bound to loopback while the API reports them private.
+var LocalhostForwardingOffMinVersion = semver.New(0, 30, 202611241616, "", "")
 
 // TemplateBuilderMinVersion is the oldest builder that honours every sizing
 // field a build sets, or nil when it sets none.
@@ -113,17 +121,15 @@ func NewCluster(
 	clusterID uuid.UUID,
 	domain *string,
 	authOrgID string,
-	sandboxes *smap.Map[*Instance],
-	synchronization *synchronization.Synchronize[servicediscovery.Instance, *Instance],
+	instances *instanceSet,
 	resources ClusterResource,
 ) *Cluster {
 	return &Cluster{
-		ID:              clusterID,
-		SandboxDomain:   domain,
-		AuthOrgID:       authOrgID,
-		instances:       sandboxes,
-		synchronization: synchronization,
-		resources:       resources,
+		ID:            clusterID,
+		SandboxDomain: domain,
+		AuthOrgID:     authOrgID,
+		instances:     instances,
+		resources:     resources,
 	}
 }
 
@@ -140,10 +146,9 @@ func newLocalCluster(
 ) *Cluster {
 	clusterID := consts.LocalClusterID
 
-	instances := smap.New[*Instance]()
 	instanceCreation := func(ctx context.Context, item servicediscovery.Instance) (*Instance, error) {
 		// For local cluster we are doing direct connection to instance IP and API port and without additional cluster auth.
-		client, err := createClient(tel, item.Address(), false, localCreds)
+		client, err := createClient(tel, item.Address(), localCreds)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create cluster instance client: %w", err)
 		}
@@ -151,64 +156,42 @@ func newLocalCluster(
 		return newInstance(ctx, clusterID, item, client)
 	}
 
-	store := instancesSyncStore{clusterID: clusterID, instances: instances, discovery: storeDiscovery, instanceCreation: instanceCreation, onInsert: onInstanceJoined}
+	set := instances.NewSet(clusterID, storeDiscovery, instanceCreation, onInstanceJoined)
 
 	c := NewCluster(
 		clusterID,
 		nil,
 		"",
-		instances,
-		synchronization.NewSynchronize("cluster-instances", "Cluster instances", store),
-		newLocalClusterResourceProvider(clickhouse, queryLogsProvider, sandboxLogsReader, featureFlags, instances, config),
+		set,
+		newLocalClusterResourceProvider(clickhouse, queryLogsProvider, sandboxLogsReader, featureFlags, set, config),
 	)
 
 	return c
 }
 
-// remoteInstanceAuthorization routes a call through the remote proxy to one
-// instance. The discovery ID is that instance's service id: the edge API
-// reports it per run, which is what the proxy keys on — the machine would send
-// the call to whatever is on it now.
-func remoteInstanceAuthorization(secret string, tls bool, sd servicediscovery.Instance) *instanceAuthorization {
-	return &instanceAuthorization{secret: secret, tls: tls, serviceInstanceID: sd.WorkloadID}
+// SecretsManagementFor returns the pooled client only while its connection
+// and signing key match the registry record read for this request.
+func (c *Cluster) SecretsManagementFor(endpoint string, tls bool, token string) management.SecretManagementServiceClient {
+	if c == nil || !tls || !c.endpointTLS || endpoint != c.endpoint || token != c.secretStoreToken {
+		return nil
+	}
+
+	return c.secretsManagement
 }
 
 func newRemoteCluster(tel *telemetry.Client, featureFlags *featureflags.Client, cluster Record) (*Cluster, error) {
 	clusterID, endpoint, endpointTLS, secret := cluster.ID, cluster.Endpoint, cluster.EndpointTls, cluster.Token
 	authOrgID := utils.FromPtr(cluster.AuthOrgID)
 
-	scheme := "http"
-	if endpointTLS {
-		scheme = "https"
-	}
-
-	endpointBaseUrl := fmt.Sprintf("%s://%s", scheme, endpoint)
-
-	httpClient, err := api.NewClientWithResponses(
-		endpointBaseUrl,
-		func(c *api.Client) error {
-			c.RequestEditors = append(
-				c.RequestEditors,
-				func(_ context.Context, req *http.Request) error {
-					req.Header.Set(consts.EdgeApiAuthHeader, secret)
-
-					return nil
-				},
-			)
-
-			return nil
-		},
-	)
+	remote, err := edge.NewCluster(tel, clusterID, endpoint, endpointTLS, secret, featureflags.RemoteClusterConnectionLimits(featureFlags, clusterID))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create http client: %w", err)
 	}
 
-	instances := smap.New[*Instance]()
-	connections := newRemoteConnections(tel, featureFlags, clusterID, endpoint, endpointTLS, insecure.NewCredentials())
 	instanceCreation := func(ctx context.Context, item servicediscovery.Instance) (*Instance, error) {
 		// A remote cluster is reached through an endpoint acting as a gRPC proxy,
 		// which handles auth and routing for us.
-		client, err := connections.client(ctx, remoteInstanceAuthorization(secret, endpointTLS, item))
+		client, err := remoteInstanceClient(ctx, remote, item)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create cluster instance client: %w", err)
 		}
@@ -216,19 +199,27 @@ func newRemoteCluster(tel *telemetry.Client, featureFlags *featureflags.Client, 
 		return newInstance(ctx, clusterID, item, client)
 	}
 
-	storeDiscovery := servicediscovery.NewRemote(httpClient)
-	store := instancesSyncStore{clusterID: clusterID, instances: instances, instanceCreation: instanceCreation, discovery: storeDiscovery}
+	set := instances.NewSet(clusterID, remote.Discovery, instanceCreation, nil)
 
 	c := NewCluster(
 		clusterID,
 		cluster.SandboxProxyDomain,
 		authOrgID,
-		instances,
-		synchronization.NewSynchronize("cluster-instances", "Cluster instances", store),
-		newRemoteClusterResourceProvider(clusterID, instances, httpClient),
+		set,
+		newRemoteClusterResourceProvider(clusterID, set, remote.HTTP),
 	)
 	c.edgeToken, c.endpoint, c.endpointTLS = secret, endpoint, endpointTLS
-	c.connections = connections
+	c.remote = remote
+	c.secretStoreToken = cluster.SecretStoreToken
+	if endpointTLS && cluster.SecretStoreToken != "" && cluster.SecretStoreToken != secret {
+		opts := append(edge.DialOptions(tel, endpoint, true), grpc.WithChainUnaryInterceptor(secretmanagementauth.Sign(cluster.SecretStoreToken)), grpc.WithDisableRetry())
+		conn, err := grpc.NewClient(endpoint, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("configure cluster secret management: %w", err)
+		}
+		c.secretsConn = conn
+		c.secretsManagement = management.NewSecretManagementServiceClient(conn)
+	}
 
 	return c, nil
 }
@@ -245,38 +236,25 @@ const (
 )
 
 // Start begins the periodic discovery loop after construction.
-func (c *Cluster) Start(ctx context.Context, mode initialSyncMode) {
+func (c *Cluster) Start(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
 
 	ctx = logger.ContextWithFields(ctx, logger.WithClusterID(c.ID))
-	go c.synchronization.Start(ctx, instancesSyncInterval, instancesSyncTimeout, mode == syncImmediately)
+	c.instances.Start(ctx, instancesSyncInterval, instancesSyncTimeout, c.initialSync == syncImmediately)
 }
 
 func (c *Cluster) Close(ctx context.Context) error {
-	c.synchronization.Close()
+	c.instances.Close(ctx)
 
-	instances := c.instances.Items()
-	wg := sync.WaitGroup{}
-
-	for _, instance := range instances {
-		wg.Go(func() {
-			if closeErr := instance.Close(); closeErr != nil {
-				logger.L().Error(ctx, "Failed to close cluster instance during cluster closing",
-					zap.Error(closeErr),
-					logger.WithClusterID(c.ID),
-					logger.WithNodeID(instance.NodeID),
-				)
-			}
-		})
+	if c.secretsConn != nil {
+		if err := c.secretsConn.Close(); err != nil {
+			logger.L().Error(ctx, "Failed to close cluster secret management connection", zap.Error(err), logger.WithClusterID(c.ID))
+		}
 	}
-
-	// Wait for all instances to be closed
-	wg.Wait()
-
-	if c.connections != nil {
-		if closeErr := c.connections.Close(); closeErr != nil {
+	if c.remote != nil {
+		if closeErr := c.remote.Close(); closeErr != nil {
 			logger.L().Error(ctx, "Failed to close remote cluster connections during cluster closing",
 				zap.Error(closeErr),
 				logger.WithClusterID(c.ID),
@@ -303,10 +281,10 @@ func (c *Cluster) GetTemplateBuilderByNodeID(nodeID string) (*Instance, error) {
 // not unhealthy. Like builderOnNode this cannot be a map lookup, but it applies
 // no further filter: callers that only need to reach the machine should not
 // start rejecting instances the old lookup accepted.
-func instanceOnNode(instances *smap.Map[*Instance], nodeID string) (*Instance, bool) {
+func instanceOnNode(set *instanceSet, nodeID string) (*Instance, bool) {
 	var unhealthy *Instance
 
-	for _, instance := range instances.Items() {
+	for _, instance := range set.Items() {
 		if instance.NodeID != nodeID {
 			continue
 		}
@@ -328,8 +306,8 @@ func instanceOnNode(instances *smap.Map[*Instance], nodeID string) (*Instance, b
 // the machine has to be considered rather than the first: a restart leaves the
 // dead run and the live one sharing a machine for a sync round, and stopping
 // early would answer with whichever the map happened to yield.
-func builderOnNode(instances *smap.Map[*Instance], nodeID string) (*Instance, bool) {
-	for _, instance := range instances.Items() {
+func builderOnNode(set *instanceSet, nodeID string) (*Instance, bool) {
+	for _, instance := range set.Items() {
 		if instance.NodeID != nodeID {
 			continue
 		}
@@ -469,5 +447,5 @@ func (c *Cluster) GetResources() ClusterResource {
 // the service discovery source. It is called on-demand when a node lookup fails,
 // to handle newly joined orchestrators that may not yet be in the in-memory pool.
 func (c *Cluster) SyncInstances(ctx context.Context) error {
-	return c.synchronization.Sync(ctx)
+	return c.instances.Sync(ctx)
 }

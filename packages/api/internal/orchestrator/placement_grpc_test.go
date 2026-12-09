@@ -28,11 +28,11 @@ import (
 	analyticscollector "github.com/e2b-dev/infra/packages/api/internal/analytics_collector"
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/clusters"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	teamtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
-	"github.com/e2b-dev/infra/packages/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	placementpb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/sandbox/placement"
@@ -209,7 +209,7 @@ func resolveRequest(hold *placementpb.ExecutionHold, action placementpb.Resoluti
 func TestPlacementMove(t *testing.T) {
 	t.Parallel()
 	h, service := localPlacementHarness(t)
-	h.source = h.node(h.source.ID, api.NodeStatusShuttingDown, nodemanager.WithServiceInstanceID(uuid.NewString()))
+	h.source = h.node(h.source.ID, api.NodeStatusShuttingDown, nodemanager.WithServiceInstanceID(uuid.NewString()), nodemanager.WithOrchestratorVersion("0.30.202612010000-abcdef12345"))
 	sbx := h.running(t)
 	var lose atomic.Bool
 	client := placementClient(t, service, mtls.Peer{ID: placementCaller, ChainVerified: true}, &lose)
@@ -218,6 +218,7 @@ func TestPlacementMove(t *testing.T) {
 	placement, err := client.GetSandboxPlacement(ctx, placementpb.GetSandboxPlacementRequest_builder{TeamId: sbx.TeamID.String(), SandboxId: sbx.SandboxID, ExpectedExecutionId: sbx.ExecutionID, ExpectedSourceNodeId: sbx.NodeID, TargetNodeId: h.target.ID}.Build())
 	require.NoError(t, err)
 	assert.Equal(t, h.source.Metadata().ServiceInstanceID, placement.GetSource().GetServiceInstanceId())
+	assert.Equal(t, "0.30.202612010000-abcdef12345", placement.GetSource().GetServiceVersion(), "the caller compares the release the node reports")
 	assert.Equal(t, h.target.IPAddress, placement.GetTarget().GetIpAddress())
 	assert.Equal(t, sbx.NetworkPlacement.GetRouterId(), placement.GetRouterId())
 	assert.True(t, placement.HasVolumesAttached(), "an API that knows the field always reports it")
@@ -484,6 +485,19 @@ func TestPlacementTargetFeatureFloor(t *testing.T) {
 	require.NoError(t, move(plain, cpuOld), "a sandbox that needed no gated capability moves anywhere")
 }
 
+func TestPlacementStandbySource(t *testing.T) {
+	t.Parallel()
+	h, service := localPlacementHarness(t)
+	h.node(h.source.ID, api.NodeStatusStandby, nodemanager.WithServiceInstanceID(uuid.NewString()))
+	sbx := h.running(t)
+	client := placementClient(t, service, mtls.Peer{ID: placementCaller, ChainVerified: true}, nil)
+	_, err := client.GetSandboxPlacement(t.Context(), placementpb.GetSandboxPlacementRequest_builder{
+		TeamId: sbx.TeamID.String(), SandboxId: sbx.SandboxID, ExpectedExecutionId: sbx.ExecutionID,
+		ExpectedSourceNodeId: sbx.NodeID, TargetNodeId: h.target.ID,
+	}.Build())
+	require.NoError(t, err)
+}
+
 // Every refusal names its reason: the caller shows it to the operator.
 func TestPlacementRefusals(t *testing.T) {
 	t.Parallel()
@@ -496,6 +510,7 @@ func TestPlacementRefusals(t *testing.T) {
 		"remote":               {codes.FailedPrecondition, "local cluster"},
 		"unknown":              {codes.NotFound, "unknown"},
 		"unhealthy source":     {codes.FailedPrecondition, "is unhealthy"},
+		"standby target":       {codes.FailedPrecondition, "is standby"},
 		"draining target":      {codes.FailedPrecondition, "is draining"},
 		"shutting down target": {codes.FailedPrecondition, "is shutting_down"},
 		"cpu":                  {codes.FailedPrecondition, "CPU differs"},
@@ -518,6 +533,8 @@ func TestPlacementRefusals(t *testing.T) {
 				req.SetTargetNodeId("node-" + uuid.NewString())
 			case "unhealthy source":
 				h.node(h.source.ID, api.NodeStatusUnhealthy, nodemanager.WithServiceInstanceID(uuid.NewString()))
+			case "standby target":
+				h.node(h.target.ID, api.NodeStatusStandby, nodemanager.WithServiceInstanceID(uuid.NewString()))
 			case "draining target":
 				h.node(h.target.ID, api.NodeStatusDraining, nodemanager.WithServiceInstanceID(uuid.NewString()))
 			case "shutting down target":

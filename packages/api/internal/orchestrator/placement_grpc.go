@@ -17,13 +17,13 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	teamtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
-	"github.com/e2b-dev/infra/packages/db/pkg/dberrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	placementpb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/sandbox/placement"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/mtls"
+	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 )
 
 // holdBudgetSlack covers the caller's clock against the API's when it
@@ -36,7 +36,7 @@ var (
 	errNodeUnknown     = fmt.Errorf("%w: the node is unknown", errNodeUnavailable)
 )
 
-// migrationNodes allows a source that is ready or draining existing work.
+// migrationNodes allows a ready, standby, draining, or shutting-down source.
 // The target must accept new requests, run in a different process, have
 // a matching CPU, carry requiredLabels when filterByLabels is set, and pass
 // the same memory admission as a create.
@@ -44,7 +44,8 @@ func (o *Orchestrator) migrationNodes(ctx context.Context, sbx sandbox.Sandbox, 
 	source, err := o.migrationNode(sbx.ClusterID, sbx.NodeID, func(n *nodemanager.Node) bool {
 		status := n.Status()
 
-		return status == api.NodeStatusReady || status == api.NodeStatusDraining || status == api.NodeStatusShuttingDown
+		return status == api.NodeStatusReady || status == api.NodeStatusStandby ||
+			status == api.NodeStatusDraining || status == api.NodeStatusShuttingDown
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("source: %w", err)
@@ -209,7 +210,9 @@ func (s *SandboxPlacementService) GetSandboxPlacement(ctx context.Context, req *
 }
 
 func placementNode(node *nodemanager.Node) *placementpb.Node {
-	return placementpb.Node_builder{NodeId: node.ID, ServiceInstanceId: node.Metadata().ServiceInstanceID, IpAddress: node.IPAddress}.Build()
+	metadata := node.Metadata()
+
+	return placementpb.Node_builder{NodeId: node.ID, ServiceInstanceId: metadata.ServiceInstanceID, IpAddress: node.IPAddress, ServiceVersion: metadata.Version}.Build()
 }
 
 // HoldExecution takes the hold until the requested deadline, which may not
@@ -275,7 +278,7 @@ func (s *SandboxPlacementService) ResolveExecutionHold(ctx context.Context, req 
 		removed, err = store.RemoveHeldExecution(ctx, hold)
 		switch {
 		case err == nil:
-			go s.orchestrator.analyticsRemove(context.WithoutCancel(ctx), removed, sandbox.StateActionKill)
+			s.orchestrator.reportSandboxRemoved(context.WithoutCancel(ctx), removed, sandbox.StateActionKill)
 		case errors.Is(err, sandbox.ErrNotFound):
 			err = nil
 		case errors.Is(err, sandbox.ErrNotHeld):

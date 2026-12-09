@@ -13,9 +13,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
+	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
-	dbtypes "github.com/e2b-dev/infra/packages/db/pkg/types"
 )
 
 func assertBadRequestTimeout(t *testing.T, recorder *httptest.ResponseRecorder) {
@@ -104,7 +104,7 @@ func TestSandboxFork_RejectsNonPositiveTimeout(t *testing.T) {
 			ginCtx.Request.Header.Set("Content-Type", "application/json")
 			auth.SetTeamInfoForTest(t, ginCtx, minimalTeamInfo())
 
-			store.PostSandboxesSandboxIDFork(ginCtx, "abc123")
+			store.PostSandboxesSandboxIDFork(ginCtx, "abc123", api.PostSandboxesSandboxIDForkParams{})
 
 			assertBadRequestTimeout(t, recorder)
 		})

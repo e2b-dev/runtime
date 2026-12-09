@@ -2,6 +2,8 @@ package featureflags
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -70,6 +72,34 @@ func offlineConfig(source *gatedSource) ldclient.Config {
 	return ldclient.Config{DataSource: source, Events: ldcomponents.NoEvents(), DiagnosticOptOut: true, Logging: ldcomponents.NoLogging()}
 }
 
+func TestConnectRejectsInvalidSDKKey(t *testing.T) {
+	t.Parallel()
+
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Parallel()
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+			}))
+			t.Cleanup(server.Close)
+
+			cfg := ldclient.Config{
+				ServiceEndpoints: ldcomponents.RelayProxyEndpoints(server.URL),
+				Events:           ldcomponents.NoEvents(),
+				DiagnosticOptOut: true,
+				Logging:          ldcomponents.NoLogging(),
+			}
+			client, err := connect("test-key", cfg, time.Second, "test-environment", "orchestrator", WithStartOnInitTimeout())
+			if client != nil {
+				t.Cleanup(func() { _ = client.ld.Close() })
+			}
+			require.ErrorIs(t, err, ldclient.ErrInitializationFailed)
+			assert.Nil(t, client)
+		})
+	}
+}
+
 func TestConnectFailures(t *testing.T) {
 	t.Parallel()
 
@@ -119,6 +149,9 @@ func TestConnectStartsOnFallbacksWhenOptedIn(t *testing.T) {
 
 	assert.True(t, client.Live(), "the stream is still connecting, so values can change")
 	assert.False(t, client.ld.Initialized(), "the SDK reports the client not initialized until the stream connects")
+	value, err := client.BoolFlagWithError(t.Context(), BoolFlag{name: "missing-bool"})
+	assert.False(t, value)
+	require.ErrorIs(t, err, ldclient.ErrClientNotInitialized)
 	core, logs := observer.New(zap.DebugLevel)
 	t.Cleanup(logger.ReplaceGlobals(t.Context(), logger.NewTracedLoggerFromCore(core)))
 	assert.Equal(t, "fallback", client.StringFlag(t.Context(), StringFlag{name: "mode-flag", fallback: "fallback"}))
@@ -130,4 +163,7 @@ func TestConnectStartsOnFallbacksWhenOptedIn(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return reader.String(t.Context(), "mode-flag", "env") == "permissive"
 	}, 5*time.Second, 10*time.Millisecond, "once the stream connects, the flag value, without a restart")
+	value, err = client.BoolFlagWithError(t.Context(), BoolFlag{name: "missing-bool"})
+	assert.False(t, value)
+	require.NoError(t, err)
 }

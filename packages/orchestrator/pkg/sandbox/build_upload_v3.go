@@ -30,6 +30,9 @@ func (u *Upload) runV3(ctx context.Context) error {
 		if h == nil {
 			return nil
 		}
+		if err := u.checkNoNodeLocalParent(build.Memfile, h); err != nil {
+			return err
+		}
 
 		return storeHeaderWithMetrics(egCtx, u.store, u.paths.MemfileHeader(), uploadFileMemfileHeader, finalizeV3(h), storage.WithMetadata(u.objectMetadata))
 	})
@@ -52,6 +55,9 @@ func (u *Upload) runV3(ctx context.Context) error {
 		// overlap it. No-op on the synchronous path (CachePath returns immediately).
 		if _, err := u.snap.RootfsDiff.CachePath(egCtx); err != nil {
 			return fmt.Errorf("error getting rootfs diff path: %w", err)
+		}
+		if err := u.checkNoNodeLocalParent(build.Rootfs, h); err != nil {
+			return err
 		}
 
 		return storeHeaderWithMetrics(egCtx, u.store, u.paths.RootfsHeader(), uploadFileRootfsHeader, finalizeV3(h), storage.WithMetadata(u.objectMetadata))

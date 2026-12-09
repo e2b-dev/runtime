@@ -359,7 +359,7 @@ func (s *Slot) CreateNetwork(ctx context.Context) (retErr error) {
 	// Redirect traffic destined for NFS proxy
 	err = tables.Append("nat", "PREROUTING",
 		"--in-interface", s.VethName(), "--protocol", "tcp",
-		"--destination", s.config.OrchestratorInSandboxIPAddress, "--dport", "2049",
+		"--destination", s.config.OrchestratorInSandboxIPAddress, "--dport", strconv.Itoa(SandboxNFSPort),
 		"--jump", "REDIRECT", "--to-port", fmt.Sprintf("%d", s.config.NFSProxyPort),
 	)
 	if err != nil {
@@ -408,7 +408,7 @@ func (s *Slot) RemoveNetwork(ctx context.Context) error {
 			// Delete NFS proxy redirect rule
 			err = tables.Delete("nat", "PREROUTING",
 				"--in-interface", vethName, "--protocol", "tcp",
-				"--destination", s.config.OrchestratorInSandboxIPAddress, "--dport", "2049",
+				"--destination", s.config.OrchestratorInSandboxIPAddress, "--dport", strconv.Itoa(SandboxNFSPort),
 				"--jump", "REDIRECT", "--to-port", strconv.Itoa(int(s.config.NFSProxyPort)),
 			)
 			appendUnlessExpectedAbsentf(&errs, err, isIPTablesNotExist, "error deleting sandbox NFS proxy redirect rule: %w")

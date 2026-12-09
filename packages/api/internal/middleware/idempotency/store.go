@@ -114,7 +114,8 @@ end
 return 0
 `)
 
-func recordKey(teamID, key string) string {
+// RecordKey is the Redis key of the team's record for key.
+func RecordKey(teamID, key string) string {
 	digest := sha256.Sum256([]byte(key))
 
 	return "api:idempotency:" + teamID + ":" + hex.EncodeToString(digest[:])

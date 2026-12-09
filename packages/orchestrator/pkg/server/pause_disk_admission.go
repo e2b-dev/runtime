@@ -105,6 +105,15 @@ func (s *Server) pauseDiskNeed(ctx context.Context, sbx *sandbox.Sandbox, filesy
 		return 0, fmt.Errorf("rootfs cache size: %w", err)
 	}
 	need += rootfs
+	localParent, err := sbx.NodeLocalParentDiskBytes(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("node-local parent rootfs size: %w", err)
+	}
+	// Node-local parent blocks a fold has yet to copy are written twice:
+	// into the writable cache by the fold, then into the diff by the export.
+	// None are left for a caller that folded before this estimate, as Pause
+	// does.
+	need += 2 * localParent
 
 	if shared {
 		need *= 2
@@ -302,20 +311,7 @@ func (s *Server) admitPauseDisk(ctx context.Context, sbx *sandbox.Sandbox, files
 	var short *buildDiskShortError
 	switch {
 	case errors.As(err, &short):
-		s.recordPauseAdmission(ctx, sbx.Runtime.TeamID, "pause", sandbox.SnapshotAdmissionRefusedDisk, 0)
-		// The sandbox's own log says only that the pause was refused: the
-		// numbers describe the host and the other captures on it, and belong
-		// to the internal stream.
-		sbxlogger.E(sbx).Warn(ctx, "Refusing pause: the node is short of disk for the snapshot, retry later")
-		sbxlogger.I(sbx).Warn(ctx, "Refusing pause: the build filesystem cannot hold the snapshot",
-			zap.Int64("need_bytes", short.need),
-			zap.Int64("available_bytes", short.available),
-			zap.Int64("reserved_bytes", short.reserved),
-			zap.Int64("headroom_bytes", short.headroom),
-		)
-
-		return nil, status.Errorf(codes.ResourceExhausted, "node is short of disk for the snapshot of sandbox '%s' (%d MiB needed, %d MiB free), please retry",
-			sbx.Runtime.SandboxID, short.need>>20, (short.available-short.reserved)>>20)
+		return nil, s.refuseDiskShort(ctx, sbx, "pause", short)
 	case err != nil:
 		sbxlogger.I(sbx).Warn(ctx, "Cannot read the build filesystem's free space, admitting the pause", zap.Error(err))
 
@@ -323,6 +319,36 @@ func (s *Server) admitPauseDisk(ctx context.Context, sbx *sandbox.Sandbox, files
 	}
 
 	return reservation, nil
+}
+
+// refuseDiskShort is the retryable refusal of a snapshot (rpc) the build
+// filesystem cannot hold, counted and logged. It is a bare ResourceExhausted,
+// a busy node to the API, whose own refusal handling decides what follows.
+func (s *Server) refuseDiskShort(ctx context.Context, sbx *sandbox.Sandbox, rpc string, short *buildDiskShortError) error {
+	s.recordPauseAdmission(ctx, sbx.Runtime.TeamID, rpc, sandbox.SnapshotAdmissionRefusedDisk, 0)
+	// The sandbox's own log says only that the snapshot was refused: the
+	// numbers describe the host and the other captures on it, and belong
+	// to the internal stream.
+	sbxlogger.E(sbx).Warn(ctx, "Refusing "+rpc+": the node is short of disk for the snapshot, retry later")
+	sbxlogger.I(sbx).Warn(ctx, "Refusing "+rpc+": the build filesystem cannot hold the snapshot",
+		zap.Int64("need_bytes", short.need),
+		zap.Int64("available_bytes", short.available),
+		zap.Int64("reserved_bytes", short.reserved),
+		zap.Int64("headroom_bytes", short.headroom),
+	)
+
+	return status.Errorf(codes.ResourceExhausted, "node is short of disk for the snapshot of sandbox '%s' (%d MiB needed, %d MiB free), please retry",
+		sbx.Runtime.SandboxID, short.need>>20, (short.available-short.reserved)>>20)
+}
+
+// reserveBuildDisk holds need bytes of the build filesystem whatever the
+// pause disk check's flag says, and leaves free the headroom that flag names
+// when it is on. A refusal is a *buildDiskShortError; a filesystem whose free
+// space cannot be read is that read's error.
+func (s *Server) reserveBuildDisk(ctx context.Context, need int64) (*pauseDiskReservation, error) {
+	headroomMiB := s.featureFlags.IntFlag(ctx, featureflags.PauseAdmissionDiskHeadroomMiB)
+
+	return s.buildDisk.reserve(need, 0, int64(max(0, headroomMiB))<<20)
 }
 
 // releasePauseDiskWhenWritten marks the reservation written once the capture

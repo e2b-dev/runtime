@@ -8,6 +8,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// fakeProtected is a canonical randomized placeholder for tests only.
+const fakeProtected = "${e2b.secrets.v2.fake-protected-placeholder-for-tests-only-0}"
+
 func TestParsePlaceholders(t *testing.T) {
 	t.Parallel()
 
@@ -56,6 +59,14 @@ func TestParsePlaceholders(t *testing.T) {
 				{Kind: PlaceholderIdentityToken, Name: " token key ", Start: 0, End: 34},
 			},
 		},
+		{
+			name:  "protected placeholder beside a name reference",
+			value: "Bearer " + fakeProtected + ":${e2b.secrets.Alpha}",
+			want: []Placeholder{
+				{Kind: PlaceholderProtectedCustomerSecret, Name: fakeProtected, Start: 7, End: 68},
+				{Kind: PlaceholderCustomerSecret, Name: "alpha", Start: 69, End: 89},
+			},
+		},
 		{name: "unterminated identity placeholder", value: "${e2b.identity.tokens.aws", wantErr: true},
 		{name: "unterminated secret placeholder", value: "${e2b.secrets.alpha", wantErr: true},
 		{name: "empty identity name", value: "${e2b.identity.tokens.}", wantErr: true},
@@ -64,6 +75,10 @@ func TestParsePlaceholders(t *testing.T) {
 		{name: "nested secret placeholder", value: "${e2b.identity.tokens.${e2b.secrets.alpha}}", wantErr: true},
 		{name: "invalid secret name", value: "${e2b.secrets.bad name}", wantErr: true},
 		{name: "reserved secret name", value: "${e2b.secrets.sec_private-canary}", wantErr: true},
+		{name: "truncated protected placeholder", value: fakeProtected[:len(fakeProtected)-2] + "}", wantErr: true},
+		{name: "protected placeholder with trailing bits", value: fakeProtected[:len(fakeProtected)-2] + "1}", wantErr: true},
+		{name: "protected placeholder case alias", value: strings.Replace(fakeProtected, "v2.", "V2.", 1), wantErr: true},
+		{name: "dotted secret name", value: "${e2b.secrets.v2x.alpha}", wantErr: true},
 	}
 
 	for _, test := range tests {

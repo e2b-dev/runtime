@@ -192,3 +192,18 @@ func (p *Process) ExportMemory(
 
 	return dedupCache, nil
 }
+
+// PluggedRanges are the plugged guest memory, boot RAM included, as ranges of the guest memory
+// layout, which is the guest memory file's. Firecracker lists only the plugged slots.
+func (p *Process) PluggedRanges(ctx context.Context) ([]block.Range, error) {
+	m, err := p.client.memoryMapping(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ranges := make([]block.Range, 0, len(m.Regions))
+	for _, r := range m.Regions {
+		ranges = append(ranges, block.NewRange(int64(r.Offset), int64(r.Size)))
+	}
+
+	return ranges, nil
+}

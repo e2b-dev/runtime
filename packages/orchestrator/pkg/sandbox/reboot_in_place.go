@@ -362,6 +362,8 @@ func (f *Factory) startInPlace(ctx context.Context, from *Sandbox, endAt time.Ti
 		return nil, fmt.Errorf("get template metadata: %w", err)
 	}
 
+	// A memory resume whose guest reset before envd answered never ran its shrink; this boot does.
+	from.shrinkOnColdBoot(ctx)
 	boot, err := f.prepareColdBoot(ctx, from.Template, meta, from.Config, from.Runtime)
 	if err != nil {
 		return nil, err
@@ -478,6 +480,7 @@ func (s *Sandbox) takeForReboot(ctx context.Context) (*handedOver, error) {
 		releaseRootfs:      releaseRootfs,
 		releasePlane:       releasePlane,
 		executionStartedAt: s.GetExecutionStartedAt(),
+		localParent:        s.localParent.Load(),
 	}
 	if v := s.offlineEnvdVersion.Load(); v != nil {
 		h.envdVersion = *v

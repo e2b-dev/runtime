@@ -24,6 +24,10 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
+// ErrNodeLocalParentInSnapshot fails the upload of a snapshot whose header
+// still maps blocks to the node-local parent its pause folded.
+var ErrNodeLocalParentInSnapshot = errors.New("the snapshot still refers to its node-local parent")
+
 var (
 	deadStructureOutcomeCounter = utils.Must(telemetry.GetCounter(meter, telemetry.OrchestratorDeadStructureOutcomeCounterName))
 
@@ -173,6 +177,23 @@ func (u *Upload) layerSizeMetadata(h *headers.Header) storage.ObjectMetadata {
 	md[storage.ObjectMetadataDiffSize] = strconv.FormatUint(bytesByBuild[h.Metadata.BuildId], 10)
 
 	return md
+}
+
+// checkNoNodeLocalParent refuses a header that still maps a block to the
+// node-local parent the pause folded: a snapshot that refers to a layer
+// only this node holds would be lost with the node.
+func (u *Upload) checkNoNodeLocalParent(fileType build.DiffType, h *headers.Header) error {
+	parent := u.snap.nodeLocalParent
+	if parent == uuid.Nil {
+		return nil
+	}
+	for _, m := range h.Mapping.All() {
+		if m.BuildId == parent && m.Length > 0 {
+			return fmt.Errorf("%w: the %s header maps offset %d to node-local parent %s", ErrNodeLocalParentInSnapshot, fileType, m.Offset, parent)
+		}
+	}
+
+	return nil
 }
 
 func (u *Upload) Run(ctx context.Context) error {

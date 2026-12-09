@@ -319,7 +319,7 @@ type readAheadSettings struct {
 // readAheadSettings evaluates the rootfs-read-ahead flag once. Files that are
 // never read ahead skip the evaluation and get window 0.
 func (c *Chunker) readAheadSettings(ctx context.Context) readAheadSettings {
-	if c.readAhead.unread == nil {
+	if c.nodeLocal || c.readAhead.unread == nil {
 		return readAheadSettings{}
 	}
 	cfg := featureflags.GetRootfsReadAheadConfig(ctx, c.featureFlags)

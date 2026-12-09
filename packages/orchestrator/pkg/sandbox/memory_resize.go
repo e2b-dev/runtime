@@ -39,7 +39,7 @@ func (s *Sandbox) memoryHotplug() memoryHotplugOps {
 	return s.process
 }
 
-// How far confirming a start's change to the plugged memory got. The first four settle it: nothing
+// How far confirming a start's change to the plugged memory got. The first five settle it: nothing
 // later changes them, and no confirmation goes on after them.
 const (
 	// memoryResizeConfirmed: Firecracker reports the request plugged, and envd reports the memory in
@@ -54,6 +54,9 @@ const (
 	// memoryResizeAborted: the sandbox stopped (killed, paused away or exited) or the start ended
 	// before confirmation settled. Not a failure of the resize.
 	memoryResizeAborted = "aborted"
+	// memoryResizeSuperseded: a shrink at the same start lowered the request; its own outcome says
+	// what the guest kept. Not a failure of the resize.
+	memoryResizeSuperseded = "superseded"
 
 	// memoryResizePlugTimeout: the guest had not plugged the requested size yet.
 	memoryResizePlugTimeout = "plug_timeout"
@@ -483,6 +486,15 @@ func (s *Sandbox) driveMemoryResize(ctx context.Context, r *memoryResize, startT
 		}
 		if ctx.Err() != nil {
 			return memoryResizeAborted, true
+		}
+		if s.memoryResizeSuperseded.Load() {
+			return memoryResizeSuperseded, true
+		}
+		// Checked after the stops, so an exit that comes with the deadline still aborts. A step taken
+		// now would call Firecracker with a context past its deadline, and that call's error would read
+		// as Firecracker failing when the wait only ran out.
+		if !time.Now().Before(until) {
+			return outcome, false
 		}
 		outcome, settled = s.memoryResizeStep(ctx, r, startType, until)
 		if settled {

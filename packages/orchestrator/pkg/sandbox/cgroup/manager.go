@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -50,7 +51,10 @@ type Stats struct {
 	CPUSystemUsec uint64 // microseconds
 
 	MemoryUsageBytes uint64 // bytes
-	MemoryPeakBytes  uint64 // bytes, reset after each GetStats() call
+	// MemoryPeakBytes is the peak since the previous GetStats() call. Kernels
+	// before Linux 6.12 cannot reset it, so there it is the peak since the
+	// cgroup was created.
+	MemoryPeakBytes uint64 // bytes
 }
 
 // CgroupHandle represents a created cgroup for a sandbox.
@@ -534,7 +538,11 @@ type Manager interface {
 	Destroy(ctx context.Context, cgroupName string) error
 }
 
-type managerImpl struct{}
+type managerImpl struct {
+	// peakResetUnsupported is set once the kernel refuses a memory.peak reset,
+	// which is the same answer for every later write on this host.
+	peakResetUnsupported atomic.Bool
+}
 
 // NewManager creates a new cgroup manager
 // Returns error if cgroups v2 is not available on the system
@@ -696,14 +704,16 @@ func (m *managerImpl) getStatsForPath(ctx context.Context, cgroupPath string, me
 //   - Read requires file position 0 (seq_file), so we seek before reading.
 //   - Write resets the per-FD peak to current memory usage. The kernel ignores
 //     both the written content and the file offset, so no seek before write is needed.
-func (m *managerImpl) readAndResetMemoryPeak(ctx context.Context, memoryPeakFile *os.File) (uint64, error) {
+//   - Kernels before Linux 6.12 have no write handler for memory.peak and answer
+//     EINVAL; after the first refusal the reset is no longer attempted.
+func (m *managerImpl) readAndResetMemoryPeak(ctx context.Context, memoryPeakFile io.ReadWriteSeeker) (uint64, error) {
 	if _, err := memoryPeakFile.Seek(0, io.SeekStart); err != nil {
 		return 0, fmt.Errorf("failed to seek memory.peak for read: %w", err)
 	}
 
 	var buf [64]byte
 	n, err := memoryPeakFile.Read(buf[:])
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		return 0, fmt.Errorf("failed to read memory.peak: %w", err)
 	}
 
@@ -712,8 +722,19 @@ func (m *managerImpl) readAndResetMemoryPeak(ctx context.Context, memoryPeakFile
 		return 0, fmt.Errorf("failed to parse memory.peak value %q: %w", strings.TrimSpace(string(buf[:n])), parseErr)
 	}
 
+	if m.peakResetUnsupported.Load() {
+		return peakBytes, nil
+	}
+
 	// Reset per-FD peak for next interval
-	if _, err := memoryPeakFile.WriteString("0"); err != nil {
+	if _, err := io.WriteString(memoryPeakFile, "0"); err != nil {
+		if errors.Is(err, unix.EINVAL) {
+			if m.peakResetUnsupported.CompareAndSwap(false, true) {
+				logger.L().Info(ctx, "kernel cannot reset memory.peak (needs Linux 6.12), reporting the peak since cgroup creation", zap.Error(err))
+			}
+
+			return peakBytes, nil
+		}
 		logger.L().Warn(ctx, "failed to reset memory.peak, interval peak semantics degraded", zap.Error(err))
 	}
 

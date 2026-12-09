@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/RoaringBitmap/roaring/v2"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
@@ -201,6 +202,19 @@ func (o *NBDProvider) ExportDiffInPlace(
 	return o.overlay.ExportDiffInPlace(ctx, out)
 }
 
+func (o *NBDProvider) CanOpenFrozenDiff() bool {
+	return o.overlay.CanOpenFrozenDiff()
+}
+
+// OpenFrozenDiff flushes pending NBD writes before capturing the overlay's dirty map.
+func (o *NBDProvider) OpenFrozenDiff(ctx context.Context) (*block.FrozenRanges, *header.DiffMetadata, error) {
+	if err := o.sync(ctx); err != nil {
+		return nil, nil, fmt.Errorf("flushing paused disk: %w", err)
+	}
+
+	return o.overlay.OpenFrozenDiff()
+}
+
 // SwapForBackgroundSeal flushes the NBD device (so all in-flight writes land in
 // the current cache), then swaps a fresh empty cache onto the overlay and returns
 // the previous cache. The returned cache is frozen — new guest writes go to the
@@ -249,6 +263,20 @@ func (o *NBDProvider) FoldSealed(ctx context.Context) (*block.Cache, error) {
 	_ = ctx
 
 	return o.overlay.FoldSealing()
+}
+
+// FillMissingFromBase copies blocks from the base into the writable cache
+// where the guest has not written them (block.Overlay.FillMissingFromBase).
+func (o *NBDProvider) FillMissingFromBase(ctx context.Context, blocks *roaring.Bitmap) (int64, error) {
+	return telemetry.Observe1(ctx, tracer, "cow-fill-from-base", func(ctx context.Context) (int64, error) {
+		return o.overlay.FillMissingFromBase(ctx, blocks)
+	})
+}
+
+// UncachedBlocks counts the blocks FillMissingFromBase would still copy
+// (block.Overlay.UncachedBlocks).
+func (o *NBDProvider) UncachedBlocks(blocks *roaring.Bitmap) (uint64, error) {
+	return o.overlay.UncachedBlocks(blocks)
 }
 
 func (o *NBDProvider) Close(ctx context.Context) error {

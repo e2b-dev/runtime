@@ -405,6 +405,10 @@ func TestNewPauseOptions(t *testing.T) {
 			opts: []PauseOption{WithRetainedPause(), WithDeferredRootfsExport()},
 		},
 		{
+			name: "post-copy capture disables deferral",
+			opts: []PauseOption{WithPostCopyCapture(true), WithDeferredRootfsExport()},
+		},
+		{
 			name:    "retained pause rejects a filesystem-only snapshot",
 			opts:    []PauseOption{WithRetainedPause(), WithFilesystemSnapshot()},
 			wantErr: true,

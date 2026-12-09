@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -48,6 +49,7 @@ type Synchronize[SourceItem any, PoolItem any] struct {
 
 	// syncSem prevents concurrent PoolInsert calls
 	syncSem *semaphore.Weighted
+	synced  atomic.Bool
 }
 
 func NewSynchronize[SourceItem any, PoolItem any](spanPrefix string, logsPrefix string, store Store[SourceItem, PoolItem]) *Synchronize[SourceItem, PoolItem] {
@@ -118,8 +120,14 @@ func (s *Synchronize[SourceItem, PoolItem]) Sync(ctx context.Context) error {
 	// replaced in this round instead of missing until the next one.
 	s.syncOutdated(ctx, sourceItems)
 	s.syncDiscovered(ctx, sourceItems)
+	s.synced.Store(true)
 
 	return nil
+}
+
+// Synced reports whether a sync round has listed the source and finished.
+func (s *Synchronize[SourceItem, PoolItem]) Synced() bool {
+	return s.synced.Load()
 }
 
 func (s *Synchronize[SourceItem, PoolItem]) syncDiscovered(ctx context.Context, sourceItems []SourceItem) {

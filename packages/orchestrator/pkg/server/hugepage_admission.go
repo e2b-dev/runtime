@@ -44,6 +44,16 @@ type hugePageShortage struct {
 	pendingPages uint64
 }
 
+// retryableHugePageError marks the hugepage refusal that clears on this
+// node, once a stopping sandbox has returned its pages, so a restore that can
+// wait tells it from any other failed start. The status and the message are
+// those of the error it holds.
+type retryableHugePageError struct{ error }
+
+func (e retryableHugePageError) Unwrap() error { return e.error }
+
+func (e retryableHugePageError) GRPCStatus() *status.Status { return status.Convert(e.error) }
+
 // freeHugePages is how many hugepages the node can still allocate: the pool
 // ceiling (base pool plus overcommit allowance) less the pages in use and the
 // pages reserved by mappings not yet faulted. ok is false when the metrics
@@ -159,7 +169,7 @@ func (s *Server) admitHugePagesMB(ctx context.Context, sandboxID string, mb int6
 		zap.Int("stopping", stopping))
 
 	if stopping > 0 {
-		return nil, status.Errorf(codes.ResourceExhausted, "not enough free hugepages for %d MiB of guest memory while a sandbox is still stopping on this node, please retry", shortage.ramMB)
+		return nil, retryableHugePageError{status.Errorf(codes.ResourceExhausted, "not enough free hugepages for %d MiB of guest memory while a sandbox is still stopping on this node, please retry", shortage.ramMB)}
 	}
 
 	return nil, status.Errorf(codes.FailedPrecondition, "this node cannot allocate %d MiB of guest memory in hugepages", shortage.ramMB)

@@ -27,9 +27,10 @@ type GCPRemoteRepository struct {
 	repositoryURL string
 	registry      *artifactregistry.Client
 	authToken     authn.Authenticator
+	transport     http.RoundTripper
 }
 
-func NewGCPRemoteRepository(ctx context.Context, repositoryURL string) (*GCPRemoteRepository, error) {
+func NewGCPRemoteRepository(ctx context.Context, repositoryURL string, opts ...Option) (*GCPRemoteRepository, error) {
 	registry, err := artifactregistry.NewClient(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("error creating artifact registry client: %w", err)
@@ -42,7 +43,9 @@ func NewGCPRemoteRepository(ctx context.Context, repositoryURL string) (*GCPRemo
 		return nil, fmt.Errorf("error getting auth token: %w", err)
 	}
 
-	return &GCPRemoteRepository{repositoryURL: repositoryURL, registry: registry, authToken: authToken}, nil
+	cfg := applyRepoOptions(opts)
+
+	return &GCPRemoteRepository{repositoryURL: repositoryURL, registry: registry, authToken: authToken, transport: cfg.transport}, nil
 }
 
 func (g *GCPRemoteRepository) GetImage(ctx context.Context, tag string, platform containerregistry.Platform) (containerregistry.Image, error) {
@@ -56,7 +59,16 @@ func (g *GCPRemoteRepository) GetImage(ctx context.Context, tag string, platform
 		return nil, fmt.Errorf("invalid image reference: %w", err)
 	}
 
-	img, err := remote.Image(ref, remote.WithAuth(g.authToken), remote.WithPlatform(platform), remote.WithContext(ctx))
+	remoteOpts := []remote.Option{
+		remote.WithAuth(g.authToken),
+		remote.WithPlatform(platform),
+		remote.WithContext(ctx),
+	}
+	if g.transport != nil {
+		remoteOpts = append(remoteOpts, remote.WithTransport(g.transport))
+	}
+
+	img, err := remote.Image(ref, remoteOpts...)
 	if err != nil {
 		if registryErr, ok := errors.AsType[*transport.Error](err); ok &&
 			(registryErr.StatusCode == http.StatusUnauthorized || registryErr.StatusCode == http.StatusForbidden) {

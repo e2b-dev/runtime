@@ -15,11 +15,11 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/placement"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
-	"github.com/e2b-dev/infra/packages/db/pkg/types"
 	orchestratorgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sandbox_network "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-network"
@@ -210,6 +210,9 @@ func (o *Orchestrator) updateSandboxNetworkOnNode(
 	)
 	defer span.End()
 
+	if err := node.ValidateLegacyProxyEndpoint(ctx, egress.GetEgressProxyAddress()); err != nil {
+		return &api.APIError{Code: http.StatusBadRequest, ClientMsg: sandbox_network.InvalidProxyEndpointPrefix + err.Error(), Err: err}
+	}
 	client, ctx := node.GetSandboxClient(ctx, sbx.TeamID.String())
 	_, err := client.Sandbox.Update(ctx, &orchestratorgrpc.SandboxUpdateRequest{
 		SandboxId: sbx.SandboxID,

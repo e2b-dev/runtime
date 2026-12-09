@@ -298,16 +298,19 @@ func TestEvictSandbox_DegradeDecision(t *testing.T) {
 
 	refusal := fmt.Errorf("failed to auto pause sandbox: %w", sandbox.PauseQueueExhaustedError{})
 	hung := fmt.Errorf("failed to auto pause sandbox: %w", sandbox.PauseRefusedEnvdUnresponsiveError{})
+	poweredOff := fmt.Errorf("failed to auto pause sandbox: %w", sandbox.PauseRefusedGuestPoweredOffError{})
 
 	// request is what one removeSandbox call asked the node for: the kind,
-	// and whether a hung guest must refuse it (strict).
+	// whether a hung guest must refuse it (strict), and for a kill its reason.
 	type request struct {
 		fsOnly bool
 		strict bool
+		kill   sandbox.KillReason
 	}
 	memory := request{strict: true}
 	fsOnly := request{fsOnly: true, strict: true}
 	bypassed := request{}
+	killed := request{kill: sandbox.KillReasonTimeout}
 
 	// run sweeps one auto-pause sandbox; memoryErr is the node's answer to the
 	// strict memory pause, fsOnlyErr to a filesystem-only one, bypassErr to a
@@ -319,6 +322,7 @@ func TestEvictSandbox_DegradeDecision(t *testing.T) {
 	type sweep struct {
 		budgetMs        *int
 		graceMs         *int
+		killMs          *int
 		refusedFor      time.Duration
 		envdRefusedFor  time.Duration
 		stale           bool
@@ -339,7 +343,7 @@ func TestEvictSandbox_DegradeDecision(t *testing.T) {
 		require.NoError(t, err)
 
 		var flags *featureflags.Client
-		if sw.budgetMs == nil && sw.graceMs == nil {
+		if sw.budgetMs == nil && sw.graceMs == nil && sw.killMs == nil {
 			flags, err = featureflags.NewClientWithLogLevel("", "", "", ldlog.Error)
 		} else {
 			td := ldtestdata.DataSource()
@@ -348,6 +352,9 @@ func TestEvictSandbox_DegradeDecision(t *testing.T) {
 			}
 			if sw.graceMs != nil {
 				td.Update(td.Flag(featureflags.AutoPauseEnvdGraceMs.Key()).ValueForAll(ldvalue.Int(*sw.graceMs)))
+			}
+			if sw.killMs != nil {
+				td.Update(td.Flag(featureflags.AutoPauseFilesystemOnlyEnvdKillMs.Key()).ValueForAll(ldvalue.Int(*sw.killMs)))
 			}
 			flags, err = featureflags.NewClientWithDatasource(td)
 		}
@@ -360,6 +367,11 @@ func TestEvictSandbox_DegradeDecision(t *testing.T) {
 			fsOnlyAutoPauseCounter: fsOnlyCounter,
 			degradedCounter:        degraded,
 			removeSandbox: func(_ context.Context, _ uuid.UUID, _ string, opts sandbox.RemoveOpts) error {
+				if opts.Action == sandbox.StateActionKill {
+					requests = append(requests, request{kill: opts.Reason})
+
+					return nil
+				}
 				requests = append(requests, request{fsOnly: opts.FilesystemOnly, strict: opts.RequireEnvdHealthy})
 				switch {
 				case opts.FilesystemOnly:
@@ -383,7 +395,11 @@ func TestEvictSandbox_DegradeDecision(t *testing.T) {
 		}
 		if sw.envdRefusedFor > 0 {
 			sbx.EnvdRefusedSince = now.Add(-sw.envdRefusedFor)
+			// Every refusal renews the window, so a long episode's has just ended.
 			sbx.EnvdRefusedUntil = sbx.EnvdRefusedSince.Add(10 * time.Second)
+			if sbx.EnvdRefusedUntil.Before(now) {
+				sbx.EnvdRefusedUntil = now
+			}
 			sbx.RefusedUntil = sbx.EnvdRefusedUntil
 		}
 		if sw.stale {
@@ -556,13 +572,78 @@ func TestEvictSandbox_DegradeDecision(t *testing.T) {
 		assert.Empty(t, degraded)
 	})
 
-	t.Run("filesystem-only auto-pause: an envd refusal past the grace is never bypassed, the sandbox stays running", func(t *testing.T) {
+	t.Run("filesystem-only auto-pause: an envd refusal inside the kill limit keeps the sandbox running", func(t *testing.T) {
 		t.Parallel()
 
-		requests, degraded := run(t, sweep{graceMs: ms(1000), envdRefusedFor: 5 * time.Second, fsOnlyAutoPause: true, fsOnlyErr: hung})
+		requests, degraded := run(t, sweep{graceMs: ms(1000), killMs: ms(60000), envdRefusedFor: 5 * time.Second, fsOnlyAutoPause: true, fsOnlyErr: hung})
 
 		assert.Equal(t, []request{fsOnly}, requests, "a filesystem-only capture of a hung guest cannot quiesce the rootfs; no unprobed retry, and never a memory capture the customer did not ask for")
 		assert.Equal(t, map[string]int64{"envd_grace_fs_only": 1}, degraded)
+	})
+
+	t.Run("a powered-off guest is paused again at once, with no envd bypass", func(t *testing.T) {
+		t.Parallel()
+
+		for _, sw := range []sweep{
+			{graceMs: ms(60000), envdRefusedFor: 5 * time.Second, memoryErr: poweredOff},
+			{graceMs: ms(1000), envdRefusedFor: 5 * time.Second, memoryErr: poweredOff},
+		} {
+			requests, degraded := run(t, sw)
+			assert.Equal(t, []request{memory, memory}, requests, "the node captures the held disk on the retry")
+			assert.Empty(t, degraded)
+		}
+
+		requests, degraded := run(t, sweep{graceMs: ms(1000), envdRefusedFor: 5 * time.Second, fsOnlyAutoPause: true, fsOnlyErr: poweredOff})
+		assert.Equal(t, []request{fsOnly, fsOnly}, requests)
+		assert.Empty(t, degraded)
+	})
+
+	t.Run("filesystem-only auto-pause: a guest powered off past the kill limit is not killed", func(t *testing.T) {
+		t.Parallel()
+
+		requests, degraded := run(t, sweep{envdRefusedFor: 25 * time.Hour, fsOnlyAutoPause: true, fsOnlyErr: poweredOff})
+
+		assert.Equal(t, []request{fsOnly, fsOnly}, requests, "paused again for the held disk, never killed")
+		assert.Empty(t, degraded)
+	})
+
+	t.Run("filesystem-only auto-pause: an envd refusal past the kill limit kills the sandbox", func(t *testing.T) {
+		t.Parallel()
+
+		requests, degraded := run(t, sweep{envdRefusedFor: 25 * time.Hour, fsOnlyAutoPause: true, fsOnlyErr: hung})
+
+		assert.Equal(t, []request{fsOnly, killed}, requests)
+		assert.Equal(t, map[string]int64{"envd_fs_only_kill": 1}, degraded)
+	})
+
+	t.Run("filesystem-only auto-pause: a kill limit below the grace kills at the grace", func(t *testing.T) {
+		t.Parallel()
+
+		requests, degraded := run(t, sweep{graceMs: ms(60000), killMs: ms(0), envdRefusedFor: 5 * time.Second, fsOnlyAutoPause: true, fsOnlyErr: hung})
+		assert.Equal(t, []request{fsOnly}, requests)
+		assert.Empty(t, degraded)
+
+		requests, degraded = run(t, sweep{graceMs: ms(1000), killMs: ms(0), envdRefusedFor: 5 * time.Second, fsOnlyAutoPause: true, fsOnlyErr: hung})
+		assert.Equal(t, []request{fsOnly, killed}, requests)
+		assert.Equal(t, map[string]int64{"envd_fs_only_kill": 1}, degraded)
+	})
+
+	t.Run("filesystem-only auto-pause: a negative kill limit never kills", func(t *testing.T) {
+		t.Parallel()
+
+		requests, degraded := run(t, sweep{killMs: ms(-1), envdRefusedFor: 25 * time.Hour, fsOnlyAutoPause: true, fsOnlyErr: hung})
+
+		assert.Equal(t, []request{fsOnly}, requests)
+		assert.Equal(t, map[string]int64{"envd_grace_fs_only": 1}, degraded)
+	})
+
+	t.Run("filesystem-only auto-pause: a record without an execution ID is not killed", func(t *testing.T) {
+		t.Parallel()
+
+		requests, degraded := run(t, sweep{envdRefusedFor: 25 * time.Hour, noExecution: true, fsOnlyAutoPause: true, fsOnlyErr: hung})
+
+		assert.Equal(t, []request{fsOnly}, requests)
+		assert.Equal(t, map[string]int64{"envd_grace_withheld": 1}, degraded)
 	})
 
 	t.Run("a stale envd episode is a fresh one for the grace", func(t *testing.T) {

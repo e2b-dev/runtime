@@ -2,7 +2,9 @@ package handlers
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net"
 	"net/http"
@@ -17,6 +19,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -34,11 +38,13 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
+	"github.com/e2b-dev/infra/packages/api/internal/clusters"
+	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	sharedauth "github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
-	dbtypes "github.com/e2b-dev/infra/packages/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	clustersgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/clusters/management"
 	managementv1 "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 )
@@ -74,12 +80,14 @@ type fakeSecretsBackend struct {
 
 	mu sync.Mutex
 
-	createRequests []*managementv1.CreateSecretRequest
-	listRequests   []*managementv1.ListSecretsRequest
-	getRequests    []*managementv1.GetSecretRequest
-	updateRequests []*managementv1.UpdateSecretRequest
-	deleteRequests []*managementv1.DeleteSecretRequest
-	incoming       []metadata.MD
+	createRequests           []*managementv1.CreateSecretRequest
+	randomizedCreateRequests []*managementv1.CreateSecretWithRandomizedPlaceholderRequest
+	legacyOnly               bool
+	listRequests             []*managementv1.ListSecretsRequest
+	getRequests              []*managementv1.GetSecretRequest
+	updateRequests           []*managementv1.UpdateSecretRequest
+	deleteRequests           []*managementv1.DeleteSecretRequest
+	incoming                 []metadata.MD
 
 	// secret is what create, get and update answer with when err is nil.
 	secret *managementv1.Secret
@@ -107,6 +115,19 @@ func (f *fakeSecretsBackend) CreateSecret(ctx context.Context, request *manageme
 	}
 
 	return &managementv1.CreateSecretResponse{Secret: f.secret}, nil
+}
+
+func (f *fakeSecretsBackend) CreateSecretWithRandomizedPlaceholder(ctx context.Context, request *managementv1.CreateSecretWithRandomizedPlaceholderRequest) (*managementv1.CreateSecretWithRandomizedPlaceholderResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.record(ctx)
+	f.randomizedCreateRequests = append(f.randomizedCreateRequests, request)
+	if f.err != nil {
+		return nil, f.err
+	}
+
+	return &managementv1.CreateSecretWithRandomizedPlaceholderResponse{Secret: f.secret}, nil
 }
 
 func (f *fakeSecretsBackend) ListSecrets(ctx context.Context, request *managementv1.ListSecretsRequest) (*managementv1.ListSecretsResponse, error) {
@@ -169,7 +190,7 @@ func (f *fakeSecretsBackend) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return len(f.createRequests) + len(f.listRequests) + len(f.getRequests) + len(f.updateRequests) + len(f.deleteRequests)
+	return len(f.incoming)
 }
 
 func (f *fakeSecretsBackend) allIncoming() []metadata.MD {
@@ -179,7 +200,8 @@ func (f *fakeSecretsBackend) allIncoming() []metadata.MD {
 	return append([]metadata.MD(nil), f.incoming...)
 }
 
-// backendSecret is a well-formed backend answer.
+// backendSecret is a well-formed backend answer for a secret without a
+// randomized placeholder.
 func backendSecret() *managementv1.Secret {
 	return &managementv1.Secret{
 		SecretId:       id.SecretID(uuid.New()).String(),
@@ -188,7 +210,17 @@ func backendSecret() *managementv1.Secret {
 		Metadata:       map[string]string{"env": sentinelMetadataValue},
 		CreatedAt:      timestamppb.New(time.Unix(1700000000, 0).UTC()),
 		UpdatedAt:      timestamppb.New(time.Unix(1700000100, 0).UTC()),
+		Placeholder:    "${e2b.secrets.sentinel-name}",
 	}
+}
+
+// fakeRandomizedPlaceholder is a canonical randomized placeholder made of
+// visibly fake bytes. label is at most four bytes.
+func fakeRandomizedPlaceholder(label string) string {
+	random := make([]byte, 32)
+	copy(random, "fake-randomized-placeholder-"+label)
+
+	return "${e2b.secrets.v2." + base64.RawURLEncoding.EncodeToString(random) + "}"
 }
 
 // startSecretsBackend serves the fake over an in-process connection and returns
@@ -198,7 +230,15 @@ func startSecretsBackend(t *testing.T, backend *fakeSecretsBackend) managementv1
 
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer()
-	managementv1.RegisterSecretManagementServiceServer(server, backend)
+	if backend.legacyOnly {
+		service := managementv1.SecretManagementService_ServiceDesc
+		service.Methods = slices.DeleteFunc(slices.Clone(service.Methods), func(method grpc.MethodDesc) bool {
+			return method.MethodName == "CreateSecretWithRandomizedPlaceholder"
+		})
+		server.RegisterService(&service, backend)
+	} else {
+		managementv1.RegisterSecretManagementServiceServer(server, backend)
+	}
 
 	go func() {
 		_ = server.Serve(listener)
@@ -268,13 +308,93 @@ func newSecretsRequest(t *testing.T, method, target, body string) (*gin.Context,
 	return ginCtx, recorder, teamID
 }
 
+func TestRegionalSecretStoreDoesNotRequireClusterDiscovery(t *testing.T) {
+	t.Parallel()
+	regional := &fakeSecretsBackend{secret: backendSecret()}
+	store := newSecretsStore(t, startSecretsBackend(t, regional), true)
+	ctx, recorder, _ := newSecretsRequest(t, http.MethodPost, "/secrets", `{"name":"sentinel-name","value":"fixture"}`)
+	team, ok := sharedauth.GetTeamInfo(ctx)
+	require.True(t, ok)
+	team.ClusterID = new(uuid.Nil)
+	store.PostSecrets(ctx, api.PostSecretsParams{})
+	require.Equal(t, http.StatusCreated, recorder.Code)
+	require.Equal(t, 1, regional.callCount())
+}
+
+func TestPostSecretsUsesAuthenticatedProjectsCluster(t *testing.T) {
+	t.Parallel()
+	regional := &fakeSecretsBackend{secret: backendSecret()}
+	customer := &fakeSecretsBackend{secret: backendSecret()}
+	t.Cleanup(func() { require.Equal(t, 1, customer.callCount(), "only the matching route may receive the secret") })
+	regionalClient := startSecretsBackend(t, regional)
+	cluster := clusters.NewTestSecretStoreCluster(clusters.Record{ID: uuid.New(), Endpoint: "edge", EndpointTls: true, SecretStoreToken: "key"}, startSecretsBackend(t, customer))
+
+	for _, tc := range []struct {
+		name            string
+		clusterID       uuid.UUID
+		endpoint, token string
+		code            int
+	}{
+		{"assigned cluster", cluster.ID, "edge", "key", http.StatusCreated},
+		{"stale endpoint", cluster.ID, "replacement", "key", http.StatusServiceUnavailable},
+		{"stale signing key", cluster.ID, "edge", "rotated", http.StatusServiceUnavailable},
+		{"unavailable cluster", uuid.New(), "edge", "key", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := newSecretsStore(t, regionalClient, true)
+			registry, service := newClusterServiceStore(t)
+			store.clusterService = registry.clusterService
+			store.clusters = clusters.NewTestPool(cluster)
+			service.EXPECT().GetCluster(mock.Anything, mock.Anything).Return(clustersgrpc.GetClusterResponse_builder{Cluster: clustersgrpc.Cluster_builder{SecretStoreEnabled: true, EndpointTls: true, Endpoint: tc.endpoint, SecretStoreToken: tc.token}.Build()}.Build(), nil)
+			ctx, recorder, _ := newSecretsRequest(t, http.MethodPost, "/secrets", `{"name":"sentinel-name","value":"fixture"}`)
+			team, ok := sharedauth.GetTeamInfo(ctx)
+			require.True(t, ok)
+			team.ClusterID = &tc.clusterID
+			store.PostSecrets(ctx, api.PostSecretsParams{})
+			assert.Equal(t, tc.code, recorder.Code)
+			assert.Zero(t, regional.callCount())
+		})
+	}
+}
+
+func TestPostSecretsRemoteClusterRequiresEnabledStoreAndTLS(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		enabled, tls bool
+		message      string
+	}{
+		{"disabled store on TLS cluster", false, true, "Enable Secret Store in cluster Settings"},
+		{"enabled store without TLS", true, false, secretsUnavailableMessage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			regional := &fakeSecretsBackend{secret: backendSecret()}
+			store := newSecretsStore(t, startSecretsBackend(t, regional), true)
+			registry, service := newClusterServiceStore(t)
+			store.clusterService = registry.clusterService
+			record := clustersgrpc.Cluster_builder{SecretStoreEnabled: tc.enabled, EndpointTls: tc.tls}.Build()
+			service.EXPECT().GetCluster(mock.Anything, mock.Anything).Return(clustersgrpc.GetClusterResponse_builder{Cluster: record}.Build(), nil)
+			ctx, recorder, _ := newSecretsRequest(t, http.MethodPost, "/secrets", `{"name":"sentinel-name","value":"fixture"}`)
+			team, ok := sharedauth.GetTeamInfo(ctx)
+			require.True(t, ok)
+			team.ClusterID = new(uuid.New())
+			store.PostSecrets(ctx, api.PostSecretsParams{})
+			require.Equal(t, http.StatusForbidden, recorder.Code)
+			assert.Contains(t, recorder.Body.String(), tc.message)
+			assert.Zero(t, regional.callCount())
+		})
+	}
+}
+
 func TestPostSecretsSendsOnlyDerivedProjectAndValue(t *testing.T) {
 	t.Parallel()
 
 	backend := &fakeSecretsBackend{secret: backendSecret()}
 	store := newSecretsStore(t, startSecretsBackend(t, backend), true)
 
-	body, err := json.Marshal(api.NewSecret{Name: "  My-Secret  ", Value: sentinelSecretValue})
+	body, err := json.Marshal(api.NewSecret{Name: "  Sentinel-Name  ", Value: sentinelSecretValue})
 	require.NoError(t, err)
 
 	ginCtx, recorder, teamID := newSecretsRequest(t, http.MethodPost, "/secrets", string(body))
@@ -286,7 +406,7 @@ func TestPostSecretsSendsOnlyDerivedProjectAndValue(t *testing.T) {
 	request := backend.createRequests[0]
 	require.Equal(t, teamID.String(), request.GetProjectId(), "the project is the team UUID, unchanged")
 	require.NotEqual(t, id.ConvertTeamIDToProjectID(teamID).String(), request.GetProjectId(), "the public prj_ spelling never goes on the wire")
-	require.Equal(t, "my-secret", request.GetName(), "the name is canonicalized before it is sent")
+	require.Equal(t, "sentinel-name", request.GetName(), "the name is canonicalized before it is sent")
 	require.Empty(t, request.GetMetadata(), "omitted metadata is sent as empty")
 
 	if string(request.GetValue()) != sentinelSecretValue {
@@ -307,7 +427,6 @@ func TestPostSecretsSendsOnlyDerivedProjectAndValue(t *testing.T) {
 		}
 	}
 
-	// The response is metadata only.
 	var response map[string]any
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
 	require.NotContains(t, response, "value")
@@ -324,7 +443,7 @@ func TestSecretsResponseAlwaysCarriesMetadata(t *testing.T) {
 	store := newSecretsStore(t, startSecretsBackend(t, backend), true)
 
 	ginCtx, recorder, _ := newSecretsRequest(t, http.MethodGet, "/secrets/"+secret.GetName(), "")
-	store.GetSecretsSecretID(ginCtx, secret.GetName())
+	store.GetSecretsSecretID(ginCtx, secret.GetName(), api.GetSecretsSecretIDParams{})
 
 	require.Equal(t, http.StatusOK, recorder.Code)
 	require.Contains(t, recorder.Body.String(), `"metadata":{}`)
@@ -360,7 +479,7 @@ func TestSecretsSelectorClassification(t *testing.T) {
 			store := newSecretsStore(t, startSecretsBackend(t, backend), true)
 
 			ginCtx, recorder, _ := newSecretsRequest(t, http.MethodGet, "/secrets/selector", "")
-			store.GetSecretsSecretID(ginCtx, test.selector)
+			store.GetSecretsSecretID(ginCtx, test.selector, api.GetSecretsSecretIDParams{IncludePlaceholder: new(false)})
 
 			require.Equal(t, test.wantStatus, recorder.Code)
 
@@ -392,63 +511,67 @@ func TestGetSecretsListPagination(t *testing.T) {
 	nextToken := sentinelNextToken
 
 	tests := []struct {
-		name          string
-		params        api.GetSecretsParams
-		backendToken  string
-		wantStatus    int
-		wantLimit     int32
-		wantToken     string
-		wantHeaderSet bool
+		name               string
+		params             api.GetSecretsParams
+		backendToken       string
+		backendPlaceholder string
+		role               string
+		wantMode           *bool
+		wantLimit          int32
+		wantToken          string
+		wantHeaderSet      bool
 	}{
 		{
-			name:       "defaults",
-			params:     api.GetSecretsParams{},
-			wantStatus: http.StatusOK,
-			wantLimit:  0,
+			name: "owner defaults", role: types.TeamRoleOwner,
+			backendPlaceholder: "${e2b.secrets.sentinel-name}", wantMode: new(false),
 		},
 		{
-			name:          "explicit limit and token",
-			params:        api.GetSecretsParams{Limit: &limit, NextToken: &nextToken},
-			backendToken:  sentinelNextToken,
-			wantStatus:    http.StatusOK,
-			wantLimit:     limit,
-			wantToken:     sentinelNextToken,
-			wantHeaderSet: true,
+			name:               "explicit limit and token",
+			params:             api.GetSecretsParams{Limit: &limit, NextToken: &nextToken},
+			backendToken:       sentinelNextToken,
+			backendPlaceholder: fakeRandomizedPlaceholder("list"),
+			wantLimit:          limit,
+			wantToken:          sentinelNextToken,
+			wantHeaderSet:      true,
+			wantMode:           new(true),
 		},
 		{
-			name:       "excessive limit is forwarded for the backend to refuse",
-			params:     api.GetSecretsParams{Limit: new(int32(101))},
-			wantStatus: http.StatusOK,
-			wantLimit:  101,
+			name:      "excessive limit is forwarded for the backend to refuse",
+			params:    api.GetSecretsParams{Limit: new(int32(101))},
+			wantLimit: 101,
+			role:      types.TeamRoleMember, wantMode: new(false),
+			backendPlaceholder: "${e2b.secrets.sentinel-name}",
 		},
+		{name: "viewer", role: types.TeamRoleViewer, backendPlaceholder: fakeRandomizedPlaceholder("list")},
+		{name: "unknown role", role: "unknown", backendPlaceholder: fakeRandomizedPlaceholder("list")},
+		{name: "older store omits placeholder"},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
+			listed := backendSecret()
+			listed.Placeholder = test.backendPlaceholder
 			backend := &fakeSecretsBackend{
-				listSecrets:   []*managementv1.Secret{backendSecret()},
+				listSecrets:   []*managementv1.Secret{listed},
 				listNextToken: test.backendToken,
 			}
 			store := newSecretsStore(t, startSecretsBackend(t, backend), true)
 
 			ginCtx, recorder, _ := newSecretsRequest(t, http.MethodGet, "/secrets", "")
+			team, ok := sharedauth.GetTeamInfo(ginCtx)
+			require.True(t, ok)
+			team.Role = test.role
 			store.GetSecrets(ginCtx, test.params)
-
-			require.Equal(t, test.wantStatus, recorder.Code)
-
-			if test.wantStatus != http.StatusOK {
-				require.Zero(t, backend.callCount())
-				requireNoSentinel(t, "list rejection", recorder.Body.String(), sentinelNextToken)
-
-				return
-			}
 
 			require.Len(t, backend.listRequests, 1)
 			request := backend.listRequests[0]
 			require.Equal(t, test.wantLimit, request.GetLimit())
 			require.Equal(t, test.wantToken, request.GetNextToken())
+			require.Equal(t, !team.ReadOnly(), request.GetIncludePlaceholders())
+			require.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
+			require.Equal(t, http.StatusOK, recorder.Code)
 
 			if test.wantHeaderSet {
 				require.Equal(t, sentinelNextToken, recorder.Header().Get("X-Next-Token"))
@@ -459,8 +582,42 @@ func TestGetSecretsListPagination(t *testing.T) {
 			var secrets []api.Secret
 			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &secrets))
 			require.Len(t, secrets, 1)
+			require.Equal(t, test.wantMode, secrets[0].RandomizedPlaceholder)
+			if test.wantMode != nil {
+				require.Equal(t, &test.backendPlaceholder, secrets[0].Placeholder)
+			} else {
+				require.Nil(t, secrets[0].Placeholder)
+				requireNoSentinel(t, "metadata-only list", recorder.Body.String(), "${e2b.secrets.")
+			}
 		})
 	}
+}
+
+func TestGetSecretsListWithUnrecognizedPlaceholder(t *testing.T) {
+	t.Parallel()
+
+	legacy, unknown, protected := backendSecret(), backendSecret(), backendSecret()
+	unknown.Name, unknown.Placeholder = "unknown", "${e2b.secrets.another-name}"
+	protected.Name, protected.Placeholder = "protected", fakeRandomizedPlaceholder("list")
+	backend := &fakeSecretsBackend{
+		listSecrets:   []*managementv1.Secret{legacy, unknown, protected},
+		listNextToken: sentinelNextToken,
+	}
+	store := newSecretsStore(t, startSecretsBackend(t, backend), true)
+	c, recorder, _ := newSecretsRequest(t, http.MethodGet, "/secrets", "")
+	store.GetSecrets(c, api.GetSecretsParams{})
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, sentinelNextToken, recorder.Header().Get("X-Next-Token"))
+	var page []api.Secret
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &page))
+	require.Len(t, page, 3)
+	require.Equal(t, &legacy.Placeholder, page[0].Placeholder)
+	require.Equal(t, unknown.GetSecretId(), page[1].SecretID)
+	require.Equal(t, unknown.GetMetadata(), map[string]string(page[1].Metadata))
+	require.Nil(t, page[1].Placeholder)
+	require.Nil(t, page[1].RandomizedPlaceholder)
+	require.Equal(t, &protected.Placeholder, page[2].Placeholder)
 }
 
 func TestGetSecretsEmptyListIsAnEmptyArray(t *testing.T) {
@@ -546,7 +703,7 @@ func TestSecretsValueForwardedUntouched(t *testing.T) {
 		backend := &fakeSecretsBackend{secret: backendSecret()}
 		store := newSecretsStore(t, startSecretsBackend(t, backend), true)
 
-		body, err := json.Marshal(api.NewSecret{Name: "my-secret", Value: strings.Repeat("a", size)})
+		body, err := json.Marshal(api.NewSecret{Name: "sentinel-name", Value: strings.Repeat("a", size)})
 		require.NoError(t, err)
 
 		ginCtx, recorder, _ := newSecretsRequest(t, http.MethodPost, "/secrets", string(body))
@@ -577,7 +734,7 @@ func TestPostSecretsProjectSecretsLimit(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			body, err := json.Marshal(api.NewSecret{Name: "my-secret", Value: sentinelSecretValue})
+			body, err := json.Marshal(api.NewSecret{Name: "sentinel-name", Value: sentinelSecretValue})
 			require.NoError(t, err)
 
 			ginCtx, recorder, teamID := newSecretsRequest(t, http.MethodPost, "/secrets", string(body))
@@ -678,7 +835,7 @@ func TestSecretsBackendErrorMapping(t *testing.T) {
 			store := newSecretsStore(t, startSecretsBackend(t, backend), true)
 
 			ginCtx, recorder, _ := newSecretsRequest(t, http.MethodGet, "/secrets/my-secret", "")
-			store.GetSecretsSecretID(ginCtx, "my-secret")
+			store.GetSecretsSecretID(ginCtx, "my-secret", api.GetSecretsSecretIDParams{})
 
 			require.Equal(t, test.wantStatus, recorder.Code)
 			require.Empty(t, recorder.Header().Values(apierrors.ShouldRetryHeader), "only secret creation sends a retry hint")
@@ -787,20 +944,306 @@ func TestSecretsMalformedBackendResponse(t *testing.T) {
 
 			return s
 		}},
+		{name: "another secret's identifier", mutate: func(s *managementv1.Secret) *managementv1.Secret {
+			s.SecretId = id.SecretID(uuid.New()).String()
+
+			return s
+		}},
+		{name: "another secret's name reference", mutate: func(s *managementv1.Secret) *managementv1.Secret {
+			s.Placeholder = "${e2b.secrets.other-name}"
+
+			return s
+		}},
+		{name: "non-canonical randomized placeholder", mutate: func(s *managementv1.Secret) *managementv1.Secret {
+			placeholder := fakeRandomizedPlaceholder("bad")
+			s.Placeholder = placeholder[:len(placeholder)-2] + "}"
+
+			return s
+		}},
+		{name: "randomized placeholder in another letter case", mutate: func(s *managementv1.Secret) *managementv1.Secret {
+			s.Placeholder = strings.Replace(fakeRandomizedPlaceholder("case"), "v2.", "V2.", 1)
+
+			return s
+		}},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			backend := &fakeSecretsBackend{secret: test.mutate(backendSecret())}
+			secret := backendSecret()
+			secretID := secret.GetSecretId()
+			backend := &fakeSecretsBackend{secret: test.mutate(secret)}
 			store := newSecretsStore(t, startSecretsBackend(t, backend), true)
 
-			ginCtx, recorder, _ := newSecretsRequest(t, http.MethodGet, "/secrets/my-secret", "")
-			store.GetSecretsSecretID(ginCtx, "my-secret")
+			ginCtx, recorder, _ := newSecretsRequest(t, http.MethodGet, "/secrets/"+secretID, "")
+			store.GetSecretsSecretID(ginCtx, secretID, api.GetSecretsSecretIDParams{IncludePlaceholder: new(true)})
 
 			require.Equal(t, http.StatusBadGateway, recorder.Code)
 			require.NotContains(t, recorder.Body.String(), "secretID", "no part of an unusable response is returned")
+			requireNoSentinel(t, "unusable response", recorder.Body.String(), "${e2b.secrets.")
+		})
+	}
+}
+
+func TestPostSecretsRandomizedPlaceholderOption(t *testing.T) {
+	t.Parallel()
+
+	const legacy = "${e2b.secrets.sentinel-name}"
+	protected := fakeRandomizedPlaceholder("opt")
+	for _, test := range []struct {
+		name            string
+		randomized      bool
+		returnedName    string
+		placeholder     string
+		want            int
+		wantPlaceholder string
+	}{
+		{name: "protected", randomized: true, placeholder: protected, want: http.StatusCreated, wantPlaceholder: protected},
+		{name: "legacy", placeholder: legacy, want: http.StatusCreated, wantPlaceholder: legacy},
+		{name: "legacy, older backend", want: http.StatusCreated, wantPlaceholder: legacy},
+		{name: "protected requested, legacy returned", randomized: true, placeholder: legacy, want: http.StatusBadGateway},
+		{name: "protected requested, older backend", randomized: true, want: http.StatusBadGateway},
+		{name: "legacy requested, protected returned", placeholder: protected, want: http.StatusBadGateway},
+		{name: "another secret's name reference", placeholder: "${e2b.secrets.other-name}", want: http.StatusBadGateway},
+		{name: "legacy for another name", returnedName: "other-name", placeholder: "${e2b.secrets.other-name}", want: http.StatusBadGateway},
+		{name: "protected for another name", randomized: true, returnedName: "other-name", placeholder: protected, want: http.StatusBadGateway},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			secret := backendSecret()
+			secret.Placeholder = test.placeholder
+			if test.returnedName != "" {
+				secret.Name = test.returnedName
+			}
+			backend := &fakeSecretsBackend{secret: secret}
+			store := newSecretsStore(t, startSecretsBackend(t, backend), true)
+			body := fmt.Sprintf(`{"name":"Sentinel-Name","value":"v","randomizedPlaceholder":%t}`, test.randomized)
+			c, recorder, _ := newSecretsRequest(t, http.MethodPost, "/secrets", body)
+			store.PostSecrets(c, api.PostSecretsParams{})
+
+			require.Equal(t, test.want, recorder.Code)
+			if test.randomized {
+				require.Empty(t, backend.createRequests)
+				require.Len(t, backend.randomizedCreateRequests, 1)
+				request := backend.randomizedCreateRequests[0]
+				require.Equal(t, "sentinel-name", request.GetName())
+				require.Equal(t, []byte("v"), request.GetValue())
+			} else {
+				require.Empty(t, backend.randomizedCreateRequests)
+				require.Len(t, backend.createRequests, 1)
+				require.False(t, backend.createRequests[0].GetRandomizedPlaceholder())
+			}
+			if test.want != http.StatusCreated {
+				requireNoSentinel(t, "create error", recorder.Body.String(), "${e2b.secrets.")
+
+				return
+			}
+			var created api.Secret
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &created))
+			require.Equal(t, new(test.randomized), created.RandomizedPlaceholder)
+			require.Equal(t, &test.wantPlaceholder, created.Placeholder)
+		})
+	}
+}
+
+func TestPostSecretsDoesNotFallBackToLegacyCreate(t *testing.T) {
+	t.Parallel()
+
+	backend := &fakeSecretsBackend{secret: backendSecret(), legacyOnly: true}
+	store := newSecretsStore(t, startSecretsBackend(t, backend), true)
+	c, recorder, _ := newSecretsRequest(t, http.MethodPost, "/secrets", `{"name":"sentinel-name","value":"v","randomizedPlaceholder":true}`)
+	store.PostSecrets(c, api.PostSecretsParams{})
+
+	require.Equal(t, http.StatusBadGateway, recorder.Code, recorder.Body.String())
+	require.Equal(t, "false", recorder.Header().Get(apierrors.ShouldRetryHeader))
+	require.Contains(t, recorder.Body.String(), "Secrets backend does not support randomized placeholders")
+	require.Zero(t, backend.callCount(), "an old backend must never receive the legacy write")
+	requireNoSentinel(t, "create response", recorder.Body.String(), "${e2b.secrets.", "CreateSecretWithRandomizedPlaceholder")
+
+	c, recorder, _ = newSecretsRequest(t, http.MethodPost, "/secrets", `{"name":"sentinel-name","value":"v"}`)
+	store.PostSecrets(c, api.PostSecretsParams{})
+	require.Equal(t, http.StatusCreated, recorder.Code, recorder.Body.String())
+	require.Len(t, backend.createRequests, 1)
+}
+
+func TestSecretsPlaceholderReads(t *testing.T) {
+	t.Parallel()
+
+	const path = "/secrets/sentinel-name"
+	for _, test := range []struct {
+		name        string
+		placeholder string
+		mode        *bool
+	}{
+		{name: "protected", placeholder: fakeRandomizedPlaceholder("single"), mode: new(true)},
+		{name: "legacy", placeholder: "${e2b.secrets.sentinel-name}", mode: new(false)},
+		{name: "older backend"},
+		{name: "malformed", placeholder: "${e2b.secrets.v2.invalid}"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			secret := backendSecret()
+			secret.Placeholder = test.placeholder
+			byID := "/secrets/" + secret.GetSecretId()
+			backend := &fakeSecretsBackend{secret: secret}
+			store := newSecretsStore(t, startSecretsBackend(t, backend), true)
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				if c.GetHeader(sharedauth.HeaderAPIKey) == sentinelAPIKey {
+					sharedauth.SetTeamInfoForTest(t, c, minimalTeamInfo())
+				}
+			})
+			api.RegisterHandlers(router, store)
+
+			valid := test.mode != nil
+			explicitStatus := http.StatusOK
+			if !valid {
+				explicitStatus = http.StatusBadGateway
+			}
+			for _, request := range []struct {
+				method, target  string
+				unauthenticated bool
+				wantStatus      int
+				wantPlaceholder bool
+			}{
+				{method: http.MethodGet, target: path, wantStatus: http.StatusOK, wantPlaceholder: valid},
+				{method: http.MethodGet, target: byID, wantStatus: http.StatusOK, wantPlaceholder: valid},
+				{method: http.MethodGet, target: path + "?includePlaceholder=true", wantStatus: explicitStatus, wantPlaceholder: true},
+				{method: http.MethodGet, target: byID + "?includePlaceholder=true", wantStatus: explicitStatus, wantPlaceholder: true},
+				{method: http.MethodGet, target: path + "?includePlaceholder=false", wantStatus: http.StatusOK},
+				{method: http.MethodPost, target: path, wantStatus: http.StatusOK},
+				{method: http.MethodGet, target: byID, unauthenticated: true, wantStatus: http.StatusUnauthorized},
+			} {
+				req := httptest.NewRequestWithContext(t.Context(), request.method, request.target, strings.NewReader(`{"value":"v"}`))
+				req.Header.Set("Content-Type", "application/json")
+				if !request.unauthenticated {
+					req.Header.Set(sharedauth.HeaderAPIKey, sentinelAPIKey)
+				}
+				recorder := httptest.NewRecorder()
+				router.ServeHTTP(recorder, req)
+				require.Equal(t, request.wantStatus, recorder.Code, request.method+" "+request.target)
+				require.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
+				if request.wantStatus != http.StatusOK {
+					requireNoSentinel(t, "read error", recorder.Body.String(), "${e2b.secrets.")
+
+					continue
+				}
+				var answer api.Secret
+				require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &answer))
+				require.Equal(t, secret.GetSecretId(), answer.SecretID)
+				require.Equal(t, test.mode, answer.RandomizedPlaceholder)
+				if request.wantPlaceholder {
+					require.Equal(t, &test.placeholder, answer.Placeholder)
+				} else {
+					require.Nil(t, answer.Placeholder)
+					requireNoSentinel(t, "metadata response", recorder.Body.String(), "${e2b.secrets.")
+				}
+			}
+			require.Equal(t, 6, backend.callCount())
+		})
+	}
+}
+
+// A default read includes the placeholder for the roles that may write,
+// including a project API key without a member role. Every other role reads
+// metadata only, and an explicit request from one is refused before the
+// backend call.
+func TestSecretPlaceholderFollowsWriteAccess(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name, role string
+		writer     bool
+	}{
+		{name: "project API key", writer: true},
+		{name: "owner", role: types.TeamRoleOwner, writer: true},
+		{name: "member", role: types.TeamRoleMember, writer: true},
+		{name: "viewer", role: types.TeamRoleViewer},
+		{name: "unknown role", role: "auditor"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			placeholder := fakeRandomizedPlaceholder("role")
+			secret := backendSecret()
+			secret.Placeholder = placeholder
+			backend := &fakeSecretsBackend{secret: secret}
+			store := newSecretsStore(t, startSecretsBackend(t, backend), true)
+			for _, include := range []*bool{nil, new(false), new(true)} {
+				for _, selector := range []string{secret.GetSecretId(), secret.GetName()} {
+					c, recorder, _ := newSecretsRequest(t, http.MethodGet, "/secrets/"+selector, "")
+					team, ok := sharedauth.GetTeamInfo(c)
+					require.True(t, ok)
+					team.Role = test.role
+					store.GetSecretsSecretID(c, selector, api.GetSecretsSecretIDParams{IncludePlaceholder: include})
+
+					explicit := include != nil && *include
+					if explicit && !test.writer {
+						require.Equal(t, http.StatusForbidden, recorder.Code)
+						requireNoSentinel(t, "refused read", recorder.Body.String(), placeholder)
+
+						continue
+					}
+					require.Equal(t, http.StatusOK, recorder.Code)
+					var answer api.Secret
+					require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &answer))
+					require.Equal(t, new(true), answer.RandomizedPlaceholder)
+					if test.writer && (include == nil || explicit) {
+						require.Equal(t, &placeholder, answer.Placeholder)
+					} else {
+						requireNoSentinel(t, "metadata response", recorder.Body.String(), placeholder)
+					}
+				}
+			}
+			wantCalls := 6
+			if !test.writer {
+				wantCalls = 4
+			}
+			require.Equal(t, wantCalls, backend.callCount())
+		})
+	}
+}
+
+// A placeholder is returned only for the secret the selector named.
+func TestGetSecretPlaceholderRequiresSelectedSecret(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name     string
+		selector func(*managementv1.Secret) string
+		mutate   func(*managementv1.Secret)
+	}{
+		{
+			name:     "another identifier",
+			selector: (*managementv1.Secret).GetSecretId,
+			mutate:   func(s *managementv1.Secret) { s.SecretId = id.SecretID(uuid.New()).String() },
+		},
+		{
+			name:     "another name",
+			selector: (*managementv1.Secret).GetName,
+			mutate: func(s *managementv1.Secret) {
+				s.Name = "other-name"
+				s.Placeholder = "${e2b.secrets.other-name}"
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			secret := backendSecret()
+			selector := test.selector(secret)
+			test.mutate(secret)
+			backend := &fakeSecretsBackend{secret: secret}
+			store := newSecretsStore(t, startSecretsBackend(t, backend), true)
+			for _, include := range []*bool{nil, new(true)} {
+				c, recorder, _ := newSecretsRequest(t, http.MethodGet, "/secrets/"+selector, "")
+				store.GetSecretsSecretID(c, selector, api.GetSecretsSecretIDParams{IncludePlaceholder: include})
+				require.Equal(t, http.StatusBadGateway, recorder.Code)
+				requireNoSentinel(t, "mismatched read", recorder.Body.String(), "${e2b.secrets.")
+			}
 		})
 	}
 }
@@ -1070,7 +1513,7 @@ func TestSecretsManagementClientTargetsDeadlinesAndCancellation(t *testing.T) {
 	ginCtx, recorder, _ := newSecretsRequest(t, http.MethodGet, "/secrets/my-secret", "")
 	ginCtx.Request = ginCtx.Request.WithContext(deadlineCtx)
 	sent := time.Now()
-	store.GetSecretsSecretID(ginCtx, "my-secret")
+	store.GetSecretsSecretID(ginCtx, "my-secret", api.GetSecretsSecretIDParams{})
 	require.Equal(t, http.StatusGatewayTimeout, recorder.Code)
 	// The backend applies the caller's remaining time on arrival, so its deadline runs late by the transit.
 	transit := receiveWithin(t, arrivals, "the backend handler").Sub(sent)
@@ -1081,7 +1524,7 @@ func TestSecretsManagementClientTargetsDeadlinesAndCancellation(t *testing.T) {
 	ginCtx, recorder, _ = newSecretsRequest(t, http.MethodGet, "/secrets/my-secret", "")
 	ginCtx.Request = ginCtx.Request.WithContext(cancelCtx)
 	done := make(chan struct{})
-	go func() { store.GetSecretsSecretID(ginCtx, "my-secret"); close(done) }()
+	go func() { store.GetSecretsSecretID(ginCtx, "my-secret", api.GetSecretsSecretIDParams{}); close(done) }()
 	require.WithinDuration(t, time.Now().Add(secretsBackendTimeout), receiveWithin(t, deadlines, "the backend handler"), secretsBackendTimeout/5)
 	cancel()
 	require.ErrorIs(t, receiveWithin(t, ended, "the backend call to end"), context.Canceled)
@@ -1209,7 +1652,9 @@ func Test_SecretsHandlers_CacheControl(t *testing.T) {
 	}{
 		"create": {http.MethodPost, "/secrets", func(store *APIStore, c *gin.Context) { store.PostSecrets(c, api.PostSecretsParams{}) }},
 		"list":   {http.MethodGet, "/secrets", func(store *APIStore, c *gin.Context) { store.GetSecrets(c, api.GetSecretsParams{}) }},
-		"get":    {http.MethodGet, "/secrets/my-secret", func(store *APIStore, c *gin.Context) { store.GetSecretsSecretID(c, "my-secret") }},
+		"get": {http.MethodGet, "/secrets/my-secret", func(store *APIStore, c *gin.Context) {
+			store.GetSecretsSecretID(c, "my-secret", api.GetSecretsSecretIDParams{})
+		}},
 		"update": {http.MethodPost, "/secrets/my-secret", func(store *APIStore, c *gin.Context) { store.PostSecretsSecretID(c, "my-secret") }},
 		"delete": {http.MethodDelete, "/secrets/my-secret", func(store *APIStore, c *gin.Context) { store.DeleteSecretsSecretID(c, "my-secret") }},
 	}

@@ -9,6 +9,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/clusters"
 	grpcshared "github.com/e2b-dev/infra/packages/shared/pkg/grpc"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	orchestratorinfo "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 )
 
 type NodeMetadata struct {
@@ -18,6 +19,14 @@ type NodeMetadata struct {
 
 	Commit  string
 	Version string
+}
+
+func metadataFromServiceInfo(info *orchestratorinfo.ServiceInfoResponse) NodeMetadata {
+	return NodeMetadata{
+		ServiceInstanceID: info.GetServiceId(),
+		Commit:            info.GetServiceCommit(),
+		Version:           info.GetServiceVersion(),
+	}
 }
 
 func (n *Node) setMetadata(md NodeMetadata) {

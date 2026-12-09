@@ -3,7 +3,8 @@
 gRPC service for scheduling. It serves the start reservation service
 `e2b.scheduling.reservation.v1.ReservationService` and the sandbox state service
 `e2b.scheduling.state.v1.StateService` on the Redis data of the API: it connects to
-the same Redis and reads and writes the same keys. The API's sandbox store
+the same Redis and reads and writes the same keys. It also serves the node service
+`e2b.scheduling.node.v1.NodeService`. The API's sandbox store
 calls it when the `sandbox-state-scheduling-api` flag is on, which it is not by
 default.
 
@@ -80,6 +81,25 @@ own storage.
 | `INFRA_REDIS_POOL_SIZE` | no | Connection pool size, default `160` |
 | `NODE_ID` | yes | Node ID reported in telemetry |
 | `ENVIRONMENT` | no | `local` skips the shutdown drain |
+| `DEPLOYMENT_ENVIRONMENT` | no | Deployment environment, for example `staging`, sent to LaunchDarkly with every flag evaluation |
+| `LAUNCH_DARKLY_API_KEY` | no | LaunchDarkly SDK key; without it the feature flags use their fallback values and the service makes no LaunchDarkly connection |
+| `SERVICE_DISCOVERY_PROVIDER` | no | Turns on node discovery of the local cluster: `kubernetes`, `nomad` or `nomad+kubernetes`; see [Local cluster discovery](#local-cluster-discovery) |
+| `NOMAD_ADDRESS` | with `nomad` or `nomad+kubernetes` | Nomad HTTP API address |
+| `NOMAD_TOKEN` | no | Nomad ACL token |
+| `NOMAD_ORCHESTRATOR_SERVICE_NAMES` | no | Comma-separated Nomad service names of the orchestrators, default `orchestrator` |
+| `NOMAD_ORCHESTRATOR_LEGACY_DISCOVERY_ENABLED` | no | Default `true`: also list the ready nodes of the Nomad node pool `default` as orchestrators |
+| `K8S_NAMESPACE` | with `kubernetes` or `nomad+kubernetes` | Namespace of the orchestrator and template-manager pods; without `SERVICE_DISCOVERY_PROVIDER` it turns on `kubernetes` |
+| `K8S_API_ENDPOINT` | no | Kubernetes API endpoint; empty uses the pod's ServiceAccount |
+| `K8S_ORCHESTRATOR_POD_LABEL_SELECTOR` | no | Default `app.kubernetes.io/name=orchestrator` |
+| `K8S_TEMPLATE_MANAGER_POD_LABEL_SELECTOR` | no | Default `app.kubernetes.io/name=template-manager` |
+| `ORCHESTRATOR_PORT` | no | Node gRPC port, default `5008` |
+| `E2B_TLS_ORCHESTRATOR_CLIENT_MODE`, `_EXPECT`, `_SERVER_NAME` | no | Hop to the local cluster's nodes; blank mode is off |
+| `CLUSTER_SERVICE_GRPC_ADDRESS` | no | Turns on node discovery of the remote clusters registered in the cluster registry |
+| `E2B_TLS_CLUSTER_SERVICE_CLIENT_MODE`, `_EXPECT`, `_SERVER_NAME` | no | Hop to the cluster registry; blank mode is on, off only for a loopback address or `ENVIRONMENT=local` |
+
+Startup waits at most 5 s for LaunchDarkly. If LaunchDarkly has not answered
+by then, the service starts on the flag fallback values and follows the flags
+when the connection is made. A rejected SDK key stops the startup.
 
 Set the Redis variables to the values of the API, so that both use the same
 Redis data.
@@ -89,6 +109,27 @@ The service does not log request or response payloads.
 
 The shared gRPC server metrics count calls by status code.
 
+### Local cluster discovery
+
+The local cluster's nodes are discovered as in the API, with the same code
+(`packages/shared/pkg/servicediscovery/planes`) and the same variables. Copy
+the API's values. The defaults are the API's, except that `NOMAD_ADDRESS` has
+none.
+
+| Provider | Orchestrators | Template managers |
+|---|---|---|
+| `kubernetes` | Pods in `K8S_NAMESPACE` that match `K8S_ORCHESTRATOR_POD_LABEL_SELECTOR` | Pods that match `K8S_TEMPLATE_MANAGER_POD_LABEL_SELECTOR` |
+| `nomad` | Registrations of the `NOMAD_ORCHESTRATOR_SERVICE_NAMES` services, plus the legacy node listing | Running `template-manager` allocations |
+| `nomad+kubernetes` | Both; Nomad wins when both report one instance | Both; Nomad wins |
+
+The local cluster lists both sets as one; an instance in both sets, for
+example a pod that matches both selectors, is listed once. Each node reports
+its roles itself. Unlike the API, an unset provider does not default to
+`nomad`: discovery is off unless `K8S_NAMESPACE` is set. The `local` provider
+is not supported. A missing `NOMAD_ADDRESS` or `K8S_NAMESPACE` fails startup.
+The nodes are dialed with the `E2B_TLS_ORCHESTRATOR_*` hop; set its mode as
+the API's orchestrator hop, blank for plaintext.
+
 ## Startup, health and shutdown
 
 On start, the service connects to Redis and pings it. The shared Redis client
@@ -97,11 +138,19 @@ configuration or the listener fails on start, the service closes what it
 opened and exits with an error.
 
 The standard gRPC health service then reports `SERVING` for `""`,
-`e2b.scheduling.reservation.v1.ReservationService` and
-`e2b.scheduling.state.v1.StateService`.
-On `SIGTERM` or `SIGINT` all health statuses change to `NOT_SERVING`. The listener keeps serving for 10 s, then
-stops gracefully within 10 s. Then the service stops the sandbox store and
-closes the Redis client.
+`e2b.scheduling.reservation.v1.ReservationService`,
+`e2b.scheduling.state.v1.StateService` and
+`e2b.scheduling.node.v1.NodeService`.
+On `SIGTERM` or `SIGINT` all health statuses change to `NOT_SERVING` and node
+discovery starts to stop. The listener keeps serving for 10 s, then stops
+gracefully within 10 s. Then the service stops the sandbox store, waits for
+node discovery to stop and closes the Redis client.
+
+With node discovery off, `NodeService` calls return `UNAVAILABLE`. An invalid discovery
+configuration fails startup; an unreachable cluster registry or node is only
+logged. Every 15 s the service logs `Cluster nodes changed` for each cluster
+whose node count, counts by status and role, or number of nodes that are not
+healthy changed, and `Cluster removed` for a cluster that is gone.
 
 As in the API, the sandbox store runs in the background: it sends and receives
 the Redis notifications that wake `WaitForStart` and `WaitForTransition` calls
@@ -129,11 +178,11 @@ make test
 
 | Package | Covers |
 |---|---|
-| `internal/config` | Configuration parsing and TLS settings validation |
+| `internal/config` | Configuration parsing, the local cluster discovery settings and TLS settings validation |
 | `internal/reservation` | Reservation gRPC handlers: outcomes, validation and errors, against Redis and a fake store |
 | `internal/state` | Sandbox state gRPC handlers: record fidelity, outcomes, validation and errors, against Redis and a fake store |
 | `internal/server` | The production gRPC server with fake stores: unary and stream request validation, panic recovery, the request deadline, the `WaitForStart` and `WaitForTransition` bounds, the message limit; mTLS: trusted and wrong caller identities, untrusted certificates, wrong server identity, plaintext; the client's deadlines and message limit against the server's, and a record above 4 MiB through Redis |
-| `.` | Startup with Redis, health, a start, a record and a kill through the listener, shutdown, listener in use |
+| `.` | Startup with Redis, health, a start, a record and a kill through the listener, shutdown, listener in use; node discovery off, its configuration errors, the local cluster's discovery for each provider and the node change log |
 
 ## Commands
 

@@ -73,6 +73,26 @@ func TestParse(t *testing.T) {
 	})
 }
 
+func TestParseBaseImageRegistryProxy(t *testing.T) {
+	t.Setenv("BASE_IMAGE_REGISTRY_PROXY_URL", "http://proxy.internal:4750")
+	config, err := Parse()
+	require.NoError(t, err)
+	require.NotNil(t, config.BaseImageRegistryProxyURL)
+	assert.Equal(t, "proxy.internal:4750", config.BaseImageRegistryProxyURL.Host)
+
+	for _, value := range []string{"proxy.internal:4750", "socks5://proxy.internal:4750", "https://proxy.internal:4750", "http://"} {
+		t.Run("refuses "+value, func(t *testing.T) {
+			t.Setenv("BASE_IMAGE_REGISTRY_PROXY_URL", value)
+
+			_, err := Parse()
+			require.Error(t, err)
+
+			_, err = ParseBuilder()
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestAdditionalClickhouseEndpoints(t *testing.T) {
 	t.Run("returns nil when neither var is set", func(t *testing.T) {
 		c := Config{}

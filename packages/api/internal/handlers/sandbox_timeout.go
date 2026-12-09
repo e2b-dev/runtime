@@ -1,11 +1,13 @@
 package handlers
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
@@ -19,16 +21,6 @@ func (a *APIStore) PostSandboxesSandboxIDTimeout(
 	sandboxID string,
 ) {
 	ctx := c.Request.Context()
-
-	var err error
-	sandboxID, err = utils.ShortID(sandboxID)
-	if err != nil {
-		a.sendAPIStoreError(c, http.StatusBadRequest, "Invalid sandbox ID")
-
-		return
-	}
-
-	telemetry.SetAttributes(ctx, telemetry.WithSandboxID(sandboxID))
 
 	teamID := auth.MustGetTeamID(c)
 
@@ -49,13 +41,32 @@ func (a *APIStore) PostSandboxesSandboxIDTimeout(
 		duration = time.Duration(body.Timeout) * time.Second
 	}
 
-	_, apiErr := a.orchestrator.KeepAliveFor(ctx, teamID, sandboxID, duration, true)
-	if apiErr != nil {
-		telemetry.ReportError(ctx, "error when setting timeout", apiErr.Err)
+	if _, apiErr := a.setSandboxTimeout(ctx, teamID, sandboxID, duration); apiErr != nil {
 		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
 
 		return
 	}
 
 	c.Status(http.StatusNoContent)
+}
+
+// setSandboxTimeout sets the team's running sandbox to end timeout from now,
+// capped at the sandbox's maximum lifetime, and returns the new end time,
+// answering as POST /sandboxes/{sandboxID}/timeout does.
+func (a *APIStore) setSandboxTimeout(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (time.Time, *api.APIError) {
+	sandboxID, err := utils.ShortID(sandboxID)
+	if err != nil {
+		return time.Time{}, &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Invalid sandbox ID", Err: err}
+	}
+
+	telemetry.SetAttributes(ctx, telemetry.WithSandboxID(sandboxID))
+
+	sbx, apiErr := a.orchestrator.KeepAliveFor(ctx, teamID, sandboxID, timeout, true)
+	if apiErr != nil {
+		telemetry.ReportError(ctx, "error when setting timeout", apiErr.Err)
+
+		return time.Time{}, apiErr
+	}
+
+	return sbx.EndTime, nil
 }

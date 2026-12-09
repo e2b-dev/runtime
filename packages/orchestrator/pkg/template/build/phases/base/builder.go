@@ -31,7 +31,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/sandboxtools"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/storage/cache"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
-	"github.com/e2b-dev/infra/packages/shared/pkg/dockerhub"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -55,11 +54,11 @@ type BaseBuilder struct {
 	logger logger.Logger
 	proxy  *proxy.SandboxProxy
 
-	sandboxFactory      *sandbox.Factory
-	templateStorage     storage.StorageProvider
-	dockerhubRepository dockerhub.RemoteRepository
-	featureFlags        *featureflags.Client
-	sandboxes           *sandbox.Map
+	sandboxFactory  *sandbox.Factory
+	templateStorage storage.StorageProvider
+	imagePuller     *oci.Puller
+	featureFlags    *featureflags.Client
+	sandboxes       *sandbox.Map
 
 	layerExecutor *layer.LayerExecutor
 	index         cache.Index
@@ -72,7 +71,7 @@ func New(
 	logger logger.Logger,
 	proxy *proxy.SandboxProxy,
 	templateStorage storage.StorageProvider,
-	dockerhubRepository dockerhub.RemoteRepository,
+	imagePuller *oci.Puller,
 	layerExecutor *layer.LayerExecutor,
 	index cache.Index,
 	metrics *metrics.BuildMetrics,
@@ -85,11 +84,11 @@ func New(
 		logger: logger,
 		proxy:  proxy,
 
-		templateStorage:     templateStorage,
-		dockerhubRepository: dockerhubRepository,
-		sandboxFactory:      sandboxFactory,
-		featureFlags:        featureFlags,
-		sandboxes:           sandboxes,
+		templateStorage: templateStorage,
+		imagePuller:     imagePuller,
+		sandboxFactory:  sandboxFactory,
+		featureFlags:    featureFlags,
+		sandboxes:       sandboxes,
 
 		layerExecutor: layerExecutor,
 		index:         index,
@@ -169,7 +168,7 @@ func (bb *BaseBuilder) buildLayerFromOCI(
 	// Created here to be able to pass it to CreateSandbox for populating COW cache
 	rootfsPath := filepath.Join(templateBuildDir, rootfsBuildFileName)
 
-	rootfs, memfile, envsImg, err := constructLayerFilesFromOCI(ctx, userLogger, bb.BuildContext, bb.Metadata(), baseMetadata.Template.BuildID, bb.dockerhubRepository, bb.featureFlags, rootfsPath)
+	rootfs, memfile, envsImg, err := constructLayerFilesFromOCI(ctx, userLogger, bb.BuildContext, bb.Metadata(), baseMetadata.Template.BuildID, bb.imagePuller, bb.featureFlags, rootfsPath)
 	if err != nil {
 		return metadata.Template{}, fmt.Errorf("error building environment: %w", err)
 	}

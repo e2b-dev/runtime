@@ -8,6 +8,7 @@ import (
 	"hash"
 	"io"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -246,4 +247,22 @@ func GetBlob(ctx context.Context, b Blob) ([]byte, error) {
 	}
 
 	return buf.Bytes(), nil
+}
+
+type backgroundRangeKey struct{}
+
+// WithBackgroundRead labels work for which no guest is waiting. The returned
+// promotion affects subsequent ranges of this fetch when a guest joins it.
+func WithBackgroundRead(ctx context.Context) (context.Context, func()) {
+	background := &atomic.Bool{}
+	background.Store(true)
+
+	return context.WithValue(ctx, backgroundRangeKey{}, background), func() { background.Store(false) }
+}
+
+// IsBackgroundRead reports the current priority of a shared fetch.
+func IsBackgroundRead(ctx context.Context) bool {
+	background, _ := ctx.Value(backgroundRangeKey{}).(*atomic.Bool)
+
+	return background != nil && background.Load()
 }

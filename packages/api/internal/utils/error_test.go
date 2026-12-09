@@ -60,7 +60,7 @@ func TestMultiErrorHandlerSecuritySelection(t *testing.T) {
 func runErrorHandler(t *testing.T, message string, statusCode int) (int, string) {
 	t.Helper()
 
-	result := refuse(t, http.MethodGet, "/sandboxes", "/sandboxes", "", message, statusCode)
+	result := refuse(t, http.MethodGet, "", message, statusCode)
 
 	var body struct {
 		Code    int    `json:"code"`
@@ -132,10 +132,11 @@ func (r refusal) leaked() bool {
 	return strings.Contains(r.actualResponse.Body.String(), sentinel) || strings.Contains(r.recorded, sentinel)
 }
 
-// refuse serves one request to route and refuses it with ErrorHandler.
-func refuse(t *testing.T, method, route, target, body, message string, statusCode int) refusal {
+// refuse serves one request to ErrorHandler.
+func refuse(t *testing.T, method, body, message string, statusCode int) refusal {
 	t.Helper()
 
+	const route = "/sandboxes"
 	var result refusal
 	engine := gin.New()
 	engine.Handle(method, route, func(c *gin.Context) {
@@ -146,7 +147,7 @@ func refuse(t *testing.T, method, route, target, body, message string, statusCod
 	})
 
 	result.actualResponse = httptest.NewRecorder()
-	engine.ServeHTTP(result.actualResponse, httptest.NewRequestWithContext(t.Context(), method, target, strings.NewReader(body)))
+	engine.ServeHTTP(result.actualResponse, httptest.NewRequestWithContext(t.Context(), method, route, strings.NewReader(body)))
 
 	return result
 }
@@ -168,7 +169,7 @@ func Test_ErrorHandler(t *testing.T) {
 			t.Parallel()
 
 			// Act
-			result := refuse(t, http.MethodPost, "/sandboxes", "/sandboxes",
+			result := refuse(t, http.MethodPost,
 				`{"templateID":"base","envVars":{"TOKEN":"`+sentinel+`"}}`, tc.message, tc.statusCode)
 
 			// Assert
@@ -182,7 +183,7 @@ func Test_ErrorHandler(t *testing.T) {
 		t.Parallel()
 
 		// Act
-		result := refuse(t, http.MethodPost, "/sandboxes", "/sandboxes", `{}`,
+		result := refuse(t, http.MethodPost, `{}`,
 			`request body has an error: Error at "/templateID": property is missing`, http.StatusBadRequest)
 
 		// Assert
@@ -190,4 +191,40 @@ func Test_ErrorHandler(t *testing.T) {
 		assert.Contains(t, result.actualResponse.Body.String(), `Error at \"/templateID\"`)
 		assert.Contains(t, result.recorded, `Error at "/templateID"`)
 	})
+}
+
+func TestErrorHandlerRedactsSchemaError(t *testing.T) {
+	t.Parallel()
+
+	router, recorded := newValidatingRouter(t)
+	router.POST("/sandboxes", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	const marker = "${e2b.secrets.v2.synthetic}"
+	body := `{"templateID":"base","network":{"rules":{"api.example.com":[{"transform":{"headers":{"Bearer ` + marker + `":{"value":"x"}}}}]}}}`
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/sandboxes", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-API-Key", "e2b_key")
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusBadRequest, recorder.Code)
+	assert.JSONEq(t, `{"code":400,"message":"validation error: request has an invalid value"}`, recorder.Body.String())
+	require.Len(t, *recorded, 1)
+	assert.NotContains(t, (*recorded)[0].Error(), marker)
+}
+
+func TestErrorHandlerRedactionPreservesAuthStatus(t *testing.T) {
+	t.Parallel()
+
+	for prefix, status := range map[string]int{
+		sharedauth.ForbiddenErrPrefix: http.StatusForbidden,
+		sharedauth.BlockedErrPrefix:   http.StatusForbidden,
+		sharedauth.SecurityErrPrefix:  http.StatusUnauthorized,
+	} {
+		const marker = "${e2b.secrets.v2.synthetic}"
+		response := refuse(t, http.MethodGet, "", prefix+"team "+marker, http.StatusUnauthorized)
+		assert.Equal(t, status, response.actualResponse.Code, "error prefix %q", prefix)
+		assert.NotContains(t, response.actualResponse.Body.String(), marker)
+		assert.NotContains(t, response.recorded, marker)
+	}
 }

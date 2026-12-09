@@ -111,6 +111,11 @@ func (s *Sandbox) pausePoweredOff(ctx context.Context, m metadata.Template) (st 
 	if err := s.waitForRootfsSeal(ctx); err != nil {
 		return nil, fmt.Errorf("previous rootfs seal did not complete: %w", err)
 	}
+	// The guest has no memory left to keep, but its disk may still map a
+	// node-local parent.
+	if _, err := s.FoldNodeLocalParent(ctx, false, nil); err != nil {
+		return nil, err
+	}
 
 	m = m.MarkFilesystemOnly(true)
 	m = m.MarkFsQuiesced(false)
@@ -133,6 +138,8 @@ func (s *Sandbox) pausePoweredOff(ctx context.Context, m metadata.Template) (st 
 		return nil, err
 	}
 
+	localParent, _ := s.NodeLocalParent()
+
 	return &Snapshot{
 		MemorySnapshot: MemorySnapshot{
 			Diff:       build.Diff(&build.NoDiff{}),
@@ -140,6 +147,7 @@ func (s *Sandbox) pausePoweredOff(ctx context.Context, m metadata.Template) (st 
 		},
 		Snapfile:           &template.NoopFile{},
 		Metafile:           metadataFileLink,
+		CacheDir:           cachePaths,
 		Metadata:           m,
 		RootfsDiff:         rootfsDiff,
 		RootfsDiffHeader:   NewResolvedDiffHeader(rootfsHeader),
@@ -147,6 +155,7 @@ func (s *Sandbox) pausePoweredOff(ctx context.Context, m metadata.Template) (st 
 		FilesystemSnapshot: true,
 		RootfsBlockSize:    originalRootfs.Header().Metadata.BlockSize,
 		BuildID:            buildID,
+		nodeLocalParent:    localParent,
 		cleanup:            cleanup,
 	}, nil
 }

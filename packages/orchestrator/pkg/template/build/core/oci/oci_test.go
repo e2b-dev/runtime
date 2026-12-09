@@ -5,19 +5,28 @@ package oci
 import (
 	"archive/tar"
 	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
+	containerregistry "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -25,13 +34,15 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/dockerhub"
 	templatemanager "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/mtls"
+	"github.com/e2b-dev/infra/packages/shared/pkg/mtls/mtlstest"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -311,6 +322,8 @@ func TestGetPublicImageWithGeneralAuth(t *testing.T) {
 		assert.NoError(t, err, "error closing dockerhub repository")
 	})
 
+	puller := NewPuller(dockerhubRepository)
+
 	t.Run("successful auth and pull", func(t *testing.T) {
 		t.Parallel()
 		reg := registry.New()
@@ -339,20 +352,16 @@ func TestGetPublicImageWithGeneralAuth(t *testing.T) {
 		))
 		require.NoError(t, err)
 
-		// Create general auth provider with test credentials
-		generalRegistry := &templatemanager.GeneralRegistry{
-			Username: testUsername,
-			Password: testPassword,
+		fromRegistry := &templatemanager.FromImageRegistry{
+			Type: &templatemanager.FromImageRegistry_General{
+				General: &templatemanager.GeneralRegistry{
+					Username: testUsername,
+					Password: testPassword,
+				},
+			},
 		}
-		authProvider := auth.NewGeneralAuthProvider(generalRegistry)
 
-		// Test that auth provider creates correct auth option
-		authOption, err := authProvider.GetAuthOption(ctx)
-		require.NoError(t, err)
-		require.NotNil(t, authOption)
-
-		// Now test GetPublicImage
-		img, err := GetPublicImage(ctx, dockerhubRepository, imageRef, authProvider)
+		img, err := puller.Pull(ctx, imageRef, fromRegistry)
 		require.NoError(t, err)
 		require.NotNil(t, img)
 
@@ -390,20 +399,16 @@ func TestGetPublicImageWithGeneralAuth(t *testing.T) {
 		))
 		require.NoError(t, err)
 
-		// Create general auth provider with test credentials
-		generalRegistry := &templatemanager.GeneralRegistry{
-			Username: "incorrect",
-			Password: "incorrect",
+		fromRegistry := &templatemanager.FromImageRegistry{
+			Type: &templatemanager.FromImageRegistry_General{
+				General: &templatemanager.GeneralRegistry{
+					Username: "incorrect",
+					Password: "incorrect",
+				},
+			},
 		}
-		authProvider := auth.NewGeneralAuthProvider(generalRegistry)
 
-		// Test that auth provider creates correct auth option
-		authOption, err := authProvider.GetAuthOption(ctx)
-		require.NoError(t, err)
-		require.NotNil(t, authOption)
-
-		// Now test GetPublicImage
-		img, err := GetPublicImage(ctx, dockerhubRepository, imageRef, authProvider)
+		img, err := puller.Pull(ctx, imageRef, fromRegistry)
 		require.Error(t, err)
 		require.Nil(t, img)
 	})
@@ -428,8 +433,7 @@ func TestGetPublicImageWithGeneralAuth(t *testing.T) {
 		err = remote.Write(ref, testImage)
 		require.NoError(t, err)
 
-		// Get image without auth provider (nil)
-		img, err := GetPublicImage(ctx, dockerhubRepository, imageRef, nil)
+		img, err := puller.Pull(ctx, imageRef, nil)
 		require.NoError(t, err)
 		require.NotNil(t, img)
 
@@ -515,4 +519,301 @@ func TestWrapImagePullErrorLogsTrustedProxyClassification(t *testing.T) {
 		require.Len(t, entries, 1)
 		assert.Equal(t, tc.want, entries[0].ContextMap()["dockerhub_proxy_access_denied"])
 	}
+}
+
+func TestPullerThroughProxy(t *testing.T) {
+	t.Parallel()
+
+	require.Nil(t, NewPuller(dockerhub.NewNoopRemoteRepository(), WithProxy(nil, mtls.ClientConfig{})).transport)
+
+	const (
+		builderID = "spiffe://test.e2b.internal/ns/e2b/sa/template-manager"
+		proxyID   = "spiffe://test.e2b.internal/ns/e2b/sa/smokescreen"
+	)
+
+	var registryClientCerts atomic.Int64
+	registryHandler := registry.New()
+	registryServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		registryClientCerts.Add(int64(len(r.TLS.PeerCertificates)))
+		registryHandler.ServeHTTP(w, r)
+	}))
+	registryServer.TLS = &tls.Config{ClientAuth: tls.RequestClientCert, MinVersion: tls.VersionTLS12}
+	registryServer.EnableHTTP2 = true
+	registryServer.StartTLS()
+	t.Cleanup(registryServer.Close)
+	registryRoots := x509.NewCertPool()
+	registryRoots.AddCert(registryServer.Certificate())
+
+	layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(createFileTar(t, "test-layer").Bytes())), nil
+	})
+	require.NoError(t, err)
+	image, err := mutate.AppendLayers(empty.Image, layer)
+	require.NoError(t, err)
+	cfg, err := image.ConfigFile()
+	require.NoError(t, err)
+	cfg.Architecture = utils.TargetArch()
+	cfg.OS = "linux"
+	image, err = mutate.ConfigFile(image, cfg)
+	require.NoError(t, err)
+
+	// Loopback host ensures ProxyURL is used rather than ProxyFromEnvironment.
+	imageRef := strings.TrimPrefix(registryServer.URL, "https://") + "/test/image:latest"
+	ref, err := name.ParseReference(imageRef)
+	require.NoError(t, err)
+	require.NoError(t, remote.Write(ref, image, remote.WithTransport(registryServer.Client().Transport)))
+
+	tunnel := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
+		upstream, err := (&net.Dialer{}).DialContext(r.Context(), "tcp", r.Host)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+
+			return
+		}
+		defer upstream.Close()
+		downstream, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer downstream.Close()
+		_, _ = io.WriteString(downstream, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		go func() { _, _ = io.Copy(upstream, downstream) }()
+		_, _ = io.Copy(downstream, upstream)
+	}
+
+	pull := func(t *testing.T, proxyURL *url.URL, hop mtls.ClientConfig) {
+		t.Helper()
+		puller := NewPuller(dockerhub.NewNoopRemoteRepository(), WithProxy(proxyURL, hop))
+		tr := puller.transport.(*http.Transport)
+		if tr.TLSClientConfig == nil {
+			tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		tr.TLSClientConfig.RootCAs = registryRoots
+		t.Cleanup(tr.CloseIdleConnections)
+
+		img, err := puller.Pull(t.Context(), imageRef, nil)
+		require.NoError(t, err)
+		got, err := img.Digest()
+		require.NoError(t, err)
+		want, err := image.Digest()
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+
+	t.Run("plain proxy", func(t *testing.T) {
+		t.Parallel()
+
+		var proxied atomic.Int64
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxied.Add(1)
+			tunnel(w, r)
+		}))
+		t.Cleanup(proxy.Close)
+		proxyURL, err := url.Parse(proxy.URL)
+		require.NoError(t, err)
+
+		pull(t, proxyURL, mtls.ClientConfig{})
+		assert.Positive(t, proxied.Load())
+	})
+
+	t.Run("mTLS proxy", func(t *testing.T) {
+		t.Parallel()
+
+		ca := mtlstest.NewRootCA(t, "root")
+		clientRoots := x509.NewCertPool()
+		clientRoots.AppendCertsFromPEM(ca.BundlePEM())
+		var clients sync.Map
+		proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id, err := mtls.PeerID(r.TLS.PeerCertificates[0])
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+
+				return
+			}
+			clients.Store(id, true)
+			tunnel(w, r)
+		}))
+		proxy.TLS = &tls.Config{
+			Certificates: []tls.Certificate{ca.Leaf(t, mtlstest.LeafSpec{SPIFFEID: proxyID, DNSNames: []string{"proxy.test"}}).TLS},
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			ClientCAs:    clientRoots,
+			MinVersion:   tls.VersionTLS13,
+		}
+		proxy.StartTLS()
+		t.Cleanup(proxy.Close)
+
+		dir := mtlstest.WriteFiles(t, ca.Leaf(t, mtlstest.LeafSpec{SPIFFEID: builderID}), ca.BundlePEM())
+		process, err := mtls.NewProcess(t.Context(), noop.NewMeterProvider(), nil, logger.NewNopLogger(),
+			mtls.WithFileConfig(mtls.FileConfig{CertFile: dir.CertFile, KeyFile: dir.KeyFile, CAFile: dir.CAFile}))
+		require.NoError(t, err)
+		hop, err := process.Hop("registry-proxy", "", mtls.HopSettings{Mode: "on", Expect: []string{proxyID}, ServerName: "proxy.test"})
+		require.NoError(t, err)
+
+		pull(t, &url.URL{Scheme: "http", Host: proxy.Listener.Addr().String()}, hop)
+		_, seen := clients.Load(builderID)
+		assert.True(t, seen)
+		assert.Zero(t, registryClientCerts.Load())
+	})
+
+	t.Run("no-mirror anonymous Docker Hub pull uses proxy and fails when proxy is down", func(t *testing.T) {
+		t.Parallel()
+
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		deadAddr := ln.Addr().String()
+		require.NoError(t, ln.Close())
+
+		puller := NewPuller(dockerhub.NewNoopRemoteRepository(), WithProxy(&url.URL{Scheme: "http", Host: deadAddr}, mtls.ClientConfig{}))
+		_, err = puller.Pull(t.Context(), "ubuntu:24.04", nil)
+		require.ErrorIs(t, err, ErrRegistryProxyUnavailable)
+	})
+
+	t.Run("proxy mTLS failure returns ErrRegistryProxyUnavailable", func(t *testing.T) {
+		t.Parallel()
+
+		ca := mtlstest.NewRootCA(t, "client-ca")
+		otherCA := mtlstest.NewRootCA(t, "untrusted-proxy-ca")
+		proxy := httptest.NewUnstartedServer(http.HandlerFunc(tunnel))
+		proxy.TLS = &tls.Config{
+			Certificates: []tls.Certificate{otherCA.Leaf(t, mtlstest.LeafSpec{SPIFFEID: proxyID, DNSNames: []string{"proxy.test"}}).TLS},
+			MinVersion:   tls.VersionTLS13,
+		}
+		proxy.StartTLS()
+		t.Cleanup(proxy.Close)
+
+		dir := mtlstest.WriteFiles(t, ca.Leaf(t, mtlstest.LeafSpec{SPIFFEID: builderID}), ca.BundlePEM())
+		process, err := mtls.NewProcess(t.Context(), noop.NewMeterProvider(), nil, logger.NewNopLogger(),
+			mtls.WithFileConfig(mtls.FileConfig{CertFile: dir.CertFile, KeyFile: dir.KeyFile, CAFile: dir.CAFile}))
+		require.NoError(t, err)
+		hop, err := process.Hop("registry-proxy", "", mtls.HopSettings{Mode: "on", Expect: []string{proxyID}, ServerName: "proxy.test"})
+		require.NoError(t, err)
+
+		puller := NewPuller(dockerhub.NewNoopRemoteRepository(), WithProxy(&url.URL{Scheme: "http", Host: proxy.Listener.Addr().String()}, hop))
+		_, err = puller.Pull(t.Context(), imageRef, nil)
+		require.ErrorIs(t, err, ErrRegistryProxyUnavailable)
+	})
+
+	t.Run("proxy policy denial stays distinct from proxy outage", func(t *testing.T) {
+		t.Parallel()
+
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-Smokescreen-Error", "denied by policy")
+			w.WriteHeader(http.StatusProxyAuthRequired)
+		}))
+		t.Cleanup(proxy.Close)
+		proxyURL, err := url.Parse(proxy.URL)
+		require.NoError(t, err)
+
+		puller := NewPuller(dockerhub.NewNoopRemoteRepository(), WithProxy(proxyURL, mtls.ClientConfig{}))
+		_, err = puller.Pull(t.Context(), imageRef, nil)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrRegistryProxyUnavailable)
+	})
+
+	t.Run("registry auth rejection stays distinct from proxy outage", func(t *testing.T) {
+		t.Parallel()
+
+		authRegistry := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		t.Cleanup(authRegistry.Close)
+		authRoots := x509.NewCertPool()
+		authRoots.AddCert(authRegistry.Certificate())
+
+		proxy := httptest.NewServer(http.HandlerFunc(tunnel))
+		t.Cleanup(proxy.Close)
+		proxyURL, err := url.Parse(proxy.URL)
+		require.NoError(t, err)
+
+		puller := NewPuller(dockerhub.NewNoopRemoteRepository(), WithProxy(proxyURL, mtls.ClientConfig{}))
+		tr := puller.transport.(*http.Transport)
+		tr.TLSClientConfig = &tls.Config{RootCAs: authRoots, MinVersion: tls.VersionTLS12}
+		t.Cleanup(tr.CloseIdleConnections)
+
+		authRef := strings.TrimPrefix(authRegistry.URL, "https://") + "/private/image:latest"
+		_, err = puller.Pull(t.Context(), authRef, nil)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrRegistryProxyUnavailable)
+	})
+
+	t.Run("canceling context aborts a hanging registry pull", func(t *testing.T) {
+		t.Parallel()
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		hangingRegistry := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		t.Cleanup(hangingRegistry.Close)
+		hangRoots := x509.NewCertPool()
+		hangRoots.AddCert(hangingRegistry.Certificate())
+
+		proxy := httptest.NewServer(http.HandlerFunc(tunnel))
+		t.Cleanup(proxy.Close)
+		proxyURL, err := url.Parse(proxy.URL)
+		require.NoError(t, err)
+
+		puller := NewPuller(dockerhub.NewNoopRemoteRepository(), WithProxy(proxyURL, mtls.ClientConfig{}))
+		tr := puller.transport.(*http.Transport)
+		tr.TLSClientConfig = &tls.Config{RootCAs: hangRoots, MinVersion: tls.VersionTLS12}
+		t.Cleanup(tr.CloseIdleConnections)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			<-started
+			cancel()
+		}()
+
+		hangRef := strings.TrimPrefix(hangingRegistry.URL, "https://") + "/hang/image:latest"
+		_, err = puller.Pull(ctx, hangRef, nil)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrRegistryProxyUnavailable)
+	})
+}
+
+type configErrImage struct {
+	containerregistry.Image
+
+	err error
+}
+
+func (i configErrImage) ConfigFile() (*containerregistry.ConfigFile, error) {
+	return nil, i.err
+}
+
+func TestVerifyImagePlatformPreservesProxyUnavailable(t *testing.T) {
+	t.Parallel()
+
+	internal := errors.New("dial tcp 10.0.0.5:4750: connection refused")
+	err := verifyImagePlatform(
+		t.Context(),
+		configErrImage{err: fmt.Errorf("%w: %w", ErrRegistryProxyUnavailable, internal)},
+		DefaultPlatform(),
+		"registry.example.com/test/image:latest",
+	)
+	require.ErrorIs(t, err, ErrRegistryProxyUnavailable)
+	require.NotErrorIs(t, err, internal)
+	assert.NotContains(t, err.Error(), "10.0.0.5")
+
+	other := errors.New("corrupt config json")
+	err = verifyImagePlatform(t.Context(), configErrImage{err: other}, DefaultPlatform(), "registry.example.com/test/image:latest")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrRegistryProxyUnavailable)
+	assert.NotContains(t, err.Error(), "corrupt config json")
 }

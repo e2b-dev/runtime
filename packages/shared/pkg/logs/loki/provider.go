@@ -2,13 +2,12 @@ package loki
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"time"
 
-	loki "github.com/grafana/loki/v3/pkg/logcli/client"
-	"github.com/grafana/loki/v3/pkg/logproto"
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -18,21 +17,15 @@ import (
 )
 
 type LokiQueryProvider struct {
-	client *loki.DefaultClient
+	client *client
 }
 
 const (
-	DefaultDirection = logproto.FORWARD
+	DefaultDirection = logs.DirectionForward
 )
 
 func NewLokiQueryProvider(lokiURL string, lokiUser string, lokiPassword string) (*LokiQueryProvider, error) {
-	lokiClient := &loki.DefaultClient{
-		Address:  lokiURL,
-		Username: lokiUser,
-		Password: lokiPassword,
-	}
-
-	return &LokiQueryProvider{client: lokiClient}, nil
+	return &LokiQueryProvider{client: newClient(lokiURL, lokiUser, lokiPassword)}, nil
 }
 
 func (l *LokiQueryProvider) QueryBuildLogs(
@@ -44,14 +37,16 @@ func (l *LokiQueryProvider) QueryBuildLogs(
 	limit int,
 	offset int32,
 	level *logs.LogLevel,
-	direction logproto.Direction,
+	direction logs.Direction,
 ) ([]logs.LogEntry, error) {
 	query := buildBuildLogsQuery(templateID, buildID, level)
 
-	res, err := l.client.QueryRange(query, limit, start, end, direction, time.Duration(0), time.Duration(0), true)
+	res, err := l.client.queryRange(ctx, query, limit, start, end, direction)
 	if err != nil {
-		telemetry.ReportError(ctx, "error when returning logs for template build", err)
-		logger.L().Error(ctx, "error when returning logs for template build", zap.Error(err), logger.WithBuildID(buildID))
+		if !errors.Is(err, context.Canceled) {
+			telemetry.ReportError(ctx, "error when returning logs for template build", err)
+			logger.L().Error(ctx, "error when returning logs for template build", zap.Error(err), logger.WithBuildID(buildID))
+		}
 
 		return make([]logs.LogEntry, 0), nil
 	}
@@ -74,16 +69,18 @@ func (l *LokiQueryProvider) QuerySandboxLogs(
 	start time.Time,
 	end time.Time,
 	limit int,
-	direction logproto.Direction,
+	direction logs.Direction,
 	level *logs.LogLevel,
 	search *string,
 ) ([]logs.LogEntry, error) {
 	query := buildSandboxLogsQuery(teamID, sandboxID, level, search)
 
-	res, err := l.client.QueryRange(query, limit, start, end, direction, time.Duration(0), time.Duration(0), true)
+	res, err := l.client.queryRange(ctx, query, limit, start, end, direction)
 	if err != nil {
-		telemetry.ReportError(ctx, "error when returning logs for sandbox", err)
-		logger.L().Error(ctx, "error when returning logs for sandbox", zap.Error(err), logger.WithSandboxID(sandboxID))
+		if !errors.Is(err, context.Canceled) {
+			telemetry.ReportError(ctx, "error when returning logs for sandbox", err)
+			logger.L().Error(ctx, "error when returning logs for sandbox", zap.Error(err), logger.WithSandboxID(sandboxID))
+		}
 
 		return make([]logs.LogEntry, 0), nil
 	}
