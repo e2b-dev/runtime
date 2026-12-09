@@ -44,7 +44,7 @@ configMapGenerator:
       - E2B_ORCHESTRATOR_VERSION=v0.31.0 # x-release-please-version
       - E2B_ENVD_VERSION=v0.10.0
       - E2B_KERNEL_VERSION=vmlinux-6.1.177_5008931
-      - E2B_FIRECRACKER_VERSION=v1.17-0.4.1
+      - E2B_FIRECRACKER_VERSION=v1.17-0.5.0
       - E2B_BUSYBOX_VERSION=1.36.1
   - name: e2b-settings
     literals:
