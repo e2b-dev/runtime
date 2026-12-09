@@ -7,9 +7,11 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 )
@@ -142,14 +144,20 @@ func (r *updateRecorder) OnNetworkUpdate(_ context.Context, sbx *Sandbox) {
 	r.updated = append(r.updated, sbx)
 }
 
-// A sandbox the hook gave a placement is refused an egress proxy before its
-// update runs or commits, takes egress without one, and the hook hears of
-// each committed update but not of a rolled-back one. A sandbox on the
-// worker's own network takes a proxy, and the hook never hears of it.
+// While BYOPProxyRouterEnabledFlag is off, a sandbox the hook gave a
+// placement is refused an egress proxy before its update runs or commits.
+// It takes egress without one, and the hook hears of each committed update
+// but not of a rolled-back one. A sandbox on the worker's own network takes
+// a proxy, and the hook never hears of it. Once the flag is on, the placed
+// sandbox takes a proxy and the hook hears of it.
 func TestFactoryRunUpdate(t *testing.T) {
 	t.Parallel()
 	hook := &updateRecorder{}
-	factory := &Factory{networkAssignHook: hook}
+	flagData := ldtestdata.DataSource()
+	flags, err := featureflags.NewClientWithDatasource(flagData)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
+	factory := &Factory{networkAssignHook: hook, featureFlags: flags}
 	ordinary, placed := testNetworkAssignHookSandbox(), testNetworkAssignHookSandbox()
 	ordinary.Config, placed.Config = NewConfig(Config{}), NewConfig(Config{})
 	placed.NetworkPlacement = &orchestrator.SandboxNetworkPlacement{ExecutionId: "execution"}
@@ -190,4 +198,10 @@ func TestFactoryRunUpdate(t *testing.T) {
 	require.Nil(t, ordinary.Config.GetNetworkEgress(), "ordinary BYOP removal still commits")
 	require.Equal(t, uint64(2), committed(ordinary))
 	require.Len(t, hook.updated, 1)
+
+	flagData.Update(flagData.Flag(featureflags.BYOPProxyRouterEnabledFlag.Key()).VariationForAll(true))
+	require.NoError(t, apply(placed, proxied))
+	require.Equal(t, proxied.GetEgressProxyAddress(), placed.Config.GetNetworkEgress().GetEgressProxyAddress())
+	require.Equal(t, uint64(2), committed(placed))
+	require.Equal(t, []*Sandbox{placed, placed}, hook.updated, "the hook hears of the committed proxy")
 }

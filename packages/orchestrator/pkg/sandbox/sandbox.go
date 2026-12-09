@@ -49,6 +49,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	catalog "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-catalog"
+	sandbox_network "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-network"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
@@ -1276,16 +1277,18 @@ func (f *Factory) runNetworkAssignHook(ctx context.Context, sbx *Sandbox, reason
 }
 
 // ErrEgressProxyUnsupported refuses an egress proxy to a sandbox whose
-// network the network-assign hook placed: only the worker's own network
-// carries one.
-var ErrEgressProxyUnsupported = errors.New("egress proxy is not supported on this sandbox's network")
+// network the network-assign hook placed while BYOPProxyRouterEnabledFlag
+// is off: until then only the worker's own network carries one.
+var ErrEgressProxyUnsupported = errors.New(sandbox_network.EgressProxyUnsupported)
 
 // RunUpdate runs update as one update of sbx, as Sandbox.RunUpdate does.
 // For a sandbox the network-assign hook gave a placement, it refuses an
-// egress proxy in egress before anything commits, and tells the hook once
-// an update committed and released the sandbox.
+// egress proxy in egress before anything commits while
+// BYOPProxyRouterEnabledFlag is off under ctx, and tells the hook once an
+// update committed and released the sandbox.
 func (f *Factory) RunUpdate(ctx context.Context, sbx *Sandbox, egress *orchestrator.SandboxNetworkEgressConfig, update func() error) error {
-	if sbx.NetworkPlacement != nil && egress.GetEgressProxyAddress() != "" {
+	if sbx.NetworkPlacement != nil && egress.GetEgressProxyAddress() != "" &&
+		!f.featureFlags.BoolFlag(ctx, featureflags.BYOPProxyRouterEnabledFlag) {
 		return ErrEgressProxyUnsupported
 	}
 	if err := sbx.RunUpdate(update); err != nil {

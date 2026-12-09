@@ -610,6 +610,16 @@ var (
 
 	BYOPProxyEnabledFlag = NewBoolFlag("byop-proxy-enabled", true)
 
+	// BYOPProxyRouterEnabledFlag lets a sandbox with a customer egress proxy
+	// run on a Router network: a start that names one may be placed on a
+	// Router, and a network update may name one for a sandbox with a network
+	// placement. While it is off, such a start keeps the worker's own network
+	// and such an update is refused. Turn it on only once every Router accepts
+	// a binding that names a customer egress proxy. Evaluated by the
+	// orchestrator alone, per start and per update, with the team and sandbox
+	// contexts.
+	BYOPProxyRouterEnabledFlag = NewBoolFlag("byop-proxy-router-enabled", false)
+
 	// LocalhostForwardingControlFlag lets a create turn off envd's forwarding of services
 	// bound to loopback; while it is off such a create is refused. Turn it on only once
 	// every api replica and scheduling-api keep the field in stored sandboxes, or a resume

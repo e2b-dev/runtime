@@ -797,8 +797,6 @@ func (s *Server) Update(ctx context.Context, req *orchestrator.SandboxUpdateRequ
 		})
 	}
 
-	// The factory refuses an egress proxy to a sandbox on a placed network
-	// before anything commits, and tells that network a committed update.
 	err := s.sandboxFactory.RunUpdate(ctx, sbx, req.GetEgress(), func() error {
 		if err := utils.ApplyAllOrNone(ctx, updates); err != nil {
 			telemetry.ReportCriticalError(ctx, "failed to update sandbox", err)

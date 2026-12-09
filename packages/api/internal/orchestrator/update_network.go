@@ -87,16 +87,6 @@ func (o *Orchestrator) UpdateSandboxNetworkConfig(
 			return sbx, &sandbox.NotRunningError{SandboxID: sandboxID, State: sbx.State}
 		}
 
-		// Checked against the record being written, under its lock: a config
-		// the node cannot apply would otherwise be stored, and read back, as
-		// if it were in effect.
-		if sbx.NetworkPlacement != nil && egress.GetEgressProxyAddress() != "" {
-			return sbx, &api.APIError{
-				Code:      http.StatusBadRequest,
-				ClientMsg: "Egress proxy is not supported on this sandbox's network",
-				Err:       errors.New("egress proxy is not supported on a placed network"),
-			}
-		}
 		// The node is read from the cache again under the lock, so the
 		// capability check and the call use the node registered now, not one
 		// replaced while the lock was awaited. Discovery stays outside the lock.
@@ -226,6 +216,11 @@ func (o *Orchestrator) updateSandboxNetworkOnNode(
 		// The node refused the config before applying it.
 		if ok && grpcErr.Code() == codes.InvalidArgument {
 			return &api.APIError{Code: http.StatusBadRequest, ClientMsg: grpcErr.Message(), Err: err}
+		}
+		// Only the node decides whether the sandbox's network carries an
+		// egress proxy: it reads the rollout flag with contexts the API lacks.
+		if ok && grpcErr.Code() == codes.FailedPrecondition && grpcErr.Message() == sandbox_network.EgressProxyUnsupported {
+			return &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Egress proxy is not supported on this sandbox's network", Err: err}
 		}
 
 		err = utils.UnwrapGRPCError(err)

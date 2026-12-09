@@ -88,6 +88,9 @@ func tlsProxy() *sandbox_network.EgressProxyConfig {
 	}
 }
 
+// The node decides whether a sandbox with a network placement takes a proxy.
+// Its refusal is a 400 and nothing is stored, and the sandbox still takes the
+// proxy's removal. A proxy the node accepts is stored.
 func TestUpdateSandboxNetworkConfig_PlacedNetworkRefusesProxyBeforeStore(t *testing.T) {
 	t.Parallel()
 	o := newCreateSandboxTestOrchestrator(t, nodemanager.WithOrchestratorVersion(buildWithEgressProxyTLS))
@@ -99,6 +102,8 @@ func TestUpdateSandboxNetworkConfig_PlacedNetworkRefusesProxyBeforeStore(t *test
 		return sbx, nil
 	})
 	require.NoError(t, err)
+	client := &capturingSandboxUpdateClient{err: status.Error(codes.FailedPrecondition, sandbox_network.EgressProxyUnsupported)}
+	o.GetNode(sbx.ClusterID, sbx.NodeID).SetSandboxClient(client)
 
 	apiErr := o.UpdateSandboxNetworkConfig(t.Context(), sbx.TeamID, sbx.SandboxID, nil, nil, nil, nil, nil, tlsProxy())
 	require.NotNil(t, apiErr)
@@ -108,8 +113,15 @@ func TestUpdateSandboxNetworkConfig_PlacedNetworkRefusesProxyBeforeStore(t *test
 	assert.Equal(t, &types.SandboxNetworkEgressConfig{AllowedAddresses: []string{"example.com"}}, stored.Network.Egress,
 		"a rejected proxy must not replace the API's committed configuration")
 
+	client.err = nil
 	require.Nil(t, o.UpdateSandboxNetworkConfig(t.Context(), sbx.TeamID, sbx.SandboxID, nil, nil, nil, nil, nil, nil),
 		"removing the proxy is still accepted on a routed execution")
+
+	require.Nil(t, o.UpdateSandboxNetworkConfig(t.Context(), sbx.TeamID, sbx.SandboxID, nil, nil, nil, nil, nil, tlsProxy()))
+	assert.Equal(t, tlsProxy().Address, client.req.GetEgress().GetEgressProxyAddress(), "the node takes the proxy")
+	stored, err = o.sandboxStore.Get(t.Context(), sbx.TeamID, sbx.SandboxID)
+	require.NoError(t, err)
+	assert.Equal(t, tlsProxy().Address, stored.Network.Egress.EgressProxyAddress)
 }
 
 // A live network update never goes through placement, so the node the sandbox
@@ -205,12 +217,13 @@ type capturingSandboxUpdateClient struct {
 	orchestratorgrpc.SandboxServiceClient
 
 	req *orchestratorgrpc.SandboxUpdateRequest
+	err error
 }
 
 func (c *capturingSandboxUpdateClient) Update(_ context.Context, req *orchestratorgrpc.SandboxUpdateRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
 	c.req = req
 
-	return &emptypb.Empty{}, nil
+	return &emptypb.Empty{}, c.err
 }
 
 // An update replaces dnsServers like every other egress field: leaving it out
@@ -280,17 +293,15 @@ func TestUpdateSandboxNetworkConfig_DnsServers(t *testing.T) {
 }
 
 // A checkpoint records the network of the execution it left running, as
-// the node reports it, in the write that puts the record back to Running,
-// so the proxy check follows the VM that runs. A sandbox the Router served,
-// resumed in a new VM on the worker's network, takes a proxy afterwards.
-// One placed on the Router again still refuses a proxy before anything is
-// stored, and still takes its removal. A node that predates the report and
-// a placement of another execution leave the recorded placement, and a
-// refused checkpoint records nothing.
+// the node reports it, in the write that puts the record back to Running:
+// a sandbox the Router served and resumed in a new VM on the worker's
+// network loses its placement, and one placed on the Router again gets it
+// back. A node that predates the report and a placement of another
+// execution leave the recorded placement, and a refused checkpoint records
+// nothing.
 func TestCheckpointRecordsTheRunningNetwork(t *testing.T) {
 	t.Parallel()
 
-	proxy := &sandbox_network.EgressProxyConfig{Address: "203.0.113.5:1080"}
 	for name, c := range checkpointCallers {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -311,19 +322,10 @@ func TestCheckpointRecordsTheRunningNetwork(t *testing.T) {
 
 			checkpoint(reportedNetwork(nil))
 			require.Nil(t, runningPlacement(t, f), "the replacement runs on the worker's network")
-			require.Nil(t, f.o.UpdateSandboxNetworkConfig(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, nil, nil, nil, nil, nil, proxy),
-				"the replacement takes a proxy")
 
 			setPlacement(t, f, nil)
 			checkpoint(reportedNetwork(placed))
 			assert.True(t, proto.Equal(placed, runningPlacement(t, f)), "a replacement placed on the Router again is recorded")
-			apiErr := f.o.UpdateSandboxNetworkConfig(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, []string{"example.com"}, nil, nil, nil, nil, proxy)
-			require.NotNil(t, apiErr)
-			assert.Equal(t, http.StatusBadRequest, apiErr.Code, "and refuses a proxy before anything is stored")
-			stored, err := f.o.sandboxStore.Get(t.Context(), f.sbx.TeamID, f.sbx.SandboxID)
-			require.NoError(t, err)
-			assert.Equal(t, proxy.Address, stored.Network.Egress.EgressProxyAddress, "the stored configuration is the earlier one")
-			require.Nil(t, f.o.UpdateSandboxNetworkConfig(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, nil, nil, nil, nil, nil, nil), "and takes the proxy's removal")
 
 			client.checkpoint = func(context.Context) error {
 				return status.Error(codes.FailedPrecondition, "envd too old")
