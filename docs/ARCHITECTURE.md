@@ -586,7 +586,8 @@ cluster still releases its templates.
 
 `DELETE /unstable/management/clusters/{clusterID}/registration` removes the registration even
 when live projects still reference the cluster. Those projects keep their cluster ID and lose
-runtime access. If the cluster is permanently unavailable, running on another cluster requires
+runtime access, and the cluster's templates stay. When no live project references the cluster,
+the removal releases its templates as a delete does. If the cluster is permanently unavailable, running on another cluster requires
 a new project ID. Deleting the old project releases its slug for reuse, but its API keys and
 templates do not transfer to the new project.
 
