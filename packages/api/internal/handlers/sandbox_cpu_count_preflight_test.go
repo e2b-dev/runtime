@@ -37,6 +37,8 @@ func resizableTemplatesFlags(t *testing.T, enabled bool) *featureflags.Client {
 
 	source := ldtestdata.DataSource()
 	source.Update(source.Flag(featureflags.ResizableTemplatesFlag.Key()).ValueForAll(ldvalue.Bool(enabled)))
+	// Pinned off: its default follows ENVIRONMENT, and these tests expect a smaller size refused.
+	source.Update(source.Flag(featureflags.MemoryShrinkAtResumeFlag.Key()).ValueForAll(ldvalue.Bool(false)))
 	flags, err := featureflags.NewClientWithDatasource(source)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, flags.Close(t.Context())) })

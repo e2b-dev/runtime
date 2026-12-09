@@ -1,8 +1,11 @@
 package dockerhub
 
 import (
+	"errors"
+	"net/http"
 	"testing"
 
+	containerregistry "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -71,4 +74,20 @@ func TestRemoveRegistryFromTag(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestNoopRemoteRepositoryUsesTransport(t *testing.T) {
+	t.Parallel()
+
+	sentinel := errors.New("proxy transport hit")
+	repo := NewNoopRemoteRepository(WithTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, sentinel
+	})))
+
+	_, err := repo.GetImage(t.Context(), "ubuntu:24.04", containerregistry.Platform{OS: "linux", Architecture: "amd64"})
+	require.ErrorIs(t, err, sentinel)
 }

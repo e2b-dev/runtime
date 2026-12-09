@@ -11,9 +11,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/e2b-dev/infra/packages/scheduling-api/internal/clusters"
+	"github.com/e2b-dev/infra/packages/scheduling-api/internal/nodes"
 	"github.com/e2b-dev/infra/packages/scheduling-api/internal/reservation"
 	"github.com/e2b-dev/infra/packages/scheduling-api/internal/state"
 	e2bgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc"
+	nodepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/node"
 	reservationpb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/reservation"
 	statepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/state"
 	"github.com/e2b-dev/infra/packages/shared/pkg/mtls"
@@ -34,7 +37,7 @@ const (
 	internalMessage = "internal error"
 )
 
-func New(tel *telemetry.Client, tlsConfig mtls.ServerConfig, reservations sandboxtypes.ReservationStorage, storage sandboxtypes.Storage) (*grpc.Server, error) {
+func New(tel *telemetry.Client, tlsConfig mtls.ServerConfig, reservations sandboxtypes.ReservationStorage, storage sandboxtypes.Storage, nodePool *clusters.Pool) (*grpc.Server, error) {
 	validator, err := protovalidate.New()
 	if err != nil {
 		return nil, fmt.Errorf("create the request validator: %w", err)
@@ -57,6 +60,11 @@ func New(tel *telemetry.Client, tlsConfig mtls.ServerConfig, reservations sandbo
 	)
 	reservationpb.RegisterReservationServiceServer(server, reservation.NewServer(reservations, maxWait))
 	statepb.RegisterStateServiceServer(server, state.NewServer(storage, maxWait))
+	var nodeSource nodes.Pool[*clusters.Cluster]
+	if nodePool != nil {
+		nodeSource = nodePool
+	}
+	nodepb.RegisterNodeServiceServer(server, nodes.NewServer(nodeSource))
 
 	return server, nil
 }

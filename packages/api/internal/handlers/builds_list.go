@@ -91,7 +91,9 @@ func (a *APIStore) GetUnstableBuilds(c *gin.Context, params api.GetUnstableBuild
 			CreatedAt:     row.CreatedAt,
 			FinishedAt:    row.FinishedAt,
 			CpuCount:      row.Vcpu,
-			MemoryMB:      row.RamMb,
+			MaxCpuCount:   row.MaxVcpu,
+			MemoryMB:      int64(templateMemoryMB(row.RamMb, row.MaxRamMb, row.StartMemoryMb)),
+			MaxMemoryMB:   row.MaxRamMb,
 			DiskSizeMB:    row.TotalDiskSizeMb,
 			EnvdVersion:   row.EnvdVersion,
 		})
@@ -112,6 +114,9 @@ type listBuildRow struct {
 	FinishedAt      *time.Time
 	Vcpu            int64
 	RamMb           int64
+	MaxVcpu         *int64
+	MaxRamMb        *int64
+	StartMemoryMb   *int64
 	TotalDiskSizeMb *int64
 	EnvdVersion     *string
 	TemplateID      string

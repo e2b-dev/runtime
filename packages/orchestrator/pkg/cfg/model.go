@@ -5,6 +5,7 @@ package cfg
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -39,6 +40,12 @@ type BuilderConfig struct {
 	TemplatesDir        string `env:"TEMPLATES_DIR,expand"    envDefault:"${ORCHESTRATOR_BASE_PATH}/build-templates"`
 
 	DefaultCacheDir string `env:"DEFAULT_CACHE_DIR,expand" envDefault:"${ORCHESTRATOR_BASE_PATH}/build"`
+
+	// BaseImageRegistryProxyURL, when set, is the HTTP proxy every base image
+	// pull goes through, in place of the proxy the environment names. It is
+	// meant for a proxy that refuses internal addresses. The scheme is http:
+	// TLS to the proxy, when wanted, is the registry-proxy client hop's.
+	BaseImageRegistryProxyURL *url.URL `env:"BASE_IMAGE_REGISTRY_PROXY_URL"`
 
 	StorageConfig storage.Config
 	NetworkConfig network.Config
@@ -78,6 +85,18 @@ func applyFirecrackerLogLevel(c *BuilderConfig) {
 		fmt.Fprintf(os.Stderr, "FIRECRACKER_LOG_LEVEL %q is not a Firecracker log level (%s); ignoring it\n", c.FirecrackerLogLevel, strings.Join(firecrackerLogLevels, ", "))
 	}
 	c.FirecrackerLogLevel = level
+}
+
+func validateBaseImageRegistryProxy(c *BuilderConfig) error {
+	u := c.BaseImageRegistryProxyURL
+	if u == nil {
+		return nil
+	}
+	if u.Scheme != "http" || u.Host == "" {
+		return fmt.Errorf("BASE_IMAGE_REGISTRY_PROXY_URL must be an http URL with a host, got %q", u.Redacted())
+	}
+
+	return nil
 }
 
 func makePathsAbsolute(c *BuilderConfig) error {
@@ -209,6 +228,9 @@ func Parse() (Config, error) {
 		return config, err
 	}
 	applyFirecrackerLogLevel(&bc)
+	if err = validateBaseImageRegistryProxy(&bc); err != nil {
+		return config, err
+	}
 
 	config.BuilderConfig = bc
 
@@ -245,6 +267,9 @@ func ParseBuilder() (BuilderConfig, error) {
 		return BuilderConfig{}, err
 	}
 	applyFirecrackerLogLevel(&model)
+	if err = validateBaseImageRegistryProxy(&model); err != nil {
+		return BuilderConfig{}, err
+	}
 
 	if err = model.NetworkConfig.Validate(); err != nil {
 		return BuilderConfig{}, err

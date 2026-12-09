@@ -275,7 +275,7 @@ func TestResumeSandbox_EdgeCallerSeesOnlyItsOrgsSandboxes(t *testing.T) {
 
 	clusterID := uuid.New()
 	unknownClusterID := uuid.New()
-	pool := clusters.NewTestPool(clusters.NewCluster(clusterID, nil, "org-a", nil, nil, nil))
+	pool := clusters.NewTestPool(clusters.NewCluster(clusterID, nil, "org-a", nil, nil))
 
 	orgMismatch := resumeWith(t, pool, resumeCase{callerOrg: "org-b", policy: dbtypes.SandboxAutoResumeAny, teamClusterID: &clusterID})
 	require.Equal(t, codes.NotFound, orgMismatch.code)

@@ -5,26 +5,24 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grafana/loki/v3/pkg/loghttp"
-	"github.com/grafana/loki/v3/pkg/logproto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/logs"
 )
 
 func TestResponseMapper_DirectionOrdering(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now().UTC()
-	res := &loghttp.QueryResponse{
-		Data: loghttp.QueryResponseData{
-			ResultType: loghttp.ResultTypeStream,
-			Result: loghttp.Streams{
-				{
-					Entries: []loghttp.Entry{
-						{Timestamp: now.Add(-1 * time.Second), Line: toLogLine(t, "third")},
-						{Timestamp: now.Add(-4 * time.Second), Line: toLogLine(t, "first")},
-						{Timestamp: now.Add(-2 * time.Second), Line: toLogLine(t, "second")},
-					},
+	res := &QueryResponse{
+		ResultType: ResultTypeStreams,
+		Streams: []Stream{
+			{
+				Entries: []Entry{
+					{Timestamp: now.Add(-1 * time.Second), Line: toLogLine(t, "third")},
+					{Timestamp: now.Add(-4 * time.Second), Line: toLogLine(t, "first")},
+					{Timestamp: now.Add(-2 * time.Second), Line: toLogLine(t, "second")},
 				},
 			},
 		},
@@ -32,17 +30,17 @@ func TestResponseMapper_DirectionOrdering(t *testing.T) {
 
 	testCases := []struct {
 		name      string
-		direction logproto.Direction
+		direction logs.Direction
 		expected  []string
 	}{
 		{
 			name:      "forward",
-			direction: logproto.FORWARD,
+			direction: logs.DirectionForward,
 			expected:  []string{"first", "second", "third"},
 		},
 		{
 			name:      "backward",
-			direction: logproto.BACKWARD,
+			direction: logs.DirectionBackward,
 			expected:  []string{"third", "second", "first"},
 		},
 	}

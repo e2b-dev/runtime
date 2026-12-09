@@ -86,45 +86,42 @@ func (n *Node) UpdateMetricsFromSync(info *orchestratorinfo.ServiceInfoResponse,
 }
 
 func (n *Node) updateMetrics(info *orchestratorinfo.ServiceInfoResponse) {
-	// Update host usage metrics
-	n.metrics.CpuPercent = info.GetMetricCpuPercent()
-	n.metrics.MemoryUsedBytes = info.GetMetricMemoryUsedBytes()
+	n.metrics = metricsFromServiceInfo(info)
+}
 
-	// Update host total metrics
-	n.metrics.CpuCount = info.GetMetricCpuCount()
-	n.metrics.MemoryTotalBytes = info.GetMetricMemoryTotalBytes()
-
-	// Update allocated resources
-	n.metrics.CpuAllocated = info.GetMetricCpuAllocated()
-	n.metrics.MemoryAllocatedBytes = info.GetMetricMemoryAllocatedBytes()
-
-	// Update total sandbox count
-	n.metrics.SandboxCount = info.GetMetricSandboxesRunning()
-
-	n.metrics.MaxSandboxes = info.GetMaxSandboxes()
-
-	n.metrics.OutstandingWork = info.GetOutstandingWork()
-
-	// Update hugepage metrics
-	n.metrics.HugePagesTotal = info.GetMetricHugepagesTotal()
-	n.metrics.HugePagesUsed = info.GetMetricHugepagesUsed()
-	n.metrics.HugePagesReserved = info.GetMetricHugepagesReserved()
-	n.metrics.HugePageSizeBytes = info.GetMetricHugepageSizeBytes()
-	n.metrics.HugePagesCapacity = info.GetMetricHugepagesCapacity()
-	n.metrics.HugePagesBase = info.GetMetricHugepagesBase()
-	n.metrics.HugePagesBaseSet = info.MetricHugepagesBase != nil
-
-	// Update detailed disk metrics
+func metricsFromServiceInfo(info *orchestratorinfo.ServiceInfoResponse) Metrics {
 	disks := info.GetMetricDisks()
-	n.metrics.HostDisks = make([]DiskMetrics, len(disks))
+	hostDisks := make([]DiskMetrics, len(disks))
 	for i, disk := range disks {
-		n.metrics.HostDisks[i] = DiskMetrics{
+		hostDisks[i] = DiskMetrics{
 			MountPoint:     disk.GetMountPoint(),
 			Device:         disk.GetDevice(),
 			FilesystemType: disk.GetFilesystemType(),
 			UsedBytes:      disk.GetUsedBytes(),
 			TotalBytes:     disk.GetTotalBytes(),
 		}
+	}
+
+	return Metrics{
+		CpuPercent:           info.GetMetricCpuPercent(),
+		MemoryUsedBytes:      info.GetMetricMemoryUsedBytes(),
+		CpuCount:             info.GetMetricCpuCount(),
+		MemoryTotalBytes:     info.GetMetricMemoryTotalBytes(),
+		CpuAllocated:         info.GetMetricCpuAllocated(),
+		MemoryAllocatedBytes: info.GetMetricMemoryAllocatedBytes(),
+		SandboxCount:         info.GetMetricSandboxesRunning(),
+		MaxSandboxes:         info.GetMaxSandboxes(),
+		OutstandingWork:      info.GetOutstandingWork(),
+
+		HugePagesTotal:    info.GetMetricHugepagesTotal(),
+		HugePagesUsed:     info.GetMetricHugepagesUsed(),
+		HugePagesReserved: info.GetMetricHugepagesReserved(),
+		HugePageSizeBytes: info.GetMetricHugepageSizeBytes(),
+		HugePagesCapacity: info.GetMetricHugepagesCapacity(),
+		HugePagesBase:     info.GetMetricHugepagesBase(),
+		HugePagesBaseSet:  info.MetricHugepagesBase != nil,
+
+		HostDisks: hostDisks,
 	}
 }
 
@@ -160,11 +157,7 @@ func (n *Node) Metrics() Metrics {
 	return result
 }
 
-func (n *Node) GetAPIMetric() api.NodeMetrics {
-	n.metricsMu.Lock()
-	defer n.metricsMu.Unlock()
-
-	metrics := n.metrics
+func apiMetrics(metrics Metrics) api.NodeMetrics {
 	diskMetrics := make([]api.DiskMetrics, len(metrics.HostDisks))
 	for i, disk := range metrics.HostDisks {
 		diskMetrics[i] = api.DiskMetrics{

@@ -330,6 +330,38 @@ func TestBatcherCountsFailedFlushes(t *testing.T) {
 	assert.Equal(t, int64(3), failedItems, "only the failed batch's items are lost")
 }
 
+// A failed flush carries the reason FailureReason gives it, on the flush and on
+// its items, so a reader can tell a batch the writer knows it lost from the rest.
+func TestBatcherNamesTheFailureReason(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		failureReason func(error) string
+		want          []string
+	}{
+		{name: "named", failureReason: func(error) string { return "unconfirmed" }, want: []string{"unconfirmed"}},
+		{name: "unnamed", want: []string{""}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			name := t.Name() + "-" + uuid.NewString()
+			b, err := NewBatcher(func(context.Context, []int) error {
+				return errors.New("no answer")
+			}, BatcherOptions{Name: name, MaxDelay: time.Hour, MaxBatchSize: 2, FailureReason: tt.failureReason})
+			require.NoError(t, err)
+			require.NoError(t, b.Start(t.Context()))
+			require.NoError(t, b.Push(1))
+			require.NoError(t, b.Stop())
+
+			assert.Equal(t, tt.want, failureReasonsOf(t, "batcher.flushes", name))
+			assert.Equal(t, tt.want, failureReasonsOf(t, "batcher.items.failed", name))
+		})
+	}
+}
+
 func TestBatcherRetries(t *testing.T) {
 	t.Parallel()
 
@@ -457,6 +489,37 @@ func TestBatcherLongestFlagDelay(t *testing.T) {
 
 		assert.Equal(t, 32, flushed)
 	})
+}
+
+// failureReasonsOf returns the "reason" of each failure series the batcher has
+// in the metric, "" for a series without one.
+func failureReasonsOf(t *testing.T, metricName, batcher string) []string {
+	t.Helper()
+
+	var collected metricdata.ResourceMetrics
+	require.NoError(t, testMetricReader.Collect(t.Context(), &collected))
+	var reasons []string
+	for _, scope := range collected.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name != metricName {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			require.True(t, ok, "%s is not an int64 sum", metricName)
+			for _, point := range sum.DataPoints {
+				if v, found := point.Attributes.Value("batcher"); !found || v.AsString() != batcher {
+					continue
+				}
+				if result, found := point.Attributes.Value("result"); found && result.AsString() != "error" {
+					continue
+				}
+				reason, _ := point.Attributes.Value("reason")
+				reasons = append(reasons, reason.AsString())
+			}
+		}
+	}
+
+	return reasons
 }
 
 func failedItemsOf(t *testing.T, batcher string) (int64, bool) {

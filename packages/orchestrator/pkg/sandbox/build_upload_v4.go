@@ -87,6 +87,10 @@ func (u *Upload) uploadFramed(
 	srcHeader *headers.Header,
 	cfg storage.CompressConfig,
 ) error {
+	if err := u.checkNoNodeLocalParent(fileType, srcHeader); err != nil {
+		return err
+	}
+
 	var selfBuild headers.BuildData
 
 	if srcPath != "" {

@@ -53,6 +53,11 @@ func (f *headerSource) Stream(ctx context.Context, sender Sender) error {
 		return ErrNotAvailable
 	}
 
+	return streamHeader(sender, h)
+}
+
+// streamHeader sends h serialized as a peer reads it.
+func streamHeader(sender Sender, h *header.Header) error {
 	// Rely on the V5 format on the wire.
 	wire := *h
 	meta := *h.Metadata
@@ -62,8 +67,6 @@ func (f *headerSource) Stream(ctx context.Context, sender Sender) error {
 
 	data, err := header.SerializeHeader(&wire)
 	if err != nil {
-		span.RecordError(err)
-
 		return fmt.Errorf("serialize header: %w", err)
 	}
 

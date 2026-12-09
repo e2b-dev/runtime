@@ -11,5 +11,6 @@ var specInternalPaths = []string{
 	"/fsfreeze",
 	"/fsthaw",
 	"/init",
+	"/memory/reclaim",
 	"/unfreeze",
 }

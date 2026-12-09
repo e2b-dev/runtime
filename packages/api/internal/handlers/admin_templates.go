@@ -2,8 +2,6 @@ package handlers
 
 import (
 	"context"
-	"encoding/base64"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -19,93 +17,11 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
-	sharedUtils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 // adminTemplateLookupBuilds is how many of a template's newest builds the
 // admin lookup returns, the page size of the template detail's build list.
 const adminTemplateLookupBuilds = int32(100)
-
-func (a *APIStore) GetUnstableAdminTemplatesAliases(c *gin.Context, params api.GetUnstableAdminTemplatesAliasesParams) {
-	ctx := c.Request.Context()
-
-	search := strings.TrimSpace(params.Search)
-	if search == "" {
-		a.sendAPIStoreError(c, http.StatusBadRequest, "search must not be blank")
-
-		return
-	}
-
-	cursorID, err := parseAdminTemplatesCursor(params.NextToken)
-	if err != nil {
-		a.sendAPIStoreError(c, http.StatusBadRequest, "Invalid next token")
-
-		return
-	}
-
-	limit := min(max(sharedUtils.DerefOrDefault(params.Limit, templatesDefaultLimit), 1), templatesMaxLimit)
-	rows, err := a.sqlcDB.AdminSearchTemplateAliases(ctx, queries.AdminSearchTemplateAliasesParams{
-		Search:       search,
-		CursorID:     cursorID,
-		LimitPlusOne: limit + 1,
-	})
-	if err != nil {
-		a.sendAPIStoreError(c, http.StatusInternalServerError, "Error when searching template aliases")
-		telemetry.ReportCriticalError(ctx, "error when searching template aliases", err)
-
-		return
-	}
-
-	if int32(len(rows)) > limit {
-		rows = rows[:limit]
-		c.Header("X-Next-Token", base64.URLEncoding.EncodeToString([]byte(rows[len(rows)-1].TemplateID)))
-	}
-
-	templateIDs := make([]string, 0, len(rows))
-	for _, row := range rows {
-		templateIDs = append(templateIDs, row.TemplateID)
-	}
-
-	aliases, err := a.sqlcDB.AdminListTemplateAliases(ctx, templateIDs)
-	if err != nil {
-		a.sendAPIStoreError(c, http.StatusInternalServerError, "Error when listing template aliases")
-		telemetry.ReportCriticalError(ctx, "error when listing template aliases", err)
-
-		return
-	}
-
-	aliasesByTemplate := make(map[string][]api.AdminTemplateAlias, len(rows))
-	for _, alias := range aliases {
-		aliasesByTemplate[alias.EnvID] = append(aliasesByTemplate[alias.EnvID], api.AdminTemplateAlias{
-			Id:          alias.ID,
-			TemplateID:  alias.EnvID,
-			Alias:       alias.Alias,
-			Namespace:   alias.Namespace,
-			IsRenamable: alias.IsRenamable,
-		})
-	}
-
-	result := make([]api.AdminTemplateAliases, 0, len(rows))
-	for _, row := range rows {
-		templateAliases := aliasesByTemplate[row.TemplateID]
-		if templateAliases == nil {
-			templateAliases = []api.AdminTemplateAlias{}
-		}
-
-		result = append(result, api.AdminTemplateAliases{
-			TemplateID: row.TemplateID,
-			Public:     row.Public,
-			Team: api.AdminTemplateTeam{
-				Id:    row.TeamID,
-				Name:  row.TeamName,
-				Email: row.TeamEmail,
-			},
-			Aliases: templateAliases,
-		})
-	}
-
-	c.JSON(http.StatusOK, result)
-}
 
 func (a *APIStore) PostUnstableAdminTemplatesAliases(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -330,6 +246,13 @@ func (a *APIStore) GetUnstableAdminTemplatesLookup(c *gin.Context, params api.Ge
 		return
 	}
 
+	aliases, err := a.sqlcDB.AdminListTemplateAliases(ctx, []string{templateID})
+	if err != nil {
+		a.respondAdminLookupError(c, err)
+
+		return
+	}
+
 	builds, err := a.sqlcDB.GetTemplateBuilds(ctx, queries.GetTemplateBuildsParams{
 		TemplateID: templateID,
 		CursorTime: maxTemplatesCursorTime,
@@ -350,6 +273,7 @@ func (a *APIStore) GetUnstableAdminTemplatesLookup(c *gin.Context, params api.Ge
 			Email: owner.TeamEmail,
 		},
 		Names:             template.Names,
+		Aliases:           make([]api.AdminTemplateAlias, 0, len(aliases)),
 		Public:            template.Public,
 		CreatedAt:         template.CreatedAt,
 		LastSpawnedAt:     template.LastSpawnedAt,
@@ -363,11 +287,25 @@ func (a *APIStore) GetUnstableAdminTemplatesLookup(c *gin.Context, params api.Ge
 		result.Names = []string{}
 	}
 
+	for _, alias := range aliases {
+		result.Aliases = append(result.Aliases, adminTemplateAliasToAPI(alias))
+	}
+
 	for _, build := range builds {
 		result.Builds = append(result.Builds, templateBuildToAPI(ctx, build))
 	}
 
 	c.JSON(http.StatusOK, result)
+}
+
+func adminTemplateAliasToAPI(alias queries.AdminListTemplateAliasesRow) api.AdminTemplateAlias {
+	return api.AdminTemplateAlias{
+		Id:          alias.ID,
+		TemplateID:  alias.EnvID,
+		Alias:       alias.Alias,
+		Namespace:   alias.Namespace,
+		IsRenamable: alias.IsRenamable,
+	}
 }
 
 // resolveAdminTemplateQuery finds the template a lookup query names: a build
@@ -478,22 +416,4 @@ func normalizeDefaultTemplateDescription(description *string) *string {
 	}
 
 	return &trimmed
-}
-
-// parseAdminTemplatesCursor decodes the alias search's next token, the last
-// template ID of the previous page. No token means the first page.
-func parseAdminTemplatesCursor(token *api.PaginationNextToken) (string, error) {
-	if token == nil || *token == "" {
-		return "", nil
-	}
-
-	decoded, err := base64.URLEncoding.DecodeString(*token)
-	if err != nil {
-		return "", fmt.Errorf("invalid next token: %w", err)
-	}
-	if len(decoded) == 0 {
-		return "", errors.New("invalid next token: empty")
-	}
-
-	return string(decoded), nil
 }

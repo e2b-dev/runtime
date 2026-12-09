@@ -92,20 +92,20 @@ const (
 )
 
 type Rootfs struct {
-	buildContext        buildcontext.BuildContext
-	dockerhubRepository dockerhub.RemoteRepository
-	featureFlags        *featureflags.Client
+	buildContext buildcontext.BuildContext
+	imagePuller  *oci.Puller
+	featureFlags *featureflags.Client
 }
 
 func New(
-	dockerhubRepository dockerhub.RemoteRepository,
+	imagePuller *oci.Puller,
 	buildContext buildcontext.BuildContext,
 	featureFlags *featureflags.Client,
 ) *Rootfs {
 	return &Rootfs{
-		buildContext:        buildContext,
-		dockerhubRepository: dockerhubRepository,
-		featureFlags:        featureFlags,
+		buildContext: buildContext,
+		imagePuller:  imagePuller,
+		featureFlags: featureFlags,
 	}
 }
 
@@ -131,9 +131,9 @@ func (r *Rootfs) CreateExt4Filesystem(
 
 	l.Debug(ctx, "Requesting Docker Image")
 
-	img, err := oci.GetPublicImage(childCtx, r.dockerhubRepository, template.FromImage, template.RegistryAuthProvider)
+	img, err := r.imagePuller.Pull(childCtx, template.FromImage, template.FromImageRegistry)
 	if err != nil {
-		if errors.Is(err, dockerhub.ErrRepositoryAccessDenied) {
+		if errors.Is(err, dockerhub.ErrRepositoryAccessDenied) || errors.Is(err, oci.ErrRegistryProxyUnavailable) {
 			return containerregistry.Config{}, err
 		}
 
@@ -159,7 +159,10 @@ func (r *Rootfs) CreateExt4Filesystem(
 
 	l.Info(ctx, "Creating file system and pulling Docker image")
 	maxRootfsSize := units.MBToBytes(int64(r.featureFlags.IntFlag(ctx, featureflags.BuildBaseRootfsSizeLimitMB)))
-	ext4Size, err := oci.ToExt4(ctx, l, img, rootfsPath, maxRootfsSize, template.RootfsBlockSize())
+	mkfsOpts := filesystem.MakeOptions{
+		InlineData: r.buildContext.Rootfs.InlineData,
+	}
+	ext4Size, err := oci.ToExt4(ctx, l, img, rootfsPath, maxRootfsSize, template.RootfsBlockSize(), mkfsOpts)
 	if err != nil {
 		if imgErr, ok := errors.AsType[*oci.ImageTooLargeError](err); ok {
 			return containerregistry.Config{}, phases.NewPhaseBuildError(phaseMetadata, imgErr)

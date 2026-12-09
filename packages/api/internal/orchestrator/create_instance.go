@@ -23,6 +23,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/placement"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	teamtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
@@ -221,6 +222,15 @@ func ApplyValidatedEgressProxy(dst *types.SandboxNetworkEgressConfig, src *sandb
 	}
 }
 
+// askNewSandboxForwardingOn makes a new sandbox that asked nothing send forwarding on, so one
+// started from a snapshot template whose envd had it off forwards again, whichever team's
+// flag the template came from. A resume sends what its create stored instead.
+func askNewSandboxForwardingOn(ingress *orchestrator.SandboxNetworkIngressConfig) {
+	if ingress != nil && ingress.ExposeLocalhostPorts == nil {
+		ingress.ExposeLocalhostPorts = new(true)
+	}
+}
+
 // buildNetworkConfig constructs the orchestrator network configuration from the input parameters
 func buildNetworkConfig(network *types.SandboxNetworkConfig, allowInternetAccess *bool, trafficAccessToken *string) *orchestrator.SandboxNetworkConfig {
 	orchNetwork := &orchestrator.SandboxNetworkConfig{
@@ -244,6 +254,7 @@ func buildNetworkConfig(network *types.SandboxNetworkConfig, allowInternetAccess
 	if network != nil && network.Ingress != nil {
 		orchNetwork.Ingress.MaskRequestHost = network.Ingress.MaskRequestHost
 		orchNetwork.Ingress.HttpsPorts = network.Ingress.HTTPSPorts
+		orchNetwork.Ingress.ExposeLocalhostPorts = network.Ingress.ExposeLocalhostPorts
 	}
 
 	// Handle the case where internet access is explicitly disabled
@@ -413,7 +424,7 @@ func (o *Orchestrator) CreateSandbox(
 		return sandbox.Sandbox{}, cpuErr
 	}
 
-	memoryMB, memoryKnown, memoryErr := o.resolveSandboxMemory(ctx, o.featureFlagsClient, team, sandboxID, sbxData.TemplateID, sbxData.Build, opts.memoryMB, !isResume)
+	memoryMB, shrinkToMB, memoryKnown, memoryErr := o.resolveSandboxMemory(ctx, o.featureFlagsClient, team, sandboxID, sbxData.TemplateID, sbxData.Build, opts.memoryMB, !isResume)
 	if memoryErr != nil {
 		return sandbox.Sandbox{}, memoryErr
 	}
@@ -448,21 +459,22 @@ func (o *Orchestrator) CreateSandbox(
 
 	var trafficAccessToken *string = nil
 	network := sbxData.Network
-	if network != nil && network.Ingress != nil && network.Ingress.AllowPublicAccess != nil && !*network.Ingress.AllowPublicAccess {
-		accessToken, err := o.accessTokenGenerator.GenerateTrafficAccessToken(sandboxID)
-		if err != nil {
-			return sandbox.Sandbox{}, &api.APIError{
-				Code:      http.StatusInternalServerError,
-				ClientMsg: "Failed to create traffic access token",
-				Err:       fmt.Errorf("failed to create traffic access token for sandbox %s: %w", sandboxID, err),
-				Retryable: apierrors.CanRetry,
-			}
-		}
-
+	var allowPublicAccess *bool
+	if network != nil && network.Ingress != nil {
+		allowPublicAccess = network.Ingress.AllowPublicAccess
+	}
+	accessToken, apiErr := o.accessTokenGenerator.TrafficAccessTokenFor(sandboxID, allowPublicAccess)
+	if apiErr != nil {
+		return sandbox.Sandbox{}, apiErr
+	}
+	if accessToken != "" {
 		trafficAccessToken = &accessToken
 	}
 
 	sbxNetwork := buildNetworkConfig(network, sbxData.AllowInternetAccess, trafficAccessToken)
+	if !isResume {
+		askNewSandboxForwardingOn(sbxNetwork.GetIngress())
+	}
 
 	var orchAutoResume *orchestrator.SandboxAutoResumeConfig
 	if sbxData.AutoResume != nil {
@@ -518,6 +530,12 @@ func (o *Orchestrator) CreateSandbox(
 		// sends none: the orchestrator keeps its snapshot's, which the API does
 		// not know. A build that cannot grow runs at boot RAM, which needs no field.
 		sbxRequest.Sandbox.MemoryMb = memoryMB
+		if shrinkToMB > 0 {
+			// The start goes out at the size the sandbox paused with, which a node that predates
+			// the shrink, or whose shrinking is off, runs at; one that honours it unplugs towards
+			// this size and answers with the size it kept.
+			sbxRequest.Sandbox.MemoryShrinkToMb = &shrinkToMB
+		}
 	}
 	if sbxData.Build.MaxRamMb != nil && !memoryKnown {
 		reportMemorySizeUnknown(ctx, "start", sbxData.Build.RamMb, *sbxData.Build.MaxRamMb,
@@ -608,9 +626,10 @@ func (o *Orchestrator) CreateSandbox(
 		}
 
 		// A refused size is the caller's only when it is below the size the API
-		// records; at or above it the node and the API's record disagree.
+		// records; at or above it the node and the API's record disagree. A shrink
+		// goes out at the recorded size, so a refusal of it is a disagreement too.
 		recordedMB, recordedKnown := BuildStartMemoryMB(sbxData.Build.RamMb, sbxData.Build.MaxRamMb, sbxData.Build.StartMemoryMb)
-		callersSize := opts.memoryMB != nil && (!recordedKnown || int64(*opts.memoryMB) < recordedMB)
+		callersSize := opts.memoryMB != nil && shrinkToMB == 0 && (!recordedKnown || int64(*opts.memoryMB) < recordedMB)
 		refusalCode := memoryRefusalCodeOf(err)
 		apiErr := placementAPIError(err, callersSize)
 		if opts.memoryMB != nil {
@@ -712,12 +731,18 @@ func (o *Orchestrator) CreateSandbox(
 	sbx.NetworkPlacement = placed.Response.GetNetworkPlacement()
 	sbx.PausedTTL = sbxData.PausedTTL
 	sbx.PausedTTLStored = sbxData.PausedTTLStored
+	sbx.MaxVCpu = ut.FromPtr(sbxData.Build.MaxVcpu)
+	sbx.MaxMemoryMB = ut.FromPtr(sbxData.Build.MaxRamMb)
 	if sbxData.Build.MaxRamMb != nil && memoryKnown {
 		// Set whenever the size is known, boot RAM included, so a record that
 		// lost the field reads as unknown and its pause records no size.
 		sbx.MemoryMB = memoryMB
 	}
-	if charged := requirements.MemoryMiB; charged > sbx.TotalMemoryMB() {
+	if shrinkToMB > 0 && sbxData.Build.MaxRamMb != nil && memoryKnown {
+		sbx.MemoryMB = shrinkResult(ctx, memoryMB, shrinkToMB, placed.Response, placed.Response != nil && placed.Response.MemoryMb != nil)
+	}
+	// A node that shrank counts only the kept size, so a kill releases that, not the paused size.
+	if charged := requirements.MemoryMiB; charged > sbx.TotalMemoryMB() && shrinkToMB == 0 {
 		sbx.PlacedMemoryMB = charged
 	}
 	if names := placement.RequestFeatureNames(sbxRequest); len(names) > 0 {
@@ -770,6 +795,15 @@ func (o *Orchestrator) CreateSandbox(
 				)
 			}
 
+			// A retry would only find the snapshot gone again.
+			if errors.Is(err, errPausedSnapshotDeleted) {
+				return sandbox.Sandbox{}, &api.APIError{
+					Code:      http.StatusNotFound,
+					ClientMsg: utils.SandboxNotFoundMsg(sandboxID),
+					Err:       fmt.Errorf("the snapshot of '%s' was deleted during its resume: %w", sandboxID, err),
+				}
+			}
+
 			return sandbox.Sandbox{}, &api.APIError{
 				Code:      http.StatusServiceUnavailable,
 				ClientMsg: "Failed to resume sandbox, retry shortly",
@@ -778,6 +812,8 @@ func (o *Orchestrator) CreateSandbox(
 			}
 		}
 	}
+
+	sbx.RunAnalytics = o.runAnalytics(ctx, sbx, creationMeta)
 
 	err = o.sandboxStore.Add(ctx, sbx, &creationMeta)
 	if err != nil {

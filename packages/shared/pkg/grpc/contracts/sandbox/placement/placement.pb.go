@@ -191,6 +191,7 @@ type Node struct {
 	xxx_hidden_NodeId            string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId"`
 	xxx_hidden_ServiceInstanceId string                 `protobuf:"bytes,2,opt,name=service_instance_id,json=serviceInstanceId"`
 	xxx_hidden_IpAddress         string                 `protobuf:"bytes,3,opt,name=ip_address,json=ipAddress"`
+	xxx_hidden_ServiceVersion    string                 `protobuf:"bytes,4,opt,name=service_version,json=serviceVersion"`
 	unknownFields                protoimpl.UnknownFields
 	sizeCache                    protoimpl.SizeCache
 }
@@ -241,6 +242,13 @@ func (x *Node) GetIpAddress() string {
 	return ""
 }
 
+func (x *Node) GetServiceVersion() string {
+	if x != nil {
+		return x.xxx_hidden_ServiceVersion
+	}
+	return ""
+}
+
 func (x *Node) SetNodeId(v string) {
 	x.xxx_hidden_NodeId = v
 }
@@ -253,12 +261,20 @@ func (x *Node) SetIpAddress(v string) {
 	x.xxx_hidden_IpAddress = v
 }
 
+func (x *Node) SetServiceVersion(v string) {
+	x.xxx_hidden_ServiceVersion = v
+}
+
 type Node_builder struct {
 	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
 
 	NodeId            string
 	ServiceInstanceId string
 	IpAddress         string
+	// The release the node's orchestrator reports, as in its service info.
+	// Empty when it reported none, and from a placement service that predates
+	// the field.
+	ServiceVersion string
 }
 
 func (b0 Node_builder) Build() *Node {
@@ -268,6 +284,7 @@ func (b0 Node_builder) Build() *Node {
 	x.xxx_hidden_NodeId = b.NodeId
 	x.xxx_hidden_ServiceInstanceId = b.ServiceInstanceId
 	x.xxx_hidden_IpAddress = b.IpAddress
+	x.xxx_hidden_ServiceVersion = b.ServiceVersion
 	return m0
 }
 
@@ -847,12 +864,13 @@ const file_e2b_sandbox_placement_v1_placement_proto_rawDesc = "" +
 	"sandbox_id\x18\x02 \x01(\tB\x11\xbaH\x0er\f\x10\x012\b^[^{}]+$R\tsandboxId\x12<\n" +
 	"\x15expected_execution_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x13expectedExecutionId\x12>\n" +
 	"\x17expected_source_node_id\x18\x04 \x01(\tB\a\xbaH\x04r\x02\x10\x01R\x14expectedSourceNodeId\x12-\n" +
-	"\x0etarget_node_id\x18\x05 \x01(\tB\a\xbaH\x04r\x02\x10\x01R\ftargetNodeId\"n\n" +
+	"\x0etarget_node_id\x18\x05 \x01(\tB\a\xbaH\x04r\x02\x10\x01R\ftargetNodeId\"\x97\x01\n" +
 	"\x04Node\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12.\n" +
 	"\x13service_instance_id\x18\x02 \x01(\tR\x11serviceInstanceId\x12\x1d\n" +
 	"\n" +
-	"ip_address\x18\x03 \x01(\tR\tipAddress\"\xa2\x02\n" +
+	"ip_address\x18\x03 \x01(\tR\tipAddress\x12'\n" +
+	"\x0fservice_version\x18\x04 \x01(\tR\x0eserviceVersion\"\xa2\x02\n" +
 	"\x1bGetSandboxPlacementResponse\x12!\n" +
 	"\fexecution_id\x18\x01 \x01(\tR\vexecutionId\x12!\n" +
 	"\fnetwork_mode\x18\x02 \x01(\tR\vnetworkMode\x12\x1b\n" +

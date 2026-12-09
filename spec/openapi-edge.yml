@@ -409,10 +409,12 @@ components:
         instance:
           type: string
           nullable: true
+          x-omitempty: true
           description: Instance the error relates to, if any
         action:
           type: string
           nullable: true
+          x-omitempty: true
           description: Action being performed when the error occurred (e.g. CREATING)
 
     RigInstance:

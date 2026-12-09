@@ -39,12 +39,13 @@ func TestPause_PowerOffDuringTheProbeKeepsTheHeldSandbox(t *testing.T) {
 			t.Parallel()
 
 			s, reader := admissionMetricsServer(t, -1)
-			s.featureFlags = envdProbeFlagClient(t, new(envdFailingProbeMs))
+			s.featureFlags = envdProbeFlagClient(t, new(envdAnsweringProbeMs))
 			sbx := envdProbeSandbox(t, "sbx-poweroff-probe-"+name, c.slot)
+			exit := sbx.ExitSignalForTest()
 			require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
 
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				sbx.MarkExitedForTest(nil)
+				_ = exit.SetSuccess()
 				sbx.HoldPoweredOff()
 				w.WriteHeader(http.StatusServiceUnavailable)
 			}))
@@ -53,6 +54,7 @@ func TestPause_PowerOffDuringTheProbeKeepsTheHeldSandbox(t *testing.T) {
 
 			_, err := s.Pause(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: sbx.Runtime.SandboxID, AllowEnvdUnresponsive: c.allow})
 			requireEnvdUnresponsive(t, err)
+			assert.NotNil(t, guestPoweredOffDetail(t, err), "the API must not take the power-off for a hung agent")
 			live, ok := s.sandboxFactory.Sandboxes.Get(sbx.Runtime.SandboxID)
 			require.True(t, ok, "the held sandbox stays live for the pause that follows")
 			assert.Same(t, sbx, live)
@@ -72,7 +74,7 @@ func envdProbeWithPowerOffHoldFlagClient(t *testing.T) *featureflags.Client {
 	t.Helper()
 
 	td := ldtestdata.DataSource()
-	td.Update(td.Flag(featureflags.PauseEnvdHealthTimeoutMs.Key()).ValueForAll(ldvalue.Int(envdFailingProbeMs)))
+	td.Update(td.Flag(featureflags.PauseEnvdHealthTimeoutMs.Key()).ValueForAll(ldvalue.Int(envdAnsweringProbeMs)))
 	td.Update(td.Flag(featureflags.GuestPowerOffEndFlag.Key()).ValueForAll(ldvalue.Bool(true)))
 
 	ff, err := featureflags.NewClientWithDatasource(td)
@@ -93,10 +95,11 @@ func TestPause_ExitDuringTheProbeBeforeTheHoldIsRetryableWithTheHoldFlagOn(t *te
 	s, reader := admissionMetricsServer(t, -1)
 	s.featureFlags = envdProbeWithPowerOffHoldFlagClient(t)
 	sbx := envdProbeSandbox(t, "sbx-poweroff-exit", 92)
+	exit := sbx.ExitSignalForTest()
 	require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		sbx.MarkExitedForTest(nil)
+		_ = exit.SetSuccess()
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(srv.Close)
@@ -104,6 +107,7 @@ func TestPause_ExitDuringTheProbeBeforeTheHoldIsRetryableWithTheHoldFlagOn(t *te
 
 	_, err := s.Pause(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: sbx.Runtime.SandboxID})
 	requireEnvdUnresponsive(t, err)
+	assert.Nil(t, guestPoweredOffDetail(t, err), "an exit with no power-off hold is not a power-off")
 	live, ok := s.sandboxFactory.Sandboxes.Get(sbx.Runtime.SandboxID)
 	require.True(t, ok, "the exited execution stays listed until the lifecycle decides")
 	assert.Same(t, sbx, live)
@@ -121,14 +125,15 @@ func TestPause_ExitDuringTheProbeWithTheDeviceTakenIsRetryableWithTheFlagsOff(t 
 	t.Parallel()
 
 	s, _ := admissionMetricsServer(t, -1)
-	s.featureFlags = envdProbeFlagClient(t, new(envdFailingProbeMs))
+	s.featureFlags = envdProbeFlagClient(t, new(envdAnsweringProbeMs))
 	sbx := envdProbeSandbox(t, "sbx-poweroff-device", 93)
+	exit := sbx.ExitSignalForTest()
 	sbx.DeclarePowerOffDeviceForTest()
 	require.True(t, sbx.PowerOffDeviceDeclared())
 	require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		sbx.MarkExitedForTest(nil)
+		_ = exit.SetSuccess()
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(srv.Close)

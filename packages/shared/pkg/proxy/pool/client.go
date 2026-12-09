@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -114,9 +115,14 @@ func newProxyClient(
 			return nil, err
 		},
 		DisableCompression: true, // No need to request or manipulate compression
-	}
-	if insecureSkipTLSVerify {
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // Sandbox services commonly use self-signed certificates.
+		// A new connection to a TLS upstream resumes the last session instead
+		// of a full handshake that verifies the server's chain again. The
+		// cache is the client's own, so a resumed session never crosses
+		// connection keys. Plain HTTP upstreams never read it.
+		TLSClientConfig: &tls.Config{
+			ClientSessionCache: tls.NewLRUClientSessionCache(0),
+			InsecureSkipVerify: insecureSkipTLSVerify, //nolint:gosec // Sandbox services commonly use self-signed certificates.
+		},
 	}
 	if wrap != nil {
 		transport = wrap(key, transport)
@@ -140,7 +146,8 @@ func newProxyClient(
 	}
 
 	pc.ReverseProxy = httputil.ReverseProxy{
-		Transport: transport,
+		Transport:  transport,
+		BufferPool: copyBuffers,
 		Rewrite: func(r *httputil.ProxyRequest) {
 			t, ok := pc.getDestination(r.In)
 			if !ok {
@@ -245,6 +252,39 @@ func newProxyClient(
 	}
 
 	return pc
+}
+
+// copyBufferSize is what httputil.ReverseProxy allocates for each response
+// when it has no pool. Keeping it means pooling changes only where a buffer
+// comes from, not the size of any read or write. A buffer stays held while its
+// response streams, so a larger one costs memory on every open stream, and a
+// read from a TLS upstream returns at most one 16 KiB record however large the
+// buffer is.
+const copyBufferSize = 32 << 10
+
+// copyBuffers lends every client the buffers it copies response bodies
+// through, instead of allocating one per response.
+var copyBuffers httputil.BufferPool = &bufferPool{
+	pool: sync.Pool{New: func() any {
+		buf := make([]byte, copyBufferSize)
+
+		return &buf
+	}},
+}
+
+// bufferPool keeps *[]byte, as sync.Pool wants pointers. httputil.BufferPool
+// hands back a bare slice, so returning a buffer still allocates its slice
+// header, but never the buffer.
+type bufferPool struct {
+	pool sync.Pool
+}
+
+func (p *bufferPool) Get() []byte {
+	return *p.pool.Get().(*[]byte)
+}
+
+func (p *bufferPool) Put(buf []byte) {
+	p.pool.Put(&buf)
 }
 
 // fullCloseConn hides the CloseWrite of the connection it embeds.

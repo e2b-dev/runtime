@@ -374,3 +374,8 @@ func (c *RecordingInfoClient) ServiceStatusOverride(_ context.Context, req *info
 func (n *TestNode) SetInfoClient(client infogrpc.InfoServiceClient) {
 	n.client.Info = client
 }
+
+// ApplyReport stores info as a sync that just received it does.
+func (n *TestNode) ApplyReport(ctx context.Context, info *infogrpc.ServiceInfoResponse) {
+	n.applyReport(ctx, info, time.Now())
+}

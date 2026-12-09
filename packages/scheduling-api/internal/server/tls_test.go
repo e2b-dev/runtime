@@ -62,7 +62,7 @@ func TestMutualTLS(t *testing.T) {
 	}
 	cfg, err := config.ServerTLS(newProcess(t, ca, serverID), mtls.ListenerSettings{Allow: []string{apiID}})
 	require.NoError(t, err)
-	srv, err := server.New(telemetry.NewNoopClient(), cfg, &fakeStorage{}, &fakeState{})
+	srv, err := server.New(telemetry.NewNoopClient(), cfg, &fakeStorage{}, &fakeState{}, nil)
 	require.NoError(t, err)
 	srv.RegisterService(&testServiceDesc, struct{}{})
 	healthv1.RegisterHealthServer(srv, health.NewServer())

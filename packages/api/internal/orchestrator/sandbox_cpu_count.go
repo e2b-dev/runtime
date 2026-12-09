@@ -62,10 +62,6 @@ func (o *Orchestrator) resolveSandboxVcpu(
 	build queries.EnvBuild,
 	requested *int32,
 ) (int64, *api.APIError) {
-	if requested == nil && build.MaxVcpu == nil {
-		return build.Vcpu, nil
-	}
-
 	vcpu, clamped, apiErr := pickSandboxVcpu(ctx, flags, team, build, requested)
 
 	outcome, errorCode := cpuCountOverrideAccepted, ""
@@ -165,7 +161,9 @@ func (o *Orchestrator) recordCPUCountOverride(ctx context.Context, outcome, erro
 
 // pickSandboxVcpu is the decision behind resolveSandboxVcpu and
 // CheckSandboxCPUCount, free of logs and counters so both can share it.
-// clamped reports an inherited count lowered to the team's limit.
+// clamped reports an inherited count lowered to the team's limit. A
+// fixed-size build that names no count runs its cpuCount whatever the team's
+// limit.
 func pickSandboxVcpu(
 	ctx context.Context,
 	flags *featureflags.Client,
@@ -173,6 +171,9 @@ func pickSandboxVcpu(
 	build queries.EnvBuild,
 	requested *int32,
 ) (vcpu int64, clamped bool, apiErr *api.APIError) {
+	if requested == nil && build.MaxVcpu == nil {
+		return build.Vcpu, false, nil
+	}
 	if requested != nil {
 		if apiErr := cpuCountDisabled(ctx, flags, team); apiErr != nil {
 			return 0, false, apiErr

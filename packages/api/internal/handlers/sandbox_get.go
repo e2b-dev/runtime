@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -11,6 +12,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	snapshotcache "github.com/e2b-dev/infra/packages/api/internal/cache/snapshots"
 	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
+	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
@@ -18,6 +20,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+	sharedUtils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 func sandboxLifecycleToAPI(autoPause bool, autoResumeConfig *dbtypes.SandboxAutoResumeConfig) *api.SandboxLifecycle {
@@ -54,6 +57,7 @@ func dbNetworkConfigToAPI(network *dbtypes.SandboxNetworkConfig) *api.SandboxNet
 	if ingress := network.Ingress; ingress != nil {
 		result.AllowPublicTraffic = ingress.AllowPublicAccess
 		result.MaskRequestHost = ingress.MaskRequestHost
+		result.ExposeLocalhostPorts = ingress.ExposeLocalhostPorts
 		if ingress.HTTPSPorts != nil {
 			result.HttpsPorts = &ingress.HTTPSPorts
 		}
@@ -80,6 +84,9 @@ func dbNetworkConfigToAPI(network *dbtypes.SandboxNetworkConfig) *api.SandboxNet
 						var h *map[string]string
 						if r.Transform.Headers != nil {
 							clone := maps.Clone(r.Transform.Headers)
+							maps.DeleteFunc(clone, func(_, value string) bool {
+								return utils.ContainsRandomizedPlaceholder(value)
+							})
 							h = &clone
 						}
 						apiRule.Transform = &api.SandboxNetworkTransform{
@@ -120,18 +127,28 @@ func dbNetworkConfigToAPI(network *dbtypes.SandboxNetworkConfig) *api.SandboxNet
 }
 
 func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
-	ctx := c.Request.Context()
-
 	teamInfo := auth.MustGetTeamInfo(c)
+
+	detail, apiErr := a.getSandbox(c.Request.Context(), teamInfo, id)
+	if apiErr != nil {
+		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
+
+		return
+	}
+
+	sendSandboxDetail(c, teamInfo, *detail)
+}
+
+// getSandbox returns the team's running or paused sandbox as
+// GET /sandboxes/{sandboxID} does, before the read-only redaction.
+func (a *APIStore) getSandbox(ctx context.Context, teamInfo *authtypes.Team, id string) (*api.SandboxDetail, *api.APIError) {
 	team := teamInfo.Team
 
 	telemetry.ReportEvent(ctx, "get sandbox")
 
 	sandboxId, err := utils.ShortID(id)
 	if err != nil {
-		a.sendAPIStoreError(c, http.StatusBadRequest, "Invalid sandbox ID")
-
-		return
+		return nil, &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Invalid sandbox ID", Err: err}
 	}
 
 	var sbxDomain *string
@@ -139,9 +156,8 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 		cluster, ok := a.clusters.GetClusterById(*team.ClusterID)
 		if !ok {
 			telemetry.ReportCriticalError(ctx, fmt.Sprintf("cluster with ID '%s' not found", *team.ClusterID), nil)
-			a.sendAPIStoreError(c, http.StatusInternalServerError, fmt.Sprintf("cluster with id %s not found", *team.ClusterID))
 
-			return
+			return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("cluster with id %s not found", *team.ClusterID)}
 		}
 
 		sbxDomain = cluster.SandboxDomain
@@ -153,9 +169,8 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 		// Check if sandbox belongs to the team
 		if sbx.TeamID != team.ID {
 			telemetry.ReportCriticalError(ctx, fmt.Sprintf("sandbox '%s' doesn't belong to team '%s'", sandboxId, team.ID.String()), nil)
-			a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(id))
 
-			return
+			return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(id)}
 		}
 
 		state := api.Running
@@ -166,30 +181,32 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 		// Sandbox is being stopped or already is stopped, user can't work with it anymore
 		case sandbox.StateKilling:
 			logger.L().Debug(ctx, "Sandbox is being killed", logger.WithSandboxID(sandboxId))
-			a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(id))
 
-			return
+			return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(id), Err: fmt.Errorf("get of '%s' refused: %w", sandboxId, sandbox.ErrSandboxKilled)}
 		}
 
 		// Sandbox exists and belongs to the team - return running sandbox sbx
 		sandbox := api.SandboxDetail{
-			ClientID:            sbx.ClientID,
-			TemplateID:          sbx.BaseTemplateID,
-			Alias:               sbx.Alias,
-			SandboxID:           sbx.SandboxID,
-			StartedAt:           sbx.StartTime,
-			CpuCount:            api.CPUCount(sbx.VCpu),
-			MemoryMB:            api.MemoryMB(sbx.TotalMemoryMB()),
-			DiskSizeMB:          api.DiskSizeMB(sbx.TotalDiskSizeMB),
-			EndAt:               sbx.EndTime,
-			State:               state,
-			EnvdVersion:         sbx.EnvdVersion,
-			EnvdAccessToken:     sbx.EnvdAccessToken,
-			AllowInternetAccess: sbx.AllowInternetAccess,
-			Domain:              sbxDomain,
-			Network:             dbNetworkConfigToAPI(sbx.Network),
-			Lifecycle:           sandboxLifecycleToAPI(sbx.AutoPause, sbx.AutoResume),
-			VolumeMounts:        convertFromDBMountsToAPIMounts(sbx.VolumeMounts),
+			ClientID:               sbx.ClientID,
+			TemplateID:             sbx.BaseTemplateID,
+			Alias:                  sbx.Alias,
+			SandboxID:              sbx.SandboxID,
+			StartedAt:              sbx.StartTime,
+			CpuCount:               api.CPUCount(sbx.VCpu),
+			MemoryMB:               api.MemoryMB(sbx.TotalMemoryMB()),
+			MaxCpuCount:            resizeLimit(sbx.MaxVCpu),
+			MaxMemoryMB:            resizeLimit(sbx.MaxMemoryMB),
+			DiskSizeMB:             api.DiskSizeMB(sbx.TotalDiskSizeMB),
+			EndAt:                  sbx.EndTime,
+			State:                  state,
+			EnvdVersion:            sbx.EnvdVersion,
+			EnvdAccessToken:        sbx.EnvdAccessToken,
+			AllowInternetAccess:    sbx.AllowInternetAccess,
+			Domain:                 sbxDomain,
+			Network:                dbNetworkConfigToAPI(sbx.Network),
+			Lifecycle:              sandboxLifecycleToAPI(sbx.AutoPause, sbx.AutoResume),
+			VolumeMounts:           convertFromDBMountsToAPIMounts(sbx.VolumeMounts),
+			PausedRetentionSeconds: orchestrator.PausedTTLSeconds(sbx.PausedTTL),
 		}
 
 		if sbx.Metadata != nil {
@@ -197,9 +214,7 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 			sandbox.Metadata = &meta
 		}
 
-		sendSandboxDetail(c, teamInfo, sandbox)
-
-		return
+		return &sandbox, nil
 	}
 
 	// If sandbox not found try to get the latest snapshot
@@ -208,22 +223,19 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 	if err != nil {
 		if errors.Is(err, snapshotcache.ErrSnapshotNotFound) {
 			telemetry.ReportError(ctx, "snapshot not found", err, telemetry.WithSandboxID(sandboxId))
-			a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(id))
 
-			return
+			return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(id), Err: err}
 		}
 
 		telemetry.ReportCriticalError(ctx, "error getting last snapshot", err)
-		a.sendAPIStoreError(c, http.StatusInternalServerError, "Error getting sandbox")
 
-		return
+		return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error getting sandbox", Err: err}
 	}
 
 	if lastSnapshot.Snapshot.TeamID != team.ID {
 		telemetry.ReportError(ctx, fmt.Sprintf("snapshot for sandbox '%s' doesn't belong to team '%s'", sandboxId, team.ID.String()), nil)
-		a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(id))
 
-		return
+		return nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(id)}
 	}
 
 	memoryMB := pausedSandboxMemoryMB(lastSnapshot.EnvBuild.RamMb, lastSnapshot.EnvBuild.MaxRamMb, lastSnapshot.EnvBuild.StartMemoryMb)
@@ -250,9 +262,8 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 		key, err := a.accessTokenGenerator.GenerateEnvdAccessToken(lastSnapshot.Snapshot.SandboxID)
 		if err != nil {
 			telemetry.ReportError(ctx, "error generating sandbox access token", err)
-			a.sendAPIStoreError(c, http.StatusInternalServerError, fmt.Sprintf("error generating sandbox access token: %s", err))
 
-			return
+			return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("error generating sandbox access token: %s", err), Err: err}
 		}
 
 		sbxAccessToken = &key
@@ -260,9 +271,11 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 
 	var autoResumeConfig *dbtypes.SandboxAutoResumeConfig
 	var networkConfig *dbtypes.SandboxNetworkConfig
+	var pausedTTL *int64
 	if lastSnapshot.Snapshot.Config != nil {
 		autoResumeConfig = lastSnapshot.Snapshot.Config.AutoResume
 		networkConfig = lastSnapshot.Snapshot.Config.Network
+		pausedTTL = lastSnapshot.Snapshot.Config.PausedTTL
 	}
 
 	pausedAlias := firstAlias(lastSnapshot.Aliases)
@@ -273,7 +286,9 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 		SandboxID:               lastSnapshot.Snapshot.SandboxID,
 		StartedAt:               lastSnapshot.Snapshot.SandboxStartedAt.Time,
 		CpuCount:                cpuCount,
+		MaxCpuCount:             resizeLimit(sharedUtils.DerefOrDefault(lastSnapshot.EnvBuild.MaxVcpu, 0)),
 		MemoryMB:                memoryMB,
+		MaxMemoryMB:             resizeLimit(sharedUtils.DerefOrDefault(lastSnapshot.EnvBuild.MaxRamMb, 0)),
 		DiskSizeMB:              diskSize,
 		EndAt:                   lastSnapshot.EnvBuild.CreatedAt, // Latest build created_at represents last pause time
 		State:                   api.Paused,
@@ -285,6 +300,8 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 		Network:                 dbNetworkConfigToAPI(networkConfig),
 		Lifecycle:               sandboxLifecycleToAPI(lastSnapshot.Snapshot.AutoPause, autoResumeConfig),
 		PauseMode:               sandboxPauseModeToAPI(lastSnapshot.Snapshot.Config),
+		PausedRetentionSeconds:  pausedTTL,
+		ExpiresAt:               lastSnapshot.Snapshot.ExpiresAt,
 	}
 
 	// Always set, even to "", so a paused sandbox answers like a running one.
@@ -299,7 +316,7 @@ func (a *APIStore) GetSandboxesSandboxID(c *gin.Context, id string) {
 		sandbox.Metadata = &metadata
 	}
 
-	sendSandboxDetail(c, teamInfo, sandbox)
+	return &sandbox, nil
 }
 
 // sendSandboxDetail answers a running or a paused sandbox. A read-only member
@@ -320,4 +337,13 @@ func sendSandboxDetail(c *gin.Context, team *authtypes.Team, detail api.SandboxD
 	}
 
 	c.JSON(http.StatusOK, detail)
+}
+
+// resizeLimit returns a resize limit, or nil for a fixed size (0).
+func resizeLimit(limit int64) *int32 {
+	if limit <= 0 {
+		return nil
+	}
+
+	return new(int32(limit))
 }

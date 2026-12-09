@@ -273,7 +273,7 @@ func TestPackedIndexTranslate(t *testing.T) {
 	// seg1=[ps,2ps)->abs 2ps, seg2=[2ps,3ps)->abs 5ps.
 	dirty := roaring.New()
 	dirty.AddMany([]uint32{0, 2, 5})
-	idx := buildPackedIndex(dirty)
+	idx := buildPackedIndex(dirty, header.PageSize)
 
 	for _, tc := range []struct{ packed, abs int64 }{{0, 0}, {ps, 2 * ps}, {2 * ps, 5 * ps}} {
 		abs, ok := idx.translate(tc.packed, ps)
@@ -309,7 +309,7 @@ func TestDedupedMemfdCache_InflightServesFromMemfd(t *testing.T) {
 		done:     utils.NewSetOnce[*Cache](),
 		inflight: true,
 		memfd:    memfd,
-		index:    buildPackedIndex(dirty),
+		index:    buildPackedIndex(dirty, header.PageSize),
 	}
 
 	// ReadAt at packed offsets resolves to the right absolute memfd pages.
@@ -359,7 +359,7 @@ func TestDedupedMemfdCache_InflightServeMetric(t *testing.T) {
 		done:     utils.NewSetOnce[*Cache](),
 		inflight: true,
 		memfd:    memfd,
-		index:    buildPackedIndex(dirty),
+		index:    buildPackedIndex(dirty, header.PageSize),
 	}
 
 	// Drain-window path (tryInflightRead via ReadAt/Slice): 3 ReadAt + 1 Slice,
@@ -717,7 +717,7 @@ func freeIndexTestIndexBytes() int64 {
 	dirty := roaring.New()
 	dirty.AddRange(0, freeIndexTestPages)
 
-	return int64(cap(buildPackedIndex(dirty))) * packedSegBytes
+	return int64(cap(buildPackedIndex(dirty, header.PageSize))) * packedSegBytes
 }
 
 func TestPackedSegBytesMatchesLayout(t *testing.T) {

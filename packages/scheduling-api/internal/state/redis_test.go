@@ -121,6 +121,10 @@ func TestRedisRecordFidelity(t *testing.T) {
 			} {
 				assert.True(t, times[0].Equal(times[1]), "time %v came back as %v", times[0], times[1])
 			}
+			if original.RunAnalytics != nil {
+				require.NotNil(t, got.RunAnalytics)
+				assert.True(t, original.RunAnalytics.StartedAt.Equal(got.RunAnalytics.StartedAt), "time %v came back as %v", original.RunAnalytics.StartedAt, got.RunAnalytics.StartedAt)
+			}
 
 			stored, err := s.records.Get(ctx, original.TeamID, original.SandboxID)
 			require.NoError(t, err)

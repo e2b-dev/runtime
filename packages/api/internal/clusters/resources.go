@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/grafana/loki/v3/pkg/logproto"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -15,7 +15,6 @@ import (
 	edgeapi "github.com/e2b-dev/infra/packages/shared/pkg/http/edge"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 )
 
 type ClusterResource interface {
@@ -30,7 +29,7 @@ type ClusterResource interface {
 	GetSandboxMetrics(ctx context.Context, teamID string, sandboxID string, qStart *int64, qEnd *int64) ([]api.SandboxMetric, *api.APIError)
 	GetSandboxesMetrics(ctx context.Context, teamID string, sandboxIDs []string) (map[string]api.SandboxMetric, *api.APIError)
 	GetSandboxLogs(ctx context.Context, teamID string, sandboxID string, start *int64, end *int64, limit *int32, direction *api.LogsDirection, level *logs.LogLevel, search *string) (api.SandboxLogs, *api.APIError)
-	GetBuildLogs(ctx context.Context, nodeID *string, templateID string, buildID string, offset int32, limit int32, level *logs.LogLevel, cursor *time.Time, direction api.LogsDirection, source *api.LogsSource) ([]logs.LogEntry, *api.APIError)
+	GetBuildLogs(ctx context.Context, nodeID *string, teamID uuid.UUID, templateID string, buildID string, offset int32, limit int32, level *logs.LogLevel, cursor *time.Time, direction api.LogsDirection, source *api.LogsSource) ([]logs.LogEntry, *api.APIError)
 }
 
 const (
@@ -94,16 +93,16 @@ func logDirectionToTemplateManagerDirection(direction api.LogsDirection) templat
 	}
 }
 
-func apiLogDirectionToLokiProtoDirection(direction *api.LogsDirection) logproto.Direction {
+func apiLogDirectionToLogsDirection(direction *api.LogsDirection) logs.Direction {
 	if direction == nil {
-		return logproto.FORWARD
+		return logs.DirectionForward
 	}
 
 	if *direction == api.LogsDirectionBackward {
-		return logproto.BACKWARD
+		return logs.DirectionBackward
 	}
 
-	return logproto.FORWARD
+	return logs.DirectionForward
 }
 
 func apiLogDirectionToEdgeSandboxLogsDirection(direction *api.LogsDirection) *edgeapi.V1SandboxLogsParamsDirection {
@@ -201,7 +200,7 @@ func logsFromBuilderInstance(ctx context.Context, instance *Instance, templateID
 // the source selection and fallback logic.
 func getBuildLogsWithSources(
 	ctx context.Context,
-	instances *smap.Map[*Instance],
+	instances *instanceSet,
 	nodeID *string,
 	templateID string,
 	buildID string,

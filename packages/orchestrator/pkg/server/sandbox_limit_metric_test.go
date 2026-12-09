@@ -65,7 +65,7 @@ func TestSandboxLimitMetric(t *testing.T) {
 		for _, limit := range []int{80, 0, -1, 200} {
 			source.Update(flag.Variations(ldvalue.Int(999), ldvalue.Int(limit)))
 			assertLimit(previous)
-			time.Sleep(maxSandboxesLimitRefreshInterval - time.Nanosecond)
+			time.Sleep(nodeLimitsRefreshInterval - time.Nanosecond)
 			synctest.Wait()
 			assertLimit(previous)
 			time.Sleep(time.Nanosecond)
@@ -106,7 +106,7 @@ func TestSandboxLimitRefreshStops(t *testing.T) {
 				}
 				synctest.Wait()
 				source.Update(source.Flag(featureflags.MaxSandboxesPerNode.Key()).ValueForAll(ldvalue.Int(320)))
-				time.Sleep(2 * maxSandboxesLimitRefreshInterval)
+				time.Sleep(2 * nodeLimitsRefreshInterval)
 				synctest.Wait()
 				require.Equal(t, int64(80), server.info.MaxSandboxes.Load())
 				assertSandboxLimitMetric(t, t.Context(), reader, 80)

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/getkin/kin-openapi/openapi3filter"
 	"github.com/gin-gonic/gin"
@@ -693,7 +694,7 @@ func TestOrchestrator_convertVolumeMounts(t *testing.T) {
 func TestNewSandboxFromV2(t *testing.T) {
 	t.Parallel()
 
-	t.Run("v2 request has every NewSandbox field except secure", func(t *testing.T) {
+	t.Run("v2 request has every NewSandbox field except secure, and only pausedRetentionSeconds added", func(t *testing.T) {
 		t.Parallel()
 
 		v1Fields := map[string]reflect.Type{}
@@ -706,6 +707,7 @@ func TestNewSandboxFromV2(t *testing.T) {
 		for f := range reflect.TypeFor[api.NewSandboxV2]().Fields() {
 			v2Fields[f.Name] = f.Type
 		}
+		delete(v2Fields, "PausedRetentionSeconds")
 
 		assert.Equal(t, v1Fields, v2Fields)
 	})
@@ -748,6 +750,18 @@ func TestNewSandboxFromV2(t *testing.T) {
 		require.NoError(t, json.Unmarshal(raw, &want))
 		assert.Equal(t, want, got)
 	})
+}
+
+func TestPausedTTLDuration(t *testing.T) {
+	t.Parallel()
+
+	twoHours := 2 * time.Hour
+
+	assert.Nil(t, pausedTTLDuration(nil))
+	assert.Equal(t, &twoHours, pausedTTLDuration(new(int64(7200))))
+
+	hundredYears := 100 * 365 * 24 * time.Hour
+	assert.Equal(t, &hundredYears, pausedTTLDuration(new(int64(3153600000))), "the maximum must not overflow")
 }
 
 func TestPostSandboxes_AlwaysRequiresSecureCapableTemplate(t *testing.T) {
@@ -1119,10 +1133,10 @@ func simpleRule(headers map[string]string) api.SandboxNetworkRule {
 	}
 }
 
-// markerRun concatenates count unique secret markers starting at index from.
-func markerRun(from, count int) string {
+// markerRun concatenates count unique secret markers.
+func markerRun(count int) string {
 	var builder strings.Builder
-	for i := from; i < from+count; i++ {
+	for i := range count {
 		fmt.Fprintf(&builder, "${e2b.secrets.name-%d}", i)
 	}
 
@@ -1132,8 +1146,9 @@ func markerRun(from, count int) string {
 func TestAPIRulesToDBRulesNormalizesDomains(t *testing.T) {
 	t.Parallel()
 
+	value := "Bearer " + fakeRandomizedPlaceholder("stor") + ":${e2b.secrets.legacy}"
 	rules := map[string][]api.SandboxNetworkRule{
-		"API.Example.COM": {simpleRule(map[string]string{"X-Exact": "value"})},
+		"API.Example.COM": {simpleRule(map[string]string{"X-Exact": value})},
 		"*.GitHub.COM":    {simpleRule(map[string]string{"X-Test": "value"})},
 	}
 
@@ -1141,11 +1156,39 @@ func TestAPIRulesToDBRulesNormalizesDomains(t *testing.T) {
 	require.NotContains(t, dbRules, "API.Example.COM")
 	require.Contains(t, dbRules, "api.example.com")
 	require.Len(t, dbRules["api.example.com"], 1)
-	assert.Equal(t, "value", dbRules["api.example.com"][0].Transform.Headers["X-Exact"])
+	assert.Equal(t, value, dbRules["api.example.com"][0].Transform.Headers["X-Exact"])
 	require.NotContains(t, dbRules, "*.GitHub.COM")
 	require.Contains(t, dbRules, "*.github.com")
 	require.Len(t, dbRules["*.github.com"], 1)
 	assert.Equal(t, "value", dbRules["*.github.com"][0].Transform.Headers["X-Test"])
+}
+
+func TestSandboxNetworkNormalizesProtectedHeaderWhitespace(t *testing.T) {
+	t.Parallel()
+
+	const domain = "api.example.com"
+	protected := "Bearer  \t" + fakeRandomizedPlaceholder("ows") + " : ${e2b.secrets.legacy}"
+	padded := " \t" + protected + "\t "
+	headers := map[string]string{
+		"Authorization": padded,
+		"X-Legacy":      " ${e2b.secrets.legacy}\t",
+		"X-Static":      " \tstatic\t ",
+		"X-Identity":    " ${e2b.identity.tokens.workload} ",
+	}
+	rules := map[string][]api.SandboxNetworkRule{domain: {simpleRule(headers)}}
+	limits := networkRuleLimits{MaxDomains: 10, MaxHeaderValueLen: 2048}
+	require.Nil(t, validateNetworkRules(t.Context(), ffEnabled(t), uuid.New(), minEnvdVersionForNetworkRules, limits, &rules))
+
+	created := sandboxNetworkConfig(&api.SandboxNetworkConfig{Rules: &rules}, dbtypes.SandboxSettings{})
+	updated := apiRulesToDBRules(&rules)
+	assert.Equal(t, created.Egress.Rules, updated)
+	assert.Equal(t, map[string]string{
+		"Authorization": protected,
+		"X-Legacy":      " ${e2b.secrets.legacy}\t",
+		"X-Static":      " \tstatic\t ",
+		"X-Identity":    " ${e2b.identity.tokens.workload} ",
+	}, updated[domain][0].Transform.Headers)
+	assert.Equal(t, padded, headers["Authorization"])
 }
 
 func TestValidateNetworkRules(t *testing.T) {
@@ -1430,7 +1473,7 @@ func TestValidateNetworkRules(t *testing.T) {
 			name:        "thirty-two unique secret markers in one domain is valid",
 			envdVersion: minEnvdVersionForNetworkRules,
 			rules: new(map[string][]api.SandboxNetworkRule{
-				"api.openai.com": {simpleRule(map[string]string{"X-Secrets": markerRun(0, 32)})},
+				"api.openai.com": {simpleRule(map[string]string{"X-Secrets": markerRun(32)})},
 			}),
 			setupFF: ffEnabled,
 		},
@@ -1438,7 +1481,7 @@ func TestValidateNetworkRules(t *testing.T) {
 			name:        "thirty-three unique secret markers returns 400",
 			envdVersion: minEnvdVersionForNetworkRules,
 			rules: new(map[string][]api.SandboxNetworkRule{
-				"api.openai.com": {simpleRule(map[string]string{"X-Secrets": markerRun(0, 33)})},
+				"api.openai.com": {simpleRule(map[string]string{"X-Secrets": markerRun(33)})},
 			}),
 			setupFF:  ffEnabled,
 			wantCode: http.StatusBadRequest,
@@ -1449,7 +1492,7 @@ func TestValidateNetworkRules(t *testing.T) {
 			envdVersion: minEnvdVersionForNetworkRules,
 			rules: new(map[string][]api.SandboxNetworkRule{
 				"api.openai.com": {simpleRule(map[string]string{
-					"X-Secrets": markerRun(0, 32) + "${e2b.secrets.NAME-0}",
+					"X-Secrets": markerRun(32) + "${e2b.secrets.NAME-0}",
 				})},
 			}),
 			setupFF: ffEnabled,
@@ -1726,4 +1769,91 @@ func withEgress(allowPublicAccess bool, allowOut []string) *dbtypes.SandboxNetwo
 	network.Egress = &dbtypes.SandboxNetworkEgressConfig{AllowedAddresses: allowOut}
 
 	return network
+}
+
+func TestValidateNetworkRulesRandomizedPlaceholders(t *testing.T) {
+	t.Parallel()
+
+	const (
+		domain   = "api.example.com"
+		legacy   = "${e2b.secrets.legacy}"
+		identity = "${e2b.identity.tokens.workload}"
+	)
+	marker := fakeRandomizedPlaceholder("rule")
+	legacyAtLimit := markerRun(31)
+	limits := networkRuleLimits{MaxDomains: 10, MaxHeaderValueLen: 2048}
+
+	for _, tt := range []struct {
+		name    string
+		headers map[string]string
+		want    string
+	}{
+		{"mixed with legacy", map[string]string{"X-Token": "Bearer " + marker + legacy, "X-Identity": identity, "X-Legacy": legacy + identity}, ""},
+		{"mixed with identity", map[string]string{"X-Token": " " + marker + identity + "\t"}, "workload identity token"},
+		{"legacy whitespace and duplicate name", map[string]string{"X-Token": " " + legacy + " ", "x-token": legacy}, ""},
+		{"case-equivalent names", map[string]string{"X-Token": legacy, "x-token": marker}, "unique ignoring case"},
+		{"misplaced in a header name", map[string]string{"Bearer " + marker: "value"}, "valid HTTP token characters"},
+		{"unsupported dotted placeholder", map[string]string{"X-Token": "${e2b.secrets.v3.synthetic}"}, "malformed E2B placeholder"},
+		{"truncated randomized placeholder", map[string]string{"X-Token": "${e2b.secrets.v2.synthetic}"}, "malformed E2B placeholder"},
+		{"above the distinct secret limit", map[string]string{"X-Token": legacyAtLimit + marker + fakeRandomizedPlaceholder("othr")}, "more than 32 secrets"},
+		{"repeated selector counts once", map[string]string{"X-Token": legacyAtLimit + marker, "X-Again": marker}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			rules := map[string][]api.SandboxNetworkRule{domain: {simpleRule(tt.headers)}}
+			err := validateNetworkRules(t.Context(), ffEnabled(t), uuid.New(), minEnvdVersionForNetworkRules, limits, &rules)
+			if tt.want == "" {
+				require.Nil(t, err)
+
+				return
+			}
+
+			require.NotNil(t, err)
+			assert.Equal(t, http.StatusBadRequest, err.Code)
+			assert.Contains(t, err.ClientMsg, tt.want)
+			for _, message := range []string{err.ClientMsg, err.Err.Error()} {
+				assert.NotContains(t, message, "${e2b.secrets.")
+				assert.NotContains(t, message, "synthetic")
+			}
+		})
+	}
+
+	rules := map[string][]api.SandboxNetworkRule{
+		domain:              {simpleRule(map[string]string{"X-Token": legacyAtLimit + marker})},
+		"other.example.com": {simpleRule(map[string]string{"x-token": marker + fakeRandomizedPlaceholder("othr")})},
+	}
+	assert.Nil(t, validateNetworkRules(t.Context(), ffEnabled(t), uuid.New(), minEnvdVersionForNetworkRules, limits, &rules))
+
+	rules = map[string][]api.SandboxNetworkRule{strings.Repeat("a", maxNetworkRuleDomainLen) + marker: nil}
+	err := validateNetworkRules(t.Context(), ffEnabled(t), uuid.New(), minEnvdVersionForNetworkRules, limits, &rules)
+	require.NotNil(t, err)
+	assert.Equal(t, http.StatusBadRequest, err.Code)
+	assert.Contains(t, err.ClientMsg, "not a secret placeholder")
+	assert.NotContains(t, err.ClientMsg, marker)
+	assert.NotContains(t, err.Err.Error(), marker)
+}
+
+func TestValidateNetworkConfigRejectsMisplacedRandomizedPlaceholders(t *testing.T) {
+	t.Parallel()
+
+	marker := fakeRandomizedPlaceholder("net")
+	entries := []string{marker}
+	for field, network := range map[string]api.SandboxNetworkConfig{
+		"maskRequestHost": {MaskRequestHost: &marker},
+		"denyOut":         {DenyOut: &entries},
+		"dnsServers":      {DnsServers: &entries},
+		"allowOut":        {AllowOut: &entries, DenyOut: &[]string{"0.0.0.0/0"}},
+	} {
+		t.Run(field, func(t *testing.T) {
+			t.Parallel()
+
+			err := validateNetworkConfig(t.Context(), nil, uuid.Nil, "", networkRuleLimits{}, &network)
+			require.NotNil(t, err)
+			assert.Equal(t, http.StatusBadRequest, err.Code)
+			assert.Contains(t, err.ClientMsg, field)
+			assert.NotContains(t, err.ClientMsg, marker)
+			assert.NotContains(t, err.Err.Error(), marker)
+		})
+	}
 }

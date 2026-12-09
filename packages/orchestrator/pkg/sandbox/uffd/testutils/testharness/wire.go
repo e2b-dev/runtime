@@ -76,6 +76,17 @@ type PrefaultReply struct {
 	Installed bool
 }
 
+// InstallMissingArgs names the byte range InstallMissing installs from the
+// child's own source.
+type InstallMissingArgs struct {
+	Offset int64
+	Size   int64
+}
+
+type InstallMissingReply struct {
+	Installed int64
+}
+
 // PageStateArgs names one page; PageStateReply carries its tracker state
 // read under the tracker's own lock only, so it can be asked while workers
 // hold settleRequests.

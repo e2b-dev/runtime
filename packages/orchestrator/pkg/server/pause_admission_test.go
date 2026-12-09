@@ -5,14 +5,18 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric/noop"
@@ -21,16 +25,22 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	internalevents "github.com/e2b-dev/infra/packages/orchestrator/pkg/events"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
+	templatemocks "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/mocks"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/userfaultfd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
+	"github.com/e2b-dev/infra/packages/shared/pkg/events"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -89,6 +99,10 @@ type admissionTestTemplate struct {
 
 func (t admissionTestTemplate) Memfile(context.Context) (block.ReadonlyDevice, error) {
 	return t.memfile, nil
+}
+
+func (admissionTestTemplate) Rootfs(context.Context) (block.ReadonlyDevice, error) {
+	return nil, errors.New("admission tests have no rootfs")
 }
 
 func (t admissionTestTemplate) Metadata() (metadata.Template, error) {
@@ -913,4 +927,327 @@ func TestPause_RebootEndingNearTheCutoffIsRetryable(t *testing.T) {
 		require.True(t, ok, "the successor stays live, unmarked")
 		assert.Equal(t, "lifecycle-2", live.LifecycleID)
 	})
+}
+
+// A sandbox that still reads its checkpoint from the node it came from is
+// refused retryably by Pause and Checkpoint, with the detail the API keeps
+// the sandbox running on, before anything destructive.
+func TestSnapshot_SourceDependentSandboxIsRetryable(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		slot     int
+		code     codes.Code
+		snapshot func(context.Context, *Server, string) error
+	}{
+		"pause": {84, codes.ResourceExhausted, func(ctx context.Context, s *Server, id string) error {
+			_, err := s.Pause(ctx, &orchestrator.SandboxPauseRequest{SandboxId: id})
+
+			return err
+		}},
+		"checkpoint": {85, codes.FailedPrecondition, func(ctx context.Context, s *Server, id string) error {
+			_, err := s.Checkpoint(ctx, &orchestrator.SandboxCheckpointRequest{SandboxId: id})
+
+			return err
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			s := admissionTestServer(t, nil)
+			sbx := admissionTestSandbox(t, "sbx-source-dependent", tc.slot, utils.NewSetOnce[*header.Header]())
+			sbx.SetNodeLocalParent(uuid.New())
+			require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+
+			err := tc.snapshot(t.Context(), s, "sbx-source-dependent")
+			assert.Equal(t, tc.code, status.Code(err))
+			require.NotNil(t, checkpointInProgressDetail(t, err))
+			assert.Contains(t, status.Convert(err).Message(), "is being migrated", "not the refusal of a fold that did not finish")
+
+			_, live := s.sandboxFactory.Sandboxes.Get("sbx-source-dependent")
+			assert.True(t, live, "a refused snapshot must leave the sandbox live")
+			assert.Equal(t, sandbox.StopReasonCrashed, sbx.GetStopReason())
+			assert.True(t, s.sandboxFactory.Sandboxes.MarkStopping(t.Context(), "sbx-source-dependent", "lifecycle-1"),
+				"a refused snapshot must leave the sandbox unmarked")
+		})
+	}
+}
+
+// A fold error is permanent only when no retry can fold the parent. Every
+// other one refuses the snapshot retryably, in the form each RPC's other
+// refusals take, and leaves the sandbox running.
+func TestSnapshot_FoldErrorAdmission(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		err       error
+		permanent bool
+	}{
+		{"storage read failure", errors.New("read chunk: service unavailable"), false},
+		{"read reset", syscall.ECONNRESET, false},
+		{"fold deadline", context.DeadlineExceeded, false},
+		{"page install out of memory", errors.Join(userfaultfd.ErrCopyFailed, syscall.ENOMEM), false},
+		{"page handler closed before power-off recorded", userfaultfd.ErrClosed, false},
+		{"full cache disk", &block.CacheBackingError{Err: &block.MemoryFaultError{}}, false},
+		{"fault reading the parent", &block.MemoryFaultError{}, true},
+		{"layer gone from storage", storage.ErrObjectNotExist, true},
+		{"provider cannot fold", sandbox.ErrNodeLocalParentUnsupported, true},
+		{"earlier seal failed", errors.Join(build.ErrDeferredSealFailed, syscall.ENOMEM), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := admissionTestServer(t, new(-1))
+			const id = "sbx-fold-interrupted"
+			sbx := admissionTestSandbox(t, id, 87, utils.NewSetOnce[*header.Header]())
+			parent := templatemocks.NewMockTemplate(t)
+			parent.EXPECT().Rootfs(mock.Anything).Return(nil, tc.err)
+			sbx.Template = parent
+			sbx.SetNodeLocalParent(uuid.New())()
+			require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+			require.False(t, sbx.GuestPoweredOff())
+
+			_, err := s.Checkpoint(t.Context(), &orchestrator.SandboxCheckpointRequest{SandboxId: id})
+			require.Equal(t, codes.FailedPrecondition, status.Code(err))
+			if tc.permanent {
+				require.ErrorContains(t, err, "cannot be persisted")
+				require.Nil(t, checkpointInProgressDetail(t, err))
+
+				// Pause kills on this error as on a latched seal failure.
+				refusal, err := s.foldBeforeSnapshot(t.Context(), sbx, true, "pause")
+				require.NoError(t, refusal)
+				require.ErrorIs(t, err, tc.err)
+
+				return
+			}
+			require.NotNil(t, checkpointInProgressDetail(t, err), "the API restores a refused checkpoint on this detail")
+
+			_, err = s.Pause(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: id})
+			require.Equal(t, codes.ResourceExhausted, status.Code(err))
+			require.NotNil(t, checkpointInProgressDetail(t, err))
+			live, ok := s.sandboxFactory.Sandboxes.Get(id)
+			require.True(t, ok)
+			assert.Same(t, sbx, live)
+		})
+	}
+}
+
+// Two refusals are a snapshot's own, with or without a fold, and are never
+// held against the fold's grace, here zero: a node short of disk is refused
+// as the pause disk check refuses it, a bare busy-node answer for the API to
+// act on, and a wait for another snapshot's fold is held like a checkpoint in
+// progress.
+func TestFoldRefusalsNotHeldAgainstTheGrace(t *testing.T) {
+	t.Parallel()
+
+	td := ldtestdata.DataSource()
+	td.Update(td.Flag(featureflags.NodeLocalParentFoldGraceMs.Key()).ValueForAll(ldvalue.Int(0)))
+	flags, err := featureflags.NewClientWithDatasource(td)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
+
+	for name, tc := range map[string]struct {
+		slot       int
+		err        error
+		checkpoint codes.Code
+		inProgress bool
+	}{
+		"node short of disk":       {93, &buildDiskShortError{need: 2 << 20, available: 1 << 20}, codes.ResourceExhausted, false},
+		"another snapshot folding": {94, fmt.Errorf("%w: %w", sandbox.ErrFoldInProgress, context.DeadlineExceeded), codes.FailedPrecondition, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			s := admissionTestServer(t, new(-1))
+			s.featureFlags = flags
+			id := fmt.Sprintf("sbx-fold-unheld-%d", tc.slot)
+			sbx := admissionTestSandbox(t, id, tc.slot, utils.NewSetOnce[*header.Header]())
+			parent := templatemocks.NewMockTemplate(t)
+			parent.EXPECT().Rootfs(mock.Anything).Return(nil, tc.err)
+			sbx.Template = parent
+			sbx.SetNodeLocalParent(uuid.New())()
+			require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+
+			_, err := s.Checkpoint(t.Context(), &orchestrator.SandboxCheckpointRequest{SandboxId: id})
+			require.Equal(t, tc.checkpoint, status.Code(err))
+			require.Equal(t, tc.inProgress, checkpointInProgressDetail(t, err) != nil)
+			require.NotContains(t, status.Convert(err).Message(), "cannot be persisted")
+
+			_, err = s.Pause(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: id})
+			require.Equal(t, codes.ResourceExhausted, status.Code(err))
+			require.Equal(t, tc.inProgress, checkpointInProgressDetail(t, err) != nil)
+			live, ok := s.sandboxFactory.Sandboxes.Get(id)
+			require.True(t, ok, "the refused sandbox keeps running")
+			assert.Same(t, sbx, live)
+		})
+	}
+}
+
+// A guest that powers off during a fold with memory is captured disk-only on
+// the retry, whatever stopped the fold. A disk-only fold of a powered-off
+// guest that cannot succeed is permanent like any other.
+func TestFoldOfAPoweredOffGuest(t *testing.T) {
+	t.Parallel()
+
+	for _, withMemory := range []bool{true, false} {
+		t.Run(fmt.Sprintf("with memory %v", withMemory), func(t *testing.T) {
+			t.Parallel()
+
+			s := admissionTestServer(t, new(-1))
+			sbx := admissionTestSandbox(t, "sbx-fold-powered-off", 88, utils.NewSetOnce[*header.Header]())
+			parent := templatemocks.NewMockTemplate(t)
+			parent.EXPECT().Rootfs(mock.Anything).Run(func(context.Context) { sbx.HoldPoweredOff() }).Return(nil, storage.ErrObjectNotExist)
+			sbx.Template = parent
+			sbx.SetNodeLocalParent(uuid.New())()
+
+			refusal, err := s.foldBeforeSnapshot(t.Context(), sbx, withMemory, "pause")
+			if withMemory {
+				require.NoError(t, err)
+				require.NotNil(t, checkpointInProgressDetail(t, refusal), "the retry captures the disk only")
+
+				return
+			}
+			require.NoError(t, refusal)
+			require.ErrorIs(t, err, storage.ErrObjectNotExist)
+		})
+	}
+}
+
+// A migration capture folds a node-local parent before it pauses the guest,
+// so a fold that fails refuses the capture with the guest still running.
+func TestRetainedCaptureFoldsANodeLocalParentBeforePausing(t *testing.T) {
+	t.Parallel()
+
+	captures := map[string]func(context.Context, *Server, *sandbox.Sandbox) error{
+		"retained": func(ctx context.Context, s *Server, sbx *sandbox.Sandbox) error {
+			_, err := s.CaptureRetained(ctx, sbx, uuid.NewString())
+
+			return err
+		},
+		"post-copy": func(ctx context.Context, s *Server, sbx *sandbox.Sandbox) error {
+			_, err := s.CapturePostCopy(ctx, sbx, uuid.NewString())
+
+			return err
+		},
+	}
+	for name, capture := range captures {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			const id = "sbx-capture-fold"
+			s := admissionTestServer(t, new(-1))
+			sbx := admissionTestSandbox(t, id, 92, utils.NewSetOnce[*header.Header]())
+			// Only what the fold reads: a capture that went on would ask the
+			// template for more and fail the mock.
+			parent := templatemocks.NewMockTemplate(t)
+			parent.EXPECT().Rootfs(mock.Anything).Return(nil, storage.ErrObjectNotExist)
+			sbx.Template = parent
+			sbx.SetNodeLocalParent(uuid.New())()
+			require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+			_, err := s.sandboxFactory.Sandboxes.BeginMigration(id, sbx.LifecycleID)
+			require.NoError(t, err)
+
+			err = capture(t.Context(), s, sbx)
+			require.ErrorIs(t, err, storage.ErrObjectNotExist)
+			require.ErrorIs(t, err, ErrCaptureGuestRunning)
+		})
+	}
+}
+
+// A fold whose retries copy nothing is refused retryably until its grace from
+// the first refusal expires, and has then failed. Every retry here hangs
+// until its deadline, 75 s into the API's 80 s pause, and the API asks again
+// 10 s after a refusal, so the refusals are 85 s apart.
+func TestFoldRefusalsEndAfterTheirGrace(t *testing.T) {
+	t.Parallel()
+
+	td := ldtestdata.DataSource()
+	td.Update(td.Flag(featureflags.NodeLocalParentFoldGraceMs.Key()).ValueForAll(ldvalue.Int(int((5 * time.Minute).Milliseconds()))))
+	flags, err := featureflags.NewClientWithDatasource(td)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
+
+	synctest.Test(t, func(t *testing.T) {
+		s := admissionTestServer(t, new(-1))
+		s.featureFlags = flags
+		sbx := admissionTestSandbox(t, "sbx-fold-grace", 89, utils.NewSetOnce[*header.Header]())
+		parent := templatemocks.NewMockTemplate(t)
+		parent.EXPECT().Rootfs(mock.Anything).RunAndReturn(func(ctx context.Context) (block.ReadonlyDevice, error) {
+			<-ctx.Done()
+
+			return nil, ctx.Err()
+		})
+		sbx.Template = parent
+		sbx.SetNodeLocalParent(uuid.New())()
+
+		pause := func() (refusal, err error) {
+			ctx, cancel := context.WithTimeout(t.Context(), 80*time.Second)
+			defer cancel()
+
+			return s.foldBeforeSnapshot(ctx, sbx, true, "pause")
+		}
+		// Refused 0, 85, 170 and 255 s after the first refusal.
+		for range 4 {
+			refusal, err := pause()
+			require.NoError(t, err)
+			require.NotNil(t, checkpointInProgressDetail(t, refusal))
+			time.Sleep(10 * time.Second)
+		}
+		refusal, err := pause()
+		require.NoError(t, refusal)
+		require.ErrorIs(t, err, errFoldGraceExpired)
+	})
+}
+
+// A pause whose fold cannot succeed, or made no progress for its grace, kills
+// the sandbox and names the fold's own reason, not a seal failure's.
+func TestPause_FoldThatEndsKillsWithItsReason(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		slot    int
+		err     error
+		graceMs int
+		reason  string
+	}{
+		"cannot succeed": {90, storage.ErrObjectNotExist, -1, killReasonFoldFailed},
+		"grace expired":  {91, errors.New("read chunk: service unavailable"), 0, killReasonFoldGraceExpired},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			td := ldtestdata.DataSource()
+			td.Update(td.Flag(featureflags.NodeLocalParentFoldGraceMs.Key()).ValueForAll(ldvalue.Int(tc.graceMs)))
+			flags, err := featureflags.NewClientWithDatasource(td)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
+
+			synctest.Test(t, func(t *testing.T) {
+				s := admissionTestServer(t, new(-1))
+				s.featureFlags = flags
+				kills := &killRecorder{}
+				s.sbxEventsService = internalevents.NewEventsService([]events.Delivery[events.SandboxEvent]{sandboxEventDeliveryFunc(kills.deliver)})
+				s.sandboxKilledCounter = noop.Int64Counter{}
+				const id = "sbx-fold-kill"
+				sbx := admissionTestSandbox(t, id, tc.slot, utils.NewSetOnce[*header.Header]())
+				// What a published kill event needs.
+				sbx.Runtime.TeamID = uuid.NewString()
+				sbx.Runtime.ExecutionID = "execution-1"
+				sbx.MarkStoppedForTest()
+				parent := templatemocks.NewMockTemplate(t)
+				parent.EXPECT().Rootfs(mock.Anything).Return(nil, tc.err)
+				sbx.Template = parent
+				sbx.SetNodeLocalParent(uuid.New())()
+				require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+
+				_, err := s.Pause(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: id})
+				synctest.Wait()
+
+				require.Equal(t, codes.Internal, status.Code(err))
+				assert.Equal(t, sandbox.StopReasonKilled, sbx.GetStopReason())
+				assert.Equal(t, []string{tc.reason}, kills.killed())
+			})
+		})
+	}
 }

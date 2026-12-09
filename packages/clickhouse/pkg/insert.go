@@ -66,8 +66,9 @@ func IsRetryableInsertError(err error) bool {
 }
 
 // InsertSettings evaluates typed flags for each batch. If the shared async flag
-// cannot be evaluated, retain this writer's legacy async behavior. Server busy
-// timeouts are not overridden. Async inserts wait for persistence by default.
+// cannot be evaluated, retain this writer's legacy async behavior. The server's
+// busy timeout applies unless its flag sets one. Async inserts wait for
+// persistence by default.
 func InsertSettings(ctx context.Context, ff *featureflags.Client, writer string, fallback clickhouse.Settings) clickhouse.Settings {
 	settings := maps.Clone(fallback)
 	if ff == nil {
@@ -81,6 +82,11 @@ func InsertSettings(ctx context.Context, ff *featureflags.Client, writer string,
 		settings["async_insert"] = boolSetting(async)
 	}
 	settings["wait_for_async_insert"] = boolSetting(ff.BoolFlag(ctx, featureflags.ClickhouseWaitForAsyncInsertFlag, target))
+	// An insert that waits for the flush needs the rest of its timeout for the
+	// statement, the rows and the flush itself. The server refuses zero.
+	if ms := ff.IntFlag(ctx, featureflags.ClickhouseAsyncInsertBusyTimeoutMaxMsFlag, target); ms > 0 && ms <= int(InsertTimeout.Milliseconds())/2 {
+		settings["async_insert_busy_timeout_max_ms"] = ms
+	}
 
 	return settings
 }

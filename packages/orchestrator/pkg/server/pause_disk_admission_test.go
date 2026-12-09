@@ -189,6 +189,41 @@ func TestAdmitPauseDisk_FilesystemOnlyExcludesTheMemory(t *testing.T) {
 	reservation.Release()
 }
 
+// A frozen capture writes neither diff: it holds the snapfile allowance on a
+// disk that cannot take the packed capture, and nothing with the check off.
+func TestAdmitCaptureDisk_FrozenHoldsOnlyTheSnapfileAllowance(t *testing.T) {
+	t.Parallel()
+
+	s := diskAdmissionTestServer(t, 0, 1*testGiB)
+	sbx := diskAdmissionSandbox(t, "sbx-disk-frozen", 36, 2048)
+
+	_, err := s.admitCaptureDisk(t.Context(), sbx, false)
+	assert.Equal(t, codes.ResourceExhausted, status.Code(err), "the packed capture does not fit")
+
+	reservation, err := s.admitCaptureDisk(t.Context(), sbx, true)
+	require.NoError(t, err)
+	assert.Equal(t, pauseSnapfileAllowance, s.buildDisk.reserved.Load())
+	reservation.Release()
+	assert.Zero(t, s.buildDisk.reserved.Load())
+
+	full := diskAdmissionTestServer(t, 0, pauseSnapfileAllowance-1)
+	_, err = full.admitCaptureDisk(t.Context(), sbx, true)
+	assert.Equal(t, codes.ResourceExhausted, status.Code(err), "a disk without room for the snapfile refuses it too")
+
+	off := diskAdmissionTestServer(t, -1, 1)
+	reservation, err = off.admitCaptureDisk(t.Context(), sbx, true)
+	require.NoError(t, err)
+	assert.Zero(t, off.buildDisk.reserved.Load(), "nothing is reserved when the check is off")
+	reservation.Release()
+
+	unreadable := diskAdmissionTestServer(t, 0, 0)
+	unreadable.buildDisk.available = func() (int64, error) { return 0, errors.New("statfs: input/output error") }
+	reservation, err = unreadable.admitCaptureDisk(t.Context(), sbx, true)
+	require.NoError(t, err, "an unreadable free space admits the capture, as it does a pause")
+	assert.Zero(t, unreadable.buildDisk.reserved.Load())
+	reservation.Release()
+}
+
 // Whether template storage shares the build filesystem is asked at every
 // admission: a local provider's directory appears with its first object, so a
 // deployment that started before any upload is not stuck at "not sharing".
@@ -243,6 +278,37 @@ func TestAdmitPauseDisk_UnreadableFreeSpaceAdmits(t *testing.T) {
 	reservation, err := s.admitPauseDisk(t.Context(), sbx, false)
 	require.NoError(t, err)
 	reservation.Release()
+}
+
+// A fold's parent blocks are held against the build filesystem while the fold
+// runs, with the flag's check off, and a filesystem that cannot take them
+// refuses the fold. With the flag on, its headroom stays free. An unreadable
+// free space does not refuse.
+func TestReserveFoldDisk(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	isShort := func(err error) bool {
+		_, short := errors.AsType[*buildDiskShortError](err)
+
+		return short
+	}
+
+	s := diskAdmissionTestServer(t, -1, 10<<20)
+	release, err := s.reserveFoldDisk(ctx, 6<<20)
+	require.NoError(t, err)
+	_, err = s.reserveFoldDisk(ctx, 6<<20)
+	require.True(t, isShort(err), "the fold in progress holds its blocks: %v", err)
+	release()
+	assert.Zero(t, s.buildDisk.reserved.Load())
+
+	_, err = diskAdmissionTestServer(t, 5, 10<<20).reserveFoldDisk(ctx, 6<<20)
+	require.True(t, isShort(err), "the flag's 5 MiB of headroom stay free: %v", err)
+
+	s.buildDisk.available = func() (int64, error) { return 0, errors.New("statfs failed") }
+	release, err = s.reserveFoldDisk(ctx, 100<<20)
+	require.NoError(t, err)
+	release()
 }
 
 func TestStorageSharesDisk(t *testing.T) {

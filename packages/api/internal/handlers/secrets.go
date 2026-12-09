@@ -3,49 +3,47 @@ package handlers
 import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"math"
 	"net/http"
 	"strings"
 	"time"
 
-	scpb "buf.build/gen/go/grpc/grpc/protocolbuffers/go/grpc/service_config"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
-	_ "google.golang.org/grpc/health" // Registers the client side of healthCheckConfig.
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
+	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	sharedgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc"
 	managementv1 "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/secretsstore"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+	sharedUtils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 // The messages a secrets handler answers with. A caller learns the class of
 // the failure and nothing else.
 const (
-	secretsInvalidRequestMessage = "Invalid secrets request"
-	secretsUnauthorizedMessage   = "You are not authenticated"
-	secretsUnavailableMessage    = "Secrets are not available for this team"
-	secretsNotFoundMessage       = "Secret not found"
-	secretsConflictMessage       = "Secret cannot be modified in its current state"
-	secretsBackendMessage        = "Secrets backend error"
-	secretsBackendTimeoutMessage = "Secrets backend timed out"
+	secretsInvalidRequestMessage        = "Invalid secrets request"
+	secretsUnauthorizedMessage          = "You are not authenticated"
+	secretsUnavailableMessage           = "Secrets are not available for this team"
+	secretsNotFoundMessage              = "Secret not found"
+	secretsConflictMessage              = "Secret cannot be modified in its current state"
+	secretsBackendMessage               = "Secrets backend error"
+	secretsBackendTimeoutMessage        = "Secrets backend timed out"
+	secretsRandomizedUnsupportedMessage = "Secrets backend does not support randomized placeholders"
 )
 
 const (
@@ -72,53 +70,9 @@ var (
 )
 
 // newSecretsManagementClient dials the secrets store management backend; see
-// newReadinessBalancedClient.
+// sharedgrpc.NewReadinessBalancedClient.
 func newSecretsManagementClient(address string, creds credentials.TransportCredentials) (*grpc.ClientConn, error) {
-	return newReadinessBalancedClient(address, creds, secretsReadinessService, "secrets store management")
-}
-
-// newReadinessBalancedClient dials nothing: grpc.NewClient only prepares the
-// connection, so a backend that is down or not yet deployed cannot keep the API
-// from starting. The hop is private and in-cluster; it dials through creds,
-// plaintext while its mutual TLS mode is off, and carries no other credential.
-// A call that may have reached the backend is never replayed by the transport.
-// gRPC may still transparently retry a call that it knows never reached the
-// server's application code.
-//
-// address is a gRPC target used as given. A plain "host:port" goes through
-// the default DNS resolver. With a headless Service name every ready backend
-// address becomes its own connection. The client resolves again whenever a
-// connection closes, so a backend that rotates its connections by age lets it
-// find replicas added later. backend names the backend in errors.
-func newReadinessBalancedClient(address string, creds credentials.TransportCredentials, readinessService, backend string) (*grpc.ClientConn, error) {
-	// Calls are spread over every resolved backend address, and only to a
-	// backend whose readiness health service reports SERVING. A backend without
-	// the health service is still picked: gRPC treats its UNIMPLEMENTED answer
-	// as healthy. grpc-go takes a default service config only as JSON.
-	serviceConfig, err := protojson.Marshal(&scpb.ServiceConfig{
-		LoadBalancingConfig: []*scpb.LoadBalancingConfig{{Policy: &scpb.LoadBalancingConfig_RoundRobin{RoundRobin: &scpb.RoundRobinConfig{}}}},
-		HealthCheckConfig:   &scpb.ServiceConfig_HealthCheckConfig{ServiceName: wrapperspb.String(readinessService)},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("encoding the %s service config: %w", backend, err)
-	}
-
-	conn, err := grpc.NewClient(
-		address,
-		grpc.WithTransportCredentials(creds),
-		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
-		// Turns off configured retries, whatever any service config says.
-		grpc.WithDisableRetry(),
-		// Keeps this caller's balancing and readiness policy: a resolver
-		// cannot supply a service config that replaces it.
-		grpc.WithDisableServiceConfig(),
-		grpc.WithDefaultServiceConfig(string(serviceConfig)),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("creating the %s client: %w", backend, err)
-	}
-
-	return conn, nil
+	return sharedgrpc.NewReadinessBalancedClient(address, creds, secretsReadinessService, "secrets store management")
 }
 
 // PostSecrets creates a secret with its first version.
@@ -149,6 +103,7 @@ func (a *APIStore) PostSecrets(c *gin.Context, _ api.PostSecretsParams) {
 		return
 	}
 
+	randomized := sharedUtils.DerefOrDefault(body.RandomizedPlaceholder, false)
 	request := &managementv1.CreateSecretRequest{
 		ProjectId:           projectID,
 		Name:                name,
@@ -159,43 +114,75 @@ func (a *APIStore) PostSecrets(c *gin.Context, _ api.PostSecretsParams) {
 
 	// The value stays out of the idempotency fingerprint so Redis holds nothing
 	// derived from it; a key reused with a different value replays the first result.
+	// An omitted or false option leaves the fingerprint of an older request unchanged.
 	fingerprint := struct {
-		Name     string              `json:"name"`
-		Metadata *api.SecretMetadata `json:"metadata,omitempty"`
-	}{body.Name, body.Metadata}
+		Name                  string              `json:"name"`
+		Metadata              *api.SecretMetadata `json:"metadata,omitempty"`
+		RandomizedPlaceholder bool                `json:"randomizedPlaceholder,omitempty"`
+	}{body.Name, body.Metadata, randomized}
 
 	idempotency.Execute(c, fingerprint, func() *apierrors.APIError {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), secretsBackendTimeout)
 		defer cancel()
 
-		response, err := client.CreateSecret(ctx, request)
+		backendSecret, err := createSecret(ctx, client, request, randomized)
 		if err != nil {
-			publicError := secretsBackendStatus(err)
-			telemetry.ReportErrorByCode(c.Request.Context(), publicError.Code, "secrets backend call failed", errSecretsBackendCall,
-				attribute.String("rpc.grpc.status_code", status.Code(err).String()),
-			)
+			publicError := reportSecretsBackendError(c.Request.Context(), err)
+			if randomized && status.Code(err) == codes.Unimplemented {
+				publicError.ClientMsg = secretsRandomizedUnsupportedMessage
+				publicError.Retryable = apierrors.NoRetry
+			}
 
 			return publicError
 		}
 
-		secret, ok := secretFromBackend(response.GetSecret())
-		if !ok {
+		secret, ok := secretFromBackend(backendSecret)
+		placeholder := backendSecret.GetPlaceholder()
+		if !randomized && placeholder == "" {
+			// An older backend can complete a plain create without the field.
+			placeholder = secretsstore.LegacyPlaceholder(name)
+		}
+		mode := secretPlaceholderMode(name, placeholder)
+		if !ok || secret.Name != name || mode == nil || *mode != randomized {
 			telemetry.ReportCriticalError(c.Request.Context(), "secrets backend response was unusable", errSecretsBackendResponse)
 
 			return &apierrors.APIError{Code: http.StatusBadGateway, ClientMsg: secretsBackendMessage, Retryable: apierrors.UndefinedRetry}
 		}
 
+		// The idempotency record keeps this response, placeholder included, so
+		// a replay returns it without another backend call.
+		secret.RandomizedPlaceholder = mode
+		secret.Placeholder = &placeholder
 		c.JSON(http.StatusCreated, secret)
 
 		return nil
 	})
 }
 
+func createSecret(ctx context.Context, client managementv1.SecretManagementServiceClient, request *managementv1.CreateSecretRequest, randomized bool) (*managementv1.Secret, error) {
+	if randomized {
+		// An older backend rejects the method before it can write a name-based secret.
+		response, err := client.CreateSecretWithRandomizedPlaceholder(ctx, &managementv1.CreateSecretWithRandomizedPlaceholderRequest{
+			ProjectId:           request.GetProjectId(),
+			Name:                request.GetName(),
+			Value:               request.GetValue(),
+			Metadata:            request.GetMetadata(),
+			ProjectSecretsLimit: request.GetProjectSecretsLimit(),
+		})
+
+		return response.GetSecret(), err
+	}
+
+	response, err := client.CreateSecret(ctx, request)
+
+	return response.GetSecret(), err
+}
+
 // GetSecrets lists the project's secrets.
 func (a *APIStore) GetSecrets(c *gin.Context, params api.GetSecretsParams) {
 	c.Header("Cache-Control", "no-store")
 
-	client, projectID, _, ok := a.secretsBackend(c)
+	client, projectID, team, ok := a.secretsBackend(c)
 	if !ok {
 		return
 	}
@@ -204,7 +191,8 @@ func (a *APIStore) GetSecrets(c *gin.Context, params api.GetSecretsParams) {
 	// size for an absent limit and refuses an excessive one. The spec's
 	// minimum keeps zero and negatives from ever reaching this handler.
 	request := &managementv1.ListSecretsRequest{
-		ProjectId: projectID,
+		ProjectId:           projectID,
+		IncludePlaceholders: !team.ReadOnly(),
 	}
 
 	if params.Limit != nil {
@@ -234,6 +222,13 @@ func (a *APIStore) GetSecrets(c *gin.Context, params api.GetSecretsParams) {
 			return
 		}
 
+		if request.GetIncludePlaceholders() {
+			placeholder := backendSecret.GetPlaceholder()
+			secret.RandomizedPlaceholder = secretPlaceholderMode(secret.Name, placeholder)
+			if secret.RandomizedPlaceholder != nil {
+				secret.Placeholder = &placeholder
+			}
+		}
 		secrets = append(secrets, secret)
 	}
 
@@ -244,11 +239,12 @@ func (a *APIStore) GetSecrets(c *gin.Context, params api.GetSecretsParams) {
 	c.JSON(http.StatusOK, secrets)
 }
 
-// GetSecretsSecretID returns one secret's metadata.
-func (a *APIStore) GetSecretsSecretID(c *gin.Context, secretID api.SecretID) {
+// GetSecretsSecretID returns one secret's metadata and, for a caller with write
+// access, its placeholder.
+func (a *APIStore) GetSecretsSecretID(c *gin.Context, secretID api.SecretID, params api.GetSecretsSecretIDParams) {
 	c.Header("Cache-Control", "no-store")
 
-	client, projectID, _, ok := a.secretsBackend(c)
+	client, projectID, team, ok := a.secretsBackend(c)
 	if !ok {
 		return
 	}
@@ -259,6 +255,14 @@ func (a *APIStore) GetSecretsSecretID(c *gin.Context, secretID api.SecretID) {
 
 		return
 	}
+
+	required := sharedUtils.DerefOrDefault(params.IncludePlaceholder, false)
+	if required && team.ReadOnly() {
+		a.sendAPIStoreError(c, http.StatusForbidden, "Your role on this team is read-only")
+
+		return
+	}
+	includePlaceholder := required || (params.IncludePlaceholder == nil && !team.ReadOnly())
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), secretsBackendTimeout)
 	defer cancel()
@@ -273,11 +277,25 @@ func (a *APIStore) GetSecretsSecretID(c *gin.Context, secretID api.SecretID) {
 		return
 	}
 
-	secret, ok := secretFromBackend(response.GetSecret())
+	backendSecret := response.GetSecret()
+	secret, ok := secretFromBackend(backendSecret)
 	if !ok {
 		a.sendSecretsBackendResponseError(c)
 
 		return
+	}
+
+	placeholder := backendSecret.GetPlaceholder()
+	secret.RandomizedPlaceholder = secretPlaceholderMode(secret.Name, placeholder)
+	if includePlaceholder {
+		if !secretMatchesRef(secret, ref) || (required && secret.RandomizedPlaceholder == nil) {
+			a.sendSecretsBackendResponseError(c)
+
+			return
+		}
+		if secret.RandomizedPlaceholder != nil {
+			secret.Placeholder = &placeholder
+		}
 	}
 
 	c.JSON(http.StatusOK, secret)
@@ -330,13 +348,15 @@ func (a *APIStore) PostSecretsSecretID(c *gin.Context, secretID api.SecretID) {
 		return
 	}
 
-	secret, ok := secretFromBackend(response.GetSecret())
+	backendSecret := response.GetSecret()
+	secret, ok := secretFromBackend(backendSecret)
 	if !ok {
 		a.sendSecretsBackendResponseError(c)
 
 		return
 	}
 
+	secret.RandomizedPlaceholder = secretPlaceholderMode(secret.Name, backendSecret.GetPlaceholder())
 	c.JSON(http.StatusOK, secret)
 }
 
@@ -388,7 +408,42 @@ func (a *APIStore) secretsBackend(c *gin.Context) (managementv1.SecretManagement
 
 	telemetry.SetAttributes(ctx, telemetry.WithTeamID(team.ID.String()))
 
-	if a.secretsManagement == nil || !a.featureFlags.BoolFlag(ctx, featureflags.CustomerSecretsFlag) {
+	if !a.featureFlags.BoolFlag(ctx, featureflags.CustomerSecretsFlag) {
+		a.sendAPIStoreError(c, http.StatusForbidden, secretsUnavailableMessage)
+
+		return nil, "", nil, false
+	}
+	client := a.secretsManagement
+	if team.ClusterID != nil && *team.ClusterID != consts.LocalClusterID {
+		// Read the registered placement before sending any secret material.
+		// The discovery pool may still contain the pre-activation cluster.
+		lookupCtx, cancel := context.WithTimeout(ctx, secretsBackendTimeout)
+		defer cancel()
+		record, err := a.lookUpCluster(lookupCtx, team.ClusterID)
+		if err != nil || record == nil {
+			a.sendAPIStoreError(c, http.StatusServiceUnavailable, secretsBackendMessage)
+
+			return nil, "", nil, false
+		}
+		if !record.GetSecretStoreEnabled() {
+			a.sendAPIStoreError(c, http.StatusForbidden, "Enable Secret Store in cluster Settings to manage secrets for this project")
+
+			return nil, "", nil, false
+		}
+		if !record.GetEndpointTls() {
+			a.sendAPIStoreError(c, http.StatusForbidden, secretsUnavailableMessage)
+
+			return nil, "", nil, false
+		}
+		cluster, _ := a.clusters.GetClusterById(*team.ClusterID)
+		client = cluster.SecretsManagementFor(record.GetEndpoint(), record.GetEndpointTls(), record.GetSecretStoreToken())
+		if client == nil {
+			a.sendAPIStoreError(c, http.StatusServiceUnavailable, secretsBackendMessage)
+
+			return nil, "", nil, false
+		}
+	}
+	if client == nil {
 		a.sendAPIStoreError(c, http.StatusForbidden, secretsUnavailableMessage)
 
 		return nil, "", nil, false
@@ -399,7 +454,7 @@ func (a *APIStore) secretsBackend(c *gin.Context) (managementv1.SecretManagement
 	// wire, and no tenant field a client sent is consulted.
 	projectID := uuid.UUID(id.ConvertTeamIDToProjectID(team.ID)).String()
 
-	return a.secretsManagement, projectID, team, true
+	return client, projectID, team, true
 }
 
 // projectSecretsLimit is the cap the backend enforces on a create: the team's
@@ -419,14 +474,19 @@ func (a *APIStore) rejectSecretsRequest(c *gin.Context, reason string) {
 // gRPC status description is never parsed, logged, or returned. Only its code
 // and the typed quota detail determine the public response.
 func (a *APIStore) sendSecretsBackendError(c *gin.Context, err error) {
-	publicError := secretsBackendStatus(err)
+	publicError := reportSecretsBackendError(c.Request.Context(), err)
 	// Only secret creation declares Should-Retry in the spec.
 	publicError.Retryable = apierrors.UndefinedRetry
-
 	apierrors.SendAPIError(c, publicError)
-	telemetry.ReportErrorByCode(c.Request.Context(), publicError.Code, "secrets backend call failed", errSecretsBackendCall,
+}
+
+func reportSecretsBackendError(ctx context.Context, err error) *apierrors.APIError {
+	publicError := secretsBackendStatus(err)
+	telemetry.ReportErrorByCode(ctx, publicError.Code, "secrets backend call failed", errSecretsBackendCall,
 		attribute.String("rpc.grpc.status_code", status.Code(err).String()),
 	)
+
+	return publicError
 }
 
 // sendSecretsBackendResponseError answers a response the API cannot trust. A
@@ -538,6 +598,16 @@ func secretRef(selector string) (*managementv1.SecretRef, bool) {
 	return &managementv1.SecretRef{Ref: &managementv1.SecretRef_Name{Name: name}}, true
 }
 
+// secretMatchesRef reports whether the backend answered for the secret the
+// selector named. A name selector is already canonical.
+func secretMatchesRef(secret api.Secret, ref *managementv1.SecretRef) bool {
+	if secretID := ref.GetSecretId(); secretID != "" {
+		return secret.SecretID == secretID
+	}
+
+	return secret.Name == ref.GetName()
+}
+
 // secretMetadataValues copies an optional request metadata object into the map
 // the backend expects. An omitted object is an empty map, which is what an
 // omitted metadata means on create and what an explicit "{}" means on update.
@@ -552,9 +622,10 @@ func secretMetadataValues(metadata *api.SecretMetadata) map[string]string {
 	return values
 }
 
-// secretFromBackend converts a backend secret into the public one, defensively:
-// anything missing, non-canonical or out of range makes the whole response
-// unusable rather than a partially trusted answer.
+// secretFromBackend converts a backend secret into the public metadata,
+// defensively: anything missing, non-canonical or out of range makes the whole
+// response unusable rather than a partially trusted answer. It never copies a
+// placeholder.
 func secretFromBackend(secret *managementv1.Secret) (api.Secret, bool) {
 	if secret == nil {
 		return api.Secret{}, false
@@ -596,6 +667,18 @@ func secretFromBackend(secret *managementv1.Secret) (api.Secret, bool) {
 		CreatedAt:      createdAt,
 		UpdatedAt:      updatedAt,
 	}, true
+}
+
+// An older replica may omit the placeholder even for a protected secret.
+func secretPlaceholderMode(name, placeholder string) *bool {
+	switch {
+	case placeholder == secretsstore.LegacyPlaceholder(name):
+		return new(false)
+	case secretsstore.IsProtectedPlaceholder(placeholder):
+		return new(true)
+	default:
+		return nil
+	}
 }
 
 func secretTimestamp(timestamp *timestamppb.Timestamp) (time.Time, bool) {

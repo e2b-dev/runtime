@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
+	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 )
 
@@ -17,10 +18,11 @@ type reservationResult struct {
 
 // reservationError preserves api.APIError fields for cross-instance error propagation.
 type reservationError struct {
-	Message   string `json:"message"`
-	Code      int    `json:"code,omitempty"`
-	ClientMsg string `json:"client_msg,omitempty"`
-	ErrorCode string `json:"error_code,omitempty"`
+	Message   string                 `json:"message"`
+	Code      int                    `json:"code,omitempty"`
+	ClientMsg string                 `json:"client_msg,omitempty"`
+	ErrorCode string                 `json:"error_code,omitempty"`
+	Retryable apierrors.Retryability `json:"retryable,omitempty"`
 }
 
 func encodeResult(sbx sandboxtypes.Sandbox, err error) ([]byte, error) {
@@ -34,6 +36,7 @@ func encodeResult(sbx sandboxtypes.Sandbox, err error) ([]byte, error) {
 			re.Code = apiErr.Code
 			re.ClientMsg = apiErr.ClientMsg
 			re.ErrorCode = apiErr.ErrorCode
+			re.Retryable = apiErr.Retryable
 		}
 		result.Error = re
 	}
@@ -63,6 +66,7 @@ func reconstructError(re *reservationError) error {
 			Code:      re.Code,
 			ClientMsg: re.ClientMsg,
 			ErrorCode: re.ErrorCode,
+			Retryable: re.Retryable,
 			Err:       fmt.Errorf("%s", re.Message),
 		}
 	}

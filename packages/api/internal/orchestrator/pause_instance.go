@@ -29,6 +29,7 @@ type (
 	PauseQueueExhaustedError              = sandbox.PauseQueueExhaustedError
 	PauseRefusedCheckpointInProgressError = sandbox.PauseRefusedCheckpointInProgressError
 	PauseRefusedEnvdUnresponsiveError     = sandbox.PauseRefusedEnvdUnresponsiveError
+	PauseRefusedGuestPoweredOffError      = sandbox.PauseRefusedGuestPoweredOffError
 	PauseUnsupportedError                 = sandbox.PauseUnsupportedError
 )
 
@@ -48,6 +49,9 @@ func pauseRefusal(err error) error {
 	case codes.ResourceExhausted:
 		if isCheckpointInProgress(err) {
 			return PauseRefusedCheckpointInProgressError{}
+		}
+		if isGuestPoweredOff(err) {
+			return PauseRefusedGuestPoweredOffError{}
 		}
 		if isEnvdUnresponsive(err) {
 			return PauseRefusedEnvdUnresponsiveError{}
@@ -69,6 +73,8 @@ func pauseRefusalOf(err error) error {
 	switch {
 	case errors.Is(err, PauseRefusedCheckpointInProgressError{}):
 		return PauseRefusedCheckpointInProgressError{}
+	case errors.Is(err, PauseRefusedGuestPoweredOffError{}):
+		return PauseRefusedGuestPoweredOffError{}
 	case errors.Is(err, PauseRefusedEnvdUnresponsiveError{}):
 		return PauseRefusedEnvdUnresponsiveError{}
 	case errors.Is(err, PauseQueueExhaustedError{}):
@@ -208,7 +214,7 @@ func buildUpsertSnapshotParams(sbx sandbox.Sandbox, node *nodemanager.Node, curr
 		clusterID = &sbx.ClusterID
 	}
 
-	pausedTTL := pausedTTLSeconds(sbx.PausedTTL)
+	pausedTTL := PausedTTLSeconds(sbx.PausedTTL)
 
 	return queries.UpsertSnapshotParams{
 		// Used if there's no snapshot for this sandbox yet

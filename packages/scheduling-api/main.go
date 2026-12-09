@@ -18,11 +18,14 @@ import (
 	"google.golang.org/grpc/health"
 	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 
+	"github.com/e2b-dev/infra/packages/scheduling-api/internal/clusters"
 	"github.com/e2b-dev/infra/packages/scheduling-api/internal/config"
 	"github.com/e2b-dev/infra/packages/scheduling-api/internal/server"
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 	"github.com/e2b-dev/infra/packages/shared/pkg/factories"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	e2bgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc"
+	nodepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/node"
 	reservationpb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/reservation"
 	statepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/state"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -47,7 +50,7 @@ const (
 
 var (
 	commitSHA string
-	version   = "0.0.0" // x-release-please-version
+	version   = "0.31.0" // x-release-please-version
 )
 
 func main() {
@@ -98,6 +101,16 @@ func run() int {
 		drain = 0
 	}
 	log.Info(ctx, "starting "+serviceName, zap.String("commit_sha", commitSHA), zap.String("version", version))
+	featureFlags, err := featureflags.NewClient(cfg.DeploymentEnvironment, serviceName, version, featureflags.WithStartOnInitTimeout())
+	if err != nil {
+		log.Error(ctx, serviceName+" feature flags initialization failed", zap.Error(err))
+
+		return 1
+	}
+	defer func() {
+		_ = featureFlags.Close(context.WithoutCancel(ctx))
+	}()
+
 	redisClient, err := factories.NewRedisClient(ctx, factories.RedisConfig{
 		RedisURL:         cfg.InfraRedisURL,
 		RedisClusterURL:  cfg.InfraRedisClusterURL,
@@ -117,7 +130,7 @@ func run() int {
 		}
 	}()
 
-	if err := serve(ctx, cfg, tel, drain, redisClient); err != nil {
+	if err := serve(ctx, cfg, tel, featureFlags, drain, redisClient); err != nil {
 		log.Error(ctx, serviceName+" stopped with an error", zap.Error(err))
 
 		return 1
@@ -126,7 +139,7 @@ func run() int {
 	return 0
 }
 
-func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, drain time.Duration, redisClient redis.UniversalClient) error {
+func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, featureFlags *featureflags.Client, drain time.Duration, redisClient redis.UniversalClient) error {
 	proc, err := mtls.NewProcess(ctx, tel.MeterProvider, nil, logger.L())
 	if err != nil {
 		return err
@@ -134,6 +147,18 @@ func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, drain 
 	tlsConfig, err := config.ServerTLS(proc, cfg.TLS)
 	if err != nil {
 		return fmt.Errorf("gRPC TLS initialization failed: %w", err)
+	}
+	nodes, err := newNodeDiscovery(ctx, cfg, tel, featureFlags, proc)
+	if err != nil {
+		return err
+	}
+	// The handlers use the nodes until the gRPC server has stopped.
+	if nodes != nil {
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+			defer cancel()
+			nodes.close(closeCtx)
+		}()
 	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.GRPCAddress)
 	if err != nil {
@@ -159,13 +184,24 @@ func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, drain 
 	}()
 
 	reservations := reservationsredis.NewReservationStorage(redisClient, storage.Notifier())
-	grpcServer, healthServer, err := newServer(tel, tlsConfig, reservations, storage)
+	var nodePool *clusters.Pool
+	if nodes != nil {
+		nodePool = nodes.pool
+	}
+	grpcServer, healthServer, err := newServer(tel, tlsConfig, reservations, storage, nodePool)
 	if err != nil {
 		_ = listener.Close()
 
 		return fmt.Errorf("gRPC server initialization failed: %w", err)
 	}
 
+	if nodes != nil {
+		if err := nodes.start(ctx); err != nil {
+			_ = listener.Close()
+
+			return fmt.Errorf("node discovery start failed: %w", err)
+		}
+	}
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- grpcServer.Serve(listener) }()
 	logger.L().Info(ctx, serviceName+" gRPC listener is serving", zap.String("address", listener.Addr().String()))
@@ -198,8 +234,8 @@ func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, drain 
 	return serveErr
 }
 
-func newServer(tel *telemetry.Client, tlsConfig mtls.ServerConfig, reservations sandboxtypes.ReservationStorage, storage sandboxtypes.Storage) (*grpc.Server, *health.Server, error) {
-	grpcServer, err := server.New(tel, tlsConfig, reservations, storage)
+func newServer(tel *telemetry.Client, tlsConfig mtls.ServerConfig, reservations sandboxtypes.ReservationStorage, storage sandboxtypes.Storage, nodePool *clusters.Pool) (*grpc.Server, *health.Server, error) {
+	grpcServer, err := server.New(tel, tlsConfig, reservations, storage, nodePool)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -207,6 +243,7 @@ func newServer(tel *telemetry.Client, tlsConfig mtls.ServerConfig, reservations 
 	healthv1.RegisterHealthServer(grpcServer, healthServer)
 	healthServer.SetServingStatus(reservationpb.ReservationService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
 	healthServer.SetServingStatus(statepb.StateService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
+	healthServer.SetServingStatus(nodepb.NodeService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
 
 	return grpcServer, healthServer, nil
 }

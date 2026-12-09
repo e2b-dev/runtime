@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -13,25 +15,24 @@ import (
 	"google.golang.org/grpc/connectivity"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
-	"github.com/e2b-dev/infra/packages/shared/pkg/synchronization"
 )
 
-type credentialRefreshSource struct {
-	clustersSyncStore
-
-	rows    []Record
-	removes atomic.Int32
+type recordList struct {
+	mu      sync.Mutex
+	records []Record
 }
 
-// PoolRemove counts removals, so the tests can tell a cluster that was
-// swapped in place from one that was dropped and re-added.
-func (s *credentialRefreshSource) PoolRemove(ctx context.Context, cluster *Cluster) {
-	s.removes.Add(1)
-	s.clustersSyncStore.PoolRemove(ctx, cluster)
+func (l *recordList) set(records ...Record) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.records = records
 }
 
-func (s *credentialRefreshSource) SourceList(context.Context) ([]Record, error) {
-	return s.rows, nil
+func (l *recordList) list(context.Context) ([]Record, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return slices.Clone(l.records), nil
 }
 
 func TestClusterSynchronizationRefreshesRemoteCredential(t *testing.T) {
@@ -47,40 +48,40 @@ func TestClusterSynchronizationRefreshesRemoteCredential(t *testing.T) {
 	}}
 	endpoint := edge.start(t)
 	ctx, cancel := context.WithCancel(t.Context())
-	pool := newLifecycleTestPool(ctx, cancel)
+	records := &recordList{}
+	pool := newLifecycleTestPool(cancel, records.list)
 	t.Cleanup(func() { pool.Close(t.Context()) })
-	pool.store.activateCluster = func(cluster *Cluster, _ initialSyncMode) error {
-		return pool.activateCluster(ctx, cluster, syncOnNextTick)
-	}
-	source := &credentialRefreshSource{clustersSyncStore: pool.store, rows: []Record{{
-		ID: uuid.New(), Endpoint: endpoint, Token: "old-test-token",
-	}}}
-	syncer := synchronization.NewSynchronize("credential-refresh", "Credential refresh", source)
-	require.NoError(t, syncer.Sync(ctx))
-	old, ok := pool.clusters.Get(source.rows[0].ID.String())
+	record := Record{ID: uuid.New(), Endpoint: endpoint, Token: "old-test-token"}
+	records.set(record)
+	require.NoError(t, pool.clusters.Sync(ctx))
+	old, ok := pool.GetClusterById(record.ID)
 	require.True(t, ok)
 	require.NoError(t, old.SyncInstances(ctx))
 	require.Positive(t, oldRequests.Load())
 	instance, ok := old.instances.Get("svc-a")
 	require.True(t, ok, "the discovered instance joins over the shared connections")
-	require.NoError(t, syncer.Sync(ctx))
-	unchanged, _ := pool.clusters.Get(old.ID.String())
+	require.NoError(t, pool.clusters.Sync(ctx))
+	unchanged, _ := pool.GetClusterById(old.ID)
 	require.Same(t, old, unchanged)
 
-	source.rows[0].Token = "replacement-test-token"
+	record.Token = "replacement-test-token"
+	records.set(record)
 	// One round retires the old cluster, closing the connections its
 	// instances shared, and adds its replacement.
-	require.NoError(t, syncer.Sync(ctx))
+	require.NoError(t, pool.clusters.Sync(ctx))
 	require.Equal(t, connectivity.Shutdown, instance.GetClient().Connection.GetState())
-	replacement, ok := pool.clusters.Get(old.ID.String())
-	require.True(t, ok, "the cluster is never missing between rounds")
-	require.Zero(t, source.removes.Load(), "the changed cluster is swapped in place, never removed first")
+	replacement, ok := pool.GetClusterById(old.ID)
+	require.True(t, ok)
 	require.NotSame(t, old, replacement)
 	require.NoError(t, replacement.SyncInstances(ctx))
 	require.Positive(t, replacementRequests.Load())
+}
 
-	// Local discovery does not use the database edge credential.
-	require.True(t, source.SourceExists(ctx, []Record{{ID: consts.LocalClusterID, Token: "unused"}}, &Cluster{ID: consts.LocalClusterID}))
+// Local discovery does not use the database edge credential.
+func TestRecordUnchangedKeepsTheLocalCluster(t *testing.T) {
+	t.Parallel()
+
+	require.True(t, recordUnchanged(Record{ID: consts.LocalClusterID, Token: "unused"}, &Cluster{ID: consts.LocalClusterID}))
 }
 
 // A cluster that moves to a new domain keeps its credential but changes its
@@ -101,28 +102,24 @@ func TestClusterSynchronizationFollowsAMovedEndpoint(t *testing.T) {
 	}
 	oldServer, movedServer := serve(&oldRequests), serve(&movedRequests)
 	ctx, cancel := context.WithCancel(t.Context())
-	pool := newLifecycleTestPool(ctx, cancel)
+	records := &recordList{}
+	pool := newLifecycleTestPool(cancel, records.list)
 	t.Cleanup(func() { pool.Close(t.Context()) })
-	pool.store.activateCluster = func(cluster *Cluster, _ initialSyncMode) error {
-		return pool.activateCluster(ctx, cluster, syncOnNextTick)
-	}
 	oldDomain, movedDomain := "old.example.test", "moved.example.test"
-	source := &credentialRefreshSource{clustersSyncStore: pool.store, rows: []Record{{
-		ID: uuid.New(), Endpoint: strings.TrimPrefix(oldServer.URL, "http://"), Token: "test-token", SandboxProxyDomain: &oldDomain,
-	}}}
-	syncer := synchronization.NewSynchronize("endpoint-move", "Endpoint move", source)
-	require.NoError(t, syncer.Sync(ctx))
-	old, ok := pool.clusters.Get(source.rows[0].ID.String())
+	record := Record{ID: uuid.New(), Endpoint: strings.TrimPrefix(oldServer.URL, "http://"), Token: "test-token", SandboxProxyDomain: &oldDomain}
+	records.set(record)
+	require.NoError(t, pool.clusters.Sync(ctx))
+	old, ok := pool.GetClusterById(record.ID)
 	require.True(t, ok)
 	require.NoError(t, old.SyncInstances(ctx))
 	require.Positive(t, oldRequests.Load())
 
-	source.rows[0].Endpoint = strings.TrimPrefix(movedServer.URL, "http://")
-	source.rows[0].SandboxProxyDomain = &movedDomain
-	require.NoError(t, syncer.Sync(ctx))
-	moved, ok := pool.clusters.Get(old.ID.String())
-	require.True(t, ok, "one round replaces the moved cluster, with no round where it is missing")
-	require.Zero(t, source.removes.Load(), "the moved cluster is swapped in place, never removed first")
+	record.Endpoint = strings.TrimPrefix(movedServer.URL, "http://")
+	record.SandboxProxyDomain = &movedDomain
+	records.set(record)
+	require.NoError(t, pool.clusters.Sync(ctx))
+	moved, ok := pool.GetClusterById(old.ID)
+	require.True(t, ok)
 	require.NotSame(t, old, moved)
 	require.Equal(t, movedDomain, *moved.SandboxDomain)
 	require.NoError(t, moved.SyncInstances(ctx))

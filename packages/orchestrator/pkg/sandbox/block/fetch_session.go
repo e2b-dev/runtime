@@ -12,6 +12,10 @@ import (
 )
 
 type fetchSession struct {
+	// promote makes the rest of a background fetch of a node-local range a
+	// demand one, when a guest's read joins it. It is nil on every other
+	// session, and set before the session is published.
+	promote func()
 	// chunk is what we are fetching, can be >= 1 block. chunkOff/chunkLen are absolute offsets in U-space.
 	chunkOff int64
 	chunkLen int64

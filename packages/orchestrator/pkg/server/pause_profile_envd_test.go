@@ -87,8 +87,9 @@ func TestPause_PoweredOffGuestIsCapturedDiskOnlyWithoutTheProbe(t *testing.T) {
 	sbx := envdProbeSandbox(t, "sbx-poweroff-envd-allowed", 96)
 	answer := &envdAnswer{unreachable: true, begun: make(chan struct{})}
 	registerEnvd(t, sbx, answer)
+	exit := sbx.ExitSignalForTest()
 	require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
-	sbx.MarkExitedForTest(nil)
+	require.NoError(t, exit.SetSuccess())
 	sbx.HoldPoweredOff()
 
 	steps := &fakePauseSteps{}

@@ -62,6 +62,8 @@ func newJoinTestOrchestrator(t *testing.T, resizable bool) (*Orchestrator, *join
 
 	source := ldtestdata.DataSource()
 	source.Update(source.Flag(featureflags.ResizableTemplatesFlag.Key()).VariationForAll(resizable))
+	// Pinned off: its default follows ENVIRONMENT, and these tests expect a smaller size refused.
+	source.Update(source.Flag(featureflags.MemoryShrinkAtResumeFlag.Key()).VariationForAll(false))
 	signal := &joinSignal{waiting: make(chan string, 16)}
 	o := newCreateSandboxTestOrchestratorWrapping(t, redis_utils.SetupInstance(t), source,
 		func(r sandbox.ReservationStorage) sandbox.ReservationStorage {

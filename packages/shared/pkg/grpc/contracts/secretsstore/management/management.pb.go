@@ -172,9 +172,17 @@ type Secret struct {
 	// Version served when a reader does not name one. Always positive.
 	CurrentVersion int64 `protobuf:"varint,3,opt,name=current_version,json=currentVersion,proto3" json:"current_version,omitempty"`
 	// Customer metadata owned by the logical secret.
-	Metadata      map[string]string      `protobuf:"bytes,4,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
-	UpdatedAt     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	Metadata  map[string]string      `protobuf:"bytes,4,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	CreatedAt *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	UpdatedAt *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	// The complete string a sandbox request sends where the secret belongs.
+	// A secret created without a randomized placeholder answers with its name
+	// reference, "${e2b.secrets.<name>}". A secret created with one answers with
+	// the stored "${e2b.secrets.v2.<random>}" marker, which is a credential:
+	// only a request carrying it can have the value injected, and the name no
+	// longer selects the secret for injection. Set on create, get and update
+	// responses and on list entries when requested.
+	Placeholder   string `protobuf:"bytes,7,opt,name=placeholder,proto3" json:"placeholder,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -251,6 +259,13 @@ func (x *Secret) GetUpdatedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *Secret) GetPlaceholder() string {
+	if x != nil {
+		return x.Placeholder
+	}
+	return ""
+}
+
 // Wraps update metadata so omission can be distinguished from an explicitly
 // empty map, which clears the logical secret's metadata.
 type SecretMetadata struct {
@@ -309,8 +324,12 @@ type CreateSecretRequest struct {
 	// Live secrets the project may hold, as the caller resolved it for the
 	// project's plan. At least one; a create without it is refused.
 	ProjectSecretsLimit int32 `protobuf:"varint,5,opt,name=project_secrets_limit,json=projectSecretsLimit,proto3" json:"project_secrets_limit,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Stores a fresh randomized placeholder with the secret. The secret keeps
+	// that placeholder until it is deleted; no update changes it. False keeps
+	// the name reference as the placeholder.
+	RandomizedPlaceholder bool `protobuf:"varint,6,opt,name=randomized_placeholder,json=randomizedPlaceholder,proto3" json:"randomized_placeholder,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *CreateSecretRequest) Reset() {
@@ -378,6 +397,13 @@ func (x *CreateSecretRequest) GetProjectSecretsLimit() int32 {
 	return 0
 }
 
+func (x *CreateSecretRequest) GetRandomizedPlaceholder() bool {
+	if x != nil {
+		return x.RandomizedPlaceholder
+	}
+	return false
+}
+
 type CreateSecretResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Secret        *Secret                `protobuf:"bytes,1,opt,name=secret,proto3" json:"secret,omitempty"`
@@ -422,6 +448,131 @@ func (x *CreateSecretResponse) GetSecret() *Secret {
 	return nil
 }
 
+type CreateSecretWithRandomizedPlaceholderRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	ProjectId string                 `protobuf:"bytes,1,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
+	// Canonical name, unique within the project.
+	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	// Value of the first version.
+	Value []byte `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
+	// Customer metadata for the logical secret. Omission defaults to empty.
+	Metadata map[string]string `protobuf:"bytes,4,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Live secrets the project may hold, as the caller resolved it for the
+	// project's plan. At least one; a create without it is refused.
+	ProjectSecretsLimit int32 `protobuf:"varint,5,opt,name=project_secrets_limit,json=projectSecretsLimit,proto3" json:"project_secrets_limit,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *CreateSecretWithRandomizedPlaceholderRequest) Reset() {
+	*x = CreateSecretWithRandomizedPlaceholderRequest{}
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateSecretWithRandomizedPlaceholderRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateSecretWithRandomizedPlaceholderRequest) ProtoMessage() {}
+
+func (x *CreateSecretWithRandomizedPlaceholderRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateSecretWithRandomizedPlaceholderRequest.ProtoReflect.Descriptor instead.
+func (*CreateSecretWithRandomizedPlaceholderRequest) Descriptor() ([]byte, []int) {
+	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *CreateSecretWithRandomizedPlaceholderRequest) GetProjectId() string {
+	if x != nil {
+		return x.ProjectId
+	}
+	return ""
+}
+
+func (x *CreateSecretWithRandomizedPlaceholderRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *CreateSecretWithRandomizedPlaceholderRequest) GetValue() []byte {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
+func (x *CreateSecretWithRandomizedPlaceholderRequest) GetMetadata() map[string]string {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *CreateSecretWithRandomizedPlaceholderRequest) GetProjectSecretsLimit() int32 {
+	if x != nil {
+		return x.ProjectSecretsLimit
+	}
+	return 0
+}
+
+type CreateSecretWithRandomizedPlaceholderResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Secret        *Secret                `protobuf:"bytes,1,opt,name=secret,proto3" json:"secret,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateSecretWithRandomizedPlaceholderResponse) Reset() {
+	*x = CreateSecretWithRandomizedPlaceholderResponse{}
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateSecretWithRandomizedPlaceholderResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateSecretWithRandomizedPlaceholderResponse) ProtoMessage() {}
+
+func (x *CreateSecretWithRandomizedPlaceholderResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateSecretWithRandomizedPlaceholderResponse.ProtoReflect.Descriptor instead.
+func (*CreateSecretWithRandomizedPlaceholderResponse) Descriptor() ([]byte, []int) {
+	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *CreateSecretWithRandomizedPlaceholderResponse) GetSecret() *Secret {
+	if x != nil {
+		return x.Secret
+	}
+	return nil
+}
+
 type ListSecretsRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	ProjectId string                 `protobuf:"bytes,1,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
@@ -430,14 +581,16 @@ type ListSecretsRequest struct {
 	// Token returned by the previous page; unset for the first page.
 	NextToken string `protobuf:"bytes,3,opt,name=next_token,json=nextToken,proto3" json:"next_token,omitempty"`
 	// Exact-match metadata filter; every supplied pair must match.
-	Metadata      map[string]string `protobuf:"bytes,4,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Metadata map[string]string `protobuf:"bytes,4,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Set only for callers with write access to the project.
+	IncludePlaceholders bool `protobuf:"varint,5,opt,name=include_placeholders,json=includePlaceholders,proto3" json:"include_placeholders,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *ListSecretsRequest) Reset() {
 	*x = ListSecretsRequest{}
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[5]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -449,7 +602,7 @@ func (x *ListSecretsRequest) String() string {
 func (*ListSecretsRequest) ProtoMessage() {}
 
 func (x *ListSecretsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[5]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -462,7 +615,7 @@ func (x *ListSecretsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSecretsRequest.ProtoReflect.Descriptor instead.
 func (*ListSecretsRequest) Descriptor() ([]byte, []int) {
-	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{5}
+	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ListSecretsRequest) GetProjectId() string {
@@ -493,6 +646,13 @@ func (x *ListSecretsRequest) GetMetadata() map[string]string {
 	return nil
 }
 
+func (x *ListSecretsRequest) GetIncludePlaceholders() bool {
+	if x != nil {
+		return x.IncludePlaceholders
+	}
+	return false
+}
+
 type ListSecretsResponse struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Secrets []*Secret              `protobuf:"bytes,1,rep,name=secrets,proto3" json:"secrets,omitempty"`
@@ -504,7 +664,7 @@ type ListSecretsResponse struct {
 
 func (x *ListSecretsResponse) Reset() {
 	*x = ListSecretsResponse{}
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[6]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -516,7 +676,7 @@ func (x *ListSecretsResponse) String() string {
 func (*ListSecretsResponse) ProtoMessage() {}
 
 func (x *ListSecretsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[6]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -529,7 +689,7 @@ func (x *ListSecretsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSecretsResponse.ProtoReflect.Descriptor instead.
 func (*ListSecretsResponse) Descriptor() ([]byte, []int) {
-	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{6}
+	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ListSecretsResponse) GetSecrets() []*Secret {
@@ -556,7 +716,7 @@ type GetSecretRequest struct {
 
 func (x *GetSecretRequest) Reset() {
 	*x = GetSecretRequest{}
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[7]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -568,7 +728,7 @@ func (x *GetSecretRequest) String() string {
 func (*GetSecretRequest) ProtoMessage() {}
 
 func (x *GetSecretRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[7]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -581,7 +741,7 @@ func (x *GetSecretRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSecretRequest.ProtoReflect.Descriptor instead.
 func (*GetSecretRequest) Descriptor() ([]byte, []int) {
-	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{7}
+	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *GetSecretRequest) GetProjectId() string {
@@ -607,7 +767,7 @@ type GetSecretResponse struct {
 
 func (x *GetSecretResponse) Reset() {
 	*x = GetSecretResponse{}
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[8]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -619,7 +779,7 @@ func (x *GetSecretResponse) String() string {
 func (*GetSecretResponse) ProtoMessage() {}
 
 func (x *GetSecretResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[8]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -632,7 +792,7 @@ func (x *GetSecretResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSecretResponse.ProtoReflect.Descriptor instead.
 func (*GetSecretResponse) Descriptor() ([]byte, []int) {
-	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{8}
+	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *GetSecretResponse) GetSecret() *Secret {
@@ -657,7 +817,7 @@ type UpdateSecretRequest struct {
 
 func (x *UpdateSecretRequest) Reset() {
 	*x = UpdateSecretRequest{}
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[9]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -669,7 +829,7 @@ func (x *UpdateSecretRequest) String() string {
 func (*UpdateSecretRequest) ProtoMessage() {}
 
 func (x *UpdateSecretRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[9]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -682,7 +842,7 @@ func (x *UpdateSecretRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateSecretRequest.ProtoReflect.Descriptor instead.
 func (*UpdateSecretRequest) Descriptor() ([]byte, []int) {
-	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{9}
+	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *UpdateSecretRequest) GetProjectId() string {
@@ -722,7 +882,7 @@ type UpdateSecretResponse struct {
 
 func (x *UpdateSecretResponse) Reset() {
 	*x = UpdateSecretResponse{}
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[10]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -734,7 +894,7 @@ func (x *UpdateSecretResponse) String() string {
 func (*UpdateSecretResponse) ProtoMessage() {}
 
 func (x *UpdateSecretResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[10]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -747,7 +907,7 @@ func (x *UpdateSecretResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateSecretResponse.ProtoReflect.Descriptor instead.
 func (*UpdateSecretResponse) Descriptor() ([]byte, []int) {
-	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{10}
+	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *UpdateSecretResponse) GetSecret() *Secret {
@@ -767,7 +927,7 @@ type DeleteSecretRequest struct {
 
 func (x *DeleteSecretRequest) Reset() {
 	*x = DeleteSecretRequest{}
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[11]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -779,7 +939,7 @@ func (x *DeleteSecretRequest) String() string {
 func (*DeleteSecretRequest) ProtoMessage() {}
 
 func (x *DeleteSecretRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[11]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -792,7 +952,7 @@ func (x *DeleteSecretRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSecretRequest.ProtoReflect.Descriptor instead.
 func (*DeleteSecretRequest) Descriptor() ([]byte, []int) {
-	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{11}
+	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *DeleteSecretRequest) GetProjectId() string {
@@ -817,7 +977,7 @@ type DeleteSecretResponse struct {
 
 func (x *DeleteSecretResponse) Reset() {
 	*x = DeleteSecretResponse{}
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[12]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -829,7 +989,7 @@ func (x *DeleteSecretResponse) String() string {
 func (*DeleteSecretResponse) ProtoMessage() {}
 
 func (x *DeleteSecretResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[12]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -842,7 +1002,7 @@ func (x *DeleteSecretResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSecretResponse.ProtoReflect.Descriptor instead.
 func (*DeleteSecretResponse) Descriptor() ([]byte, []int) {
-	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{12}
+	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{14}
 }
 
 type ManagementErrorDetail struct {
@@ -858,7 +1018,7 @@ type ManagementErrorDetail struct {
 
 func (x *ManagementErrorDetail) Reset() {
 	*x = ManagementErrorDetail{}
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[13]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -870,7 +1030,7 @@ func (x *ManagementErrorDetail) String() string {
 func (*ManagementErrorDetail) ProtoMessage() {}
 
 func (x *ManagementErrorDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[13]
+	mi := &file_e2b_secretsstore_management_v1_management_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -883,7 +1043,7 @@ func (x *ManagementErrorDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ManagementErrorDetail.ProtoReflect.Descriptor instead.
 func (*ManagementErrorDetail) Descriptor() ([]byte, []int) {
-	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{13}
+	return file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *ManagementErrorDetail) GetReason() ManagementErrorReason {
@@ -908,7 +1068,7 @@ const file_e2b_secretsstore_management_v1_management_proto_rawDesc = "" +
 	"\tSecretRef\x12\x1d\n" +
 	"\tsecret_id\x18\x01 \x01(\tH\x00R\bsecretId\x12\x14\n" +
 	"\x04name\x18\x02 \x01(\tH\x00R\x04nameB\x05\n" +
-	"\x03ref\"\xe7\x02\n" +
+	"\x03ref\"\x89\x03\n" +
 	"\x06Secret\x12\x1b\n" +
 	"\tsecret_id\x18\x01 \x01(\tR\bsecretId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12'\n" +
@@ -917,7 +1077,8 @@ const file_e2b_secretsstore_management_v1_management_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
-	"updated_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x1a;\n" +
+	"updated_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12 \n" +
+	"\vplaceholder\x18\a \x01(\tR\vplaceholder\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9f\x01\n" +
@@ -925,26 +1086,40 @@ const file_e2b_secretsstore_management_v1_management_proto_rawDesc = "" +
 	"\x06values\x18\x01 \x03(\v2:.e2b.secretsstore.management.v1.SecretMetadata.ValuesEntryR\x06values\x1a9\n" +
 	"\vValuesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xae\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xe5\x02\n" +
 	"\x13CreateSecretRequest\x12\x1d\n" +
 	"\n" +
 	"project_id\x18\x01 \x01(\tR\tprojectId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x14\n" +
 	"\x05value\x18\x03 \x01(\fR\x05value\x12]\n" +
 	"\bmetadata\x18\x04 \x03(\v2A.e2b.secretsstore.management.v1.CreateSecretRequest.MetadataEntryR\bmetadata\x122\n" +
-	"\x15project_secrets_limit\x18\x05 \x01(\x05R\x13projectSecretsLimit\x1a;\n" +
+	"\x15project_secrets_limit\x18\x05 \x01(\x05R\x13projectSecretsLimit\x125\n" +
+	"\x16randomized_placeholder\x18\x06 \x01(\bR\x15randomizedPlaceholder\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"V\n" +
 	"\x14CreateSecretResponse\x12>\n" +
-	"\x06secret\x18\x01 \x01(\v2&.e2b.secretsstore.management.v1.SecretR\x06secret\"\x83\x02\n" +
+	"\x06secret\x18\x01 \x01(\v2&.e2b.secretsstore.management.v1.SecretR\x06secret\"\xe0\x02\n" +
+	",CreateSecretWithRandomizedPlaceholderRequest\x12\x1d\n" +
+	"\n" +
+	"project_id\x18\x01 \x01(\tR\tprojectId\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x14\n" +
+	"\x05value\x18\x03 \x01(\fR\x05value\x12v\n" +
+	"\bmetadata\x18\x04 \x03(\v2Z.e2b.secretsstore.management.v1.CreateSecretWithRandomizedPlaceholderRequest.MetadataEntryR\bmetadata\x122\n" +
+	"\x15project_secrets_limit\x18\x05 \x01(\x05R\x13projectSecretsLimit\x1a;\n" +
+	"\rMetadataEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"o\n" +
+	"-CreateSecretWithRandomizedPlaceholderResponse\x12>\n" +
+	"\x06secret\x18\x01 \x01(\v2&.e2b.secretsstore.management.v1.SecretR\x06secret\"\xb6\x02\n" +
 	"\x12ListSecretsRequest\x12\x1d\n" +
 	"\n" +
 	"project_id\x18\x01 \x01(\tR\tprojectId\x12\x14\n" +
 	"\x05limit\x18\x02 \x01(\x05R\x05limit\x12\x1d\n" +
 	"\n" +
 	"next_token\x18\x03 \x01(\tR\tnextToken\x12\\\n" +
-	"\bmetadata\x18\x04 \x03(\v2@.e2b.secretsstore.management.v1.ListSecretsRequest.MetadataEntryR\bmetadata\x1a;\n" +
+	"\bmetadata\x18\x04 \x03(\v2@.e2b.secretsstore.management.v1.ListSecretsRequest.MetadataEntryR\bmetadata\x121\n" +
+	"\x14include_placeholders\x18\x05 \x01(\bR\x13includePlaceholders\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"v\n" +
@@ -977,9 +1152,10 @@ const file_e2b_secretsstore_management_v1_management_proto_rawDesc = "" +
 	"\x15ManagementErrorReason\x12'\n" +
 	"#MANAGEMENT_ERROR_REASON_UNSPECIFIED\x10\x00\x120\n" +
 	",MANAGEMENT_ERROR_REASON_SECRET_LIMIT_REACHED\x10\x01\x12+\n" +
-	"'MANAGEMENT_ERROR_REASON_VALUE_TOO_LARGE\x10\x022\xf4\x04\n" +
+	"'MANAGEMENT_ERROR_REASON_VALUE_TOO_LARGE\x10\x022\xbb\x06\n" +
 	"\x17SecretManagementService\x12y\n" +
-	"\fCreateSecret\x123.e2b.secretsstore.management.v1.CreateSecretRequest\x1a4.e2b.secretsstore.management.v1.CreateSecretResponse\x12v\n" +
+	"\fCreateSecret\x123.e2b.secretsstore.management.v1.CreateSecretRequest\x1a4.e2b.secretsstore.management.v1.CreateSecretResponse\x12\xc4\x01\n" +
+	"%CreateSecretWithRandomizedPlaceholder\x12L.e2b.secretsstore.management.v1.CreateSecretWithRandomizedPlaceholderRequest\x1aM.e2b.secretsstore.management.v1.CreateSecretWithRandomizedPlaceholderResponse\x12v\n" +
 	"\vListSecrets\x122.e2b.secretsstore.management.v1.ListSecretsRequest\x1a3.e2b.secretsstore.management.v1.ListSecretsResponse\x12p\n" +
 	"\tGetSecret\x120.e2b.secretsstore.management.v1.GetSecretRequest\x1a1.e2b.secretsstore.management.v1.GetSecretResponse\x12y\n" +
 	"\fUpdateSecret\x123.e2b.secretsstore.management.v1.UpdateSecretRequest\x1a4.e2b.secretsstore.management.v1.UpdateSecretResponse\x12y\n" +
@@ -998,60 +1174,67 @@ func file_e2b_secretsstore_management_v1_management_proto_rawDescGZIP() []byte {
 }
 
 var file_e2b_secretsstore_management_v1_management_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_e2b_secretsstore_management_v1_management_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
+var file_e2b_secretsstore_management_v1_management_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
 var file_e2b_secretsstore_management_v1_management_proto_goTypes = []any{
-	(ManagementErrorReason)(0),    // 0: e2b.secretsstore.management.v1.ManagementErrorReason
-	(*SecretRef)(nil),             // 1: e2b.secretsstore.management.v1.SecretRef
-	(*Secret)(nil),                // 2: e2b.secretsstore.management.v1.Secret
-	(*SecretMetadata)(nil),        // 3: e2b.secretsstore.management.v1.SecretMetadata
-	(*CreateSecretRequest)(nil),   // 4: e2b.secretsstore.management.v1.CreateSecretRequest
-	(*CreateSecretResponse)(nil),  // 5: e2b.secretsstore.management.v1.CreateSecretResponse
-	(*ListSecretsRequest)(nil),    // 6: e2b.secretsstore.management.v1.ListSecretsRequest
-	(*ListSecretsResponse)(nil),   // 7: e2b.secretsstore.management.v1.ListSecretsResponse
-	(*GetSecretRequest)(nil),      // 8: e2b.secretsstore.management.v1.GetSecretRequest
-	(*GetSecretResponse)(nil),     // 9: e2b.secretsstore.management.v1.GetSecretResponse
-	(*UpdateSecretRequest)(nil),   // 10: e2b.secretsstore.management.v1.UpdateSecretRequest
-	(*UpdateSecretResponse)(nil),  // 11: e2b.secretsstore.management.v1.UpdateSecretResponse
-	(*DeleteSecretRequest)(nil),   // 12: e2b.secretsstore.management.v1.DeleteSecretRequest
-	(*DeleteSecretResponse)(nil),  // 13: e2b.secretsstore.management.v1.DeleteSecretResponse
-	(*ManagementErrorDetail)(nil), // 14: e2b.secretsstore.management.v1.ManagementErrorDetail
-	nil,                           // 15: e2b.secretsstore.management.v1.Secret.MetadataEntry
-	nil,                           // 16: e2b.secretsstore.management.v1.SecretMetadata.ValuesEntry
-	nil,                           // 17: e2b.secretsstore.management.v1.CreateSecretRequest.MetadataEntry
-	nil,                           // 18: e2b.secretsstore.management.v1.ListSecretsRequest.MetadataEntry
-	(*timestamppb.Timestamp)(nil), // 19: google.protobuf.Timestamp
+	(ManagementErrorReason)(0),                            // 0: e2b.secretsstore.management.v1.ManagementErrorReason
+	(*SecretRef)(nil),                                     // 1: e2b.secretsstore.management.v1.SecretRef
+	(*Secret)(nil),                                        // 2: e2b.secretsstore.management.v1.Secret
+	(*SecretMetadata)(nil),                                // 3: e2b.secretsstore.management.v1.SecretMetadata
+	(*CreateSecretRequest)(nil),                           // 4: e2b.secretsstore.management.v1.CreateSecretRequest
+	(*CreateSecretResponse)(nil),                          // 5: e2b.secretsstore.management.v1.CreateSecretResponse
+	(*CreateSecretWithRandomizedPlaceholderRequest)(nil),  // 6: e2b.secretsstore.management.v1.CreateSecretWithRandomizedPlaceholderRequest
+	(*CreateSecretWithRandomizedPlaceholderResponse)(nil), // 7: e2b.secretsstore.management.v1.CreateSecretWithRandomizedPlaceholderResponse
+	(*ListSecretsRequest)(nil),                            // 8: e2b.secretsstore.management.v1.ListSecretsRequest
+	(*ListSecretsResponse)(nil),                           // 9: e2b.secretsstore.management.v1.ListSecretsResponse
+	(*GetSecretRequest)(nil),                              // 10: e2b.secretsstore.management.v1.GetSecretRequest
+	(*GetSecretResponse)(nil),                             // 11: e2b.secretsstore.management.v1.GetSecretResponse
+	(*UpdateSecretRequest)(nil),                           // 12: e2b.secretsstore.management.v1.UpdateSecretRequest
+	(*UpdateSecretResponse)(nil),                          // 13: e2b.secretsstore.management.v1.UpdateSecretResponse
+	(*DeleteSecretRequest)(nil),                           // 14: e2b.secretsstore.management.v1.DeleteSecretRequest
+	(*DeleteSecretResponse)(nil),                          // 15: e2b.secretsstore.management.v1.DeleteSecretResponse
+	(*ManagementErrorDetail)(nil),                         // 16: e2b.secretsstore.management.v1.ManagementErrorDetail
+	nil,                                                   // 17: e2b.secretsstore.management.v1.Secret.MetadataEntry
+	nil,                                                   // 18: e2b.secretsstore.management.v1.SecretMetadata.ValuesEntry
+	nil,                                                   // 19: e2b.secretsstore.management.v1.CreateSecretRequest.MetadataEntry
+	nil,                                                   // 20: e2b.secretsstore.management.v1.CreateSecretWithRandomizedPlaceholderRequest.MetadataEntry
+	nil,                                                   // 21: e2b.secretsstore.management.v1.ListSecretsRequest.MetadataEntry
+	(*timestamppb.Timestamp)(nil),                         // 22: google.protobuf.Timestamp
 }
 var file_e2b_secretsstore_management_v1_management_proto_depIdxs = []int32{
-	15, // 0: e2b.secretsstore.management.v1.Secret.metadata:type_name -> e2b.secretsstore.management.v1.Secret.MetadataEntry
-	19, // 1: e2b.secretsstore.management.v1.Secret.created_at:type_name -> google.protobuf.Timestamp
-	19, // 2: e2b.secretsstore.management.v1.Secret.updated_at:type_name -> google.protobuf.Timestamp
-	16, // 3: e2b.secretsstore.management.v1.SecretMetadata.values:type_name -> e2b.secretsstore.management.v1.SecretMetadata.ValuesEntry
-	17, // 4: e2b.secretsstore.management.v1.CreateSecretRequest.metadata:type_name -> e2b.secretsstore.management.v1.CreateSecretRequest.MetadataEntry
+	17, // 0: e2b.secretsstore.management.v1.Secret.metadata:type_name -> e2b.secretsstore.management.v1.Secret.MetadataEntry
+	22, // 1: e2b.secretsstore.management.v1.Secret.created_at:type_name -> google.protobuf.Timestamp
+	22, // 2: e2b.secretsstore.management.v1.Secret.updated_at:type_name -> google.protobuf.Timestamp
+	18, // 3: e2b.secretsstore.management.v1.SecretMetadata.values:type_name -> e2b.secretsstore.management.v1.SecretMetadata.ValuesEntry
+	19, // 4: e2b.secretsstore.management.v1.CreateSecretRequest.metadata:type_name -> e2b.secretsstore.management.v1.CreateSecretRequest.MetadataEntry
 	2,  // 5: e2b.secretsstore.management.v1.CreateSecretResponse.secret:type_name -> e2b.secretsstore.management.v1.Secret
-	18, // 6: e2b.secretsstore.management.v1.ListSecretsRequest.metadata:type_name -> e2b.secretsstore.management.v1.ListSecretsRequest.MetadataEntry
-	2,  // 7: e2b.secretsstore.management.v1.ListSecretsResponse.secrets:type_name -> e2b.secretsstore.management.v1.Secret
-	1,  // 8: e2b.secretsstore.management.v1.GetSecretRequest.secret:type_name -> e2b.secretsstore.management.v1.SecretRef
-	2,  // 9: e2b.secretsstore.management.v1.GetSecretResponse.secret:type_name -> e2b.secretsstore.management.v1.Secret
-	1,  // 10: e2b.secretsstore.management.v1.UpdateSecretRequest.secret:type_name -> e2b.secretsstore.management.v1.SecretRef
-	3,  // 11: e2b.secretsstore.management.v1.UpdateSecretRequest.metadata:type_name -> e2b.secretsstore.management.v1.SecretMetadata
-	2,  // 12: e2b.secretsstore.management.v1.UpdateSecretResponse.secret:type_name -> e2b.secretsstore.management.v1.Secret
-	1,  // 13: e2b.secretsstore.management.v1.DeleteSecretRequest.secret:type_name -> e2b.secretsstore.management.v1.SecretRef
-	0,  // 14: e2b.secretsstore.management.v1.ManagementErrorDetail.reason:type_name -> e2b.secretsstore.management.v1.ManagementErrorReason
-	4,  // 15: e2b.secretsstore.management.v1.SecretManagementService.CreateSecret:input_type -> e2b.secretsstore.management.v1.CreateSecretRequest
-	6,  // 16: e2b.secretsstore.management.v1.SecretManagementService.ListSecrets:input_type -> e2b.secretsstore.management.v1.ListSecretsRequest
-	8,  // 17: e2b.secretsstore.management.v1.SecretManagementService.GetSecret:input_type -> e2b.secretsstore.management.v1.GetSecretRequest
-	10, // 18: e2b.secretsstore.management.v1.SecretManagementService.UpdateSecret:input_type -> e2b.secretsstore.management.v1.UpdateSecretRequest
-	12, // 19: e2b.secretsstore.management.v1.SecretManagementService.DeleteSecret:input_type -> e2b.secretsstore.management.v1.DeleteSecretRequest
-	5,  // 20: e2b.secretsstore.management.v1.SecretManagementService.CreateSecret:output_type -> e2b.secretsstore.management.v1.CreateSecretResponse
-	7,  // 21: e2b.secretsstore.management.v1.SecretManagementService.ListSecrets:output_type -> e2b.secretsstore.management.v1.ListSecretsResponse
-	9,  // 22: e2b.secretsstore.management.v1.SecretManagementService.GetSecret:output_type -> e2b.secretsstore.management.v1.GetSecretResponse
-	11, // 23: e2b.secretsstore.management.v1.SecretManagementService.UpdateSecret:output_type -> e2b.secretsstore.management.v1.UpdateSecretResponse
-	13, // 24: e2b.secretsstore.management.v1.SecretManagementService.DeleteSecret:output_type -> e2b.secretsstore.management.v1.DeleteSecretResponse
-	20, // [20:25] is the sub-list for method output_type
-	15, // [15:20] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	20, // 6: e2b.secretsstore.management.v1.CreateSecretWithRandomizedPlaceholderRequest.metadata:type_name -> e2b.secretsstore.management.v1.CreateSecretWithRandomizedPlaceholderRequest.MetadataEntry
+	2,  // 7: e2b.secretsstore.management.v1.CreateSecretWithRandomizedPlaceholderResponse.secret:type_name -> e2b.secretsstore.management.v1.Secret
+	21, // 8: e2b.secretsstore.management.v1.ListSecretsRequest.metadata:type_name -> e2b.secretsstore.management.v1.ListSecretsRequest.MetadataEntry
+	2,  // 9: e2b.secretsstore.management.v1.ListSecretsResponse.secrets:type_name -> e2b.secretsstore.management.v1.Secret
+	1,  // 10: e2b.secretsstore.management.v1.GetSecretRequest.secret:type_name -> e2b.secretsstore.management.v1.SecretRef
+	2,  // 11: e2b.secretsstore.management.v1.GetSecretResponse.secret:type_name -> e2b.secretsstore.management.v1.Secret
+	1,  // 12: e2b.secretsstore.management.v1.UpdateSecretRequest.secret:type_name -> e2b.secretsstore.management.v1.SecretRef
+	3,  // 13: e2b.secretsstore.management.v1.UpdateSecretRequest.metadata:type_name -> e2b.secretsstore.management.v1.SecretMetadata
+	2,  // 14: e2b.secretsstore.management.v1.UpdateSecretResponse.secret:type_name -> e2b.secretsstore.management.v1.Secret
+	1,  // 15: e2b.secretsstore.management.v1.DeleteSecretRequest.secret:type_name -> e2b.secretsstore.management.v1.SecretRef
+	0,  // 16: e2b.secretsstore.management.v1.ManagementErrorDetail.reason:type_name -> e2b.secretsstore.management.v1.ManagementErrorReason
+	4,  // 17: e2b.secretsstore.management.v1.SecretManagementService.CreateSecret:input_type -> e2b.secretsstore.management.v1.CreateSecretRequest
+	6,  // 18: e2b.secretsstore.management.v1.SecretManagementService.CreateSecretWithRandomizedPlaceholder:input_type -> e2b.secretsstore.management.v1.CreateSecretWithRandomizedPlaceholderRequest
+	8,  // 19: e2b.secretsstore.management.v1.SecretManagementService.ListSecrets:input_type -> e2b.secretsstore.management.v1.ListSecretsRequest
+	10, // 20: e2b.secretsstore.management.v1.SecretManagementService.GetSecret:input_type -> e2b.secretsstore.management.v1.GetSecretRequest
+	12, // 21: e2b.secretsstore.management.v1.SecretManagementService.UpdateSecret:input_type -> e2b.secretsstore.management.v1.UpdateSecretRequest
+	14, // 22: e2b.secretsstore.management.v1.SecretManagementService.DeleteSecret:input_type -> e2b.secretsstore.management.v1.DeleteSecretRequest
+	5,  // 23: e2b.secretsstore.management.v1.SecretManagementService.CreateSecret:output_type -> e2b.secretsstore.management.v1.CreateSecretResponse
+	7,  // 24: e2b.secretsstore.management.v1.SecretManagementService.CreateSecretWithRandomizedPlaceholder:output_type -> e2b.secretsstore.management.v1.CreateSecretWithRandomizedPlaceholderResponse
+	9,  // 25: e2b.secretsstore.management.v1.SecretManagementService.ListSecrets:output_type -> e2b.secretsstore.management.v1.ListSecretsResponse
+	11, // 26: e2b.secretsstore.management.v1.SecretManagementService.GetSecret:output_type -> e2b.secretsstore.management.v1.GetSecretResponse
+	13, // 27: e2b.secretsstore.management.v1.SecretManagementService.UpdateSecret:output_type -> e2b.secretsstore.management.v1.UpdateSecretResponse
+	15, // 28: e2b.secretsstore.management.v1.SecretManagementService.DeleteSecret:output_type -> e2b.secretsstore.management.v1.DeleteSecretResponse
+	23, // [23:29] is the sub-list for method output_type
+	17, // [17:23] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_e2b_secretsstore_management_v1_management_proto_init() }
@@ -1069,7 +1252,7 @@ func file_e2b_secretsstore_management_v1_management_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_e2b_secretsstore_management_v1_management_proto_rawDesc), len(file_e2b_secretsstore_management_v1_management_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   18,
+			NumMessages:   21,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

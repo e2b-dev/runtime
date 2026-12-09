@@ -31,7 +31,7 @@ func TestTemplateBuildStatusLogsStayEmptyWithoutABuildVersion(t *testing.T) {
 	require.NoError(t, db.SqlcClient.FinishTemplateBuild(t.Context(), queries.FinishTemplateBuildParams{
 		BuildID: buildID, StatusGroup: dbtypes.BuildStatusGroupReady,
 	}))
-	store.clusters = clusters.NewTestPool(clusters.NewCluster(consts.LocalClusterID, nil, "", nil, nil, &originalClusterLogs{}))
+	store.clusters = clusters.NewTestPool(clusters.NewCluster(consts.LocalClusterID, nil, "", nil, &originalClusterLogs{}))
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)

@@ -15,8 +15,10 @@ import (
 	"github.com/e2b-dev/infra/packages/envd/internal/utils"
 )
 
+// MMDSAddress is where the hypervisor's metadata service answers inside the guest.
+const MMDSAddress = "169.254.169.254"
+
 const (
-	mmdsDefaultAddress  = "169.254.169.254"
 	mmdsTokenExpiration = 60 * time.Second
 
 	mmdsAccessTokenRequestClientTimeout = 10 * time.Second
@@ -53,7 +55,7 @@ func (opts *MMDSOpts) AddOptsToJSON(jsonLogs []byte) ([]byte, error) {
 }
 
 func getMMDSToken(ctx context.Context, client *http.Client) (string, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://"+mmdsDefaultAddress+"/latest/api/token", &bytes.Buffer{})
+	request, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://"+MMDSAddress+"/latest/api/token", &bytes.Buffer{})
 	if err != nil {
 		return "", err
 	}
@@ -81,7 +83,7 @@ func getMMDSToken(ctx context.Context, client *http.Client) (string, error) {
 }
 
 func getMMDSOpts(ctx context.Context, client *http.Client, token string) (*MMDSOpts, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+mmdsDefaultAddress, &bytes.Buffer{})
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+MMDSAddress, &bytes.Buffer{})
 	if err != nil {
 		return nil, err
 	}

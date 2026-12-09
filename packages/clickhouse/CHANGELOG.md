@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.31.0 (2026-12-03)
+
+
+### Features
+
+* **clickhouse:** let a flag set the async insert flush interval per writer (6f9be99)
+* **clickhouse:** report why a batch insert failed (2f1e731)
+* **clickhouse:** write held guest memory on sandbox host stats rows (79cb42b)
+
+
+### Bug Fixes
+
+* **deps:** update go-redis to v9.24.0 (5c9d15a)
+* **deps:** update module github.com/launchdarkly/go-sdk-common/v3 to v3.6.0 (8a9edbb)
+* **deps:** update module github.com/launchdarkly/go-server-sdk/v7 to v7.23.0 (5c28b7d)
+* **deps:** update module github.com/pressly/goose/v3 to v3.30.2 (7926c46)
+
+
+### Performance Improvements
+
+* **api:** scope build log reads to the template's team (241387f)
+
+
+### Code Refactoring
+
+* **logs:** query Loki over HTTP with our own client (3267386)
+
+
+### Miscellaneous Chores
+
+* **deps:** update module github.com/go-swagger/go-swagger to v0.36.8 (a0fd9d7)
+
 ## 0.30.0 (2026-11-06)
 
 

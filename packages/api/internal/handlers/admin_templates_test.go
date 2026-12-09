@@ -126,53 +126,6 @@ func TestDeleteUnstableAdminTemplatesAliasesAliasID_RemovesOnlyAliasesWithoutNam
 	assert.Equal(t, http.StatusNotFound, recorder.Code, "already removed")
 }
 
-func TestGetUnstableAdminTemplatesAliases_FindsByTemplateIDOrAliasInAnyNamespace(t *testing.T) {
-	t.Parallel()
-
-	store, testDB := newAdminTemplatesTestStore(t)
-	ctx := t.Context()
-	teamID := testutils.CreateTestTeam(t, testDB)
-	otherTeamID := testutils.CreateTestTeam(t, testDB)
-
-	byID := testutils.CreateTestTemplate(t, testDB, teamID)
-	testutils.CreateTestTemplateAliasWithName(t, testDB, byID, "zeta", new("acme"))
-	testutils.CreateTestTemplateAliasWithName(t, testDB, byID, "alpha", nil)
-	sharedName := testutils.CreateTestTemplate(t, testDB, otherTeamID)
-	testutils.CreateTestTemplateAliasWithName(t, testDB, sharedName, "worker", new("other"))
-	sharedNameToo := testutils.CreateTestTemplate(t, testDB, teamID)
-	testutils.CreateTestTemplateAliasWithName(t, testDB, sharedNameToo, "worker", new("acme"))
-	deleted := testutils.CreateTestTemplate(t, testDB, teamID)
-	testutils.CreateTestTemplateAliasWithName(t, testDB, deleted, "worker", new("third"))
-	softDeleteTestTemplate(t, ctx, testDB, deleted)
-
-	results := callAdminAliasSearch(t, store, api.GetUnstableAdminTemplatesAliasesParams{Search: byID})
-	require.Len(t, results, 1)
-	assert.Equal(t, teamID, results[0].Team.Id)
-	require.Len(t, results[0].Aliases, 2)
-	assert.Equal(t, "alpha", results[0].Aliases[0].Alias, "aliases without a namespace come first")
-	assert.Nil(t, results[0].Aliases[0].Namespace)
-	assert.Equal(t, "zeta", results[0].Aliases[1].Alias)
-
-	results = callAdminAliasSearch(t, store, api.GetUnstableAdminTemplatesAliasesParams{Search: "worker"})
-	got := make([]string, 0, len(results))
-	for _, result := range results {
-		got = append(got, result.TemplateID)
-	}
-	assert.ElementsMatch(t, []string{sharedName, sharedNameToo}, got, "every namespace, deleted templates left out")
-
-	limit := api.PaginationLimit(1)
-	recorder := serveAdminTemplates(t, http.MethodGet, "", func(c *gin.Context) {
-		store.GetUnstableAdminTemplatesAliases(c, api.GetUnstableAdminTemplatesAliasesParams{Search: "worker", Limit: &limit})
-	})
-	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-	token := recorder.Header().Get("X-Next-Token")
-	require.NotEmpty(t, token)
-	second := callAdminAliasSearch(t, store, api.GetUnstableAdminTemplatesAliasesParams{Search: "worker", Limit: &limit, NextToken: &token})
-	require.Len(t, second, 1)
-
-	assert.Empty(t, callAdminAliasSearch(t, store, api.GetUnstableAdminTemplatesAliasesParams{Search: "nothing-matches"}))
-}
-
 func TestAdminDefaultTemplates_AddUpdateRemove(t *testing.T) {
 	t.Parallel()
 
@@ -231,6 +184,8 @@ func TestGetUnstableAdminTemplatesLookup_ResolvesBuildTemplateIDAndNames(t *test
 	templateID := testutils.CreateTestTemplate(t, testDB, teamID)
 	testutils.CreateTestTemplateAliasWithName(t, testDB, templateID, "worker", new("acme"))
 	testutils.CreateTestTemplateAliasWithName(t, testDB, templateID, "promoted-worker", nil)
+	otherTemplateID := testutils.CreateTestTemplate(t, testDB, teamID)
+	testutils.CreateTestTemplateAliasWithName(t, testDB, otherTemplateID, "worker", new("other"))
 
 	baseTime := time.Date(2026, 5, 28, 10, 0, 0, 0, time.UTC)
 	buildID := insertTestBuild(t, ctx, testDB, templateID, dbtypes.BuildStatusGroupReady, 2, baseTime)
@@ -260,6 +215,16 @@ func TestGetUnstableAdminTemplatesLookup_ResolvesBuildTemplateIDAndNames(t *test
 			assert.Equal(t, teamID, lookup.Team.Id)
 			assert.NotEmpty(t, lookup.Team.Email)
 			assert.ElementsMatch(t, []string{"acme/worker", "promoted-worker"}, lookup.Names)
+			require.Len(t, lookup.Aliases, 2)
+			assert.Equal(t, "promoted-worker", lookup.Aliases[0].Alias)
+			assert.Nil(t, lookup.Aliases[0].Namespace)
+			assert.Equal(t, "worker", lookup.Aliases[1].Alias)
+			assert.Equal(t, new("acme"), lookup.Aliases[1].Namespace)
+			for _, alias := range lookup.Aliases {
+				assert.NotEqual(t, uuid.Nil, alias.Id)
+				assert.Equal(t, templateID, alias.TemplateID)
+				assert.True(t, alias.IsRenamable)
+			}
 			assert.False(t, lookup.IsSnapshot)
 			assert.Equal(t, tc.wantBuild, lookup.MatchedBuildID)
 			require.Len(t, lookup.Builds, 1)
@@ -323,20 +288,6 @@ func serveAdminTemplates(t *testing.T, method string, body string, handle func(*
 	ginCtx.Writer.WriteHeaderNow()
 
 	return recorder
-}
-
-func callAdminAliasSearch(t *testing.T, store *APIStore, params api.GetUnstableAdminTemplatesAliasesParams) []api.AdminTemplateAliases {
-	t.Helper()
-
-	recorder := serveAdminTemplates(t, http.MethodGet, "", func(c *gin.Context) {
-		store.GetUnstableAdminTemplatesAliases(c, params)
-	})
-	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-
-	var results []api.AdminTemplateAliases
-	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &results))
-
-	return results
 }
 
 func aliasIDByName(t *testing.T, testDB *testutils.Database, templateID, alias string) uuid.UUID {

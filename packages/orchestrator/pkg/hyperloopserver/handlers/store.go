@@ -26,27 +26,30 @@ type APIStore struct {
 	staleWarnLogger logger.Logger
 	sandboxes       *sandbox.Map
 
-	collectorClient http.Client
-	logWriteConfig  *featureflags.LogWriteConfigResolver
+	primaryClient  *http.Client
+	shadowClient   *http.Client
+	logWriteConfig *featureflags.LogWriteConfigResolver
 
 	// shadowInflight bounds concurrent shadow forwards (best-effort, non-blocking
 	// acquire; dropped when the resolved route limit is reached).
 	shadowInflight atomic.Int64
 }
 
-func NewHyperloopStore(logger logger.Logger, sandboxes *sandbox.Map, sandboxCollectorAddr string, featureFlags *featureflags.Client) *APIStore {
-	staleWarnLogger := logger.WithOptions(zap.WrapCore(func(core zapcore.Core) zapcore.Core {
+func NewHyperloopStore(l logger.Logger, sandboxes *sandbox.Map, sandboxCollectorAddr string, featureFlags *featureflags.Client) *APIStore {
+	staleWarnLogger := l.WithOptions(zap.WrapCore(func(core zapcore.Core) zapcore.Core {
 		return zapcore.NewSamplerWithOptions(core, staleLogWarningInterval, 1, 0)
 	}))
+	primary := logger.NewCollectorTransport()
+	// A slow POST must not make unrelated sandboxes wait for a connection.
+	primary.MaxConnsPerHost = 0
 
 	return &APIStore{
-		logger:          logger,
+		logger:          l,
 		staleWarnLogger: staleWarnLogger,
 		sandboxes:       sandboxes,
 
-		collectorClient: http.Client{
-			Timeout: CollectorExporterTimeout,
-		},
+		primaryClient:  &http.Client{Transport: primary, Timeout: CollectorExporterTimeout},
+		shadowClient:   &http.Client{Transport: logger.NewShadowCollectorTransport(), Timeout: CollectorExporterTimeout},
 		logWriteConfig: featureflags.NewLogWriteConfigResolver(featureFlags, featureflags.LogWriteDefaultsFromEnv(sandboxCollectorAddr)),
 	}
 }

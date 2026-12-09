@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"go.opentelemetry.io/otel/attribute"
@@ -104,6 +105,35 @@ const (
 var RateLimitV2Mode = NewStringFlag("rate-limit-v2-mode", APIGroupRateLimitDisabled)
 
 var RateLimitDeleteMode = NewStringFlag("rate-limit-delete-mode", APIGroupRateLimitDisabled)
+
+const (
+	PausedSandboxExpiryDisabled = "disabled"
+	PausedSandboxExpiryDryRun   = "dry_run"
+	PausedSandboxExpiryEnabled  = "enabled"
+)
+
+// PausedSandboxExpiryMode is what the API's expiry sweep does with a team's
+// expired paused sandboxes: nothing (disabled), log and count what it would
+// delete without touching them (dry_run), or soft-delete them (enabled).
+// Evaluated per team. Any other value reads as disabled. Turning it back to
+// disabled is the kill switch. PAUSED_SANDBOX_EXPIRY_MODE sets the fallback
+// where there is no LaunchDarkly.
+var PausedSandboxExpiryMode = NewStringFlag("paused-sandbox-expiry-mode", env.GetEnv("PAUSED_SANDBOX_EXPIRY_MODE", PausedSandboxExpiryDisabled))
+
+// PausedSandboxExpiryTuning tunes the expiry sweep without a deploy:
+//
+//	{"batchSize": 100, "concurrency": 8, "budgetSeconds": 195}
+//
+// batchSize (1 to 1000) is how many expired paused sandboxes a page read
+// returns, concurrency (1 to 64) how many of a page are handled at once, and
+// budgetSeconds (10 to 195) how long a run takes sandboxes before it stops and
+// leaves the rest to the next run; 195 keeps a run plus one last delete inside
+// its hard timeout. A missing or out-of-range field takes the API's
+// configured value (PAUSED_EXPIRY_BATCH_SIZE, PAUSED_EXPIRY_CONCURRENCY) or
+// the 195 s budget. Read once at the start of every run, with no team context.
+// The run interval stays PAUSED_EXPIRY_INTERVAL: River fixes periodic
+// schedules when the API starts.
+var PausedSandboxExpiryTuning = NewJSONFlag("paused-sandbox-expiry-tuning", ldvalue.Null())
 
 // SandboxPauseRateLimitFlag caps explicit pause requests per sandbox:
 //
@@ -426,6 +456,22 @@ var (
 	// PeerToPeerAsyncCheckpointFlag makes Checkpoint upload fire-and-forget instead
 	// of synchronous. Only safe to enable after PeerToPeerChunkTransferFlag is ON.
 	PeerToPeerAsyncCheckpointFlag = NewBoolFlag("peer-to-peer-async-checkpoint", false)
+	// MigrationCheckpointTransferMiBps limits all outgoing post-copy RAM and
+	// disk payloads on each source worker. A nonpositive value uses the default.
+	MigrationCheckpointTransferMiBps = NewIntFlag("migration-checkpoint-transfer-mibps", 200)
+	// MigrationCheckpointTransferBurstKiB is the maximum saved send credit per source worker.
+	MigrationCheckpointTransferBurstKiB = NewIntFlag("migration-checkpoint-transfer-burst-kib", 64)
+	// MigrationCheckpointTransferDemandReserveKiB leaves saved credit for an arriving demand read.
+	MigrationCheckpointTransferDemandReserveKiB = NewIntFlag("migration-checkpoint-transfer-demand-reserve-kib", 0)
+	// MigrationCheckpointReceiveMiBps limits all incoming post-copy RAM and
+	// disk payload ranges on each target worker. A nonpositive value leaves
+	// them unpaced.
+	MigrationCheckpointReceiveMiBps = NewIntFlag("migration-checkpoint-receive-mibps", 0)
+	// MigrationCheckpointHugepageFetch has a post-copy target fetch a memfile
+	// backed by hugepages a page at a time, and each page the background copy
+	// reads in one unpaced stream. Off, the target fetches 4 MiB chunks, and
+	// the background copy reads them in 256 KiB streams.
+	MigrationCheckpointHugepageFetch = NewBoolFlag("migration-checkpoint-hugepage-fetch", false)
 
 	// DeferRootfsExportFlag moves the rootfs diff seal (the reflink, which forces a
 	// synchronous host->NVMe writeback) off the pause critical path. On the
@@ -521,6 +567,12 @@ var (
 	// address. The fallback reads SANDBOX_STATE_SCHEDULING_API.
 	SandboxStateSchedulingAPIFlag = NewBoolFlag("sandbox-state-scheduling-api", envBoolOr("SANDBOX_STATE_SCHEDULING_API", false))
 
+	// NodesSchedulingAPIFlag makes the API's admin node routes, except a
+	// node's sandbox list, read and change nodes through scheduling-api.
+	// Evaluated per request with the cluster context, and only when the API
+	// has a scheduling-api address.
+	NodesSchedulingAPIFlag = NewBoolFlag("nodes-scheduling-api", false)
+
 	// NodeInfoRefreshIntervalSecondsFlag is how often, in seconds, each API
 	// replica asks the local cluster's nodes for their status and metrics
 	// between syncs, so a node that stopped accepting sandboxes is seen that
@@ -545,6 +597,19 @@ var (
 
 	BYOPProxyEnabledFlag = NewBoolFlag("byop-proxy-enabled", true)
 
+	// LocalhostForwardingControlFlag lets a create turn off envd's forwarding of services
+	// bound to loopback; while it is off such a create is refused. Turn it on only once
+	// every api replica and scheduling-api keep the field in stored sandboxes, or a resume
+	// forwards again, and every orchestrator honours it, or a create from a template
+	// snapshotted with off cannot turn it back on. Placement sends off only to
+	// orchestrators that honour it. Evaluated per team.
+	//
+	// The service that stores project defaults reads this flag too, separately and
+	// with its own deployment_environment and service contexts, while serving several
+	// regions. Switch it for everyone, or target it by team only: a rule on any other
+	// context can let that service accept a default which a region's api then ignores.
+	LocalhostForwardingControlFlag = NewBoolFlag("sandbox-localhost-forwarding-control", false)
+
 	// SandboxFirewallNonDNSUDPFlag selects what the slot firewall does with
 	// guest UDP to ports other than 53: "off" leaves it alone, "count" counts
 	// it, "drop" counts and drops it. Read at every chain build.
@@ -565,9 +630,22 @@ var (
 	// (iam.tokens) per team during beta.
 	SandboxIamTokensFlag = NewBoolFlag("enable-sandbox-iam-tokens", env.IsDevelopment())
 
+	// SandboxRunAnalyticsEventFlag reports a team's sandbox run to product
+	// analytics as one created_instance event sent when the run ends, carrying
+	// the run's duration and end action, instead of a created_instance event
+	// at the start and a closed_instance event at the end. Read once per
+	// start; the run's record keeps the choice, so changing the flag mid-run
+	// neither loses nor doubles a report.
+	SandboxRunAnalyticsEventFlag = NewBoolFlag("sandbox-run-analytics-event", true)
+
 	// ResizableTemplatesFlag lets a team pass maxCpuCount on a template build.
 	// Off, a request carrying the field is refused.
 	ResizableTemplatesFlag = NewBoolFlag("resizable-templates", env.IsDevelopment())
+
+	// MemoryShrinkAtResumeFlag lets a team resume a paused sandbox with a memoryMB below the size it
+	// paused with. The node keeps the larger size if the guest cannot give the memory back in time,
+	// and the API records the size the node kept. Off, such a request is refused as before.
+	MemoryShrinkAtResumeFlag = NewBoolFlag("memory-shrink-at-resume", env.IsDevelopment())
 
 	// ResizableTemplateDefaultMaxCpuFlag is the max CPU count applied to a
 	// team's builds that omit maxCpuCount while ResizableTemplatesFlag is on;
@@ -725,6 +803,14 @@ var (
 	// Default 1500: a 2 GiB plug and envd's limit took under 0.1 s on a dev guest, and a plug scales
 	// with its size, so this covers plugs of tens of GiB while capping what a slow guest adds to a start.
 	MemoryResizeWaitMilliseconds = NewIntFlag("memory-resize-wait-milliseconds", 1500)
+	// MemoryShrinkWaitMilliseconds bounds how long a memory resume that asked for less memory than its
+	// snapshot had waits for the guest to unplug the difference; whatever is still plugged then stays.
+	// 0 makes the node ignore a request to shrink, as a node that predates it does: the start runs at
+	// the size the sandbox paused with, and the caller records that size. It is the node's kill switch.
+	MemoryShrinkWaitMilliseconds = NewIntFlag("memory-shrink-wait-milliseconds", memoryShrinkWaitFallbackMs())
+	// MemoryShrinkMarginMB is the memory, in MiB, a shrink leaves free in the guest above what its
+	// processes use and what envd's limit holds back.
+	MemoryShrinkMarginMB = NewIntFlag("memory-shrink-margin-mb", 256)
 	// MemoryResizePollMilliseconds is how often, within that wait, a start that changes a sandbox's
 	// plugged memory asks Firecracker whether the plugged size has reached the requested one. The wait
 	// is the whole budget before confirmation moves to the background; this is the pace inside it, so
@@ -832,6 +918,15 @@ var (
 	// rebuild their base layers on landing whatever this flag says.
 	// Disabled by default: the unit keeps the request it carries today.
 	BuildEnvdMemoryProtection = NewBoolFlag("build-envd-memory-protection", false)
+
+	// BuildExt4InlineData keeps the ext4 inline_data feature on the rootfs, which
+	// stores the contents of very small files inside their inodes. Evaluated once
+	// per build with the template and team contexts, at mkfs time, so it governs
+	// only rootfs images built after a change. Off enters the base-layer cache key
+	// of every build that creates its own rootfs, so such a build never reuses a
+	// layer made with inline_data; on keeps the key existing layers are stored
+	// under. Enabled by default: the rootfs keeps the feature set it has today.
+	BuildExt4InlineData = NewBoolFlag("build-ext4-inline-data", true)
 
 	// NBDConnectionsPerDevice the number of NBD socket connections per device
 	NBDConnectionsPerDevice = NewIntFlag("nbd-connections-per-device", 1)
@@ -996,6 +1091,22 @@ var (
 	// production shows how long a guest takes to recover, the grace becomes
 	// a constant and the flag is retired with it.
 	AutoPauseEnvdGraceMs = NewIntFlag("auto-pause-envd-grace-milliseconds", 120000)
+
+	// AutoPauseFilesystemOnlyEnvdKillMs is how long envd may refuse an
+	// expired filesystem-only auto-pause before the evictor kills the sandbox.
+	// Checked only after AutoPauseEnvdGraceMs. Negative never kills.
+	AutoPauseFilesystemOnlyEnvdKillMs = NewIntFlag("auto-pause-filesystem-only-envd-kill-milliseconds", 600000)
+
+	// NodeLocalParentFoldGraceMs is how long a node refuses, retryably, the
+	// snapshots of a sandbox whose node-local parent fold makes no progress,
+	// before it treats the sandbox as one it can never persist: a pause then
+	// kills it. The grace runs from the first refusal of an episode of
+	// retries, each arriving within 30 s of the previous refusal, in which
+	// the fold ran and copied nothing. A node short of disk for the fold and
+	// a wait for another snapshot's fold do not count. Sign
+	// convention as AutoPauseOverstayBudgetMs: negative never, 0 at the first
+	// refusal, positive the grace.
+	NodeLocalParentFoldGraceMs = NewIntFlag("node-local-parent-fold-grace-milliseconds", 600000)
 
 	// MaxConcurrentSnapshotUpserts limits concurrent UpsertSnapshot calls (pause + snapshot template paths).
 	// 0 or negative disables throttling (unlimited concurrency).
@@ -1465,8 +1576,8 @@ var (
 	//                  whenever it differs from the sandbox's built-with version
 	//                  (no per-publish flag edits needed).
 	//   "<version>"  — pin a specific staged binary, in either layout beside the
-	//                  promoted one: the flat /fc-envd/envd.<version> sibling or
-	//                  the release bucket's /fc-envd/<version>/envd directory.
+	//                  promoted one: the release bucket's /fc-envd/<version>/envd
+	//                  directory, or the legacy flat /fc-envd/envd.<version> sibling.
 	//                  Release names may carry dots and hyphens (v0.7.0,
 	//                  v0.8.0-rc1); legacy git-SHA suffixes keep resolving while
 	//                  the old envd.<sha> objects age out.
@@ -1561,6 +1672,11 @@ var (
 	// Do not seed the offline store: each writer supplies its own legacy fallback.
 	ClickhouseAsyncInsertFlag        = BoolFlag{name: "clickhouse-async-insert", fallback: true}
 	ClickhouseWaitForAsyncInsertFlag = NewBoolFlag("clickhouse-wait-for-async-insert", true)
+
+	// ClickhouseAsyncInsertBusyTimeoutMaxMsFlag sets async_insert_busy_timeout_max_ms
+	// on a named writer's inserts: the longest the server buffers them before
+	// one flush. Zero sends nothing, so the server's value applies.
+	ClickhouseAsyncInsertBusyTimeoutMaxMsFlag = NewIntFlag("clickhouse-async-insert-busy-timeout-max-ms", 0)
 )
 
 // Named under orchestrator.* (the resolver's sole caller) so it passes the
@@ -1816,8 +1932,11 @@ func envdUpgradeCandidate(ctx context.Context, target, hostEnvdPath string, stat
 		candidate = hostEnvdPath
 	default:
 		// A concrete version id -> the staged binary next to the promoted one,
-		// in either layout: the flat "envd.<id>" sibling or the release
-		// bucket's "<id>/envd" directory. The flag value becomes both a
+		// in either layout: the release bucket's "<id>/envd" directory, then
+		// the legacy flat "envd.<id>" sibling. The release layout goes first
+		// because current mounts carry only it, and a FUSE mount does not cache
+		// a missing path: checking the flat name first cost a remote lookup on
+		// every resume. The flag value becomes both a
 		// filesystem path and an exec target (version probing runs
 		// `<candidate> -version`), so reject anything that isn't a bare
 		// identifier: a value with path separators (e.g. "../../bin/sh") would
@@ -1827,7 +1946,7 @@ func envdUpgradeCandidate(ctx context.Context, target, hostEnvdPath string, stat
 			return "", "invalid_target"
 		}
 		dir := filepath.Dir(hostEnvdPath)
-		for _, c := range []string{filepath.Join(dir, "envd."+target), filepath.Join(dir, target, "envd")} {
+		for _, c := range []string{filepath.Join(dir, target, "envd"), filepath.Join(dir, "envd."+target)} {
 			_, err := stat(ctx, c)
 			if err == nil {
 				candidate = c
@@ -2051,4 +2170,28 @@ func GetExtraCompatibleNodeModels(ctx context.Context, ff *Client, contexts ...l
 	}
 
 	return extra
+}
+
+// RemoteClusterConnectionLimits reads RemoteClusterMinConnectionsFlag and
+// RemoteClusterInstancesPerConnectionFlag for one cluster on each call, or
+// their fallbacks without a client.
+func RemoteClusterConnectionLimits(ff *Client, clusterID uuid.UUID) func(ctx context.Context) (minConnections, instancesPerConnection int) {
+	return func(ctx context.Context) (int, int) {
+		if ff == nil {
+			return RemoteClusterMinConnectionsFlag.Fallback(), RemoteClusterInstancesPerConnectionFlag.Fallback()
+		}
+
+		cluster := ClusterContext(clusterID)
+
+		return ff.IntFlag(ctx, RemoteClusterMinConnectionsFlag, cluster), ff.IntFlag(ctx, RemoteClusterInstancesPerConnectionFlag, cluster)
+	}
+}
+
+// memoryShrinkWaitFallbackMs turns shrinking at resume on by default only in development.
+func memoryShrinkWaitFallbackMs() int {
+	if env.IsDevelopment() {
+		return 2000
+	}
+
+	return 0
 }

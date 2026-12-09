@@ -19,7 +19,8 @@ var _ SeekableSource = &seekableSource{}
 // seekableSource serves seekable diff files (memfile, rootfs.ext4).
 // Supports Size and random-access streaming via offset/length.
 type seekableSource struct {
-	diff build.Diff
+	diff        build.Diff
+	messageSize int64
 }
 
 func (f *seekableSource) Size(ctx context.Context) (int64, error) {
@@ -45,8 +46,12 @@ func (f *seekableSource) Stream(ctx context.Context, offset, length int64, sende
 	if blockSize <= 0 {
 		return fmt.Errorf("invalid diff block size %d", blockSize)
 	}
+	messageSize := blockSize
+	if f.messageSize > 0 {
+		messageSize = f.messageSize
+	}
 	for sent := int64(0); sent < length; {
-		take := min(blockSize, length-sent)
+		take := min(messageSize, length-sent)
 		// Send may retain the bytes for lazy consumers after returning. Each
 		// message owns its buffer; later reads must not overwrite earlier sends.
 		buf := make([]byte, take)

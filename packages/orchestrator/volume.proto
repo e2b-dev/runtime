@@ -58,6 +58,10 @@ enum UserErrorCode {
   // again, not on a retry, so the API leaves the node out of its next sample.
   // A capacity refusal carries no detail and is retried as before.
   NODE_NOT_ACCEPTING_SANDBOXES = 12;
+  // Sent beside ENVD_UNRESPONSIVE when the guest powered off while the probe
+  // waited. The node keeps its disk and captures it on the next pause without
+  // a probe, so the sandbox must not be killed for the refusal.
+  GUEST_POWERED_OFF = 13;
 }
 
 message UserError {

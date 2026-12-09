@@ -57,5 +57,9 @@ func (a *APIStore) GetUnstableBuildsBuildID(c *gin.Context, buildID api.BuildID)
 		FinishedAt:    row.FinishedAt,
 		Status:        status,
 		StatusMessage: buildStatusMessage(status, row.Reason),
+		CpuCount:      row.Vcpu,
+		MaxCpuCount:   row.MaxVcpu,
+		MemoryMB:      int64(templateMemoryMB(row.RamMb, row.MaxRamMb, row.StartMemoryMb)),
+		MaxMemoryMB:   row.MaxRamMb,
 	})
 }

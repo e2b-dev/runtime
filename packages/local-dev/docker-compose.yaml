@@ -14,7 +14,7 @@ services:
       - ./clickhouse-config-generated.xml:/etc/clickhouse-server/config.d/config.xml:z
 
   grafana:
-    image: grafana/grafana:13.3.1
+    image: grafana/grafana:13.3.2
     volumes:
       - ./grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:z
     environment:
@@ -27,7 +27,7 @@ services:
       - "53000:3000"
 
   loki:
-    image: grafana/loki:3.7.10
+    image: grafana/loki:3.7.11
     command: -config.file=/etc/loki/local-config.yaml
     ports:
       - "3100:3100"
@@ -39,7 +39,7 @@ services:
       retries: 12  # try for 2 minutes
 
   memcached:
-    image: memcached:1.6.44
+    image: memcached:1.6.45
     container_name: memcached
     ports:
       - "11211:11211"
@@ -54,7 +54,7 @@ services:
       - ./mimir.yaml:/etc/mimir/mimir.yaml:z
 
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.164.0
+    image: otel/opentelemetry-collector-contrib:0.166.0
     volumes:
       - ./otel-collector.yaml:/etc/otelcol-contrib/config.yaml:z
     ports:
@@ -74,7 +74,7 @@ services:
       - postgres:/var/lib/postgresql
 
   redis:
-    image: redis:7.4.11
+    image: redis:7.4.12
     ports:
       - "6379:6379"
 

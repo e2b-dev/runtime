@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/grafana/loki/v3/pkg/logproto"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -21,14 +20,13 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs/loki"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 )
 
 // ClickhouseLogsReader is the narrow ClickHouse sandbox_logs reader the local
 // cluster needs.
 type ClickhouseLogsReader interface {
 	QuerySandboxLogs(ctx context.Context, teamID uuid.UUID, sandboxID string, start, end time.Time, limit int, order sandboxlogs.SortOrder, level *logs.LogLevel, search *string) ([]logs.LogEntry, error)
-	QueryBuildLogs(ctx context.Context, templateID, buildID string, start, end time.Time, limit int, offset int32, level *logs.LogLevel, order sandboxlogs.SortOrder) ([]logs.LogEntry, error)
+	QueryBuildLogs(ctx context.Context, teamID uuid.UUID, templateID, buildID string, start, end time.Time, limit int, offset int32, level *logs.LogLevel, order sandboxlogs.SortOrder) ([]logs.LogEntry, error)
 }
 
 var _ ClickhouseLogsReader = (*sandboxlogs.Reader)(nil)
@@ -66,7 +64,7 @@ type LocalClusterResourceProvider struct {
 	queryLogsProvider           *loki.LokiQueryProvider
 	sandboxLogsReader           ClickhouseLogsReader
 	featureFlags                *featureflags.Client
-	instances                   *smap.Map[*Instance]
+	instances                   *instanceSet
 }
 
 func newLocalClusterResourceProvider(
@@ -74,7 +72,7 @@ func newLocalClusterResourceProvider(
 	queryLogsProvider *loki.LokiQueryProvider,
 	sandboxLogsReader ClickhouseLogsReader,
 	featureFlags *featureflags.Client,
-	instances *smap.Map[*Instance],
+	instances *instanceSet,
 	config cfg.Config,
 ) ClusterResource {
 	return &LocalClusterResourceProvider{
@@ -227,7 +225,7 @@ func (l *LocalClusterResourceProvider) GetSandboxLogs(ctx context.Context, teamI
 	case l.queryLogsProvider == nil:
 		err = errNoLogStore
 	default:
-		raw, err = l.queryLogsProvider.QuerySandboxLogs(ctx, teamID, sandboxID, start, end, limit, apiLogDirectionToLokiProtoDirection(qDirection), level, search)
+		raw, err = l.queryLogsProvider.QuerySandboxLogs(ctx, teamID, sandboxID, start, end, limit, apiLogDirectionToLogsDirection(qDirection), level, search)
 	}
 	if err != nil {
 		return api.SandboxLogs{}, &api.APIError{
@@ -258,6 +256,7 @@ func (l *LocalClusterResourceProvider) GetSandboxLogs(ctx context.Context, teamI
 func (l *LocalClusterResourceProvider) GetBuildLogs(
 	ctx context.Context,
 	nodeID *string,
+	teamID uuid.UUID,
 	templateID string,
 	buildID string,
 	offset int32,
@@ -273,17 +272,17 @@ func (l *LocalClusterResourceProvider) GetBuildLogs(
 
 	var persistentFetcher logSourceFunc
 	if l.readFromClickhouse(ctx) {
-		persistentFetcher = l.logsFromClickhouse(ctx, templateID, buildID, start, end, int(limit), offset, level, apiLogDirectionToSandboxLogsSortOrder(&direction))
+		persistentFetcher = l.logsFromClickhouse(ctx, teamID, templateID, buildID, start, end, int(limit), offset, level, apiLogDirectionToSandboxLogsSortOrder(&direction))
 	} else {
-		persistentFetcher = l.logsFromLocalLoki(ctx, templateID, buildID, start, end, int(limit), offset, level, apiLogDirectionToLokiProtoDirection(&direction))
+		persistentFetcher = l.logsFromLocalLoki(ctx, templateID, buildID, start, end, int(limit), offset, level, apiLogDirectionToLogsDirection(&direction))
 	}
 
 	return getBuildLogsWithSources(ctx, l.instances, nodeID, templateID, buildID, offset, limit, level, cursor, direction, source, persistentFetcher)
 }
 
-func (l *LocalClusterResourceProvider) logsFromClickhouse(ctx context.Context, templateID string, buildID string, start time.Time, end time.Time, limit int, offset int32, level *logs.LogLevel, order sandboxlogs.SortOrder) logSourceFunc {
+func (l *LocalClusterResourceProvider) logsFromClickhouse(ctx context.Context, teamID uuid.UUID, templateID string, buildID string, start time.Time, end time.Time, limit int, offset int32, level *logs.LogLevel, order sandboxlogs.SortOrder) logSourceFunc {
 	return func() ([]logs.LogEntry, *api.APIError) {
-		entries, err := l.sandboxLogsReader.QueryBuildLogs(ctx, templateID, buildID, start, end, limit, offset, level, order)
+		entries, err := l.sandboxLogsReader.QueryBuildLogs(ctx, teamID, templateID, buildID, start, end, limit, offset, level, order)
 		if err != nil {
 			recordClickhouseLogReadError(ctx, "build")
 
@@ -298,7 +297,7 @@ func (l *LocalClusterResourceProvider) logsFromClickhouse(ctx context.Context, t
 	}
 }
 
-func (l *LocalClusterResourceProvider) logsFromLocalLoki(ctx context.Context, templateID string, buildID string, start time.Time, end time.Time, limit int, offset int32, level *logs.LogLevel, direction logproto.Direction) logSourceFunc {
+func (l *LocalClusterResourceProvider) logsFromLocalLoki(ctx context.Context, templateID string, buildID string, start time.Time, end time.Time, limit int, offset int32, level *logs.LogLevel, direction logs.Direction) logSourceFunc {
 	return func() ([]logs.LogEntry, *api.APIError) {
 		if l.queryLogsProvider == nil {
 			return nil, &api.APIError{

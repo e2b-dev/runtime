@@ -59,11 +59,17 @@ type File struct {
 	// settle on (the deduped header while a provisional header is being served).
 	// DurableHeader waits on it so a pause never parents a snapshot off a
 	// provisional (local-only) header — see SetDurableHeader.
-	durable     atomic.Pointer[utils.SetOnce[*header.Header]]
-	store       *DiffStore
-	fileType    DiffType
-	persistence storage.StorageProvider
-	metrics     blockmetrics.Metrics
+	durable atomic.Pointer[utils.SetOnce[*header.Header]]
+	// nodeLocal is the diff of this file's own build when no storage holds
+	// that build. It is installed before any reader starts. Durable
+	// ancestors still use the shared store.
+	nodeLocal        Diff
+	nodeLocalPending atomic.Bool
+	nodeLocalBuild   uuid.UUID
+	store            *DiffStore
+	fileType         DiffType
+	persistence      storage.StorageProvider
+	metrics          blockmetrics.Metrics
 
 	okAttrs metric.MeasurementOption
 }
@@ -170,6 +176,11 @@ func (b *File) DurableHeaderNow() (*header.Header, bool) {
 // avoid double counting.
 func (b *File) ReadAt(ctx context.Context, p []byte, off int64) (n int, err error) {
 	start := time.Now()
+	if b.NodeLocalDiffPending() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, block.NodeLocalReadTimeout)
+		defer cancel()
+	}
 	n, err = b.readAt(ctx, p, off)
 	// io.EOF is a normal short-read outcome (io.ReaderAt), not an I/O error.
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -191,6 +202,14 @@ func (b *File) readAt(ctx context.Context, p []byte, off int64) (int, error) {
 	maxParallel := b.store.flags.IntFlag(ctx, featureflags.MaxParallelBuildReadSegments)
 
 	for {
+		// A closed node-local diff is never created again, so a retry over it would
+		// never end: stop when the read's context does. Other reads are not
+		// checked here, as before.
+		if b.nodeLocal != nil {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
 		// Keep one attempt on one header identity. A provisional header can be
 		// replaced by the durable header after planning but before its source is
 		// read; that released provisional source reports BytesNotAvailableError.
@@ -370,6 +389,11 @@ func (b *File) cachedBuild(ctx context.Context, buildID uuid.UUID, ids *[]uuid.U
 // Slice returns [off, off+length). Zero-copy when the range fits in a
 // single mapping; otherwise composes via ReadAt.
 func (b *File) Slice(ctx context.Context, off, length int64) ([]byte, error) {
+	if b.NodeLocalDiffPending() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, block.NodeLocalReadTimeout)
+		defer cancel()
+	}
 	if length > 0 {
 		h := b.Header()
 		m, err := h.GetShiftedMapping(ctx, off)
@@ -423,8 +447,11 @@ func (b *File) IsCached(ctx context.Context, off, length int64) bool {
 		}
 
 		if m.BuildId != uuid.Nil {
-			diff, ok := b.store.Lookup(GetDiffStoreKey(m.BuildId.String(), b.fileType))
-			if !ok {
+			diff := b.nodeLocalDiff(m.BuildId)
+			if diff == nil {
+				diff, _ = b.store.Lookup(GetDiffStoreKey(m.BuildId.String(), b.fileType))
+			}
+			if diff == nil {
 				return false
 			}
 			peeker, ok := diff.(block.CachePeeker)
@@ -454,12 +481,15 @@ func (b *File) PageResident(ctx context.Context, off int64) (resident, known boo
 		return true, true
 	}
 
-	// Diagnostics must not extend the lifetime of cached diff data.
-	item := b.store.cache.Get(GetDiffStoreKey(m.BuildId.String(), b.fileType), residencyLookupOption)
-	if item == nil {
-		return false, true
+	diff := b.nodeLocalDiff(m.BuildId)
+	if diff == nil {
+		// Diagnostics must not extend the lifetime of cached diff data.
+		item := b.store.cache.Get(GetDiffStoreKey(m.BuildId.String(), b.fileType), residencyLookupOption)
+		if item == nil {
+			return false, true
+		}
+		diff = item.Value()
 	}
-	diff := item.Value()
 	if d, ok := diff.(*deferredDiff); ok {
 		diff, err = d.inner.Result()
 		if err != nil {
@@ -492,13 +522,60 @@ func waitTransitionBackoff(ctx context.Context, transErr *storage.PeerTransition
 	return nil
 }
 
+// CreateNodeLocalDiff creates the diff of this file's own build outside the
+// evictable store, for a build no storage holds. The caller sets it on the
+// unpublished template, before any reads may start. With hugepageChunks, for
+// a memfile backed by hugepages, the diff is fetched a page at a time.
+func (b *File) CreateNodeLocalDiff(ctx context.Context, hugepageChunks bool) (Diff, error) {
+	buildID := b.Header().Metadata.BuildId
+	diff, err := b.createDiff(ctx, buildID, true, hugepageChunks)
+	if err != nil {
+		return nil, err
+	}
+	b.nodeLocalBuild, b.nodeLocal = buildID, diff
+	b.nodeLocalPending.Store(true)
+
+	return diff, nil
+}
+
+// NodeLocalDiffPending reports whether any part of the node-local diff is still
+// fetched from its source.
+func (b *File) NodeLocalDiffPending() bool { return b.nodeLocalPending.Load() }
+
+// FinishNodeLocalDiff records that this node holds every range of the
+// node-local diff, so reads of it no longer wait on its source.
+func (b *File) FinishNodeLocalDiff() { b.nodeLocalPending.Store(false) }
+
+// CloseNodeLocalDiff closes the node-local diff, if the file has one. No
+// eviction does it: the diff is not in the shared store.
+func (b *File) CloseNodeLocalDiff() error {
+	if b.nodeLocal == nil {
+		return nil
+	}
+
+	return b.nodeLocal.Close()
+}
+
+// nodeLocalDiff is the file's own diff when buildID is its node-local build, and
+// nil for every other build, also when the file has none.
+func (b *File) nodeLocalDiff(buildID uuid.UUID) Diff {
+	if buildID == b.nodeLocalBuild {
+		return b.nodeLocal
+	}
+
+	return nil
+}
+
 // getBuild returns the cached StorageDiff for buildID, constructing one via
 // createDiff on miss. The singleflight inside GetOrCreate ensures createDiff
 // runs at most once per key across concurrent callers.
 func (b *File) getBuild(ctx context.Context, buildID uuid.UUID) (Diff, error) {
+	if diff := b.nodeLocalDiff(buildID); diff != nil {
+		return diff, nil
+	}
 	key := GetDiffStoreKey(buildID.String(), b.fileType)
 
 	return b.store.GetOrCreate(ctx, key, func(ctx context.Context) (Diff, error) {
-		return b.createDiff(ctx, buildID)
+		return b.createDiff(ctx, buildID, false, false)
 	})
 }

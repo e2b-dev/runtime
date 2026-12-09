@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
@@ -84,6 +85,28 @@ func TestFingerprintIgnoresContentType(t *testing.T) {
 			got, err := fingerprint(request, body)
 			require.NoError(t, err)
 			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestSandboxCreateFingerprintMatchesPreviousEncoding(t *testing.T) {
+	t.Parallel()
+
+	for name, previous := range map[string]string{
+		"without network":   `{"templateID":"base"}`,
+		"empty network":     `{"network":{},"templateID":"base"}`,
+		"proxy without TLS": `{"network":{"egressProxy":{"address":"proxy.example.com:1080"}},"templateID":"base"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var body api.NewSandboxV2
+			require.NoError(t, json.Unmarshal([]byte(previous), &body))
+			persisted, err := fingerprint(jsonRequest(t), json.RawMessage(previous))
+			require.NoError(t, err)
+			current, err := fingerprint(jsonRequest(t), body)
+			require.NoError(t, err)
+			assert.Equal(t, persisted, current)
 		})
 	}
 }

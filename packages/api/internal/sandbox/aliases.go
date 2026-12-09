@@ -19,6 +19,8 @@ type (
 	RemoveOpts  = sandboxtypes.RemoveOpts
 	Hold        = sandboxtypes.Hold
 
+	RunAnalytics = sandboxtypes.RunAnalytics
+
 	TransitionEffect = sandboxtypes.TransitionEffect
 	StateTransition  = sandboxtypes.StateTransition
 
@@ -31,6 +33,7 @@ type (
 	RestoredTransitionError               = sandboxtypes.RestoredTransitionError
 	RestoreOpts                           = sandboxtypes.RestoreOpts
 	PauseRefusedEnvdUnresponsiveError     = sandboxtypes.PauseRefusedEnvdUnresponsiveError
+	PauseRefusedGuestPoweredOffError      = sandboxtypes.PauseRefusedGuestPoweredOffError
 )
 
 // State constants.

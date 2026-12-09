@@ -85,6 +85,7 @@ func TestAVersionPinnedCandidateIsNotStatedTwice(t *testing.T) {
 
 	dir := t.TempDir()
 	promoted := filepath.Join(dir, "envd")
+	nested := filepath.Join(dir, "v0.9.0", "envd")
 	flat := filepath.Join(dir, "envd.v0.9.0")
 	require.NoError(t, os.WriteFile(flat, []byte("x"), 0o755))
 
@@ -98,5 +99,30 @@ func TestAVersionPinnedCandidateIsNotStatedTwice(t *testing.T) {
 	candidate, reason := envdUpgradeCandidate(t.Context(), "v0.9.0", promoted, stat)
 	require.Empty(t, reason)
 	require.Equal(t, flat, candidate)
-	require.Equal(t, map[string]int{flat: 1}, stats)
+	require.Equal(t, map[string]int{nested: 1, flat: 1}, stats)
+}
+
+// Mounts that carry only the release layout must find the target with a single
+// stat. A missing path is not cached by the FUSE mounts the binary is served
+// from, so a flat-name check ahead of it costs a remote lookup on every resume.
+func TestAReleaseLayoutCandidateIsFoundWithoutAFlatLookup(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	promoted := filepath.Join(dir, "envd")
+	nested := filepath.Join(dir, "v0.9.0", "envd")
+	require.NoError(t, os.MkdirAll(filepath.Dir(nested), 0o755))
+	require.NoError(t, os.WriteFile(nested, []byte("x"), 0o755))
+
+	var stated []string
+	stat := func(_ context.Context, path string) (os.FileInfo, error) {
+		stated = append(stated, path)
+
+		return os.Stat(path)
+	}
+
+	candidate, reason := envdUpgradeCandidate(t.Context(), "v0.9.0", promoted, stat)
+	require.Empty(t, reason)
+	require.Equal(t, nested, candidate)
+	require.Equal(t, []string{nested}, stated)
 }

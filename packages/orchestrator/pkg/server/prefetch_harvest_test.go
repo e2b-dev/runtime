@@ -128,13 +128,13 @@ func (f *fakeHarvestTemplates) UpdateMetadata(_ context.Context, _ string, meta 
 type fakeHarvestUpload struct {
 	err    error
 	called bool
-	onWait func()
+	onWait func(context.Context)
 }
 
-func (f *fakeHarvestUpload) Wait(context.Context) error {
+func (f *fakeHarvestUpload) Wait(ctx context.Context) error {
 	f.called = true
 	if f.onWait != nil {
-		f.onWait()
+		f.onWait(ctx)
 	}
 
 	return f.err
@@ -579,7 +579,7 @@ func TestHarvestRun_HarvestDeadlineDoesNotDropTheMapping(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	// Simulate the harvest deadline firing during the upload wait.
-	p.upload.onWait = cancel
+	p.upload.onWait = func(context.Context) { cancel() }
 
 	pages, outcome, err := p.run(ctx, true)
 
@@ -600,18 +600,24 @@ func TestHarvestRun_HarvestDeadlineDoesNotDropTheMapping(t *testing.T) {
 func TestHarvestRun_PersistDeadlineIsReported(t *testing.T) {
 	t.Parallel()
 
-	p := newHarvestProbe()
-	p.h.persistBudget = time.Millisecond
-	// An upload that is still running when the persist budget expires.
-	p.upload.onWait = func() { time.Sleep(50 * time.Millisecond) }
+	synctest.Test(t, func(t *testing.T) {
+		p := newHarvestProbe()
+		p.h.persistBudget = time.Second
+		p.upload.onWait = func(ctx context.Context) {
+			select {
+			case <-ctx.Done():
+			case <-time.After(2 * time.Second):
+			}
+		}
 
-	pages, outcome, err := p.run(t.Context(), true)
+		pages, outcome, err := p.run(t.Context(), true)
 
-	require.Error(t, err)
-	require.Equal(t, harvestPersistDeadline, outcome)
-	require.Equal(t, 2, pages, "the trace was harvested — it is the persist that failed")
-	require.False(t, p.tmpls.updated, "must not rewrite the metafile while the upload may still be using it")
-	require.False(t, p.uploadCalled)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, harvestPersistDeadline, outcome)
+		require.Equal(t, 2, pages, "the trace was harvested — it is the persist that failed")
+		require.False(t, p.tmpls.updated, "must not rewrite the metafile while the upload may still be using it")
+		require.False(t, p.uploadCalled)
+	})
 }
 
 // TestHarvestRun_SlotHoldExcludesTheUploadWait locks the split the harvest
@@ -622,18 +628,22 @@ func TestHarvestRun_PersistDeadlineIsReported(t *testing.T) {
 func TestHarvestRun_SlotHoldExcludesTheUploadWait(t *testing.T) {
 	t.Parallel()
 
-	const uploadWait = 60 * time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		const slotHold = 10 * time.Millisecond
+		const uploadWait = 60 * time.Millisecond
 
-	p := newHarvestProbe()
-	p.upload.onWait = func() { time.Sleep(uploadWait) }
+		p := newHarvestProbe()
+		p.resumer.onResume = func() { time.Sleep(slotHold) }
+		p.upload.onWait = func(context.Context) { time.Sleep(uploadWait) }
 
-	_, outcome, err := p.run(t.Context(), true)
+		_, outcome, err := p.run(t.Context(), true)
 
-	require.NoError(t, err)
-	require.Equal(t, harvestSuccess, outcome)
-	require.True(t, p.last.persistAttempted, "a persist ran, so its wait must be recorded")
-	require.GreaterOrEqual(t, p.last.persistWait, uploadWait, "the upload wait belongs to persistWait")
-	require.Less(t, p.last.slotHold, uploadWait, "and must not be charged to the slot hold")
+		require.NoError(t, err)
+		require.Equal(t, harvestSuccess, outcome)
+		assert.True(t, p.last.persistAttempted)
+		assert.Equal(t, uploadWait, p.last.persistWait)
+		assert.Equal(t, slotHold, p.last.slotHold)
+	})
 }
 
 // TestHarvestRun_NoPersistAttemptedWhenNothingToWriteFor: with consume off the

@@ -24,7 +24,7 @@ func TestSandboxFork(t *testing.T) {
 	// Forks default to a 15s timeout; give them room so the state
 	// assertions below don't race their expiration on a loaded runner.
 	forkTimeout := int32(300)
-	forkResp, err := c.PostSandboxesSandboxIDForkWithResponse(t.Context(), sbxID, api.PostSandboxesSandboxIDForkJSONRequestBody{Timeout: &forkTimeout}, setup.WithAPIKey())
+	forkResp, err := c.PostSandboxesSandboxIDForkWithResponse(t.Context(), sbxID, nil, api.PostSandboxesSandboxIDForkJSONRequestBody{Timeout: &forkTimeout}, setup.WithAPIKey())
 	require.NoError(t, err)
 	require.Equal(t, http.StatusCreated, forkResp.StatusCode())
 	require.NotNil(t, forkResp.JSON201)
@@ -69,7 +69,7 @@ func TestSandboxFork_Multiple(t *testing.T) {
 	// Forks default to a 15s timeout; give them room so the state
 	// assertions below don't race their expiration on a loaded runner.
 	forkTimeout := int32(300)
-	forkResp, err := c.PostSandboxesSandboxIDForkWithResponse(t.Context(), sbx.SandboxID, api.PostSandboxesSandboxIDForkJSONRequestBody{Count: &count, Timeout: &forkTimeout}, setup.WithAPIKey())
+	forkResp, err := c.PostSandboxesSandboxIDForkWithResponse(t.Context(), sbx.SandboxID, nil, api.PostSandboxesSandboxIDForkJSONRequestBody{Count: &count, Timeout: &forkTimeout}, setup.WithAPIKey())
 	require.NoError(t, err)
 	require.Equal(t, http.StatusCreated, forkResp.StatusCode())
 	require.NotNil(t, forkResp.JSON201)
@@ -113,7 +113,7 @@ func TestSandboxFork_InvalidCount(t *testing.T) {
 	sbx := utils.SetupSandboxWithCleanup(t, c, utils.WithAutoPause(false))
 
 	count := int32(0)
-	forkResp, err := c.PostSandboxesSandboxIDForkWithResponse(t.Context(), sbx.SandboxID, api.PostSandboxesSandboxIDForkJSONRequestBody{Count: &count}, setup.WithAPIKey())
+	forkResp, err := c.PostSandboxesSandboxIDForkWithResponse(t.Context(), sbx.SandboxID, nil, api.PostSandboxesSandboxIDForkJSONRequestBody{Count: &count}, setup.WithAPIKey())
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusBadRequest, forkResp.StatusCode())
 }
@@ -125,7 +125,7 @@ func TestSandboxFork_AlreadyPaused(t *testing.T) {
 	sbx := utils.SetupSandboxWithCleanup(t, c, utils.WithAutoPause(false))
 	pauseSandbox(t, c, sbx.SandboxID)
 
-	forkResp, err := c.PostSandboxesSandboxIDForkWithResponse(t.Context(), sbx.SandboxID, api.PostSandboxesSandboxIDForkJSONRequestBody{}, setup.WithAPIKey())
+	forkResp, err := c.PostSandboxesSandboxIDForkWithResponse(t.Context(), sbx.SandboxID, nil, api.PostSandboxesSandboxIDForkJSONRequestBody{}, setup.WithAPIKey())
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusConflict, forkResp.StatusCode())
 }
@@ -140,7 +140,7 @@ func TestSandboxFork_NotFound(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusNoContent, killResp.StatusCode())
 
-	forkResp, err := c.PostSandboxesSandboxIDForkWithResponse(t.Context(), sbx.SandboxID, api.PostSandboxesSandboxIDForkJSONRequestBody{}, setup.WithAPIKey())
+	forkResp, err := c.PostSandboxesSandboxIDForkWithResponse(t.Context(), sbx.SandboxID, nil, api.PostSandboxesSandboxIDForkJSONRequestBody{}, setup.WithAPIKey())
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusNotFound, forkResp.StatusCode())
 }
@@ -156,7 +156,7 @@ func TestSandboxFork_CrossTeamAccess(t *testing.T) {
 	foreignTeamID := utils.CreateTeamWithUser(t, db, "foreign-team-fork", foreignUserID.String())
 	foreignAPIKey := utils.CreateAPIKey(t, t.Context(), c, foreignUserID.String(), foreignTeamID)
 
-	forkResp, err := c.PostSandboxesSandboxIDForkWithResponse(t.Context(), sbx.SandboxID, api.PostSandboxesSandboxIDForkJSONRequestBody{}, setup.WithAPIKey(foreignAPIKey))
+	forkResp, err := c.PostSandboxesSandboxIDForkWithResponse(t.Context(), sbx.SandboxID, nil, api.PostSandboxesSandboxIDForkJSONRequestBody{}, setup.WithAPIKey(foreignAPIKey))
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusNotFound, forkResp.StatusCode(), "Should return 404 Not Found when trying to fork a sandbox owned by a different team")
 }

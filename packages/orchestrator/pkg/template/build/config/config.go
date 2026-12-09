@@ -4,7 +4,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc/cputemplate"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/guest"
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	templatemanager "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
@@ -74,8 +73,8 @@ type TemplateConfig struct {
 	// FromTemplate is the base template to use for building the template.
 	FromTemplate *templatemanager.FromTemplateConfig
 
-	// RegistryAuthProvider provides authentication for pulling the FromImage.
-	RegistryAuthProvider auth.RegistryAuthProvider
+	// FromImageRegistry holds credentials for pulling FromImage.
+	FromImageRegistry *templatemanager.FromImageRegistry
 
 	// Force rebuild of the template even if it is already cached.
 	Force *bool

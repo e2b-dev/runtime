@@ -31,14 +31,15 @@ func initializeHostStatsCollector(
 
 	collector := NewHostStatsCollector(
 		HostStatsMetadata{
-			SandboxID:   runtime.SandboxID,
-			ExecutionID: runtime.ExecutionID,
-			TemplateID:  runtime.TemplateID,
-			BuildID:     runtime.BuildID,
-			TeamID:      teamID,
-			VCPUCount:   config.Vcpu,
-			MemoryMB:    sbx.MemoryMB(),
-			SandboxType: runtime.SandboxType,
+			SandboxID:       runtime.SandboxID,
+			ExecutionID:     runtime.ExecutionID,
+			TemplateID:      runtime.TemplateID,
+			BuildID:         runtime.BuildID,
+			TeamID:          teamID,
+			VCPUCount:       config.Vcpu,
+			MemoryMB:        sbx.MemoryMB(),
+			CurrentMemoryMB: sbx.MemoryMB,
+			SandboxType:     runtime.SandboxType,
 		},
 		hostStatsDelivery,
 		sbx.cgroupHandle.GetStats,
@@ -47,7 +48,11 @@ func initializeHostStatsCollector(
 
 	sbx.hostStatsCollector = collector
 
-	go collector.Start(ctx)
+	var shrunk <-chan struct{}
+	if sh := sbx.memoryShrink.Load(); sh != nil {
+		shrunk = sh.done
+	}
+	go collector.StartAfter(ctx, shrunk)
 }
 
 const hostStatsMemoryExitTimeout = 3 * time.Second

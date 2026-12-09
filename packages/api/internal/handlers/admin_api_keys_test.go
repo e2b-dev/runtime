@@ -265,6 +265,10 @@ func (f fakeAPIKeyAuthService) ValidateAPIKey(context.Context, *gin.Context, str
 	return nil, nil
 }
 
+func (f fakeAPIKeyAuthService) LookupAPIKey(context.Context, string) (*authtypes.Team, *sharedauth.APIError) {
+	panic("unexpected API key lookup")
+}
+
 func (f fakeAPIKeyAuthService) ValidateAuthProviderToken(context.Context, *gin.Context, string) (uuid.UUID, *sharedauth.APIError) {
 	return uuid.Nil, nil
 }
@@ -279,6 +283,10 @@ func (f fakeAPIKeyAuthService) GetTeamByID(context.Context, uuid.UUID) (*authtyp
 	}
 
 	return f.team, nil
+}
+
+func (f fakeAPIKeyAuthService) GetTeamByIDIncludingBanned(ctx context.Context, teamID uuid.UUID) (*authtypes.Team, error) {
+	return f.GetTeamByID(ctx, teamID)
 }
 
 func (f fakeAPIKeyAuthService) InvalidateTeamMemberCache(context.Context, uuid.UUID, string) {}

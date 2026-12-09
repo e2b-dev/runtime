@@ -22,11 +22,12 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	SecretManagementService_CreateSecret_FullMethodName = "/e2b.secretsstore.management.v1.SecretManagementService/CreateSecret"
-	SecretManagementService_ListSecrets_FullMethodName  = "/e2b.secretsstore.management.v1.SecretManagementService/ListSecrets"
-	SecretManagementService_GetSecret_FullMethodName    = "/e2b.secretsstore.management.v1.SecretManagementService/GetSecret"
-	SecretManagementService_UpdateSecret_FullMethodName = "/e2b.secretsstore.management.v1.SecretManagementService/UpdateSecret"
-	SecretManagementService_DeleteSecret_FullMethodName = "/e2b.secretsstore.management.v1.SecretManagementService/DeleteSecret"
+	SecretManagementService_CreateSecret_FullMethodName                          = "/e2b.secretsstore.management.v1.SecretManagementService/CreateSecret"
+	SecretManagementService_CreateSecretWithRandomizedPlaceholder_FullMethodName = "/e2b.secretsstore.management.v1.SecretManagementService/CreateSecretWithRandomizedPlaceholder"
+	SecretManagementService_ListSecrets_FullMethodName                           = "/e2b.secretsstore.management.v1.SecretManagementService/ListSecrets"
+	SecretManagementService_GetSecret_FullMethodName                             = "/e2b.secretsstore.management.v1.SecretManagementService/GetSecret"
+	SecretManagementService_UpdateSecret_FullMethodName                          = "/e2b.secretsstore.management.v1.SecretManagementService/UpdateSecret"
+	SecretManagementService_DeleteSecret_FullMethodName                          = "/e2b.secretsstore.management.v1.SecretManagementService/DeleteSecret"
 )
 
 // SecretManagementServiceClient is the client API for SecretManagementService service.
@@ -37,7 +38,8 @@ const (
 //
 // The service carries canonical data only: the caller sends the identifiers
 // and values it already holds, and both sides validate independently. No
-// response ever carries a secret value.
+// response ever carries a secret value. Create, get and update responses carry
+// the secret's request placeholder. Lists include it when requested.
 //
 // Failures use canonical gRPC codes with fixed descriptions. Only
 // RESOURCE_EXHAUSTED failures carry ManagementErrorDetail, so the API can
@@ -46,6 +48,9 @@ const (
 type SecretManagementServiceClient interface {
 	// Creates a secret with its first version.
 	CreateSecret(ctx context.Context, in *CreateSecretRequest, opts ...grpc.CallOption) (*CreateSecretResponse, error)
+	// Creates a secret that can only be used through a randomized placeholder.
+	// Older servers reject this method before creating a name-based secret.
+	CreateSecretWithRandomizedPlaceholder(ctx context.Context, in *CreateSecretWithRandomizedPlaceholderRequest, opts ...grpc.CallOption) (*CreateSecretWithRandomizedPlaceholderResponse, error)
 	// Lists a project's secrets from newest to oldest.
 	ListSecrets(ctx context.Context, in *ListSecretsRequest, opts ...grpc.CallOption) (*ListSecretsResponse, error)
 	// Returns one secret's metadata.
@@ -68,6 +73,16 @@ func (c *secretManagementServiceClient) CreateSecret(ctx context.Context, in *Cr
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CreateSecretResponse)
 	err := c.cc.Invoke(ctx, SecretManagementService_CreateSecret_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *secretManagementServiceClient) CreateSecretWithRandomizedPlaceholder(ctx context.Context, in *CreateSecretWithRandomizedPlaceholderRequest, opts ...grpc.CallOption) (*CreateSecretWithRandomizedPlaceholderResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CreateSecretWithRandomizedPlaceholderResponse)
+	err := c.cc.Invoke(ctx, SecretManagementService_CreateSecretWithRandomizedPlaceholder_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +137,8 @@ func (c *secretManagementServiceClient) DeleteSecret(ctx context.Context, in *De
 //
 // The service carries canonical data only: the caller sends the identifiers
 // and values it already holds, and both sides validate independently. No
-// response ever carries a secret value.
+// response ever carries a secret value. Create, get and update responses carry
+// the secret's request placeholder. Lists include it when requested.
 //
 // Failures use canonical gRPC codes with fixed descriptions. Only
 // RESOURCE_EXHAUSTED failures carry ManagementErrorDetail, so the API can
@@ -131,6 +147,9 @@ func (c *secretManagementServiceClient) DeleteSecret(ctx context.Context, in *De
 type SecretManagementServiceServer interface {
 	// Creates a secret with its first version.
 	CreateSecret(context.Context, *CreateSecretRequest) (*CreateSecretResponse, error)
+	// Creates a secret that can only be used through a randomized placeholder.
+	// Older servers reject this method before creating a name-based secret.
+	CreateSecretWithRandomizedPlaceholder(context.Context, *CreateSecretWithRandomizedPlaceholderRequest) (*CreateSecretWithRandomizedPlaceholderResponse, error)
 	// Lists a project's secrets from newest to oldest.
 	ListSecrets(context.Context, *ListSecretsRequest) (*ListSecretsResponse, error)
 	// Returns one secret's metadata.
@@ -151,6 +170,9 @@ type UnimplementedSecretManagementServiceServer struct{}
 
 func (UnimplementedSecretManagementServiceServer) CreateSecret(context.Context, *CreateSecretRequest) (*CreateSecretResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateSecret not implemented")
+}
+func (UnimplementedSecretManagementServiceServer) CreateSecretWithRandomizedPlaceholder(context.Context, *CreateSecretWithRandomizedPlaceholderRequest) (*CreateSecretWithRandomizedPlaceholderResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateSecretWithRandomizedPlaceholder not implemented")
 }
 func (UnimplementedSecretManagementServiceServer) ListSecrets(context.Context, *ListSecretsRequest) (*ListSecretsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListSecrets not implemented")
@@ -200,6 +222,24 @@ func _SecretManagementService_CreateSecret_Handler(srv interface{}, ctx context.
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SecretManagementServiceServer).CreateSecret(ctx, req.(*CreateSecretRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SecretManagementService_CreateSecretWithRandomizedPlaceholder_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateSecretWithRandomizedPlaceholderRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SecretManagementServiceServer).CreateSecretWithRandomizedPlaceholder(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SecretManagementService_CreateSecretWithRandomizedPlaceholder_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SecretManagementServiceServer).CreateSecretWithRandomizedPlaceholder(ctx, req.(*CreateSecretWithRandomizedPlaceholderRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -286,6 +326,10 @@ var SecretManagementService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CreateSecret",
 			Handler:    _SecretManagementService_CreateSecret_Handler,
+		},
+		{
+			MethodName: "CreateSecretWithRandomizedPlaceholder",
+			Handler:    _SecretManagementService_CreateSecretWithRandomizedPlaceholder_Handler,
 		},
 		{
 			MethodName: "ListSecrets",

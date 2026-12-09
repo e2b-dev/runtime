@@ -464,6 +464,12 @@ func isEnvdUnresponsive(err error) bool {
 	return hasUserErrorCode(err, orchestrator.UserErrorCode_ENVD_UNRESPONSIVE)
 }
 
+// isGuestPoweredOff reports an envd refusal whose guest powered off while
+// the probe waited.
+func isGuestPoweredOff(err error) bool {
+	return hasUserErrorCode(err, orchestrator.UserErrorCode_GUEST_POWERED_OFF)
+}
+
 func hasUserErrorCode(err error, code orchestrator.UserErrorCode) bool {
 	st, ok := grpcstatus.FromError(err)
 	if !ok {

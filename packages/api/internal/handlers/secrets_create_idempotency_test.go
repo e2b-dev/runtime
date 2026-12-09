@@ -48,10 +48,11 @@ import (
 )
 
 const (
-	secretsCreateTeamAKey = "e2b_secrets-create-team-a"
-	secretsCreateTeamBKey = "e2b_secrets-create-team-b"
-	secretsCreateRoute    = "POST /secrets"
-	secretsCreateBody     = `{"name":"api-token","value":"` + sentinelSecretValue + `","metadata":{"env":"prod","owner":"ci"}}`
+	testIdempotencyKeyPrefix = "api:idempotency:"
+	secretsCreateTeamAKey    = "e2b_secrets-create-team-a"
+	secretsCreateTeamBKey    = "e2b_secrets-create-team-b"
+	secretsCreateRoute       = "POST /secrets"
+	secretsCreateBody        = `{"name":"api-token","value":"` + sentinelSecretValue + `","metadata":{"env":"prod","owner":"ci"}}`
 )
 
 // secretsCreateIdempotencyBackend creates secrets the way the management
@@ -76,7 +77,7 @@ func (b *secretsCreateIdempotencyBackend) CreateSecret(ctx context.Context, requ
 	b.mu.Lock()
 	b.creates++
 	entered, release, waitAfter := b.entered, b.release, b.waitAfter
-	secret, err := b.create(request)
+	secret, err := b.create(request, request.GetRandomizedPlaceholder())
 	b.mu.Unlock()
 
 	if entered != nil {
@@ -92,7 +93,25 @@ func (b *secretsCreateIdempotencyBackend) CreateSecret(ctx context.Context, requ
 	return secret, err
 }
 
-func (b *secretsCreateIdempotencyBackend) create(request *managementv1.CreateSecretRequest) (*managementv1.CreateSecretResponse, error) {
+func (b *secretsCreateIdempotencyBackend) CreateSecretWithRandomizedPlaceholder(_ context.Context, request *managementv1.CreateSecretWithRandomizedPlaceholderRequest) (*managementv1.CreateSecretWithRandomizedPlaceholderResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.creates++
+	response, err := b.create(&managementv1.CreateSecretRequest{
+		ProjectId: request.GetProjectId(),
+		Name:      request.GetName(),
+		Value:     request.GetValue(),
+		Metadata:  request.GetMetadata(),
+	}, true)
+	if err != nil {
+		return nil, err
+	}
+
+	return &managementv1.CreateSecretWithRandomizedPlaceholderResponse{Secret: response.GetSecret()}, nil
+}
+
+func (b *secretsCreateIdempotencyBackend) create(request *managementv1.CreateSecretRequest, randomized bool) (*managementv1.CreateSecretResponse, error) {
 	if b.failBefore != nil {
 		return nil, b.failBefore
 	}
@@ -111,6 +130,9 @@ func (b *secretsCreateIdempotencyBackend) create(request *managementv1.CreateSec
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
+	if randomized {
+		secret.Placeholder = fakeRandomizedPlaceholder("idem")
+	}
 	b.secrets[key] = secret
 
 	if b.failAfter != nil {
@@ -121,6 +143,18 @@ func (b *secretsCreateIdempotencyBackend) create(request *managementv1.CreateSec
 	}
 
 	return &managementv1.CreateSecretResponse{Secret: secret}, nil
+}
+
+func (b *secretsCreateIdempotencyBackend) GetSecret(_ context.Context, request *managementv1.GetSecretRequest) (*managementv1.GetSecretResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	secret, ok := b.secrets[request.GetProjectId()+"/"+request.GetSecret().GetName()]
+	if !ok {
+		return nil, status.Error(codes.NotFound, sentinelBackendMessage)
+	}
+
+	return &managementv1.GetSecretResponse{Secret: secret}, nil
 }
 
 func (b *secretsCreateIdempotencyBackend) createCount() int {
@@ -277,14 +311,14 @@ func (h *secretsCreateIdempotencyHarness) record(t *testing.T, team *types.Team,
 	t.Helper()
 
 	digest := sha256.Sum256([]byte(key))
-	record, err := h.redis.HGetAll(t.Context(), "api:idempotency:"+team.ID.String()+":"+hex.EncodeToString(digest[:])).Result()
+	record, err := h.redis.HGetAll(t.Context(), testIdempotencyKeyPrefix+team.ID.String()+":"+hex.EncodeToString(digest[:])).Result()
 	require.NoError(t, err)
 
 	return record
 }
 
 // requireSecretsCreateRecordHidesValue checks that the stored record carries
-// the request only as a digest and the response only as metadata.
+// the request only as a digest and never the value.
 func requireSecretsCreateRecordHidesValue(t *testing.T, h *secretsCreateIdempotencyHarness, team *types.Team, key, value string) {
 	t.Helper()
 
@@ -311,10 +345,10 @@ func requireSecretsCreateReplay(t *testing.T, original, replay *httptest.Respons
 	assert.Equal(t, "no-store", replay.Header().Get("Cache-Control"))
 }
 
-func requireSecretsCreateIdempotencyError(t *testing.T, recorder *httptest.ResponseRecorder, wantStatus int, errorCode, shouldRetry string) {
+func requireSecretsCreateIdempotencyConflict(t *testing.T, recorder *httptest.ResponseRecorder, errorCode, shouldRetry string) {
 	t.Helper()
 
-	require.Equal(t, wantStatus, recorder.Code, recorder.Body.String())
+	require.Equal(t, http.StatusConflict, recorder.Code, recorder.Body.String())
 	var body map[string]any
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
 	assert.Equal(t, errorCode, body["error_code"])
@@ -331,6 +365,8 @@ func TestPostSecretsIdempotencyReplaysFirstVersion(t *testing.T) {
 	var created api.Secret
 	require.NoError(t, json.Unmarshal(first.Body.Bytes(), &created))
 	assert.Equal(t, int64(1), created.CurrentVersion)
+	assert.Equal(t, new(false), created.RandomizedPlaceholder)
+	assert.Equal(t, new("${e2b.secrets.api-token}"), created.Placeholder, "an older backend's plain create gets the name reference")
 	assert.Equal(t, api.SecretMetadata{"env": "prod", "owner": "ci"}, created.Metadata)
 	assert.Empty(t, first.Header().Values(apierrors.ShouldRetryHeader))
 	require.Equal(t, 1, h.backend.createCount())
@@ -410,7 +446,7 @@ func TestPostSecretsIdempotencyMismatchedRequests(t *testing.T) {
 			require.Equal(t, http.StatusCreated, first.Code, first.Body.String())
 
 			mismatch := h.post(t, cmp.Or(test.target, "/secrets"), test.second, secretsCreateTeamAKey, "same-key")
-			requireSecretsCreateIdempotencyError(t, mismatch, http.StatusConflict, "idempotency_request_mismatch", "false")
+			requireSecretsCreateIdempotencyConflict(t, mismatch, "idempotency_request_mismatch", "false")
 			require.Equal(t, 1, h.backend.createCount(), "a mismatched request is not executed")
 
 			requireSecretsCreateReplay(t, first, h.post(t, "/secrets", test.first, secretsCreateTeamAKey, "same-key"))
@@ -462,7 +498,7 @@ func TestPostSecretsIdempotencyConcurrentDuplicates(t *testing.T) {
 	}
 	wg.Wait()
 	for _, duplicate := range duplicates {
-		requireSecretsCreateIdempotencyError(t, duplicate, http.StatusConflict, "idempotency_in_progress", "true")
+		requireSecretsCreateIdempotencyConflict(t, duplicate, "idempotency_in_progress", "true")
 	}
 	require.Equal(t, 1, h.backend.createCount())
 
@@ -759,4 +795,65 @@ func TestPostSecretsCancellationBeforeDispatch(t *testing.T) {
 	require.Equal(t, http.StatusBadGateway, recorder.Code, recorder.Body.String())
 	assert.Empty(t, recorder.Header().Values(apierrors.ShouldRetryHeader))
 	assert.Zero(t, backend.callCount())
+}
+
+func TestPostSecretsIdempotencyReplaysPlaceholder(t *testing.T) {
+	t.Parallel()
+
+	h := newSecretsCreateIdempotencyHarness(t, time.Minute)
+	protectedBody := `{"randomizedPlaceholder":true,` + secretsCreateBody[1:]
+	first := h.post(t, "/secrets", protectedBody, secretsCreateTeamAKey, "protected")
+	require.Equal(t, http.StatusCreated, first.Code, first.Body.String())
+	var created api.Secret
+	require.NoError(t, json.Unmarshal(first.Body.Bytes(), &created))
+	require.Equal(t, new(true), created.RandomizedPlaceholder)
+	require.Equal(t, new(fakeRandomizedPlaceholder("idem")), created.Placeholder)
+	requireSecretsCreateRecordHidesValue(t, h, h.teamA, "protected", sentinelSecretValue)
+
+	read := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/secrets/api-token", nil)
+	read.Header.Set(auth.HeaderAPIKey, secretsCreateTeamAKey)
+	recorder := httptest.NewRecorder()
+	h.router.ServeHTTP(recorder, read)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var got api.Secret
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &got))
+	require.Equal(t, created.Placeholder, got.Placeholder)
+
+	// The replay comes from the stored response, placeholder included, after
+	// the secret is gone and with a different value.
+	h.backend.deleteAll()
+	requireSecretsCreateReplay(t, first, h.post(t, "/secrets", protectedBody, secretsCreateTeamAKey, "protected"))
+	changed := strings.Replace(protectedBody, sentinelSecretValue, "other-value", 1)
+	requireSecretsCreateReplay(t, first, h.post(t, "/secrets", changed, secretsCreateTeamAKey, "protected"))
+	conflict := h.post(t, "/secrets", secretsCreateBody, secretsCreateTeamAKey, "protected")
+	requireSecretsCreateIdempotencyConflict(t, conflict, "idempotency_request_mismatch", "false")
+	require.Equal(t, 1, h.backend.createCount())
+}
+
+func TestPostSecretsIdempotencyReplaysLegacyMetadata(t *testing.T) {
+	t.Parallel()
+
+	h := newSecretsCreateIdempotencyHarness(t, time.Minute)
+	legacyFingerprint := sha256.Sum256([]byte(`{"method":"POST","target":"/secrets","fields":{"name":"api-token","metadata":{"env":"prod","owner":"ci"}}}`))
+	secretID := id.SecretID(uuid.New()).String()
+	legacyBody := `{"createdAt":"2026-01-02T03:04:05.123Z","currentVersion":1,"metadata":{"env":"prod","owner":"ci"},"name":"api-token","secretID":"` + secretID + `","updatedAt":"2026-01-02T03:04:05.123Z"}`
+	cacheEntry, err := json.Marshal(struct {
+		Status  int         `json:"status"`
+		Body    []byte      `json:"body"`
+		Headers http.Header `json:"headers"`
+	}{http.StatusCreated, []byte(legacyBody), http.Header{"Content-Type": {"application/json; charset=utf-8"}}})
+	require.NoError(t, err)
+	digest := sha256.Sum256([]byte("legacy"))
+	recordKey := testIdempotencyKeyPrefix + h.teamA.ID.String() + ":" + hex.EncodeToString(digest[:])
+	require.NoError(t, h.redis.HSet(t.Context(), recordKey, "fingerprint", hex.EncodeToString(legacyFingerprint[:]), "response", string(cacheEntry), "state", "complete").Err())
+
+	for _, body := range []string{secretsCreateBody, `{"randomizedPlaceholder":false,` + secretsCreateBody[1:]} {
+		result := h.post(t, "/secrets", body, secretsCreateTeamAKey, "legacy")
+		require.Equal(t, http.StatusCreated, result.Code, result.Body.String())
+		require.Equal(t, legacyBody, result.Body.String())
+		require.Equal(t, "no-store", result.Header().Get("Cache-Control"))
+	}
+	conflict := h.post(t, "/secrets", `{"randomizedPlaceholder":true,`+secretsCreateBody[1:], secretsCreateTeamAKey, "legacy")
+	requireSecretsCreateIdempotencyConflict(t, conflict, "idempotency_request_mismatch", "false")
+	require.Zero(t, h.backend.createCount())
 }

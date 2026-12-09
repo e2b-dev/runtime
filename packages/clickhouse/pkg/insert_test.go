@@ -96,6 +96,24 @@ func TestInsertSettingsFallbacks(t *testing.T) {
 	require.Nil(t, chconfig.InsertSettings(t.Context(), nil, "sandbox-events", nil))
 }
 
+func TestInsertSettingsBusyTimeout(t *testing.T) {
+	t.Parallel()
+	ff, source := insertTestFlags(t)
+	flag := featureflags.ClickhouseAsyncInsertBusyTimeoutMaxMsFlag
+	const setting = "async_insert_busy_timeout_max_ms"
+	require.NotContains(t, chconfig.InsertSettings(t.Context(), ff, "sandbox-events", nil), setting)
+	source.Update(source.Flag(flag.Key()).Variations(ldvalue.Int(1500), ldvalue.Int(0)).IfMatchContext(featureflags.BatcherKind, "key", ldvalue.String("sandbox-host-stats")).ThenReturnIndex(0).FallthroughVariationIndex(1))
+	require.Equal(t, 1500, chconfig.InsertSettings(t.Context(), ff, "sandbox-host-stats", nil)[setting])
+	require.NotContains(t, chconfig.InsertSettings(t.Context(), ff, "sandbox-events", nil), setting)
+	half := int(chconfig.InsertTimeout.Milliseconds()) / 2
+	source.Update(source.Flag(flag.Key()).ValueForAll(ldvalue.Int(half)))
+	require.Equal(t, half, chconfig.InsertSettings(t.Context(), ff, "sandbox-host-stats", nil)[setting])
+	for _, ms := range []int{-1, half + 1} {
+		source.Update(source.Flag(flag.Key()).ValueForAll(ldvalue.Int(ms)))
+		require.NotContains(t, chconfig.InsertSettings(t.Context(), ff, "sandbox-host-stats", nil), setting)
+	}
+}
+
 func insertTestFlags(t *testing.T) (*featureflags.Client, *ldtestdata.TestDataSource) {
 	t.Helper()
 	source := ldtestdata.DataSource()
@@ -131,6 +149,7 @@ func TestInsertWritersClickHouse(t *testing.T) {
 			t.Parallel()
 			ff, source := insertTestFlags(t)
 			source.Update(source.Flag(featureflags.ClickhouseBatcherMaxBatchSize.Key()).ValueForAll(ldvalue.Int(1)))
+			source.Update(source.Flag(featureflags.ClickhouseAsyncInsertBusyTimeoutMaxMsFlag.Key()).ValueForAll(ldvalue.Int(1500)))
 			captured := &insertCaptureConn{contexts: make(chan context.Context, 2)}
 			var push func() error
 			var closeWriter func() error
@@ -169,9 +188,11 @@ func TestInsertWritersClickHouse(t *testing.T) {
 					require.Fail(t, "writer did not flush")
 				}
 				var async, wait bool
-				require.NoError(t, conn.QueryRow(ctx, "SELECT getSetting('async_insert'), getSetting('wait_for_async_insert')").Scan(&async, &wait))
+				var busyTimeoutMaxMs uint64
+				require.NoError(t, conn.QueryRow(ctx, "SELECT getSetting('async_insert'), getSetting('wait_for_async_insert'), toUInt64(getSetting('async_insert_busy_timeout_max_ms'))").Scan(&async, &wait, &busyTimeoutMaxMs))
 				require.Equal(t, enabled, async)
 				require.True(t, wait)
+				require.Equal(t, uint64(1500), busyTimeoutMaxMs)
 				batch, err := conn.PrepareBatch(ctx, "INSERT INTO "+table, driver.WithReleaseConnection())
 				require.NoError(t, err)
 				defer batch.Close()

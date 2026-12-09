@@ -2,6 +2,8 @@ package sbxlogger
 
 import (
 	"context"
+	"errors"
+	"syscall"
 
 	"go.opentelemetry.io/otel/log"
 	"go.uber.org/zap"
@@ -28,14 +30,23 @@ type SandboxLoggerConfig struct {
 }
 
 func NewLogger(ctx context.Context, loggerProvider log.LoggerProvider, config SandboxLoggerConfig) logger.Logger {
+	lg, _ := NewLoggerWithDrain(ctx, loggerProvider, config)
+
+	return lg
+}
+
+// The service owns the shutdown deadline; build completion uses the logger's shorter Sync.
+func NewLoggerWithDrain(ctx context.Context, loggerProvider log.LoggerProvider, config SandboxLoggerConfig) (logger.Logger, func(context.Context) error) {
 	level := zap.NewAtomicLevelAt(zap.DebugLevel)
 
 	enableConsole := false
 	var core zapcore.Core
+	var drain func(context.Context) error
 	if !config.IsInternal && config.CollectorAddress != "" {
 		// Add Vector exporter to the core
 		vectorEncoder := zapcore.NewJSONEncoder(GetSandboxEncoderConfig())
 		httpWriter := newExternalLogWriter(ctx, config)
+		drain = httpWriter.Drain
 		core = zapcore.NewCore(
 			vectorEncoder,
 			httpWriter,
@@ -61,7 +72,19 @@ func NewLogger(ctx context.Context, loggerProvider log.LoggerProvider, config Sa
 		panic(err)
 	}
 
-	return lg
+	if drain == nil {
+		drain = func(context.Context) error {
+			// Container stdout can be a pipe that does not support fsync.
+			err := lg.Sync()
+			if errors.Is(err, syscall.EINVAL) {
+				return nil
+			}
+
+			return err
+		}
+	}
+
+	return lg, drain
 }
 
 // newExternalLogWriter builds the write syncer for external sandbox logs.
@@ -69,9 +92,9 @@ func NewLogger(ctx context.Context, loggerProvider log.LoggerProvider, config Sa
 // featureflags.LogsWriteConfigFlag on each write, falling back to
 // CollectorAddress and the LOGS_WRITE_* defaults; without one it uses the
 // legacy fixed-address writer.
-func newExternalLogWriter(ctx context.Context, config SandboxLoggerConfig) zapcore.WriteSyncer {
+func newExternalLogWriter(ctx context.Context, config SandboxLoggerConfig) *logger.HTTPWriter {
 	if config.FeatureFlags == nil {
-		return logger.NewHTTPWriter(ctx, config.CollectorAddress)
+		return logger.NewCollectorWriter(ctx, config.CollectorAddress, nil)
 	}
 
 	// Cache LaunchDarkly evaluations behind a short TTL so per-line writes on
@@ -88,7 +111,7 @@ func newExternalLogWriter(ctx context.Context, config SandboxLoggerConfig) zapco
 		}
 	}
 
-	return logger.NewDynamicHTTPWriter(ctx, config.CollectorAddress, resolve)
+	return logger.NewCollectorWriter(ctx, config.CollectorAddress, resolve)
 }
 
 func GetSandboxEncoderConfig() zapcore.EncoderConfig {

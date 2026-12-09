@@ -378,6 +378,7 @@ func TestRedisWaitForTransition(t *testing.T) {
 		{"restored busy node", restored(sandboxtypes.PauseQueueExhaustedError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "", ""},
 		{"restored checkpoint", restored(sandboxtypes.PauseRefusedCheckpointInProgressError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "checkpoint_in_progress", ""},
 		{"restored envd", restored(sandboxtypes.PauseRefusedEnvdUnresponsiveError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "envd_unresponsive", ""},
+		{"restored power-off", restored(sandboxtypes.PauseRefusedGuestPoweredOffError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "guest_powered_off", ""},
 		{"restored unsupported", restored(sandboxtypes.PauseUnsupportedError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "unsupported", ""},
 	}
 	for _, tt := range tests {

@@ -137,13 +137,17 @@ func (c *Cache) DiffMetadata() (*header.DiffMetadata, error) {
 		return nil, NewErrCacheClosed(c.filePath)
 	}
 
+	return c.diffMetadataLocked(), nil
+}
+
+func (c *Cache) diffMetadataLocked() *header.DiffMetadata {
 	if c.mmap == nil {
-		return header.NewDiffMetadata(c.blockSize, nil, nil), nil
+		return header.NewDiffMetadata(c.blockSize, nil, nil)
 	}
 
 	dirty, empty := c.tracker.Export()
 
-	return header.NewDiffMetadata(c.blockSize, dirty, empty), nil
+	return header.NewDiffMetadata(c.blockSize, dirty, empty)
 }
 
 func (c *Cache) ExportToDiff(ctx context.Context, out *os.File) (*header.DiffMetadata, error) {
@@ -460,6 +464,25 @@ func (c *Cache) keepRawOnDedupError(ctx context.Context, err error) bool {
 	fault, ok := errors.AsType[*MemoryFaultError](err)
 
 	return !ok || (fault.Addr != 0 && !c.maps(fault.Addr))
+}
+
+// backingError makes err a CacheBackingError when it is a memory fault in
+// c's own mapping, or at an unknown address: a page the disk cannot back,
+// which a write can fill once the disk has room. A fault elsewhere, as in the
+// mapping a read came from, stays as it is.
+func (c *Cache) backingError(err error) error {
+	fault, ok := errors.AsType[*MemoryFaultError](err)
+	if !ok {
+		return err
+	}
+	c.mu.RLock()
+	own := fault.Addr == 0 || c.maps(fault.Addr)
+	c.mu.RUnlock()
+	if !own {
+		return err
+	}
+
+	return classifyBackingError(c.filePath, err)
 }
 
 // maps reports whether addr is inside c's memory mapping.
@@ -867,19 +890,38 @@ func (c *Cache) FillMissingFrom(older *Cache) error {
 	present := meta.Dirty.Clone()
 	present.Or(meta.Empty)
 
+	_, err = c.fillMissing(present, func(p []byte, off int64) error {
+		_, err := older.ReadAt(p, off)
+
+		return err
+	})
+
+	return err
+}
+
+// fillMissing copies each block of blocks, read through read, into this cache
+// where the cache does not hold it yet, and returns about how many bytes it
+// copied. A block the cache holds, including one written while the copy
+// runs, keeps the cache's content.
+func (c *Cache) fillMissing(blocks *roaring.Bitmap, read func(p []byte, off int64) error) (int64, error) {
 	buf := make([]byte, c.blockSize)
-	for r := range BitsetRanges(present, c.blockSize) {
-		for off := r.Start; off < r.End(); off += c.blockSize {
-			if _, err := older.ReadAt(buf, off); err != nil {
-				return fmt.Errorf("reading older block at %d: %w", off, err)
-			}
-			if err := c.writeAtIfAbsent(buf, off); err != nil {
-				return fmt.Errorf("filling block at %d: %w", off, err)
-			}
+	var filled int64
+	it := blocks.Iterator()
+	for it.HasNext() {
+		off := int64(it.Next()) * c.blockSize
+		if c.isCached(off, c.blockSize) {
+			continue
 		}
+		if err := read(buf, off); err != nil {
+			return filled, fmt.Errorf("reading block at %d: %w", off, err)
+		}
+		if err := c.writeAtIfAbsent(buf, off); err != nil {
+			return filled, fmt.Errorf("filling block at %d: %w", off, err)
+		}
+		filled += c.blockSize
 	}
 
-	return nil
+	return filled, nil
 }
 
 // FileSize returns the size of the cache on disk.

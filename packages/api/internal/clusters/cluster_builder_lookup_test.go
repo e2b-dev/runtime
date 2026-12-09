@@ -1,6 +1,7 @@
 package clusters
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -11,29 +12,39 @@ import (
 
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/machineinfo"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
+	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
 )
 
 // clusterWithInstances builds only the fields the builder lookup reads.
 func clusterWithInstances(t *testing.T, instances ...*Instance) *Cluster {
 	t.Helper()
 
-	pool := smap.New[*Instance]()
-	for _, i := range instances {
-		pool.Insert(i.workloadID, i)
-	}
+	id := uuid.New()
 
-	return &Cluster{ID: uuid.New(), instances: pool}
+	return &Cluster{ID: id, instances: newTestInstanceSet(id, instances...)}
 }
 
-func builderOn(nodeID, processID string) *Instance {
-	return &Instance{
-		workloadID: processID,
-		NodeID:     nodeID,
-		isBuilder:  true,
-		status:     infogrpc.ServiceInfoStatus_Healthy,
+func builderOn(nodeID, processID string, edits ...func(*infogrpc.ServiceInfoResponse)) *Instance {
+	report := &infogrpc.ServiceInfoResponse{
+		ServiceStatus: infogrpc.ServiceInfoStatus_Healthy,
+		ServiceRoles:  []infogrpc.ServiceInfoRole{infogrpc.ServiceInfoRole_TemplateBuilder},
 	}
+	for _, edit := range edits {
+		edit(report)
+	}
+
+	return newTestInstance(context.Background(), uuid.Nil, servicediscovery.Instance{WorkloadID: processID, NodeID: nodeID}, nil, report)
 }
+
+func withStatus(status infogrpc.ServiceInfoStatus) func(*infogrpc.ServiceInfoResponse) {
+	return func(r *infogrpc.ServiceInfoResponse) { r.ServiceStatus = status }
+}
+
+func withVersion(version string) func(*infogrpc.ServiceInfoResponse) {
+	return func(r *infogrpc.ServiceInfoResponse) { r.ServiceVersion = version }
+}
+
+func notABuilder(r *infogrpc.ServiceInfoResponse) { r.ServiceRoles = nil }
 
 // A build persists the machine it was placed on (env_builds.cluster_node_id)
 // and re-resolves it later. The pool is keyed by process now, so this lookup
@@ -60,8 +71,7 @@ func TestTemplateBuilder_DrainingStatusesOnlyServeExistingWork(t *testing.T) {
 		t.Run(status.String(), func(t *testing.T) {
 			t.Parallel()
 
-			builder := builderOn("node-a", "alloc-1")
-			builder.status = status
+			builder := builderOn("node-a", "alloc-1", withStatus(status))
 			c := clusterWithInstances(t, builder)
 
 			got, err := c.GetTemplateBuilderByNodeID("node-a")
@@ -89,7 +99,7 @@ func TestGetTemplateBuilderByNodeID_ResolvesToTheCurrentProcessAfterARestart(t *
 
 	got, err := c.GetTemplateBuilderByNodeID("node-a")
 	require.NoError(t, err)
-	assert.Equal(t, "alloc-2", got.workloadID)
+	assert.Equal(t, "alloc-2", got.WorkloadID())
 }
 
 func TestGetTemplateBuilderByNodeID_RejectsAMachineItDoesNotHave(t *testing.T) {
@@ -104,13 +114,10 @@ func TestGetTemplateBuilderByNodeID_RejectsAMachineItDoesNotHave(t *testing.T) {
 func TestGetTemplateBuilderByNodeID_RejectsANonBuilderAndAnUnhealthyOne(t *testing.T) {
 	t.Parallel()
 
-	notABuilder := builderOn("node-a", "alloc-1")
-	notABuilder.isBuilder = false
+	nonBuilder := builderOn("node-a", "alloc-1", notABuilder)
+	unhealthy := builderOn("node-b", "alloc-2", withStatus(infogrpc.ServiceInfoStatus_Unhealthy))
 
-	unhealthy := builderOn("node-b", "alloc-2")
-	unhealthy.status = infogrpc.ServiceInfoStatus_Unhealthy
-
-	c := clusterWithInstances(t, notABuilder, unhealthy)
+	c := clusterWithInstances(t, nonBuilder, unhealthy)
 
 	_, err := c.GetTemplateBuilderByNodeID("node-a")
 	require.ErrorIs(t, err, ErrTemplateBuilderNotFound)
@@ -130,18 +137,16 @@ func TestGetTemplateBuilderByNodeID_RejectsANonBuilderAndAnUnhealthyOne(t *testi
 func TestGetTemplateBuilderByNodeID_SkipsADeadRunSharingTheMachine(t *testing.T) {
 	t.Parallel()
 
-	dead := builderOn("node-a", "alloc-1")
-	dead.status = infogrpc.ServiceInfoStatus_Unhealthy
-	notABuilder := builderOn("node-a", "alloc-3")
-	notABuilder.isBuilder = false
+	dead := builderOn("node-a", "alloc-1", withStatus(infogrpc.ServiceInfoStatus_Unhealthy))
+	nonBuilder := builderOn("node-a", "alloc-3", notABuilder)
 	live := builderOn("node-a", "alloc-2")
 
-	c := clusterWithInstances(t, dead, notABuilder, live)
+	c := clusterWithInstances(t, dead, nonBuilder, live)
 
 	for range 200 {
 		got, err := c.GetTemplateBuilderByNodeID("node-a")
 		require.NoError(t, err, "the live builder must be found whatever order the pool yields")
-		require.Equal(t, "alloc-2", got.workloadID)
+		require.Equal(t, "alloc-2", got.WorkloadID())
 	}
 }
 
@@ -154,15 +159,14 @@ func TestBuildLogs_ResolveTheBuilderByMachineNotByPoolKey(t *testing.T) {
 	t.Parallel()
 
 	builder := builderOn("node-a", "alloc-1")
-	pool := smap.New[*Instance]()
-	pool.Insert(builder.workloadID, builder)
+	pool := newTestInstanceSet(uuid.Nil, builder)
 
 	_, foundByPoolKey := pool.Get("node-a")
 	require.False(t, foundByPoolKey, "the machine is not the pool key; this is the lookup that broke")
 
 	got, found := instanceOnNode(pool, "node-a")
 	require.True(t, found, "the builder on the machine must still be reachable")
-	assert.Equal(t, "alloc-1", got.workloadID)
+	assert.Equal(t, "alloc-1", got.WorkloadID())
 }
 
 // A builder older than the resizable-template gate drops maxVCpuCount and
@@ -194,8 +198,7 @@ func TestGetAvailableTemplateBuilder_RequiresTheMinimumVersion(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			builder := builderOn("node-a", "alloc-1")
-			builder.serviceVersion = tt.version
+			builder := builderOn("node-a", "alloc-1", withVersion(tt.version))
 			c := clusterWithInstances(t, builder)
 
 			got, err := c.GetAvailableTemplateBuilder(t.Context(), machineinfo.MachineInfo{}, minVersion, 0)
@@ -222,10 +225,8 @@ func TestGetAvailableTemplateBuilder_RequiresTheMinimumVersion(t *testing.T) {
 func TestGetAvailableTemplateBuilder_SkipsOldBuildersForANewerOne(t *testing.T) {
 	t.Parallel()
 
-	old := builderOn("node-a", "alloc-1")
-	old.serviceVersion = "0.16.202610010000"
-	current := builderOn("node-b", "alloc-2")
-	current.serviceVersion = "0.16.202610191109-nomad.1"
+	old := builderOn("node-a", "alloc-1", withVersion("0.16.202610010000"))
+	current := builderOn("node-b", "alloc-2", withVersion("0.16.202610191109-nomad.1"))
 	c := clusterWithInstances(t, old, current)
 
 	for range 200 {
@@ -241,9 +242,7 @@ func TestGetAvailableTemplateBuilder_SkipsOldBuildersForANewerOne(t *testing.T) 
 func TestGetAvailableTemplateBuilder_VersionErrorOnlyWhenTheVersionIsTheCause(t *testing.T) {
 	t.Parallel()
 
-	unhealthy := builderOn("node-a", "alloc-1")
-	unhealthy.status = infogrpc.ServiceInfoStatus_Unhealthy
-	unhealthy.serviceVersion = "0.16.202610010000"
+	unhealthy := builderOn("node-a", "alloc-1", withStatus(infogrpc.ServiceInfoStatus_Unhealthy), withVersion("0.16.202610010000"))
 	c := clusterWithInstances(t, unhealthy)
 
 	_, err := c.GetAvailableTemplateBuilder(t.Context(), machineinfo.MachineInfo{}, ResizableTemplateBuildsMinVersion, 0)
@@ -256,11 +255,8 @@ func TestGetAvailableTemplateBuilder_VersionErrorOnlyWhenTheVersionIsTheCause(t 
 func TestGetAvailableTemplateBuilder_NotAVersionErrorWhenANewBuilderIsOnlyUnavailable(t *testing.T) {
 	t.Parallel()
 
-	old := builderOn("node-a", "alloc-1")
-	old.serviceVersion = "0.16.202610010000"
-	draining := builderOn("node-b", "alloc-2")
-	draining.serviceVersion = "0.16.202610191109"
-	draining.status = infogrpc.ServiceInfoStatus_Draining
+	old := builderOn("node-a", "alloc-1", withVersion("0.16.202610010000"))
+	draining := builderOn("node-b", "alloc-2", withVersion("0.16.202610191109"), withStatus(infogrpc.ServiceInfoStatus_Draining))
 	c := clusterWithInstances(t, old, draining)
 
 	_, err := c.GetAvailableTemplateBuilder(t.Context(), machineinfo.MachineInfo{}, ResizableTemplateBuildsMinVersion, 0)
@@ -282,12 +278,11 @@ func TestInstanceAtLeast(t *testing.T) {
 }
 
 func builderWithLoad(nodeID string, cpuPercent, cpuAllocated uint32) *Instance {
-	b := builderOn(nodeID, "alloc-"+nodeID)
-	b.cpuCount = 80
-	b.cpuPercent = cpuPercent
-	b.cpuAllocated = cpuAllocated
-
-	return b
+	return builderOn(nodeID, "alloc-"+nodeID, func(r *infogrpc.ServiceInfoResponse) {
+		r.MetricCpuCount = 80
+		r.MetricCpuPercent = cpuPercent
+		r.MetricCpuAllocated = cpuAllocated
+	})
 }
 
 // Builds used to go to a uniformly random builder, so a builder already at

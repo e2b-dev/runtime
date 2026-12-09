@@ -30,6 +30,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/cgroup"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/envd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/envdbin"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc/cputemplate"
@@ -149,6 +150,13 @@ type Config struct {
 	// plugged into the hotplug region. 0 keeps what the snapshot had asked for (nothing for a
 	// template build or a fresh cold boot).
 	MemoryMB int64
+	// MemoryShrinkToMB is a smaller size, in MiB, the start was asked to shrink to, MemoryMB being
+	// the size it paused with; 0 is none. A memory resume restores at MemoryMB and unplugs towards
+	// it within the start; the server turns it into MemoryMB for a cold boot.
+	MemoryShrinkToMB int64
+	// MemoryShrinkWait is how long a memory resume asked to shrink waits for the guest to unplug the
+	// difference; 0 is a node whose shrinking is off, which ignores MemoryShrinkToMB.
+	MemoryShrinkWait time.Duration
 
 	// TotalDiskSizeMB optional, now used only for metrics.
 	TotalDiskSizeMB   int64
@@ -535,7 +543,24 @@ type Sandbox struct {
 	// memoryHotplugRequestedMB is how much of that region this VM asked Firecracker to plug: a
 	// resume's target or what its snapshot had asked for, or a cold boot's request. Pause
 	// records it.
-	memoryHotplugRequestedMB int64
+	memoryHotplugRequestedMB atomic.Int64
+	// memoryShrink is this start's shrink towards a smaller memory size than its snapshot had,
+	// which the start runs once envd answered; nil when the start keeps or grows its size.
+	memoryShrink atomic.Pointer[memoryShrink]
+	// memoryResizeSuperseded is set once a shrink lowered the request this start's resize
+	// confirmation waits for, which then stops instead of waiting for a size it no longer asks.
+	memoryResizeSuperseded atomic.Bool
+	// memoryRelease is the background release of a shrink's unplugged slots, which Pause, Stop and
+	// Close stop before they touch the guest memory file; nil when none was started.
+	memoryRelease atomic.Pointer[memoryRelease]
+	// releasedMemory are the ranges of the guest memory file a shrink released, or is releasing. No
+	// copy of guest memory may read them: a read would take a huge page back without a reservation.
+	releasedMemory atomic.Pointer[[]block.Range]
+	// prefetchDone is closed once the resume's prefaulting prefetcher has finished, or never
+	// started; nil for a start with no prefetcher.
+	prefetchDone <-chan struct{}
+	// memoryReclaim replaces envd's memory reclaim call in tests; nil means envd.
+	memoryReclaim func(ctx context.Context, bytes int64, timeout time.Duration) (envd.MemoryReclaimResult, error)
 	// memoryResize is this start's change to the plugged memory, which the start completes once
 	// envd answered; nil when the size did not change. Completing it claims it, so it runs once
 	// per lifecycle, however many times ResumeVM runs the same sandbox.
@@ -668,6 +693,14 @@ type Sandbox struct {
 	// pause, yet the base template does not hold its content. Guarded by
 	// memSealMu.
 	inPlaceExportedDirty *roaring.Bitmap
+	// localParentPages are the memory pages of the node-local parent,
+	// installed by FoldNodeLocalParent: every
+	// memory export carries them unless the guest freed them. Guarded by
+	// memSealMu.
+	localParentPages *roaring.Bitmap
+	// localParent is the layer the sandbox was restored from when only this
+	// node holds it, if any (SetNodeLocalParent).
+	localParent atomic.Pointer[nodeLocalParent]
 
 	// fprPauseGen counts free-page-reporting pauses on this sandbox. A
 	// detached FPR-resume retry loop captures the generation it belongs to
@@ -675,7 +708,7 @@ type Sandbox struct {
 	// late resume cannot undo the newer window's pause.
 	fprPauseGen atomic.Uint64
 
-	// memSealMu guards memSealDone and inPlaceExportedDirty.
+	// memSealMu guards memSealDone, inPlaceExportedDirty and localParentPages.
 	memSealMu sync.Mutex
 	// memSealDone is resolved when the most recent in-place background CoW
 	// memory capture of this sandbox has completed (see waitForMemorySeal).
@@ -816,13 +849,13 @@ func (s *Sandbox) MemoryHotplugMB() int64 {
 // MemoryMB is the memory this sandbox runs with, in MiB: boot RAM plus what it asked Firecracker
 // to plug, including a size kept from its snapshot. The node's accounting counts this, not boot RAM.
 func (s *Sandbox) MemoryMB() int64 {
-	return s.Config.RamMB + s.memoryHotplugRequestedMB
+	return s.Config.RamMB + s.memoryHotplugRequestedMB.Load()
 }
 
 // MemoryHotplugRequestedMB is how much of the hotplug region this VM asked Firecracker to plug, in
 // MiB; the guest never plugs more. Pause records it as the snapshot's memory_hotplug_requested_mb.
 func (s *Sandbox) MemoryHotplugRequestedMB() int64 {
-	return s.memoryHotplugRequestedMB
+	return s.memoryHotplugRequestedMB.Load()
 }
 
 // LastPluggedMB is the memory Firecracker last reported plugged while a start confirmed its size,
@@ -1299,6 +1332,9 @@ type handedOver struct {
 	// started; the network admission treats a started execution as one it
 	// already placed.
 	executionStartedAt time.Time
+	// localParent is the node-local parent under the overlay, which the
+	// next lifecycle's snapshots must still fold; nil when there is none.
+	localParent *nodeLocalParent
 }
 
 type CreateOption func(*createOptions)
@@ -1593,10 +1629,9 @@ func (f *Factory) CreateSandbox(
 		rootfsRelease:  rootfsRelease,
 		planeRelease:   planeRelease,
 		executionSpan:  trace.SpanContextFromContext(execCtx),
-
-		// A cold boot starts with nothing plugged; the request is sent once the guest is up.
-		memoryHotplugRequestedMB: memoryRequestMB,
 	}
+	// A cold boot starts with nothing plugged; the request is sent once the guest is up.
+	sbx.memoryHotplugRequestedMB.Store(memoryRequestMB)
 
 	// The network-assign hook reads the envd version the guest will boot and
 	// whether the execution it continues has started.
@@ -1605,6 +1640,9 @@ func (f *Factory) CreateSandbox(
 	}
 	if h := createOpts.handedOver; h != nil && !h.executionStartedAt.IsZero() {
 		sbx.SetExecutionStartedAt(h.executionStartedAt)
+	}
+	if h := createOpts.handedOver; h != nil && h.localParent != nil {
+		sbx.localParent.Store(h.localParent)
 	}
 
 	sbx.updateAdmission.initialize()
@@ -2151,7 +2189,16 @@ func (f *Factory) ResumeSandbox(
 		return nil
 	})
 
+	// Closed once the prefaulting prefetcher finished, or will not run: a shrink's release of
+	// unplugged slots waits for it, so no prefetched page lands in a slot after its release.
+	prefetchDone := make(chan struct{})
 	go func() {
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				close(prefetchDone)
+			}
+		}()
 		memfile, err := t.Memfile(ctx)
 		if err != nil {
 			return
@@ -2177,7 +2224,9 @@ func (f *Factory) ResumeSandbox(
 		// (SameVersionTemplate drops it), so with source=last-cycle/both the
 		// last-cycle diff usually runs alone. When both exist, the small init
 		// trace runs first and last-cycle follows it (a barrier), keeping the
-		// large last-cycle fetch off the resume-critical path.
+		// large last-cycle fetch off the resume-critical path. A memfile still
+		// copied from a migration source is prefetched the same way, as
+		// background reads (see resumePrefetchContext).
 		source := f.featureFlags.StringFlag(ctx, featureflags.ResumePrefetchSourceFlag, sandboxLDContext(runtime, config))
 		useInit, useLastCycle := selectResumePrefetch(source)
 
@@ -2230,6 +2279,8 @@ func (f *Factory) ResumeSandbox(
 
 		telemetry.ReportEvent(ctx, "starting prefetcher")
 
+		readCtx := resumePrefetchContext(prefetchCtx, memfile)
+		handedOff = true
 		go func() {
 			// Init trace first, prefaulted (prod behavior). Start blocks until
 			// its fetch+copy complete, so it acts as a barrier before the
@@ -2237,17 +2288,19 @@ func (f *Factory) ResumeSandbox(
 			if initMapping != nil {
 				p := prefetch.New(sbxLogger, memfile, fcUffd, initMapping, f.featureFlags)
 				p.RestorePaused = ropts.vmPaused
-				if err := p.Start(prefetchCtx); err != nil {
+				if err := p.Start(readCtx); err != nil {
 					sbxLogger.Error(ctx, "failed to start init prefetcher", zap.Error(err))
 				}
 			}
+			// The last-cycle prefetch below only fetches; nothing after this point writes guest memory.
+			close(prefetchDone)
 
 			// Last-cycle diff, fetch-only.
 			if lastCycleMapping != nil {
 				p := prefetch.New(sbxLogger, memfile, fcUffd, lastCycleMapping, f.featureFlags)
 				p.RestorePaused = ropts.vmPaused
 				p.Prefault = false
-				if err := p.Start(prefetchCtx); err != nil {
+				if err := p.Start(readCtx); err != nil {
 					sbxLogger.Error(ctx, "failed to start last-cycle prefetcher", zap.Error(err))
 				}
 			}
@@ -2524,13 +2577,17 @@ func (f *Factory) ResumeSandbox(
 
 		// A throwaway resume keeps its warm, customer-indistinguishable start out
 		// of the per-resume KPI histograms (see WaitForEnvd).
-		skipStartupMetrics:       !ropts.describesCustomerStart(),
-		resolvedVmVcpus:          resolvedVmVcpus,
-		memoryHotplugMB:          meta.MemoryHotplugMB,
-		memoryHotplugRequestedMB: memoryRequestMB,
+		skipStartupMetrics: !ropts.describesCustomerStart(),
+		resolvedVmVcpus:    resolvedVmVcpus,
+		memoryHotplugMB:    meta.MemoryHotplugMB,
+		prefetchDone:       prefetchDone,
 
 		skipThaw:             ropts.skipThaw,
 		inheritedEnvdVersion: resumeGateEnvdVersion(ropts.inheritedEnvdVersion, meta.RunningEnvdVersion),
+	}
+	sbx.memoryHotplugRequestedMB.Store(memoryRequestMB)
+	if sh := newMemoryShrink(config, memoryRequestMB); sh != nil {
+		sbx.memoryShrink.Store(sh)
 	}
 	// Known before the VM starts for templates built with the field, so the
 	// resume working set is labelled; older templates are labelled by
@@ -2741,6 +2798,7 @@ func (f *Factory) ResumeSandbox(
 		)
 		if err == nil {
 			sbx.completeMemoryResize(ctx, StartTypeResume)
+			sbx.completeMemoryShrink(ctx)
 		}
 		if err != nil {
 			err = fmt.Errorf("failed to wait for sandbox start: %w", err)
@@ -2811,6 +2869,7 @@ func (f *Factory) ResumeVM(ctx context.Context, sbx *Sandbox) error {
 	if err != nil {
 		return fmt.Errorf("failed to set the restored VM's MMDS metadata: %w", err)
 	}
+	sbx.restartMemoryRelease(ctx)
 	if sbx.Config.SkipEnvdWait {
 		return nil
 	}
@@ -2820,6 +2879,7 @@ func (f *Factory) ResumeVM(ctx context.Context, sbx *Sandbox) error {
 		return fmt.Errorf("failed to wait for sandbox start: %w", err)
 	}
 	sbx.completeMemoryResize(ctx, StartTypeResume)
+	sbx.completeMemoryShrink(ctx)
 
 	return nil
 }
@@ -2924,6 +2984,8 @@ func (s *Sandbox) MemoryUsage() (block.MemoryUsage, bool) {
 }
 
 func (s *Sandbox) Close(ctx context.Context) error {
+	// A shrink's background release works on the guest memory file the cleanup closes.
+	s.stopMemoryRelease()
 	// Stop admission, then join the exact live callback before any teardown.
 	// No admission or update lock is held across resource cleanup.
 	if activeDone := s.updateAdmission.closeAndSnapshotActive(); activeDone != nil {
@@ -2954,6 +3016,7 @@ func (s *Sandbox) Close(ctx context.Context) error {
 // a power-off hold. The Firecracker exit has run the stop operation by then,
 // so the hold cannot hang on it.
 func (s *Sandbox) Stop(ctx context.Context) error {
+	s.stopMemoryRelease()
 	if s.GetStopReason() != StopReasonCrashed {
 		s.endPoweredOff()
 	}
@@ -3050,6 +3113,9 @@ type pauseOptions struct {
 	deferRootfsExport  bool
 	maintainSandbox    bool
 	retainPaused       bool
+	postCopy           bool
+	frozenAdmitted     bool
+	frozen             *frozenCheckpoint
 	envdUnresponsive   bool
 	memoryRequired     bool
 }
@@ -3104,6 +3170,19 @@ func WithMaintainSandbox() PauseOption {
 // does not set the MMDS metadata, wait for envd, or start health checks.
 func WithRetainedPause() PauseOption {
 	return func(o *pauseOptions) { o.maintainSandbox, o.retainPaused = true, true }
+}
+
+// WithPostCopyCapture retains a paused guest for a migration's target to read
+// its checkpoint from this node. A guest eligible after the pause's waits
+// serves the checkpoint from its own memory and disk overlay and writes
+// neither payload. Any other guest writes both as packed files. With
+// frozenAdmitted the caller held no disk for packed files, so a guest no
+// longer eligible fails the pause before it freezes. The caller must join all
+// readers before resuming or tearing down the source VM.
+func WithPostCopyCapture(frozenAdmitted bool) PauseOption {
+	return func(o *pauseOptions) {
+		o.maintainSandbox, o.retainPaused, o.postCopy, o.frozenAdmitted = true, true, true, frozenAdmitted
+	}
 }
 
 // WithMemoryRequired refuses the pause rather than capture only the disk: a
@@ -3172,6 +3251,8 @@ func (s *Sandbox) Pause(
 	if err != nil {
 		return nil, err
 	}
+	// The capture reads the guest memory file, which a shrink's background release must have left.
+	s.stopMemoryRelease()
 
 	if s.GuestPoweredOff() {
 		// The disk-only capture ends the lifecycle, which a capture that
@@ -3186,6 +3267,19 @@ func (s *Sandbox) Pause(
 
 		return s.pausePoweredOff(ctx, m)
 	}
+
+	var pauseLanded bool
+	// A guest that runs on after the capture finishes the release it cut; for a retained pause,
+	// ResumeVM does once its caller resumes it.
+	defer func() {
+		runsOn := pauseOpts.maintainSandbox && !pauseOpts.retainPaused
+		if e != nil {
+			runsOn = pauseOpts.maintainSandbox || !pauseLanded
+		}
+		if runsOn {
+			s.restartMemoryRelease(ctx)
+		}
+	}()
 
 	ctx, span := tracer.Start(ctx, "sandbox-snapshot", trace.WithAttributes(
 		attribute.Bool("fs_only_snapshot", pauseOpts.filesystemSnapshot),
@@ -3212,6 +3306,7 @@ func (s *Sandbox) Pause(
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse build id: %w", err)
 	}
+	span.SetAttributes(telemetry.WithBuildID(buildID.String()))
 
 	// Serialize against a still-running background seal from a PRIOR in-place
 	// snapshot of this sandbox: its fold makes the writable COW cache a complete
@@ -3243,13 +3338,26 @@ func (s *Sandbox) Pause(
 		return nil, fmt.Errorf("previous memory capture did not complete: %w", err)
 	}
 
+	// Fold a node-local parent before anything freezes, so a failure
+	// leaves the sandbox running. The server's pause and checkpoint handlers
+	// fold earlier, before they commit and with their disk check, which makes
+	// this a no-op for them.
+	if _, err := s.FoldNodeLocalParent(ctx, !pauseOpts.filesystemSnapshot, nil); err != nil {
+		return nil, err
+	}
+
+	if pauseOpts.postCopy {
+		if pauseOpts.frozen, err = s.choosePostCopyCapture(ctx, span, pauseOpts.frozenAdmitted); err != nil {
+			return nil, err
+		}
+	}
+
 	// Stop a post-checkpoint envd re-init before anything freezes the guest, so a held one
 	// writes nothing after the pre-pause freeze. Here, after the waits above and before
 	// anything is torn down, so a Pause that fails on the waits has not cancelled it.
 	// pauseLanded is set once the VM pause is known to have landed; see its use below.
 	// Setting it also releases the cut's hold on fresh re-inits, which the cut's cleanup
 	// releases instead for a Pause that fails before it.
-	pauseLanded := false
 	landed := func() {
 		pauseLanded = true
 		s.releaseEnvdReinit()
@@ -3356,7 +3464,7 @@ func (s *Sandbox) Pause(
 	// Device truth over lineage, like the balloon: a cold boot that configured no region
 	// records none, whatever its template was built with.
 	m = m.WithMemoryHotplugMB(s.memoryHotplugMB)
-	m = m.WithMemoryHotplugRequestedMB(s.memoryHotplugRequestedMB)
+	m = m.WithMemoryHotplugRequestedMB(s.memoryHotplugRequestedMB.Load())
 	// The device names the memory image bakes are the ones this VM was loaded with;
 	// a snapshot this runtime made has none and stays as it was.
 	m = m.WithDeviceNames(s.Config.FirecrackerConfig.RootfsDriveID, s.Config.FirecrackerConfig.NetIfaceID, s.Config.FirecrackerConfig.RootfsFile)
@@ -3519,7 +3627,7 @@ func (s *Sandbox) Pause(
 	// invoked after the guest has resumed in place (next to startSeal).
 	var startMemSeal func(context.Context)
 	if !pauseOpts.filesystemSnapshot {
-		mem, startMemSeal, err = s.processMemorySnapshot(ctx, buildID, useCase, pauseOpts.maintainSandbox, pauseOpts.mayDeferMemoryExport(), cleanup)
+		mem, startMemSeal, err = s.processMemorySnapshot(ctx, buildID, useCase, pauseOpts, cleanup)
 		if err != nil {
 			return nil, err
 		}
@@ -3543,6 +3651,10 @@ func (s *Sandbox) Pause(
 	)
 	if err != nil {
 		return nil, fmt.Errorf("error while post processing: %w", err)
+	}
+
+	if pauseOpts.postCopy {
+		recordPostCopyCapture(ctx, span, mem.Diff, rootfsDiff)
 	}
 
 	rootfsDiffHeader := NewResolvedDiffHeader(rootfsHeader)
@@ -3657,10 +3769,13 @@ func (s *Sandbox) Pause(
 		startMemSeal(context.WithoutCancel(ctx))
 	}
 
+	localParent, _ := s.NodeLocalParent()
+
 	return &Snapshot{
 		MemoryExportDeferred: memExportDeferred,
 		Snapfile:             snapfile,
 		Metafile:             metadataFileLink,
+		CacheDir:             cachePaths,
 		Metadata:             m,
 		MemorySnapshot:       mem,
 		RootfsDiff:           rootfsDiff,
@@ -3670,6 +3785,8 @@ func (s *Sandbox) Pause(
 		RootfsBlockSize:      originalRootfs.Header().Metadata.BlockSize,
 
 		BuildID: buildID,
+
+		nodeLocalParent: localParent,
 
 		cleanup: cleanup,
 	}, nil
@@ -3724,7 +3841,8 @@ type MemorySnapshot struct {
 // On the in-place path with mayDefer and defer-memory-export enabled, the copy
 // is deferred through a CoW window instead: the returned startMemSeal (nil
 // otherwise) is invoked after ResumeInPlace and drives the background capture.
-func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, useCase SnapshotUseCase, keepMemfdOpen, mayDefer bool, cleanup *Cleanup) (MemorySnapshot, func(context.Context), error) {
+func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, useCase SnapshotUseCase, opts pauseOptions, cleanup *Cleanup) (MemorySnapshot, func(context.Context), error) {
+	keepMemfdOpen := opts.maintainSandbox
 	originalMemfile, err := s.Template.Memfile(ctx)
 	if err != nil {
 		return MemorySnapshot{}, nil, fmt.Errorf("failed to get original memfile: %w", err)
@@ -3735,14 +3853,9 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	// unreadable on a cold or cross-node resume. DurableHeader waits for the
 	// deduped header if a provisional swap is still pending; devices without one
 	// return their current header immediately.
-	memfileHeader := originalMemfile.Header()
-	if dh, ok := originalMemfile.(interface {
-		DurableHeader(ctx context.Context) (*header.Header, error)
-	}); ok {
-		memfileHeader, err = dh.DurableHeader(ctx)
-		if err != nil {
-			return MemorySnapshot{}, nil, fmt.Errorf("failed to resolve durable memfile header: %w", err)
-		}
+	memfileHeader, err := DurableHeader(ctx, originalMemfile)
+	if err != nil {
+		return MemorySnapshot{}, nil, fmt.Errorf("failed to resolve durable memfile header: %w", err)
 	}
 
 	// Dirty-source selection: a sandbox resumed with use_sync_wp can derive
@@ -3769,7 +3882,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	// this point, so hinting needs no pause. The guest is unaffected beyond
 	// a deferred RSS reduction: its driver holds reported pages isolated
 	// until the ACK.)
-	deferOK := keepMemfdOpen && mayDefer && s.DeferredMemoryExport(ctx)
+	deferOK := keepMemfdOpen && opts.mayDeferMemoryExport() && s.DeferredMemoryExport(ctx)
 	fprPaused := false
 	if deferOK {
 		caps, fprErr := s.process.BalloonCaps(ctx)
@@ -3837,7 +3950,25 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	// artifacts the new snapshot does not parent). Only the in-place path
 	// advances the baseline — a destroyed sandbox has no next interval.
 	s.applyInPlaceExportUnion(memfileDiffMetadata, keepMemfdOpen)
+	s.maskReleasedMemory(memfileDiffMetadata)
 	recordSnapshotDiff(ctx, s.Runtime.TeamID, "memfile", memfileDiffMetadata, memfileHeader)
+
+	if opts.frozen != nil {
+		start := time.Now()
+		mem, err := opts.frozen.memorySnapshot(ctx, buildID, memfileHeader, memfileDiffMetadata, cleanup)
+		// Setup only, like the deferred path's sample: nothing is copied.
+		processMemoryDurationHistogram.Record(ctx, time.Since(start).Milliseconds(),
+			metric.WithAttributes(
+				attribute.Bool("in_place", true),
+				attribute.Bool("deferred", false),
+				attribute.Bool("frozen", true),
+				attribute.String("balloon_mode", s.BalloonMode()),
+				attribute.Bool("success", err == nil),
+				s.teamAttr(),
+			))
+
+		return mem, nil, err
+	}
 
 	// Deferred (CoW) memory export: install the window over the dirty set
 	// read above. EVERY setup failure falls back to the synchronous copy —
@@ -3862,6 +3993,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 					metric.WithAttributes(
 						attribute.Bool("in_place", true),
 						attribute.Bool("deferred", startMemSeal != nil),
+						attribute.Bool("frozen", false),
 						attribute.String("balloon_mode", s.BalloonMode()),
 						attribute.Bool("success", true),
 						s.teamAttr(),
@@ -3973,6 +4105,11 @@ func (s *Sandbox) applyInPlaceExportUnion(meta *header.DiffMetadata, advanceBase
 		// Disjoint by construction now; enforced anyway because downstream
 		// MergeMappings lets EMPTY win on overlap.
 		meta.Empty.AndNot(meta.Dirty)
+	}
+	if s.localParentPages != nil {
+		parentPages := s.localParentPages.Clone()
+		parentPages.AndNot(meta.Empty)
+		meta.Dirty.Or(parentPages)
 	}
 	if advanceBaseline {
 		s.inPlaceExportedDirty = meta.Dirty.Clone()
@@ -4372,6 +4509,11 @@ func (s *Sandbox) MemoryPrefetchData(ctx context.Context) (block.PrefetchData, e
 // deduplicated whatever the flag's "enabled" says, behind
 // build-layer-memfile-dedup, and keeps its raw diff when the dedup fails.
 func (s *Sandbox) memfileDedup(ctx context.Context, useCase SnapshotUseCase) (block.DedupOptions, bool) {
+	// Dedup maps a page equal to the parent's back to the parent's layer,
+	// which for a sandbox with a node-local parent may be that parent.
+	if _, ok := s.NodeLocalParent(); ok {
+		return block.DedupOptions{}, false
+	}
 	ld := sandboxLDContext(s.Runtime, s.Config)
 	cfg := s.featureFlags.JSONFlag(ctx, featureflags.MemfileDiffDedupFlag, ld).AsValueMap()
 	layer := useCase == SnapshotUseCaseBuild &&
@@ -4436,6 +4578,7 @@ func pauseProcessMemory(
 				// actually taken, not the flag.
 				attribute.Bool("in_place", keepMemfdOpen),
 				attribute.Bool("deferred", false),
+				attribute.Bool("frozen", false),
 				attribute.String("balloon_mode", balloonMode),
 				attribute.Bool("success", e == nil),
 				telemetry.WithTeamID(teamID),
@@ -4583,6 +4726,8 @@ func (s *Sandbox) processRootfsSnapshot(
 			metric.WithAttributes(
 				attribute.Bool("fs_only", pauseOpts.filesystemSnapshot),
 				attribute.Bool("deferred", pauseOpts.deferRootfsExport),
+				// frozen: a checkpoint served from the guest, which exports nothing.
+				attribute.Bool("frozen", pauseOpts.frozen != nil),
 				// in_place splits the cohorts: an in-place checkpoint (VM
 				// resumes after) vs a destroy-path pause / resume-fresh flow.
 				attribute.Bool("in_place", pauseOpts.maintainSandbox),
@@ -4590,6 +4735,12 @@ func (s *Sandbox) processRootfsSnapshot(
 				s.teamAttr(),
 			))
 	}()
+
+	if pauseOpts.frozen != nil {
+		diff, h, err := pauseOpts.frozen.rootfsSnapshot(ctx, buildID, originalHeader, s.Runtime.TeamID, cleanup)
+
+		return diff, h, nil, err
+	}
 
 	// In-place checkpoint: the sandbox keeps running. With deferred export, swap a
 	// fresh COW cache onto the live overlay and seal the frozen one in the
@@ -5007,6 +5158,19 @@ const (
 	// the memory snapshot was taken anyway, recorded as taken over an
 	// unresponsive agent; counted apart from the refusals.
 	SnapshotAdmissionEnvdUnhealthyProceeded SnapshotAdmissionOutcome = "envd_unhealthy_proceeded"
+	// SnapshotAdmissionSourceDependent: the sandbox still reads its
+	// node-local parent from the node it came from; refused retryably.
+	SnapshotAdmissionSourceDependent SnapshotAdmissionOutcome = "source_dependent"
+	// SnapshotAdmissionFoldPending: folding the node-local parent did not
+	// finish, or left too little time for the capture; refused retryably.
+	SnapshotAdmissionFoldPending SnapshotAdmissionOutcome = "fold_pending"
+	// SnapshotAdmissionFoldFailed: the node-local parent can never be
+	// folded; not retryable.
+	SnapshotAdmissionFoldFailed SnapshotAdmissionOutcome = "fold_failed"
+	// SnapshotAdmissionFoldGraceExpired: retries of the fold made no progress
+	// for longer than node-local-parent-fold-grace-milliseconds; not
+	// retryable.
+	SnapshotAdmissionFoldGraceExpired SnapshotAdmissionOutcome = "fold_grace_expired"
 )
 
 // rootfsCacheSizer is the optional capability of a rootfs provider to report

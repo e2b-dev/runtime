@@ -4,12 +4,14 @@ package userfaultfd
 
 import (
 	"context"
+	"slices"
 	"syscall"
 	"testing"
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/memory"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
@@ -106,6 +108,11 @@ func TestPrefaultConcurrentWithClose(t *testing.T) {
 		// Post-fix: Close() holds Lock(); Prefault acquires RLock, sees
 		//   closed==true, returns ErrClosed without touching the fd.
 		require.NoError(t, u.Close())
+
+		// A snapshot fold can still be running before the lifecycle records power-off.
+		installed, installErr := u.InstallMissing(ctx, slices.Values([]block.Range{{Size: int64(header.PageSize)}}))
+		require.ErrorIs(t, installErr, ErrClosed)
+		require.Zero(t, installed)
 
 		// Release the parked Prefault goroutine.
 		close(release)

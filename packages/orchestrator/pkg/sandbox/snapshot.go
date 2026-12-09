@@ -5,6 +5,7 @@ package sandbox
 import (
 	"context"
 	"fmt"
+	"io"
 
 	"github.com/google/uuid"
 
@@ -37,6 +38,10 @@ type Snapshot struct {
 	RootfsDiffHeader *DiffHeader
 	Snapfile         template.File
 	Metafile         template.File
+	// CacheDir is the cache directory that holds Snapfile and Metafile, and
+	// closing it deletes the directory. Close does that. An owner that takes
+	// the files without calling Close closes it instead.
+	CacheDir io.Closer
 	// Metadata is what Metafile holds: the caller's metadata plus the fields
 	// Pause stamps. Later rewrites of the metafile must start from it.
 	Metadata           metadata.Template
@@ -63,6 +68,10 @@ type Snapshot struct {
 	// compression validation. (The memfile block size lives in
 	// MemorySnapshot.BlockSize.)
 	RootfsBlockSize uint64
+
+	// nodeLocalParent is the node-local parent the pause folded, which no
+	// header of the snapshot may map to: only this node holds it.
+	nodeLocalParent uuid.UUID
 
 	cleanup *Cleanup
 }

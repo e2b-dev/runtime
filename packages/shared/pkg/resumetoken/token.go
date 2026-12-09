@@ -3,7 +3,9 @@ package resumetoken
 
 import (
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"encoding/json"
 	"errors"
 	"time"
@@ -63,11 +65,19 @@ func NewVerifier(raw string) (Verifier, error) {
 	}
 	keys := make(Verifier, len(set.Keys))
 	for _, key := range set.Keys {
-		pub, ok := key.Key.(ed25519.PublicKey)
-		if !ok || !key.Valid() || key.KeyID == "" || keys[key.KeyID] != nil {
-			return nil, errors.New("expected distinct public Ed25519 resume verification keys")
+		if !key.Valid() || key.KeyID == "" || keys[key.KeyID] != nil {
+			return nil, errors.New("expected distinct public resume verification keys")
 		}
-		keys[key.KeyID] = pub
+		switch pub := key.Key.(type) {
+		case ed25519.PublicKey:
+		case *ecdsa.PublicKey:
+			if pub.Curve != elliptic.P256() {
+				return nil, errors.New("expected P-256 resume verification key")
+			}
+		default:
+			return nil, errors.New("expected public Ed25519 or P-256 resume verification key")
+		}
+		keys[key.KeyID] = key.Key
 	}
 
 	return keys, nil

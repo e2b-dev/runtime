@@ -10,6 +10,7 @@ import (
 const (
 	identityTokenPrefix  = "${e2b.identity.tokens."
 	customerSecretPrefix = "${e2b.secrets."
+	protectedSecretName  = "v2."
 
 	// MaxMarkerNames bounds the unique canonical customer-secret names one
 	// domain's transform set may reference.
@@ -25,8 +26,12 @@ type PlaceholderKind uint8
 const (
 	// PlaceholderIdentityToken selects a persisted named identity token.
 	PlaceholderIdentityToken PlaceholderKind = iota + 1
-	// PlaceholderCustomerSecret selects a customer secret.
+	// PlaceholderCustomerSecret selects a customer secret by name.
 	PlaceholderCustomerSecret
+	// PlaceholderProtectedCustomerSecret selects a customer secret by its
+	// randomized placeholder. Name holds that placeholder, which must stay out
+	// of logs, errors and telemetry.
+	PlaceholderProtectedCustomerSecret
 )
 
 // Placeholder is a typed, half-open byte span in the original header value.
@@ -37,8 +42,8 @@ type Placeholder struct {
 	End   int
 }
 
-// ParsePlaceholders parses known placeholders in value from left to right.
-// Text outside the two known prefixes is opaque.
+// ParsePlaceholders returns the known placeholders in value from left to
+// right. Other text is opaque.
 func ParsePlaceholders(value string) ([]Placeholder, error) {
 	var placeholders []Placeholder
 
@@ -64,15 +69,22 @@ func ParsePlaceholders(value string) ([]Placeholder, error) {
 		if name == "" {
 			return nil, errMalformedPlaceholder
 		}
+		end := nameEnd + 1
 		if kind == PlaceholderCustomerSecret {
-			canonical, err := secretsstore.NormalizeName(name)
-			if err != nil {
-				return nil, errMalformedPlaceholder
+			if strings.HasPrefix(name, protectedSecretName) {
+				if !secretsstore.IsProtectedPlaceholder(value[start:end]) {
+					return nil, errMalformedPlaceholder
+				}
+				kind, name = PlaceholderProtectedCustomerSecret, value[start:end]
+			} else {
+				canonical, err := secretsstore.NormalizeName(name)
+				if err != nil {
+					return nil, errMalformedPlaceholder
+				}
+				name = canonical
 			}
-			name = canonical
 		}
 
-		end := nameEnd + 1
 		placeholders = append(placeholders, Placeholder{
 			Kind:  kind,
 			Name:  name,

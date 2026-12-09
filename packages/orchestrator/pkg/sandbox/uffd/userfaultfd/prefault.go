@@ -5,8 +5,11 @@ package userfaultfd
 import (
 	"context"
 	"fmt"
+	"iter"
+	"time"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
@@ -139,6 +142,118 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 	}
 
 	return installed, nil
+}
+
+// InstallMissing copies each page of ranges from the memory source into the
+// guest unless the guest already has the page or freed it, and returns the
+// bytes it installed. Unlike Prefault it waits out a copy the kernel defers
+// and fails once the process is gone, so on success every page of ranges is
+// resident or freed. The installs are not prefetches: they record no
+// prefault metric and no prefetch access.
+func (u *Userfaultfd) InstallMissing(ctx context.Context, ranges iter.Seq[block.Range]) (int64, error) {
+	pageSize := int64(u.pageSize)
+	// Read the source a storage chunk at a time rather than a page at a time.
+	buf := make([]byte, storage.MemoryChunkSize)
+	var installed int64
+	for r := range ranges {
+		for off := r.Start; off < r.End(); {
+			// Cached reads and installs do not check ctx themselves.
+			if err := ctx.Err(); err != nil {
+				return installed, err
+			}
+			if !u.pageMissing(off) {
+				off += pageSize
+
+				continue
+			}
+			end := off + pageSize
+			for end < r.End() && end-off < int64(len(buf)) && u.pageMissing(end) {
+				end += pageSize
+			}
+			run := buf[:end-off]
+			n, err := u.src.ReadAt(ctx, run, off)
+			if err != nil {
+				return installed, fmt.Errorf("read pages at %d: %w", off, err)
+			}
+			if n != len(run) {
+				return installed, fmt.Errorf("short read at %d: got %d, want %d", off, n, len(run))
+			}
+			for page := off; page < end; page += pageSize {
+				if err := ctx.Err(); err != nil {
+					return installed, err
+				}
+				copied, err := u.installMissingPage(ctx, page, run[page-off:page-off+pageSize])
+				if err != nil {
+					return installed, fmt.Errorf("install page at %d: %w", page, err)
+				}
+				if copied {
+					installed += pageSize
+				}
+			}
+			off = end
+		}
+	}
+
+	return installed, nil
+}
+
+// pageMissing reports whether the guest neither has the page at offset nor
+// freed it. A page a demand fault claimed counts as missing, as in Prefault.
+func (u *Userfaultfd) pageMissing(offset int64) bool {
+	state := u.pageTracker.Get(uint32(header.BlockIdx(offset, int64(u.pageSize))))
+
+	return state == block.NotPresent || state == block.Installing
+}
+
+// installMissingPage copies data into the guest page at offset unless the
+// guest has it or freed it, retrying while the kernel defers the copy.
+func (u *Userfaultfd) installMissingPage(ctx context.Context, offset int64, data []byte) (bool, error) {
+	for {
+		outcome, err := u.copyMissingPage(ctx, offset, data)
+		switch {
+		case err != nil:
+			return false, err
+		case outcome == faultDiscarded:
+			return false, ErrClosed
+		case outcome != faultDeferred:
+			return outcome == faultInstalled, nil
+		}
+		// EAGAIN: the mapping is changing under the copy.
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+// copyMissingPage is one install attempt of installMissingPage. It installs
+// the page write-protected and Clean, as a read fault would.
+func (u *Userfaultfd) copyMissingPage(ctx context.Context, offset int64, data []byte) (faultOutcome, error) {
+	u.settleRequests.RLock()
+	defer u.settleRequests.RUnlock()
+
+	// Close sets closed under Lock and the fd number may since be reused.
+	if u.closed {
+		return faultDiscarded, nil
+	}
+	if !u.pageMissing(offset) {
+		return faultAlreadyPresent, nil
+	}
+	addr, err := u.ma.GetHostVirtAddr(offset)
+	if err != nil {
+		return 0, fmt.Errorf("get host virtual address: %w", err)
+	}
+	outcome, err := u.faultPage(ctx, addr, offset, block.Read, directDataSource{data: data}, nil)
+	if err != nil {
+		return outcome, err
+	}
+	if outcome == faultInstalled {
+		idx := uint32(header.BlockIdx(offset, int64(u.pageSize)))
+		u.pageTracker.MarkInstalled(idx, idx+1, block.Clean)
+	}
+
+	return outcome, nil
 }
 
 // directDataSource wraps a single page's bytes; off is ignored because the

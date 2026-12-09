@@ -2,6 +2,7 @@ package synchronization
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -262,4 +263,34 @@ func TestSynchronize_ReplacerSwapsInPlace(t *testing.T) {
 	assert.Equal(t, 1, s.replaces)
 	assert.Equal(t, 1, s.removes, "only b, which left the source, is removed")
 	assert.Equal(t, 2, s.inserts, "the replacement is not inserted a second time")
+}
+
+type failingStore struct {
+	*testStore
+
+	err error
+}
+
+func (s *failingStore) SourceList(ctx context.Context) ([]string, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+
+	return s.testStore.SourceList(ctx)
+}
+
+func TestSynchronize_SyncedAfterTheFirstRoundThatListedTheSource(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	s := &failingStore{testStore: newTestStore([]string{"a"}), err: errors.New("source down")}
+	syncer := newSynchronizer(ctx, s)
+	assert.False(t, syncer.Synced())
+
+	require.Error(t, syncer.Sync(ctx))
+	assert.False(t, syncer.Synced())
+
+	s.err = nil
+	require.NoError(t, syncer.Sync(ctx))
+	assert.True(t, syncer.Synced())
 }

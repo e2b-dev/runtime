@@ -115,7 +115,7 @@ func TestSetResumeGateOutcome(t *testing.T) {
 			t.Parallel()
 
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
-			setResumeGateOutcome(c, tt.memory, tt.build, tt.err)
+			setResumeGateOutcome(c.Set, tt.memory, tt.build, tt.err)
 
 			got, ok := c.Get(metricResumeGate)
 			if tt.outcome == "" {
@@ -188,7 +188,7 @@ func TestSetMemoryOverrideOutcome(t *testing.T) {
 			t.Parallel()
 
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
-			setMemoryOverrideOutcome(c, tt.memory, tt.err)
+			setMemoryOverrideOutcome(c.Set, tt.memory, tt.err)
 
 			got, ok := c.Get(metricMemoryOverride)
 			if tt.outcome == "" {

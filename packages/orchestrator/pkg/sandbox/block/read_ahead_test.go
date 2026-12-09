@@ -501,6 +501,23 @@ func TestReadAhead_OnlyForRootfs(t *testing.T) {
 	assert.Equal(t, []int64{0, 1, 2, 3}, u.openedChunks())
 }
 
+// A node-local chunker's ranges are fetched by one background scanner, so its
+// sequential readers start no read-ahead.
+func TestReadAhead_NotForNodeLocalRanges(t *testing.T) {
+	t.Parallel()
+
+	u := newRAUpstream(6)
+	c := newRAChunker(t, readAheadFlags(t, 3, 32), storage.RootFSObjectType, u)
+	c.UseNodeLocalRanges(false)
+	defer c.Close()
+
+	for idx := range int64(4) {
+		readChunk(t, c, u, idx)
+		require.Empty(t, sessionChunks(c, true))
+	}
+	assert.Equal(t, []int64{0, 1, 2, 3}, u.openedChunks())
+}
+
 func TestReadAhead_WindowIsClamped(t *testing.T) {
 	t.Parallel()
 

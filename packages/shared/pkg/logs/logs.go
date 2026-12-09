@@ -23,6 +23,21 @@ const (
 	LevelError LogLevel = 3
 )
 
+type Direction int32
+
+const (
+	DirectionForward  Direction = 0
+	DirectionBackward Direction = 1
+)
+
+func (d Direction) String() string {
+	if d == DirectionBackward {
+		return "BACKWARD"
+	}
+
+	return "FORWARD"
+}
+
 var stringToLevel = map[string]LogLevel{
 	"debug": LevelDebug,
 	"info":  LevelInfo,

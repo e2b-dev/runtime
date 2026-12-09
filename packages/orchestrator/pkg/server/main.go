@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	"github.com/e2b-dev/infra/packages/shared/pkg/limit"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	catalog "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-catalog"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
@@ -40,7 +42,15 @@ const uploadedBuildsTTL = 1 * time.Hour
 // MaxStartingInstancesPerNode feature flag and resize the semaphore.
 const startingSandboxesLimitRefreshInterval = 30 * time.Second
 
-const maxSandboxesLimitRefreshInterval = 30 * time.Second
+// nodeLimitsRefreshInterval is how often we re-read the node's sandbox
+// limit and its checkpoint receive budget.
+const nodeLimitsRefreshInterval = 30 * time.Second
+
+// checkpointReceiveLowMiBps is the receive budget below which a node warns
+// as it applies the rate. A chunk fetch has 60 s for its 4 MiB, and at this
+// rate sixteen concurrent fetches, a guess at a busy guest, take 4 s each.
+// Concurrent fetches per guest are not measured yet.
+const checkpointReceiveLowMiBps = 16
 
 // uploadDrainLogInterval is how often Close logs progress while waiting for
 // in-flight snapshot uploads to finish during shutdown.
@@ -126,6 +136,16 @@ type Server struct {
 	detachedCheckpointsMu sync.Mutex
 	detachedCheckpoints   map[string]*detachedCheckpoint
 
+	// checkpointOffers are the migration checkpoints this node holds for
+	// their targets; checkpointPeers finds the peer a migration checkpoint
+	// moves from; checkpointBandwidth bounds checkpoint reads, and
+	// checkpointReceiveBandwidth the payload ranges this node receives,
+	// set by updateNodeLimits.
+	checkpointOffers           *checkpointOffers
+	checkpointPeers            peerclient.Resolver
+	checkpointBandwidth        *limit.ByteRate
+	checkpointReceiveBandwidth *peerclient.CheckpointBandwidth
+
 	// shutdownCtx ends when the server begins to shut down.
 	shutdownCtx context.Context //nolint:containedctx // the detached checkpoints watch it with context.AfterFunc
 	shutdown    context.CancelFunc
@@ -149,6 +169,9 @@ type ServiceConfig struct {
 	TemplateStorage storage.Spec
 	// HostMetrics reads the node's hugepage pool for the create admission.
 	HostMetrics *metrics.HostMetrics
+	// CheckpointPeers finds the peer holding a migration checkpoint, nil when
+	// this node has no peer registry.
+	CheckpointPeers peerclient.Resolver
 }
 
 func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
@@ -180,13 +203,19 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 
 		detachedCheckpoints: map[string]*detachedCheckpoint{},
 
+		checkpointOffers:           newCheckpointOffers(),
+		checkpointPeers:            cfg.CheckpointPeers,
+		checkpointBandwidth:        newCheckpointBandwidth(),
+		checkpointReceiveBandwidth: peerclient.NewCheckpointBandwidth(),
+
 		buildDisk: newBuildDisk(cfg.Config.DefaultCacheDir, cfg.TemplateStorage),
 	}
 	if cfg.HostMetrics != nil {
 		server.hugePages = &hugePageAdmission{read: cfg.HostMetrics.GetMemoryMetrics}
 	}
 	server.shutdownCtx, server.shutdown = context.WithCancel(context.Background())
-	server.updateMaxSandboxesLimit(ctx)
+	server.refreshCheckpointBandwidth(ctx)
+	server.updateNodeLimits(ctx)
 	logger.L().Info(ctx, "node limits",
 		zap.Int("max_starting_sandboxes", startingLimit),
 		zap.Int64("max_sandboxes", server.info.MaxSandboxes.Load()),
@@ -445,7 +474,7 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 	}
 
 	go server.refreshStartingSandboxesLimit(ctx)
-	go server.refreshMaxSandboxesLimit(ctx)
+	go server.refreshNodeLimits(ctx)
 
 	return server, nil
 }
@@ -582,12 +611,36 @@ func (s *Server) refreshStartingSandboxesLimit(ctx context.Context) {
 	}
 }
 
-func (s *Server) updateMaxSandboxesLimit(ctx context.Context) {
+// updateNodeLimits reads the node's sandbox limit and its checkpoint receive
+// budget. Checkpoint reads see the budget at their next range request,
+// without a flag lookup of their own.
+func (s *Server) updateNodeLimits(ctx context.Context) {
 	s.info.MaxSandboxes.Store(int64(s.featureFlags.IntFlag(ctx, featureflags.MaxSandboxesPerNode)))
+
+	mibps, err := s.featureFlags.IntFlagWithError(ctx, featureflags.MigrationCheckpointReceiveMiBps)
+	if err != nil {
+		logger.L().Warn(ctx, "checkpoint receive budget not updated", zap.Error(err))
+
+		return
+	}
+	// A larger value would overflow the rate in bytes.
+	mibps = min(mibps, math.MaxInt>>20)
+	if !s.checkpointReceiveBandwidth.SetBytesPerSecond(mibps << 20) {
+		return
+	}
+	switch {
+	case mibps <= 0:
+		logger.L().Info(ctx, "checkpoint receive budget turned off")
+	case mibps < checkpointReceiveLowMiBps:
+		logger.L().Warn(ctx, "checkpoint receive budget is low, chunk fetches may time out",
+			zap.Int("receive_mibps", mibps), zap.Int("low_mibps", checkpointReceiveLowMiBps))
+	default:
+		logger.L().Info(ctx, "checkpoint receive budget changed", zap.Int("receive_mibps", mibps))
+	}
 }
 
-func (s *Server) refreshMaxSandboxesLimit(ctx context.Context) {
-	ticker := time.NewTicker(maxSandboxesLimitRefreshInterval)
+func (s *Server) refreshNodeLimits(ctx context.Context) {
+	ticker := time.NewTicker(nodeLimitsRefreshInterval)
 	defer ticker.Stop()
 
 	for {
@@ -597,7 +650,7 @@ func (s *Server) refreshMaxSandboxesLimit(ctx context.Context) {
 		case <-s.shutdownCtx.Done():
 			return
 		case <-ticker.C:
-			s.updateMaxSandboxesLimit(ctx)
+			s.updateNodeLimits(ctx)
 		}
 	}
 }

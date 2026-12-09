@@ -109,8 +109,9 @@ endpoints() {
   json="$(render)"
   svc() { printf '%s' "$json" | jq -r ".services[\"otel-collector\"]$1"; }
   # Pinned in compose.yaml like the four stores, not through .env.
-  grep -qx '    image: otel/opentelemetry-collector-contrib:[0-9][0-9.]*' compose/compose.yaml
-  [ "$(svc .image)" = otel/opentelemetry-collector-contrib:0.164.0 ]
+  image="$(svc .image)"
+  [[ "$image" =~ ^otel/opentelemetry-collector-contrib:[0-9]+\.[0-9]+\.[0-9]+$ ]]
+  grep -qxF "    image: $image" compose/compose.yaml
   [ "$(svc '.profiles | join(" ")')" = otel ]
   [ "$(svc .network_mode)" = host ]
   [ "$(svc '.ports // [] | length')" = 0 ]

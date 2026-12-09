@@ -6,7 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	containerregistry "github.com/google/go-containerregistry/pkg/v1"
@@ -21,11 +24,13 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildcontext"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/builderrors"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/rootfs"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/metrics"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/phases"
 	"github.com/e2b-dev/infra/packages/shared/pkg/dockerhub"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/mtls"
 )
 
 func TestClassifyBuildResult(t *testing.T) {
@@ -165,10 +170,42 @@ func TestImagePullFailureClassification(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			builder := rootfs.New(deniedImageRepository{err: tc.err}, buildcontext.BuildContext{Config: config.TemplateConfig{FromImage: "ubuntu:24.04"}}, nil)
+			builder := rootfs.New(oci.NewPuller(deniedImageRepository{err: tc.err}), buildcontext.BuildContext{Config: config.TemplateConfig{FromImage: "ubuntu:24.04"}}, nil)
 			_, err := builder.CreateExt4Filesystem(t.Context(), logger.NewNopLogger(), phases.PhaseMeta{}, "", "", "", "")
 			require.Error(t, err)
 			assert.Equal(t, tc.want, ClassifyBuildResult(nil, err))
 		})
 	}
+
+	t.Run("unreachable registry proxy is internal error", func(t *testing.T) {
+		t.Parallel()
+
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		deadAddr := ln.Addr().String()
+		require.NoError(t, ln.Close())
+
+		puller := oci.NewPuller(dockerhub.NewNoopRemoteRepository(), oci.WithProxy(&url.URL{Scheme: "http", Host: deadAddr}, mtls.ClientConfig{}))
+		builder := rootfs.New(puller, buildcontext.BuildContext{Config: config.TemplateConfig{FromImage: "ubuntu:24.04"}}, nil)
+		_, err = builder.CreateExt4Filesystem(t.Context(), logger.NewNopLogger(), phases.PhaseMeta{}, "", "", "", "")
+		require.ErrorIs(t, err, oci.ErrRegistryProxyUnavailable)
+		assert.Equal(t, metrics.BuildResultInternalError, ClassifyBuildResult(nil, err))
+	})
+
+	t.Run("proxy destination denial is user error", func(t *testing.T) {
+		t.Parallel()
+
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusProxyAuthRequired)
+		}))
+		t.Cleanup(proxy.Close)
+		proxyURL, err := url.Parse(proxy.URL)
+		require.NoError(t, err)
+
+		puller := oci.NewPuller(dockerhub.NewNoopRemoteRepository(), oci.WithProxy(proxyURL, mtls.ClientConfig{}))
+		builder := rootfs.New(puller, buildcontext.BuildContext{Config: config.TemplateConfig{FromImage: "ubuntu:24.04"}}, nil)
+		_, err = builder.CreateExt4Filesystem(t.Context(), logger.NewNopLogger(), phases.PhaseMeta{}, "", "", "", "")
+		require.Error(t, err)
+		assert.Equal(t, metrics.BuildResultUserError, ClassifyBuildResult(nil, err))
+	})
 }

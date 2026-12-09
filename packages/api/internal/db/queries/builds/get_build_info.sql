@@ -4,6 +4,11 @@ SELECT
   b.finished_at,
   b.status_group,
   b.reason,
+  b.vcpu,
+  b.ram_mb,
+  b.max_vcpu,
+  b.max_ram_mb,
+  b.start_memory_mb,
   COALESCE(ea.names, ARRAY[]::text[])::text[] AS names
 FROM public.env_builds b
 JOIN LATERAL (

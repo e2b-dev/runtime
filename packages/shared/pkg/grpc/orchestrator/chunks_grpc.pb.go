@@ -19,15 +19,20 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ChunkService_GetBuildFileSize_FullMethodName    = "/ChunkService/GetBuildFileSize"
-	ChunkService_GetBuildFileExists_FullMethodName  = "/ChunkService/GetBuildFileExists"
-	ChunkService_ReadAtBuildSeekable_FullMethodName = "/ChunkService/ReadAtBuildSeekable"
-	ChunkService_GetBuildBlob_FullMethodName        = "/ChunkService/GetBuildBlob"
+	ChunkService_GetBuildFileSize_FullMethodName        = "/ChunkService/GetBuildFileSize"
+	ChunkService_GetBuildFileExists_FullMethodName      = "/ChunkService/GetBuildFileExists"
+	ChunkService_ReadAtBuildSeekable_FullMethodName     = "/ChunkService/ReadAtBuildSeekable"
+	ChunkService_GetBuildBlob_FullMethodName            = "/ChunkService/GetBuildBlob"
+	ChunkService_ConfirmCheckpointCopied_FullMethodName = "/ChunkService/ConfirmCheckpointCopied"
 )
 
 // ChunkServiceClient is the client API for ChunkService service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// A build this peer holds as a migration checkpoint is served from the
+// checkpoint's own files: a failed read of it ends with a status, never with
+// an availability flag.
 type ChunkServiceClient interface {
 	// GetBuildFileSize returns the total size of a seekable diff file (memfile, rootfs.ext4).
 	GetBuildFileSize(ctx context.Context, in *GetBuildFileSizeRequest, opts ...grpc.CallOption) (*GetBuildFileSizeResponse, error)
@@ -37,6 +42,11 @@ type ChunkServiceClient interface {
 	ReadAtBuildSeekable(ctx context.Context, in *ReadAtBuildSeekableRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ReadAtBuildSeekableResponse], error)
 	// GetBuildBlob streams an entire blob file (snapfile, metadata, headers).
 	GetBuildBlob(ctx context.Context, in *GetBuildBlobRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetBuildBlobResponse], error)
+	// ConfirmCheckpointCopied records that the target copied the migration
+	// checkpoint of the build. A repeat succeeds. A build this peer does not
+	// hold, and did not hold recently, as a checkpoint changes nothing and
+	// fails with FailedPrecondition.
+	ConfirmCheckpointCopied(ctx context.Context, in *ConfirmCheckpointCopiedRequest, opts ...grpc.CallOption) (*ConfirmCheckpointCopiedResponse, error)
 }
 
 type chunkServiceClient struct {
@@ -105,9 +115,23 @@ func (c *chunkServiceClient) GetBuildBlob(ctx context.Context, in *GetBuildBlobR
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type ChunkService_GetBuildBlobClient = grpc.ServerStreamingClient[GetBuildBlobResponse]
 
+func (c *chunkServiceClient) ConfirmCheckpointCopied(ctx context.Context, in *ConfirmCheckpointCopiedRequest, opts ...grpc.CallOption) (*ConfirmCheckpointCopiedResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ConfirmCheckpointCopiedResponse)
+	err := c.cc.Invoke(ctx, ChunkService_ConfirmCheckpointCopied_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ChunkServiceServer is the server API for ChunkService service.
 // All implementations must embed UnimplementedChunkServiceServer
 // for forward compatibility.
+//
+// A build this peer holds as a migration checkpoint is served from the
+// checkpoint's own files: a failed read of it ends with a status, never with
+// an availability flag.
 type ChunkServiceServer interface {
 	// GetBuildFileSize returns the total size of a seekable diff file (memfile, rootfs.ext4).
 	GetBuildFileSize(context.Context, *GetBuildFileSizeRequest) (*GetBuildFileSizeResponse, error)
@@ -117,6 +141,11 @@ type ChunkServiceServer interface {
 	ReadAtBuildSeekable(*ReadAtBuildSeekableRequest, grpc.ServerStreamingServer[ReadAtBuildSeekableResponse]) error
 	// GetBuildBlob streams an entire blob file (snapfile, metadata, headers).
 	GetBuildBlob(*GetBuildBlobRequest, grpc.ServerStreamingServer[GetBuildBlobResponse]) error
+	// ConfirmCheckpointCopied records that the target copied the migration
+	// checkpoint of the build. A repeat succeeds. A build this peer does not
+	// hold, and did not hold recently, as a checkpoint changes nothing and
+	// fails with FailedPrecondition.
+	ConfirmCheckpointCopied(context.Context, *ConfirmCheckpointCopiedRequest) (*ConfirmCheckpointCopiedResponse, error)
 	mustEmbedUnimplementedChunkServiceServer()
 }
 
@@ -138,6 +167,9 @@ func (UnimplementedChunkServiceServer) ReadAtBuildSeekable(*ReadAtBuildSeekableR
 }
 func (UnimplementedChunkServiceServer) GetBuildBlob(*GetBuildBlobRequest, grpc.ServerStreamingServer[GetBuildBlobResponse]) error {
 	return status.Error(codes.Unimplemented, "method GetBuildBlob not implemented")
+}
+func (UnimplementedChunkServiceServer) ConfirmCheckpointCopied(context.Context, *ConfirmCheckpointCopiedRequest) (*ConfirmCheckpointCopiedResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ConfirmCheckpointCopied not implemented")
 }
 func (UnimplementedChunkServiceServer) mustEmbedUnimplementedChunkServiceServer() {}
 func (UnimplementedChunkServiceServer) testEmbeddedByValue()                      {}
@@ -218,6 +250,24 @@ func _ChunkService_GetBuildBlob_Handler(srv interface{}, stream grpc.ServerStrea
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type ChunkService_GetBuildBlobServer = grpc.ServerStreamingServer[GetBuildBlobResponse]
 
+func _ChunkService_ConfirmCheckpointCopied_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ConfirmCheckpointCopiedRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChunkServiceServer).ConfirmCheckpointCopied(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChunkService_ConfirmCheckpointCopied_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChunkServiceServer).ConfirmCheckpointCopied(ctx, req.(*ConfirmCheckpointCopiedRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ChunkService_ServiceDesc is the grpc.ServiceDesc for ChunkService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -232,6 +282,10 @@ var ChunkService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetBuildFileExists",
 			Handler:    _ChunkService_GetBuildFileExists_Handler,
+		},
+		{
+			MethodName: "ConfirmCheckpointCopied",
+			Handler:    _ChunkService_ConfirmCheckpointCopied_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

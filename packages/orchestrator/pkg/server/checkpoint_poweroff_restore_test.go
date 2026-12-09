@@ -30,7 +30,7 @@ func TestCheckpointResumeFresh_DeleteDuringThePowerOffRestoreKeepsItsKill(t *tes
 	// The Firecracker exit already stopped the sandbox; Delete's Stop only
 	// ends the hold.
 	sbx.MarkStoppedForTest()
-	sbx.MarkExitedForTest(nil)
+	require.NoError(t, sbx.ExitSignalForTest().SetSuccess())
 	sbx.SetChecks(sandbox.NewChecks(sbx))
 	var hold <-chan struct{}
 	steps.onSnapshot = func() { hold = sbx.HoldPoweredOff() }

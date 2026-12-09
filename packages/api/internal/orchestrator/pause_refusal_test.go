@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 )
 
@@ -46,4 +47,30 @@ func TestPauseRefusal(t *testing.T) {
 	require.ErrorIs(t, pauseRefusalOf(fmt.Errorf("wrapped: %w", PauseUnsupportedError{})), PauseUnsupportedError{})
 	require.ErrorIs(t, pauseRefusalOf(fmt.Errorf("wrapped: %w", PauseQueueExhaustedError{})), PauseQueueExhaustedError{})
 	assert.NoError(t, pauseRefusalOf(errors.New("other")))
+}
+
+// A power-off keeps the envd refusal's type for every caller that does not
+// tell the two apart, and is its own type for one that does.
+func TestPauseRefusal_GuestPoweredOff(t *testing.T) {
+	t.Parallel()
+
+	st, err := status.New(codes.ResourceExhausted, "sandbox 'x' guest agent is not responding, please retry").WithDetails(
+		&orchestrator.UserError{Code: orchestrator.UserErrorCode_ENVD_UNRESPONSIVE, HttpStatus: 503},
+		&orchestrator.UserError{Code: orchestrator.UserErrorCode_GUEST_POWERED_OFF, HttpStatus: 503},
+	)
+	require.NoError(t, err)
+
+	refusal := pauseRefusal(st.Err())
+	require.ErrorIs(t, refusal, PauseRefusedGuestPoweredOffError{})
+	require.ErrorIs(t, refusal, PauseRefusedEnvdUnresponsiveError{})
+	require.ErrorIs(t, refusal, PauseQueueExhaustedError{})
+	require.ErrorIs(t, pauseRefusalOf(fmt.Errorf("wrapped: %w", refusal)), PauseRefusedGuestPoweredOffError{})
+
+	hungSt, err := status.New(codes.ResourceExhausted, "x").WithDetails(
+		&orchestrator.UserError{Code: orchestrator.UserErrorCode_ENVD_UNRESPONSIVE, HttpStatus: 503},
+	)
+	require.NoError(t, err)
+	hung := pauseRefusal(hungSt.Err())
+	require.ErrorIs(t, hung, PauseRefusedEnvdUnresponsiveError{})
+	require.NotErrorIs(t, hung, PauseRefusedGuestPoweredOffError{})
 }

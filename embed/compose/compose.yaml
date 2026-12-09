@@ -42,7 +42,7 @@ x-logging: &logging
 services:
   postgres:
     logging: *logging
-    image: postgres:18.6-alpine
+    image: postgres:18.7-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
@@ -61,7 +61,7 @@ services:
 
   redis:
     logging: *logging
-    image: redis:7.4.11
+    image: redis:7.4.12
     restart: unless-stopped
     ports:
       - "127.0.0.1:6379:6379"
@@ -143,7 +143,7 @@ services:
   # host is the check. No service depends on it, `ready` included.
   otel-collector:
     logging: *logging
-    image: otel/opentelemetry-collector-contrib:0.164.0
+    image: otel/opentelemetry-collector-contrib:0.166.0
     profiles: [otel]
     restart: unless-stopped
     network_mode: host

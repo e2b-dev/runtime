@@ -5,9 +5,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -18,33 +18,33 @@ import (
 
 // AWSAuthProvider implements authentication for AWS ECR
 type AWSAuthProvider struct {
-	registry *templatemanager.AWSRegistry
+	registry   *templatemanager.AWSRegistry
+	httpClient *http.Client
 }
 
-// NewAWSAuthProvider creates a new AWS auth provider
-func NewAWSAuthProvider(registry *templatemanager.AWSRegistry) *AWSAuthProvider {
+// NewAWSAuthProvider creates a new AWS auth provider.
+func NewAWSAuthProvider(registry *templatemanager.AWSRegistry, httpClient *http.Client) *AWSAuthProvider {
 	return &AWSAuthProvider{
-		registry: registry,
+		registry:   registry,
+		httpClient: httpClient,
 	}
 }
 
 // GetAuthOption returns the authentication option for AWS ECR
 func (p *AWSAuthProvider) GetAuthOption(ctx context.Context) (remote.Option, error) {
-	// Load AWS configuration with the provided credentials
-	cfg, err := config.LoadDefaultConfig(ctx,
-		config.WithRegion(p.registry.GetAwsRegion()),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
+	// Construct ECR client directly so host AWS env/config and EC2 IMDS are not consulted.
+	opts := ecr.Options{
+		Region: p.registry.GetAwsRegion(),
+		Credentials: credentials.NewStaticCredentialsProvider(
 			p.registry.GetAwsAccessKeyId(),
 			p.registry.GetAwsSecretAccessKey(),
 			"",
-		)),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load AWS config: %w", err)
+		),
 	}
-
-	// Create ECR client and get authorization token
-	ecrClient := ecr.NewFromConfig(cfg)
+	if p.httpClient != nil {
+		opts.HTTPClient = p.httpClient
+	}
+	ecrClient := ecr.New(opts)
 	token, err := ecrClient.GetAuthorizationToken(ctx, &ecr.GetAuthorizationTokenInput{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ECR authorization token: %w", err)

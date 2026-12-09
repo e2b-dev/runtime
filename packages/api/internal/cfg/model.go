@@ -14,6 +14,7 @@ import (
 
 	sharedauth "github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery/planes"
 )
 
 // RequestTimeout is the context deadline applied to each API request. It
@@ -26,18 +27,10 @@ import (
 const RequestTimeout = 70 * time.Second
 
 const (
-	// ServiceDiscoveryProviderNomad queries Nomad's HTTP API (the original / Nomad-based deploy).
-	ServiceDiscoveryProviderNomad = "nomad"
-	// ServiceDiscoveryProviderKubernetes lists pods via the K8s API (the K8s deploy).
-	ServiceDiscoveryProviderKubernetes = "kubernetes"
-	// ServiceDiscoveryProviderNomadKubernetes queries both and returns the
-	// deduplicated union. Used while orchestrators and template managers run on
-	// both platforms at once.
-	ServiceDiscoveryProviderNomadKubernetes = "nomad+kubernetes"
-	// ServiceDiscoveryProviderLocal returns a single statically configured
-	// orchestrator address. Used to develop the API against the darwin dummy
-	// orchestrator on macOS, where neither Nomad nor Kubernetes is available.
-	ServiceDiscoveryProviderLocal = "local"
+	ServiceDiscoveryProviderNomad           = planes.ProviderNomad
+	ServiceDiscoveryProviderKubernetes      = planes.ProviderKubernetes
+	ServiceDiscoveryProviderNomadKubernetes = planes.ProviderNomadKubernetes
+	ServiceDiscoveryProviderLocal           = planes.ProviderLocal
 )
 
 type Config struct {
@@ -66,7 +59,7 @@ type Config struct {
 
 	// ServiceDiscoveryProvider selects how the API discovers orchestrator and
 	// template-manager instances. Left unset it is nomad, except in a local
-	// environment, which has no Nomad agent — see serviceDiscoveryProvider. It
+	// environment, which has no Nomad agent — see planes.Provider. It
 	// carries no envDefault precisely so that "unset" stays distinguishable
 	// from "set to nomad", which an operator running a local Nomad agent needs.
 	// Allowed values:
@@ -203,6 +196,13 @@ type Config struct {
 	// OutboxBacklogInterval is how often the outbox backlog gauges are read
 	// from the database.
 	OutboxBacklogInterval time.Duration `env:"OUTBOX_BACKLOG_INTERVAL" envDefault:"30s"`
+	// PausedExpiryInterval is how often the outbox sweeps expired paused
+	// sandboxes, PausedExpiryBatchSize how many it reads at once, and
+	// PausedExpiryConcurrency how many it handles at once. The
+	// paused-sandbox-expiry-mode flag decides what the sweep does with them.
+	PausedExpiryInterval    time.Duration `env:"PAUSED_EXPIRY_INTERVAL"    envDefault:"5m"`
+	PausedExpiryBatchSize   int32         `env:"PAUSED_EXPIRY_BATCH_SIZE"  envDefault:"100"`
+	PausedExpiryConcurrency int           `env:"PAUSED_EXPIRY_CONCURRENCY" envDefault:"8"`
 
 	// TLS is the mutual TLS settings of the api's ports and client hops.
 	TLS TLSConfig
@@ -357,6 +357,12 @@ func Parse() (Config, error) {
 
 	if err := config.VolumesToken.validate(); err != nil {
 		return config, err
+	}
+
+	// A zero batch would never finish a page, and a zero interval would rerun
+	// the sweep without pause.
+	if config.PausedExpiryInterval <= 0 || config.PausedExpiryBatchSize <= 0 || config.PausedExpiryConcurrency <= 0 {
+		return config, errors.New("PAUSED_EXPIRY_INTERVAL, PAUSED_EXPIRY_BATCH_SIZE and PAUSED_EXPIRY_CONCURRENCY must be positive")
 	}
 
 	return config, nil

@@ -91,6 +91,9 @@ func NewClickhouseSandboxEventsDelivery(ctx context.Context, conn driver.Conn, o
 	if opts.ShouldRetry == nil {
 		opts.ShouldRetry = chconfig.IsRetryableInsertError
 	}
+	if opts.FailureReason == nil {
+		opts.FailureReason = chconfig.InsertFailureReason
+	}
 
 	delivery := &ClickhouseDelivery{conn: conn, ff: opts.FeatureFlags, batcherName: opts.Name}
 	delivery.batcher, err = batcher.NewBatcher(delivery.batchInserter, opts)

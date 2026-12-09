@@ -329,7 +329,7 @@ func TestRedisMiddleware(t *testing.T) {
 			<-ownerDone
 		}()
 		<-started
-		key := recordKey(team.String(), "key")
+		key := RecordKey(team.String(), "key")
 		before, err := client.HGetAll(t.Context(), key).Result()
 		require.NoError(t, err)
 		ttl := client.PTTL(t.Context(), key).Val()
@@ -387,7 +387,7 @@ func TestRedisMiddleware(t *testing.T) {
 		}, limiter, func(c *gin.Context) { auth.MustGetTeamInfo(c).IsBlocked = blocked.Load() })
 		w := request(t.Context(), r, "/v2/sandboxes", `{}`, []string{"key"})
 		require.Equal(t, 400, w.Code)
-		require.Zero(t, client.Exists(t.Context(), recordKey(team.String(), "key")).Val())
+		require.Zero(t, client.Exists(t.Context(), RecordKey(team.String(), "key")).Val())
 		original := request(t.Context(), r, "/v2/sandboxes", validBody, []string{"key"})
 		require.Equal(t, 500, original.Code)
 		require.Equal(t, "true", original.Result().Header.Get("Should-Retry"))
@@ -544,7 +544,7 @@ func TestRedisMiddleware(t *testing.T) {
 			require.Failf(t, "owner returned before executing", "%s", (<-owner).Body.String())
 		}
 		cancelOwner()
-		key := recordKey(team.String(), "key")
+		key := RecordKey(team.String(), "key")
 		ttl := client.PTTL(t.Context(), key).Val()
 		require.Positive(t, ttl)
 		require.LessOrEqual(t, ttl, time.Minute)
@@ -573,7 +573,7 @@ func TestRedisMiddleware(t *testing.T) {
 				t.Parallel()
 				flags, _ := testFlags(t, false, 86400)
 				team := uuid.New()
-				key := recordKey(team.String(), "key")
+				key := RecordKey(team.String(), "key")
 				fault := faultStore{store: s}
 				failure := errors.New("injected redis failure")
 				switch phase {
@@ -655,7 +655,7 @@ func TestRedisMiddleware(t *testing.T) {
 		defer cancel()
 		w := httptest.NewRecorder()
 		team := uuid.New()
-		key := recordKey(team.String(), "key")
+		key := RecordKey(team.String(), "key")
 		var reservedExpiry time.Duration
 		fault := faultStore{store: s, beforeComplete: func(ctx context.Context) {
 			require.NoError(t, ctx.Err())
@@ -708,7 +708,7 @@ func TestResponseDeadlineFromOriginalRequest(t *testing.T) {
 	flags, _ := testFlags(t, false, 60)
 	synctest.Test(t, func(t *testing.T) {
 		team := uuid.New()
-		key := recordKey(team.String(), "key")
+		key := RecordKey(team.String(), "key")
 		responseDeadline := time.Now().Add(time.Second + completionTimeout)
 		var fingerprint, reservationOwner, response string
 		var reserveCalls, completeCalls int
@@ -805,7 +805,7 @@ func TestMissingResponseAfterDeadline(t *testing.T) {
 		t.Run("deadline="+deadline, func(t *testing.T) {
 			t.Parallel()
 			team := uuid.New()
-			key := recordKey(team.String(), "key")
+			key := RecordKey(team.String(), "key")
 			fields := map[string]any{"fingerprint": digest, "owner": "original"}
 			if deadline != "" {
 				fields["expected_response_at"] = deadline
@@ -886,7 +886,7 @@ func TestRetentionFlagValidation(t *testing.T) {
 			before := redisMillis(t, client)
 			w := request(t.Context(), r, "/v2/sandboxes", validBody, []string{"key"})
 			require.Equal(t, tc.status, w.Code, w.Body.String())
-			key := recordKey(team.String(), "key")
+			key := RecordKey(team.String(), "key")
 			if tc.status != http.StatusCreated {
 				require.Zero(t, calls)
 				require.Zero(t, client.Exists(t.Context(), key).Val())

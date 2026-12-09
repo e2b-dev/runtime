@@ -74,7 +74,7 @@ func TestSourceListWithoutAClusterServiceIsTheLocalCluster(t *testing.T) {
 	t.Parallel()
 
 	local := Record{ID: consts.LocalClusterID}
-	records, err := clustersSyncStore{local: &local}.SourceList(t.Context())
+	records, err := clusterSource{local: &local}.list(t.Context())
 
 	require.NoError(t, err)
 	require.Equal(t, []Record{local}, records)

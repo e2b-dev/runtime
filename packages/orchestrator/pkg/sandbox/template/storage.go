@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	blockmetrics "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block/metrics"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -153,6 +154,18 @@ func (d *Storage) PageResident(ctx context.Context, off int64) (resident, known 
 	return d.source.PageResident(ctx, off)
 }
 
+var _ block.NodeLocalDevice = (*Storage)(nil)
+
+// CreateNodeLocalDiff creates the node-local diff of this build, before its
+// first reader, fetched a hugepage at a time with hugepageChunks.
+func (d *Storage) CreateNodeLocalDiff(ctx context.Context, hugepageChunks bool) (build.Diff, error) {
+	return d.source.CreateNodeLocalDiff(ctx, hugepageChunks)
+}
+
+func (d *Storage) NodeLocalDiffPending() bool { return d.source.NodeLocalDiffPending() }
+
+func (d *Storage) FinishNodeLocalDiff() { d.source.FinishNodeLocalDiff() }
+
 func (d *Storage) Header() *header.Header {
 	return d.source.Header()
 }
@@ -178,5 +191,5 @@ func (d *Storage) DurableHeaderNow() (*header.Header, bool) {
 }
 
 func (d *Storage) Close() error {
-	return nil
+	return d.source.CloseNodeLocalDiff()
 }

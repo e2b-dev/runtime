@@ -2,13 +2,10 @@ package clusters
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,102 +18,12 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/clusters/instances"
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
-	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
-	"github.com/e2b-dev/infra/packages/shared/pkg/synchronization"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
-
-// storeWithInstances builds a sync store whose creation step is a stub, so the
-// keying can be exercised without a gRPC server behind every instance.
-func storeWithInstances(t *testing.T) (instancesSyncStore, *smap.Map[*Instance]) {
-	t.Helper()
-
-	instances := smap.New[*Instance]()
-
-	return instancesSyncStore{
-		clusterID: uuid.New(),
-		instances: instances,
-		instanceCreation: func(_ context.Context, item servicediscovery.Instance) (*Instance, error) {
-			return &Instance{workloadID: item.WorkloadID, NodeID: item.NodeID, LocalIPAddress: item.IPAddress}, nil
-		},
-	}, instances
-}
-
-// The pool's map key and its source-existence check must be the same identity.
-// While the map keyed on the machine and the check keyed on the process, a
-// builder that restarted on a machine already in the pool was skipped by
-// PoolExists and only re-added a cycle later, after PoolRemove had taken the
-// dead one out.
-func TestInstancesSyncStore_ReplacesAProcessThatRestartedOnTheSameMachine(t *testing.T) {
-	t.Parallel()
-
-	store, instances := storeWithInstances(t)
-
-	before := servicediscovery.Instance{WorkloadID: "alloc-1", NodeID: "node-a", IPAddress: "10.0.0.1"}
-	store.PoolInsert(t.Context(), before)
-	require.Equal(t, 1, instances.Count())
-
-	// Same machine, new run of the process.
-	after := servicediscovery.Instance{WorkloadID: "alloc-2", NodeID: "node-a", IPAddress: "10.0.0.1"}
-
-	assert.False(t, store.PoolExists(t.Context(), after),
-		"the restarted process must not read as already present just because its machine is")
-
-	store.PoolInsert(t.Context(), after)
-
-	assert.False(t, store.SourceExists(t.Context(), []servicediscovery.Instance{after}, mustGet(t, instances, "alloc-1")),
-		"the dead run must read as gone from the source")
-	assert.True(t, store.SourceExists(t.Context(), []servicediscovery.Instance{after}, mustGet(t, instances, "alloc-2")))
-}
-
-// Two builders on one machine are two pool entries; keying the map on the
-// machine silently kept only the first.
-func TestInstancesSyncStore_KeepsBothInstancesSharingAMachine(t *testing.T) {
-	t.Parallel()
-
-	store, instances := storeWithInstances(t)
-
-	for _, i := range []servicediscovery.Instance{
-		{WorkloadID: "alloc-1", NodeID: "node-a", IPAddress: "10.0.0.1"},
-		{WorkloadID: "alloc-2", NodeID: "node-a", IPAddress: "10.0.0.2"},
-	} {
-		require.False(t, store.PoolExists(t.Context(), i))
-		store.PoolInsert(t.Context(), i)
-	}
-
-	assert.Equal(t, 2, instances.Count())
-}
-
-// The projection newInstance performs, exercised directly: the sync tests reach
-// it through a stub, so a wrong facet here survives all of them.
-func TestInstanceFrom_ProjectsBothFacetsOntoThePoolEntry(t *testing.T) {
-	t.Parallel()
-
-	clusterID := uuid.New()
-	instance := instanceFrom(clusterID, servicediscovery.Instance{
-		WorkloadID: "alloc-1", NodeID: "node-a", IPAddress: "10.0.0.1", Port: 5008,
-	}, nil)
-
-	assert.Equal(t, "alloc-1", instance.workloadID, "the pool entry is identified by the process")
-	assert.Equal(t, "node-a", instance.NodeID, "and still records the machine, which builds persist")
-	assert.Equal(t, "10.0.0.1", instance.LocalIPAddress)
-	assert.Equal(t, clusterID, instance.ClusterID)
-}
-
-// The remote proxy routes on the service id, which is the discovered ID. Given
-// the machine instead, a call lands on whatever is running there now.
-func TestRemoteInstanceAuthorization_RoutesOnTheProcess(t *testing.T) {
-	t.Parallel()
-
-	auth := remoteInstanceAuthorization("shh", true, servicediscovery.Instance{WorkloadID: "svc-aaa", NodeID: "remote-node-1"})
-
-	assert.Equal(t, "svc-aaa", auth.serviceInstanceID)
-	assert.Equal(t, "shh", auth.secret)
-	assert.True(t, auth.tls)
-}
 
 // Cluster.Start's mode decides whether discovery runs immediately or waits for
 // the first scheduled tick. A startup remote already applied its snapshot, so
@@ -140,32 +47,27 @@ func TestClusterStartRunsInitialDiscoveryOnlyForSyncImmediately(t *testing.T) {
 			t.Parallel()
 
 			discovered := make(chan struct{}, 1)
-			instances := smap.New[*Instance]()
+			clusterID := uuid.New()
 			cluster := NewCluster(
-				uuid.New(),
+				clusterID,
 				nil,
 				"",
-				instances,
-				synchronization.NewSynchronize("test-cluster-instances", "Test cluster instances", instancesSyncStore{
-					clusterID: uuid.New(),
-					instances: instances,
-					discovery: listInstancesFunc{list: func(context.Context) ([]servicediscovery.Instance, error) {
-						select {
-						case discovered <- struct{}{}:
-						default:
-						}
+				instances.NewSet(clusterID, listInstancesFunc{list: func(context.Context) ([]servicediscovery.Instance, error) {
+					select {
+					case discovered <- struct{}{}:
+					default:
+					}
 
-						return nil, nil
-					}},
-					instanceCreation: func(context.Context, servicediscovery.Instance) (*Instance, error) {
-						return &Instance{}, nil
-					},
-				}),
+					return nil, nil
+				}}, func(ctx context.Context, _ servicediscovery.Instance) (*Instance, error) {
+					return newTestInstance(ctx, uuid.Nil, servicediscovery.Instance{}, nil, nil), nil
+				}, nil),
 				nil,
 			)
 			t.Cleanup(func() { _ = cluster.Close(t.Context()) })
+			cluster.initialSync = tc.mode
 
-			cluster.Start(t.Context(), tc.mode)
+			cluster.Start(t.Context())
 
 			select {
 			case <-discovered:
@@ -192,7 +94,7 @@ func TestClusterStartLogsFailedDiscoveryWithClusterID(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cluster.Close(t.Context()) })
 
-	cluster.Start(t.Context(), syncImmediately)
+	cluster.Start(t.Context())
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		failures := logs.FilterLevelExact(zap.ErrorLevel).All()
 		require.NotEmpty(c, failures)
@@ -202,26 +104,14 @@ func TestClusterStartLogsFailedDiscoveryWithClusterID(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 }
 
-// listInstancesFunc is a query-style discoverer: it answers every call
-// directly, so it takes the shared no-op lifecycle half of the interface.
-type listInstancesFunc struct {
-	servicediscovery.NoSync
-
-	list func(ctx context.Context) ([]servicediscovery.Instance, error)
-}
-
-func (f listInstancesFunc) ListInstances(ctx context.Context) ([]servicediscovery.Instance, error) {
-	return f.list(ctx)
-}
-
-func TestPoolCloseAndParentCancellationPreventLateStartupMutation(t *testing.T) {
+func TestPoolClosePreventsLateStartupMutation(t *testing.T) {
 	t.Parallel()
 
 	t.Run("Pool Close cancels an in-flight startup probe", func(t *testing.T) {
 		t.Parallel()
 
 		lifecycleCtx, cancel := context.WithCancel(t.Context())
-		pool := newLifecycleTestPool(lifecycleCtx, cancel)
+		pool := newLifecycleTestPool(cancel, nil)
 		t.Cleanup(func() { pool.Close(t.Context()) })
 		probeStarted := make(chan struct{})
 		probeCanceled := make(chan error, 1)
@@ -233,7 +123,7 @@ func TestPoolCloseAndParentCancellationPreventLateStartupMutation(t *testing.T) 
 		t.Cleanup(server.Close)
 		target := Record{ID: uuid.New(), Endpoint: strings.TrimPrefix(server.URL, "http://")}
 		startResult := make(chan error, 1)
-		go func() { startResult <- pool.startInitialRemoteCluster(lifecycleCtx, lifecycleCtx, target) }()
+		go func() { startResult <- pool.startInitialRemoteCluster(lifecycleCtx, target) }()
 
 		completionCtx, completionCancel := context.WithTimeout(t.Context(), time.Second)
 		defer completionCancel()
@@ -249,7 +139,7 @@ func TestPoolCloseAndParentCancellationPreventLateStartupMutation(t *testing.T) 
 			close(closeFinished)
 		}()
 		select {
-		case <-pool.lifecycleDone:
+		case <-lifecycleCtx.Done():
 		case <-completionCtx.Done():
 			require.Fail(t, "Pool.Close did not cancel the lifecycle context")
 		}
@@ -273,68 +163,10 @@ func TestPoolCloseAndParentCancellationPreventLateStartupMutation(t *testing.T) 
 
 		pool.finishStartup(lifecycleCtx)
 
-		assert.Equal(t, 0, pool.clusters.Count(), "Pool.Close must prevent late insertion and background startup")
+		assert.Empty(t, pool.clusters.Items(), "Pool.Close must prevent late insertion and background startup")
 		select {
 		case <-pool.StartupReady():
 			require.Fail(t, "Pool.Close must prevent late readiness")
-		default:
-		}
-	})
-
-	t.Run("parent cancellation rejects a staged synchronization insertion", func(t *testing.T) {
-		t.Parallel()
-
-		lifecycleCtx, cancel := context.WithCancel(t.Context())
-		pool := newLifecycleTestPool(lifecycleCtx, cancel)
-		t.Cleanup(func() { pool.Close(t.Context()) })
-		startEntered := make(chan struct{})
-		releaseStart := make(chan struct{})
-		startResult := make(chan error, 1)
-		pool.store.activateCluster = func(cluster *Cluster, mode initialSyncMode) error {
-			close(startEntered)
-			<-releaseStart
-			err := pool.activateCluster(lifecycleCtx, cluster, mode)
-			startResult <- err
-
-			return err
-		}
-		insertionDone := make(chan struct{})
-		go func() {
-			pool.store.PoolInsert(lifecycleCtx, Record{ID: uuid.New(), Endpoint: "127.0.0.1:1"})
-			close(insertionDone)
-		}()
-
-		completionCtx, completionCancel := context.WithTimeout(t.Context(), time.Second)
-		defer completionCancel()
-		select {
-		case <-startEntered:
-		case <-completionCtx.Done():
-			require.Fail(t, "synchronization insertion did not reach its start barrier")
-		}
-		cancel()
-		select {
-		case <-pool.lifecycleDone:
-		case <-completionCtx.Done():
-			require.Fail(t, "parent cancellation did not reach the staged insertion")
-		}
-		close(releaseStart)
-		select {
-		case err := <-startResult:
-			require.ErrorIs(t, err, context.Canceled)
-		case <-completionCtx.Done():
-			require.Fail(t, "staged insertion did not observe parent cancellation")
-		}
-		select {
-		case <-insertionDone:
-		case <-completionCtx.Done():
-			require.Fail(t, "staged insertion did not complete after cancellation")
-		}
-		pool.finishStartup(lifecycleCtx)
-
-		assert.Equal(t, 0, pool.clusters.Count(), "parent cancellation must prevent late insertion and background startup")
-		select {
-		case <-pool.StartupReady():
-			require.Fail(t, "parent cancellation must prevent readiness")
 		default:
 		}
 	})
@@ -343,11 +175,12 @@ func TestPoolCloseAndParentCancellationPreventLateStartupMutation(t *testing.T) 
 		t.Parallel()
 
 		lifecycleCtx, cancel := context.WithCancel(t.Context())
-		pool := newLifecycleTestPool(lifecycleCtx, cancel)
+		pool := newLifecycleTestPool(cancel, nil)
 		remote, err := newRemoteCluster(nil, nil, Record{ID: uuid.New(), Endpoint: "127.0.0.1:1"})
 		require.NoError(t, err)
-		require.NoError(t, pool.activateCluster(lifecycleCtx, remote, syncOnNextTick))
-		require.Equal(t, 1, pool.clusters.Count(), "an open pool must accept startup insertion")
+		remote.initialSync = syncOnNextTick
+		require.NoError(t, pool.clusters.Add(lifecycleCtx, remote.ID, remote))
+		require.Len(t, pool.clusters.Items(), 1, "an open pool must accept startup insertion")
 		pool.finishStartup(lifecycleCtx)
 
 		select {
@@ -359,66 +192,15 @@ func TestPoolCloseAndParentCancellationPreventLateStartupMutation(t *testing.T) 
 	})
 }
 
-func newLifecycleTestPool(lifecycleCtx context.Context, cancel context.CancelFunc) *Pool {
-	clusters := smap.New[*Cluster]()
-	p := &Pool{
-		clusters:       clusters,
-		cancel:         cancel,
-		lifecycleDone:  lifecycleCtx.Done(),
-		startupReady:   make(chan struct{}),
-		lifecycleMu:    &sync.Mutex{},
-		localInstances: make(chan struct{}, 1),
-	}
-	p.store = clustersSyncStore{
-		tel:             telemetry.NewNoopClient(),
-		clusters:        clusters,
-		onLocalInstance: p.notifyLocalInstance,
-		localCreds:      insecure.NewCredentials(),
-		activateCluster: func(cluster *Cluster, mode initialSyncMode) error {
-			return p.activateCluster(lifecycleCtx, cluster, mode)
-		},
-	}
-	p.synchronization = synchronization.NewSynchronize("test-clusters-pool", "Test clusters pool", p.store)
-
-	return p
-}
-
-func mustGet(t *testing.T, instances *smap.Map[*Instance], key string) *Instance {
-	t.Helper()
-
-	instance, found := instances.Get(key)
-	require.True(t, found, "expected an instance keyed %q", key)
-
-	return instance
-}
-
-func TestInstancesSyncStore_ReportsAJoinAfterTheInsert(t *testing.T) {
-	t.Parallel()
-
-	store, instances := storeWithInstances(t)
-
-	var joins atomic.Int32
-	store.onInsert = func() {
-		assert.Positive(t, instances.Count(), "the hook must run after the insert")
-		joins.Add(1)
-	}
-
-	store.PoolInsert(t.Context(), servicediscovery.Instance{WorkloadID: "alloc-1", NodeID: "node-a"})
-	require.Equal(t, int32(1), joins.Load())
-
-	store.instanceCreation = func(context.Context, servicediscovery.Instance) (*Instance, error) {
-		return nil, errors.New("unreachable")
-	}
-	store.PoolInsert(t.Context(), servicediscovery.Instance{WorkloadID: "alloc-2", NodeID: "node-b"})
-	assert.Equal(t, int32(1), joins.Load(), "a failed creation inserts nothing and reports nothing")
-	assert.Equal(t, 1, instances.Count())
+func newLifecycleTestPool(cancel context.CancelFunc, list func(context.Context) ([]Record, error)) *Pool {
+	return newPool(cancel, clusterSource{tel: telemetry.NewNoopClient(), localCreds: insecure.NewCredentials()}, list)
 }
 
 func TestPoolLocalInstanceJoinedCoalescesAndKeepsTheToken(t *testing.T) {
 	t.Parallel()
 
-	lifecycleCtx, cancel := context.WithCancel(t.Context())
-	pool := newLifecycleTestPool(lifecycleCtx, cancel)
+	_, cancel := context.WithCancel(t.Context())
+	pool := newLifecycleTestPool(cancel, nil)
 
 	for range 3 {
 		pool.notifyLocalInstance()
@@ -451,7 +233,7 @@ func (s *fakeInfoServer) ServiceInfo(context.Context, *emptypb.Empty) (*infogrpc
 	}, nil
 }
 
-// The real wiring, Pool.newCluster -> newLocalCluster -> newInstance ->
+// The real wiring, clusterSource.newCluster -> newLocalCluster -> newInstance ->
 // PoolInsert, reports the local cluster's first instance. The server's cleanup
 // is registered first so the pool, and with it the instance's connection,
 // closes before the server stops.
@@ -472,15 +254,14 @@ func TestPoolReportsTheLocalClusterFirstInstance(t *testing.T) {
 	require.NoError(t, err)
 
 	lifecycleCtx, cancel := context.WithCancel(t.Context())
-	pool := newLifecycleTestPool(lifecycleCtx, cancel)
+	pool := newLifecycleTestPool(cancel, nil)
 	t.Cleanup(func() { pool.Close(t.Context()) })
-	pool.store.tel = telemetry.NewNoopClient()
-	pool.store.local = localClusterConfig()
-	pool.store.localDiscovery = discovery
+	pool.source.local = localClusterConfig()
+	pool.source.localDiscovery = discovery
 
-	local, err := pool.store.newCluster(*localClusterConfig())
+	local, err := pool.source.newCluster(*localClusterConfig())
 	require.NoError(t, err)
-	require.NoError(t, pool.activateCluster(lifecycleCtx, local, syncImmediately))
+	require.NoError(t, pool.clusters.Add(lifecycleCtx, local.ID, local))
 
 	// The wait spans one failed round and the next one.
 	select {
