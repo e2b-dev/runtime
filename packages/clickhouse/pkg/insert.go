@@ -8,7 +8,6 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
-	"github.com/ClickHouse/clickhouse-go/v2/lib/proto"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 )
@@ -16,11 +15,6 @@ import (
 // InsertTimeout bounds one insert attempt, so a stalled server cannot hold a
 // batcher's only flush goroutine.
 const InsertTimeout = 15 * time.Second
-
-const (
-	codeTooManySimultaneousQueries = 202
-	codeTooManyParts               = 252
-)
 
 // prepareError marks a PrepareBatch failure: no row of the batch was sent.
 type prepareError struct {
@@ -44,25 +38,15 @@ func PrepareBatch(ctx context.Context, conn driver.Conn, query string) (driver.B
 }
 
 // IsRetryableInsertError reports whether a batch can be inserted again without
-// duplicating rows: the server refused the statement in PrepareBatch. A Send
-// failure never qualifies, because an insert into a Distributed table can
-// commit on one shard and fail on another.
+// duplicating rows: PrepareBatch failed, so no row of it reached the server.
+// That covers a server refusal and a connection that failed or ran out of
+// time, as when the writer's process stalled past the insert deadline; each
+// retry gets its own deadline. A Send failure never qualifies, because an
+// insert into a Distributed table can commit on one shard and fail on another.
 func IsRetryableInsertError(err error) bool {
-	prepare, ok := errors.AsType[*prepareError](err)
-	if !ok {
-		return false
-	}
-	exception, ok := errors.AsType[*proto.Exception](prepare.err)
-	if !ok {
-		return false
-	}
+	_, ok := errors.AsType[*prepareError](err)
 
-	switch exception.Code {
-	case codeTooManySimultaneousQueries, codeTooManyParts:
-		return true
-	default:
-		return false
-	}
+	return ok
 }
 
 // InsertSettings evaluates typed flags for each batch. If the shared async flag

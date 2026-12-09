@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -33,8 +34,8 @@ func (c refusingConn) PrepareBatch(context.Context, string, ...driver.PrepareBat
 	return nil, c.err
 }
 
-// Only a refusal before any row was sent may be retried; the same refusal
-// from Send can follow a partial commit, so a retry would duplicate rows.
+// Any PrepareBatch failure may be retried, since no row was sent; the same
+// failure from Send can follow a partial commit, so a retry would duplicate rows.
 func TestIsRetryableInsertError(t *testing.T) {
 	t.Parallel()
 
@@ -44,6 +45,7 @@ func TestIsRetryableInsertError(t *testing.T) {
 		return fmt.Errorf("error preparing batch: %w", err)
 	}
 	tooManyQueries := &proto.Exception{Code: 202, Message: "Too many simultaneous queries"}
+	writeTimeout := &net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}
 
 	tests := []struct {
 		name string
@@ -52,10 +54,13 @@ func TestIsRetryableInsertError(t *testing.T) {
 	}{
 		{name: "too many simultaneous queries in prepare", err: prepare(tooManyQueries), want: true},
 		{name: "too many parts in prepare", err: prepare(&proto.Exception{Code: 252}), want: true},
-		{name: "other server error in prepare", err: prepare(&proto.Exception{Code: 241}), want: false},
-		{name: "network error in prepare", err: prepare(errors.New("connection reset")), want: false},
+		{name: "other server error in prepare", err: prepare(&proto.Exception{Code: 241}), want: true},
+		{name: "network error in prepare", err: prepare(errors.New("connection reset")), want: true},
+		{name: "write timeout in prepare", err: prepare(writeTimeout), want: true},
+		{name: "deadline in prepare", err: prepare(context.DeadlineExceeded), want: true},
 		{name: "too many simultaneous queries in send", err: fmt.Errorf("error sending batch: %w", tooManyQueries), want: false},
-		{name: "deadline in prepare", err: prepare(context.DeadlineExceeded), want: false},
+		{name: "deadline in send", err: fmt.Errorf("error sending batch: %w", context.DeadlineExceeded), want: false},
+		{name: "write timeout in send", err: fmt.Errorf("error sending batch: %w", writeTimeout), want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -130,12 +135,23 @@ type insertCaptureConn struct {
 	contexts chan context.Context
 }
 
+// PrepareBatch records the insert context, then fails the batch at Append. A
+// PrepareBatch failure would be retried, and each retry would record another
+// context, so a pass could read the previous pass's retry instead of its own
+// flush. An Append failure is not retried, so each push records one context.
 func (c *insertCaptureConn) PrepareBatch(ctx context.Context, _ string, _ ...driver.PrepareBatchOption) (driver.Batch, error) {
 	// The writer cancels its insert context when the attempt returns.
 	c.contexts <- context.WithoutCancel(ctx)
 
-	return nil, errors.New("intentional prepare failure")
+	return appendFailingBatch{}, nil
 }
+
+type appendFailingBatch struct {
+	driver.Batch
+}
+
+func (appendFailingBatch) Append(...any) error { return errors.New("intentional append failure") }
+func (appendFailingBatch) Close() error        { return nil }
 
 // Run against an isolated ClickHouse server. Each subtest creates its own table.
 func TestInsertWritersClickHouse(t *testing.T) {
@@ -198,6 +214,13 @@ func TestInsertWritersClickHouse(t *testing.T) {
 				defer batch.Close()
 				require.NoError(t, batch.Append(uint64(7)))
 				require.NoError(t, batch.Send())
+			}
+			// Wait out the batcher's retry backoffs: a retried flush records a
+			// second context for one push.
+			select {
+			case <-captured.contexts:
+				require.Fail(t, "writer retried a flush, so a pass may have read another pass's context")
+			case <-time.After(1500 * time.Millisecond):
 			}
 			var rows uint64
 			require.NoError(t, conn.QueryRow(t.Context(), "SELECT count() FROM "+table).Scan(&rows))
