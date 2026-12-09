@@ -167,6 +167,11 @@ func (r *Rootfs) CreateExt4Filesystem(
 		if imgErr, ok := errors.AsType[*oci.ImageTooLargeError](err); ok {
 			return containerregistry.Config{}, phases.NewPhaseBuildError(phaseMetadata, imgErr)
 		}
+		// Through the registry proxy, a broken download can be the proxy's
+		// fault, so it stays an internal error.
+		if downloadErr, ok := errors.AsType[*oci.LayerDownloadError](err); ok && r.imagePuller.Transport() == nil {
+			return containerregistry.Config{}, phases.NewPhaseBuildError(phaseMetadata, downloadErr)
+		}
 
 		return containerregistry.Config{}, fmt.Errorf("error converting oci to ext4: %w", err)
 	}

@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -175,6 +176,145 @@ func TestCreateExportHandlesOCIWhiteout(t *testing.T) {
 	info, err := os.Stat(upperWhiteoutPath)
 	require.NoError(t, err, "upper layer must contain whiteout device at stale-file.txt so overlay merge hides lower layer's file")
 	assert.NotEqual(t, os.FileMode(0), info.Mode()&os.ModeCharDevice, "stale-file.txt in upper layer must be a character device (OCI whiteout), got %s", info.Mode())
+}
+
+// interruptedLayer serves its layer's content and then fails with err, like a
+// registry download cut off partway through. It serves the first half of the
+// content, or all of it when afterTarEnd is set, so the cut falls after the
+// tar end marker.
+type interruptedLayer struct {
+	containerregistry.Layer
+
+	err         error
+	afterTarEnd bool
+}
+
+func (l interruptedLayer) Uncompressed() (io.ReadCloser, error) {
+	rc, err := l.Layer.Uncompressed()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	content, err := io.ReadAll(rc)
+	if err != nil {
+		return nil, err
+	}
+	if !l.afterTarEnd {
+		content = content[:len(content)/2]
+	}
+
+	return io.NopCloser(io.MultiReader(bytes.NewReader(content), iotest.ErrReader(l.err))), nil
+}
+
+func TestCreateExportInterruptedLayerDownload(t *testing.T) {
+	t.Parallel()
+
+	content := bytes.Repeat([]byte("x"), 64*1024)
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "big.bin", Mode: 0o644, Size: int64(len(content))}))
+	_, err := tw.Write(content)
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+
+	tests := []struct {
+		name         string
+		readErr      error
+		wantDownload bool
+		afterTarEnd  bool
+	}{
+		{name: "connection error", readErr: errors.New("connection reset while reading layer"), wantDownload: true},
+		{name: "truncated body", readErr: io.ErrUnexpectedEOF, wantDownload: true},
+		{name: "truncated after tar end", readErr: io.ErrUnexpectedEOF, wantDownload: true, afterTarEnd: true},
+		{name: "build cancelled", readErr: context.Canceled},
+		{name: "build timed out", readErr: context.DeadlineExceeded},
+		{name: "registry proxy unavailable", readErr: fmt.Errorf("%w: dial failed", ErrRegistryProxyUnavailable)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			small, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(createFileTar(t, "layer0").Bytes())), nil
+			})
+			require.NoError(t, err)
+			big, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(buf.Bytes())), nil
+			})
+			require.NoError(t, err)
+			bigSize, err := big.Size()
+			require.NoError(t, err)
+
+			img, err := mutate.AppendLayers(empty.Image, small, interruptedLayer{Layer: big, err: tc.readErr, afterTarEnd: tc.afterTarEnd})
+			require.NoError(t, err)
+
+			_, err = createExport(t.Context(), logger.NewNopLogger(), img, t.TempDir())
+			require.Error(t, err)
+			require.ErrorIs(t, err, tc.readErr)
+
+			downloadErr, ok := errors.AsType[*LayerDownloadError](err)
+			require.Equal(t, tc.wantDownload, ok, "LayerDownloadError in %v", err)
+			if !tc.wantDownload {
+				return
+			}
+			assert.Equal(t, 1, downloadErr.Index)
+			assert.Equal(t, bigSize, downloadErr.Size)
+			assert.NotContains(t, downloadErr.Error(), tc.readErr.Error(), "the message shown to the user must not carry the raw cause")
+		})
+	}
+}
+
+// TestCreateExportLayerDigestMismatch pulls an image whose registry serves a
+// layer of the right size with one byte changed.
+func TestCreateExportLayerDigestMismatch(t *testing.T) {
+	t.Parallel()
+
+	layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(createFileTar(t, "layer0").Bytes())), nil
+	}, tarball.WithCompressedCaching)
+	require.NoError(t, err)
+	image, err := mutate.AppendLayers(empty.Image, layer)
+	require.NoError(t, err)
+	cfg, err := image.ConfigFile()
+	require.NoError(t, err)
+	cfg.Architecture = utils.TargetArch()
+	cfg.OS = "linux"
+	image, err = mutate.ConfigFile(image, cfg)
+	require.NoError(t, err)
+	digest, err := layer.Digest()
+	require.NoError(t, err)
+	compressed, err := layer.Compressed()
+	require.NoError(t, err)
+	blob, err := io.ReadAll(compressed)
+	require.NoError(t, err)
+	require.NoError(t, compressed.Close())
+	// Byte 4 is in the gzip header modification time, which gzip does not
+	// check, so only the layer digest catches the change.
+	blob[4] ^= 0xff
+
+	registryHandler := registry.New()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/blobs/"+digest.String()) {
+			_, _ = w.Write(blob)
+
+			return
+		}
+		registryHandler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	imageRef := strings.TrimPrefix(server.URL, "http://") + "/test/image:latest"
+	ref, err := name.ParseReference(imageRef)
+	require.NoError(t, err)
+	require.NoError(t, remote.Write(ref, image))
+
+	img, err := NewPuller(dockerhub.NewNoopRemoteRepository()).Pull(t.Context(), imageRef, nil)
+	require.NoError(t, err)
+	_, err = createExport(t.Context(), logger.NewNopLogger(), img, t.TempDir())
+	downloadErr, ok := errors.AsType[*LayerDownloadError](err)
+	require.True(t, ok, "LayerDownloadError in %v", err)
+	assert.Equal(t, 0, downloadErr.Index)
 }
 
 // TestCreateExportPreservesEscapingRelativeSymlink reproduces layers produced
