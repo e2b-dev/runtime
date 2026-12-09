@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.32.0 (2026-12-09)
+
+
+### Features
+
+* **featureflags:** make Firecracker v1.17-0.5.0 the default for new template builds (8193874)
+
+
+### Bug Fixes
+
+* **embed:** override tar to 8.0.4 and minimatch to 11.0.10 (1aa5f85)
+
 ## 0.31.0 (2026-12-03)
 
 
