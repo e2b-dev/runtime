@@ -46,7 +46,7 @@ require (
 	github.com/klauspost/compress v1.20.5
 	github.com/launchdarkly/go-sdk-common/v3 v3.6.0
 	github.com/launchdarkly/go-server-sdk/v7 v7.23.1
-	github.com/miekg/dns v1.1.73
+	github.com/miekg/dns v1.1.74
 	github.com/ngrok/firewall_toolkit v0.0.18
 	github.com/oapi-codegen/runtime v1.9.1
 	github.com/orcaman/concurrent-map/v2 v2.0.1
