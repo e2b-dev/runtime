@@ -766,6 +766,11 @@ batcher, whose flushing remains part of shutdown.
 
 The agent inside every VM (started by systemd very early in boot), port 49983, chi + Connect RPC.
 
+- **vsock** (`internal/vsock`): envd also serves the same handler, with the same auth, on vsock
+  port 49983 when the VM has a virtio-vsock device, and keeps only connections from the host
+  (CID 2). A taken vsock port is fatal, like a taken TCP port. Which road the orchestrator takes is
+  its own choice (see the orchestrator's envd transport).
+
 - **Process service** (`spec/process/process.proto`): start/list/connect to processes, stream
   stdout/stderr, stdin, signals, PTYs — this is what SDKs use to "run code". A start is refused
   with `unavailable` while the workload cgroups are frozen for a pause, and the freeze waits for

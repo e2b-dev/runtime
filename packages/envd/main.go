@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"connectrpc.com/authn"
@@ -34,6 +35,7 @@ import (
 	"github.com/e2b-dev/infra/packages/envd/internal/services/memlimit"
 	processRpc "github.com/e2b-dev/infra/packages/envd/internal/services/process"
 	"github.com/e2b-dev/infra/packages/envd/internal/utils"
+	"github.com/e2b-dev/infra/packages/envd/internal/vsock"
 	"github.com/e2b-dev/infra/packages/envd/pkg"
 )
 
@@ -498,6 +500,30 @@ func run(stop <-chan struct{}) error {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 	})
+
+	// The same handler on the VM's vsock device, so the host's calls do not
+	// depend on the sandbox network. In a VM without the device nothing
+	// reaches this listener; a kernel without vsock support serves TCP only.
+	// Outside Firecracker there is no such device, only the host's own vsock.
+	vs := &http.Server{Handler: s.Handler, IdleTimeout: idleTimeout}
+	defer vs.Close()
+	if !isNotFC {
+		ln, err := vsock.Listen(uint32(port))
+		switch {
+		case errors.Is(err, syscall.EADDRINUSE):
+			// Another guest process holds the port, and the host would reach
+			// it instead of envd: fail like a taken TCP port does.
+			return fmt.Errorf("vsock port %d is taken: %w", port, err)
+		case err != nil:
+			fmt.Fprintf(os.Stderr, "envd: vsock unavailable, serving TCP only: %v\n", err)
+		default:
+			go func() {
+				if err := vs.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					fmt.Fprintf(os.Stderr, "envd: vsock server stopped: %v\n", err)
+				}
+			}()
+		}
+	}
 
 	// A stop request closes the listener, which makes ListenAndServe return.
 	stopped := make(chan struct{})
