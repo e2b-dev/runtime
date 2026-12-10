@@ -620,6 +620,9 @@ type Sandbox struct {
 	// lastEnvdInitLoop is the readiness loop the handle's most recent initEnvd ran, which
 	// labels the envd-init duration histogram beside the init call counter.
 	lastEnvdInitLoop atomic.Pointer[envdInitLoop]
+	// vsockFallbackLogged keeps the fallback log to one line per sandbox: one whose vsock keeps
+	// failing would otherwise log on every envd call.
+	vsockFallbackLogged atomic.Bool
 	// handoverResult is the live-upgrade handover outcome the running envd
 	// reported on its most recent /init (X-Envd-Handover header), or nil if the
 	// running envd did not boot from a handover.

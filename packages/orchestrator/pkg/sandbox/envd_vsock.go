@@ -14,12 +14,14 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fcversion"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -79,8 +81,9 @@ type envdDialKey struct{}
 // vsockTarget is a vsock socket path and a check that its Firecracker was not
 // reaped: the path goes through /proc/<pid>, and a reaped PID may be reused.
 type vsockTarget struct {
-	path   string
-	reaped func() bool
+	path       string
+	reaped     func() bool
+	onFallback func(ctx context.Context, reason string, err error)
 }
 
 // errVsockReaped: Firecracker was reaped by the end of the dial, so the
@@ -111,10 +114,15 @@ func (t envdDeadlineTransport) RoundTrip(req *http.Request) (*http.Response, err
 }
 
 // envdVsockPath is the vsock socket the orchestrator dials envd through, or ""
-// when envd-vsock-transport is off or the VM has no vsock device.
+// when envd-vsock-transport is off, the VM has no vsock device, or its envd
+// reported a version without vsock. A build boots a cached layer with the envd
+// it was made with before replacing it, so the device can outlive the listener.
 func (s *Sandbox) envdVsockPath(ctx context.Context) string {
 	if s.process == nil || s.featureFlags == nil ||
 		!s.featureFlags.BoolFlag(ctx, featureflags.EnvdVsockTransportFlag, sandboxLDContext(s.Runtime, s.Config)) {
+		return ""
+	}
+	if !envdServesVsock(s.LiveEnvdVersion()) {
 		return ""
 	}
 	path, err := s.process.VsockSocketPath()
@@ -128,13 +136,47 @@ func (s *Sandbox) envdVsockPath(ctx context.Context) string {
 	return path
 }
 
+// envdServesVsock is false only for an envd that reported a version below both
+// MinEnvdVersionForVsock and MinEnvdBuildForVsock; with no admissible report it is tried.
+func envdServesVsock(reported string) bool {
+	v, ok := admissibleEnvdVersion(reported)
+	if !ok {
+		return true
+	}
+	for _, floor := range []string{utils.MinEnvdVersionForVsock, utils.MinEnvdBuildForVsock} {
+		if hasVsock, err := utils.IsGTEVersionWithTimestamp(v, floor); err != nil || hasVsock {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (s *Sandbox) envdVsockTarget(ctx context.Context) vsockTarget {
 	path := s.envdVsockPath(ctx)
 	if path == "" {
 		return vsockTarget{}
 	}
 
-	return vsockTarget{path: path, reaped: s.process.Reaped}
+	return vsockTarget{path: path, reaped: s.process.Reaped, onFallback: s.logVsockFallback}
+}
+
+// logVsockFallback logs the first vsock dial of s that fell back to TCP, so a
+// fallback count can be traced to its sandboxes without a line per call.
+func (s *Sandbox) logVsockFallback(ctx context.Context, reason string, err error) {
+	if !s.vsockFallbackLogged.CompareAndSwap(false, true) {
+		return
+	}
+	reported, ok := admissibleEnvdVersion(s.LiveEnvdVersion())
+	if !ok {
+		reported = envdRunningVersionUnknown
+	}
+	s.log().Warn(ctx, "envd vsock dial failed, using TCP",
+		zap.String("reason", reason),
+		logger.WithEnvdVersion(s.Config.Envd.Version),
+		zap.String("envd_running_version", reported),
+		zap.Error(err),
+	)
 }
 
 // envdTransport labels envd metrics with the transport s's calls try first.
@@ -174,7 +216,11 @@ func dialEnvdVia(ctx context.Context, target vsockTarget, network, addr string) 
 		if err == nil {
 			return conn, nil
 		}
-		envdVsockFallbackCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", vsockFallbackReason(err))))
+		reason := vsockFallbackReason(err)
+		envdVsockFallbackCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", reason)))
+		if target.onFallback != nil {
+			target.onFallback(ctx, reason, err)
+		}
 	}
 
 	return envdTCPDialer.DialContext(ctx, network, addr)

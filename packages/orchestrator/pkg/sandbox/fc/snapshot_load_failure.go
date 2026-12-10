@@ -51,6 +51,9 @@ const (
 	// snapshotLoadHotplugStatus is the restore not reading the hotplug device's state after the
 	// snapshot loaded, which it needs to size the guest memory mapping.
 	snapshotLoadHotplugStatus snapshotLoadFailureReason = "hotplug_status"
+	// snapshotLoadVsockTxLimit is Firecracker refusing the vsock TX limit after the snapshot
+	// loaded: the restore fails rather than run the guest unlimited.
+	snapshotLoadVsockTxLimit snapshotLoadFailureReason = "vsock_tx_limit"
 	// snapshotLoadTransport is the API socket being unreachable or answering
 	// unintelligibly, which says nothing about the snapshot.
 	snapshotLoadTransport snapshotLoadFailureReason = "transport"

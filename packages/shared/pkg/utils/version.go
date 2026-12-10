@@ -47,6 +47,14 @@ const MinEnvdVersionForHeldInit = "0.10.0"
 // loopback until its template is rebuilt.
 const MinEnvdVersionForExposeLocalhostPorts = "0.12.0"
 
+// MinEnvdVersionForVsock and MinEnvdBuildForVsock are the first envd release and the first
+// timestamped build that serve the API on vsock; compare with IsGTEVersionWithTimestamp and pass
+// on either. The orchestrator stops dialing vsock for a sandbox whose envd reported neither.
+const (
+	MinEnvdVersionForVsock = "0.14.0"
+	MinEnvdBuildForVsock   = "0.13.202612091420-11a22937480"
+)
+
 func sanitizeVersion(version string) string {
 	if len(version) > 0 && version[0] != 'v' {
 		version = "v" + version

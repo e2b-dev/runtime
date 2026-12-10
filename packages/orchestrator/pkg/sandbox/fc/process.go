@@ -1075,6 +1075,11 @@ func (p *Process) RestorePaused(
 	telemetry.ReportEvent(ctx, "configured tx rate limit")
 
 	if setErr := p.setRestoredVsockTxRateLimit(ctx); setErr != nil {
+		fcSnapshotLoadFailures.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("reason", string(snapshotLoadVsockTxLimit)),
+			attribute.String("cpu_template", cpuTemplate),
+			telemetry.WithTeamID(p.teamID),
+		))
 		fcStopErr := p.Stop(ctx)
 
 		return errors.Join(fmt.Errorf("error setting vsock TX rate limit: %w", setErr), fcStopErr)

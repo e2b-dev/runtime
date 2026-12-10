@@ -788,7 +788,10 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
   reaches them over the host network at the sandbox slot IP or, when the sandbox has a vsock
   device (`envd-vsock-device`, on cold boot; snapshots keep it) and `envd-vsock-transport` is on,
   over Firecracker's vsock socket; a failed vsock dial falls back to the slot IP within the request
-  deadline (`orchestrator.sandbox.envd.vsock_fallback`). Template builds take the same road. On
+  deadline (`orchestrator.sandbox.envd.vsock_fallback`; the first fallback of each sandbox is also
+  logged). A sandbox whose envd reported a version below the first with vsock (release 0.14.0,
+  or build 0.13.202612091420) is not dialed over vsock: a build boots its cached base layer with
+  that layer's envd before replacing it. Template builds take the same road. On
   Firecracker releases with the vsock limiter, an optional guest TX limit from
   `envd-vsock-tx-throttle-config` goes with the device on cold boot and, since snapshots do not keep
   it, is set again with `PATCH /vsock` after each snapshot load, before the vCPUs resume; a refused

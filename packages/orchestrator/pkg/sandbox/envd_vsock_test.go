@@ -17,6 +17,7 @@ import (
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
@@ -207,6 +208,27 @@ func TestDialEnvdVia(t *testing.T) {
 		assert.Equal(t, addr, conn.RemoteAddr().String())
 	})
 
+	t.Run("a fallback reports its reason, a vsock dial nothing", func(t *testing.T) {
+		t.Parallel()
+
+		var reasons []string
+		report := func(_ context.Context, reason string, err error) {
+			require.Error(t, err)
+			reasons = append(reasons, reason)
+		}
+		refused, _ := fakeFirecrackerVsock(t, "", false)
+		conn, err := dialEnvdVia(t.Context(), vsockTarget{path: refused, onFallback: report}, "tcp", tcpEnvd(t))
+		require.NoError(t, err)
+		conn.Close()
+
+		served, _ := fakeFirecrackerVsock(t, "OK 1", false)
+		conn, err = dialEnvdVia(t.Context(), vsockTarget{path: served, onFallback: report}, "tcp", tcpEnvd(t))
+		require.NoError(t, err)
+		conn.Close()
+
+		assert.Equal(t, []string{"refused"}, reasons)
+	})
+
 	t.Run("no vsock path dials TCP", func(t *testing.T) {
 		t.Parallel()
 
@@ -260,6 +282,45 @@ func TestEnvdVsockDeviceFor(t *testing.T) {
 			assert.Equal(t, c.want, got)
 		})
 	}
+}
+
+func TestEnvdServesVsock(t *testing.T) {
+	t.Parallel()
+
+	for reported, want := range map[string]bool{
+		"":                              true,  // no report yet
+		"0.9.0":                         false, // a cached build layer's envd, before the build replaces it
+		"0.13.1":                        false,
+		"0.14.0":                        true,
+		"0.15.2":                        true,
+		"0.13.202612091332-16383649c72": false, // a build before the listener
+		"0.13.202612091420-11a22937480": true,  // the first build with the listener
+		"0.13.202612091653-8193874ec9f": true,
+		"0.14.202612101200-0123456789a": true, // a build on a later line
+		"garbage":                       true, // not admissible: unknown, so tried
+	} {
+		assert.Equal(t, want, envdServesVsock(reported), "reported %q", reported)
+	}
+}
+
+func TestLogVsockFallbackOncePerSandbox(t *testing.T) {
+	t.Parallel()
+
+	s := &Sandbox{Metadata: &Metadata{
+		Config:  &Config{Envd: EnvdMetadata{Version: "0.14.0"}},
+		Runtime: sandboxtypes.RuntimeMetadata{SandboxID: "sbx-vsock-fallback-log"},
+	}}
+	s.setLiveEnvdVersion("0.12.0")
+	s.logVsockFallback(t.Context(), "refused", errVsockRefused)
+	s.logVsockFallback(t.Context(), "timeout", context.DeadlineExceeded)
+
+	logs := testLogObserver.FilterMessage("envd vsock dial failed, using TCP").
+		FilterField(zap.String("sandbox.id", "sbx-vsock-fallback-log")).All()
+	require.Len(t, logs, 1)
+	fields := logs[0].ContextMap()
+	assert.Equal(t, "refused", fields["reason"])
+	assert.Equal(t, "0.14.0", fields["envd.version"])
+	assert.Equal(t, "0.12.0", fields["envd_running_version"])
 }
 
 func TestEnvdVsockPathOffWithoutTransportFlag(t *testing.T) {
