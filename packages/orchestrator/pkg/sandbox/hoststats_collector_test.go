@@ -37,6 +37,8 @@ func (d *memoryDelivery) Push(s hoststats.SandboxHostStat) error {
 }
 func (*memoryDelivery) Close(context.Context) error { return nil }
 
+func noNetBytes() (rx, tx uint64) { return 0, 0 }
+
 func TestHostStatsMemoryLifecycle(t *testing.T) {
 	t.Parallel()
 	delivery := &memoryDelivery{}
@@ -45,7 +47,7 @@ func TestHostStatsMemoryLifecycle(t *testing.T) {
 	cpu := &cgroup.Stats{}
 	h := NewHostStatsCollector(HostStatsMetadata{ExecutionID: "same-execution"}, delivery,
 		func(context.Context) (*cgroup.Stats, error) { return cpu, nil },
-		func() (block.MemoryUsage, bool) { return usage, ready })
+		func() (block.MemoryUsage, bool) { return usage, ready }, noNetBytes)
 	sample := func() hoststats.SandboxHostStat {
 		t.Helper()
 		require.NoError(t, h.CollectSample(t.Context()))
@@ -79,7 +81,7 @@ func TestHostStatsMemoryLifecycle(t *testing.T) {
 	require.Zero(t, got.GuestMemoryHeldMiBMillis)
 	require.Zero(t, got.DeltaGuestMemoryHeldMiBMillis)
 	cold := &Sandbox{Resources: &Resources{memory: uffd.NewNoopMemory(4096, 4096)}}
-	h = NewHostStatsCollector(h.metadata, delivery, h.cgroupStats, cold.MemoryUsage)
+	h = NewHostStatsCollector(h.metadata, delivery, h.cgroupStats, cold.MemoryUsage, noNetBytes)
 	require.False(t, sample().GuestMemoryMeasured)
 }
 
@@ -92,7 +94,7 @@ func TestHostStatsFinalMemorySample(t *testing.T) {
 	delivery := &memoryDelivery{}
 	h := NewHostStatsCollector(HostStatsMetadata{}, delivery,
 		func(context.Context) (*cgroup.Stats, error) { return &cgroup.Stats{}, nil },
-		func() (block.MemoryUsage, bool) { return tr.MemoryUsage(), true })
+		func() (block.MemoryUsage, bool) { return tr.MemoryUsage(), true }, noNetBytes)
 	go h.Start(t.Context())
 	h.Stop(t.Context())
 	require.Len(t, delivery.rows, 2)
@@ -112,7 +114,7 @@ func TestHostStatsRowsFollowAShrink(t *testing.T) {
 		delivery := &memoryDelivery{}
 		h := NewHostStatsCollector(HostStatsMetadata{MemoryMB: 4096, CurrentMemoryMB: size.Load}, delivery,
 			func(context.Context) (*cgroup.Stats, error) { return &cgroup.Stats{}, nil },
-			func() (block.MemoryUsage, bool) { return block.MemoryUsage{}, false })
+			func() (block.MemoryUsage, bool) { return block.MemoryUsage{}, false }, noNetBytes)
 		shrunk := make(chan struct{})
 		go h.StartAfter(t.Context(), shrunk)
 		time.Sleep(3 * hostStatsSamplingInterval)
@@ -137,7 +139,7 @@ func TestHostStatsStopBeforeTheShrink(t *testing.T) {
 	delivery := &memoryDelivery{}
 	h := NewHostStatsCollector(HostStatsMetadata{MemoryMB: 4096}, delivery,
 		func(context.Context) (*cgroup.Stats, error) { return &cgroup.Stats{}, nil },
-		func() (block.MemoryUsage, bool) { return block.MemoryUsage{}, false })
+		func() (block.MemoryUsage, bool) { return block.MemoryUsage{}, false }, noNetBytes)
 	go h.StartAfter(t.Context(), make(chan struct{}))
 	h.Stop(t.Context())
 	require.NotEmpty(t, delivery.rows)
@@ -158,7 +160,7 @@ func TestHostStatsFinalSampleWaitsForMemory(t *testing.T) {
 	id := uuid.NewString()
 	h := NewHostStatsCollector(HostStatsMetadata{SandboxID: id}, delivery,
 		func(context.Context) (*cgroup.Stats, error) { return &cgroup.Stats{}, nil },
-		func() (block.MemoryUsage, bool) { return block.MemoryUsage{HeldMiBMillis: total.Load()}, true })
+		func() (block.MemoryUsage, bool) { return block.MemoryUsage{HeldMiBMillis: total.Load()}, true }, noNetBytes)
 	go h.Start(t.Context())
 	stopHostStatsAfterMemory(t.Context(), h, func(context.Context) error {
 		total.Store(12345)
@@ -178,7 +180,7 @@ func TestHostStatsFinalSampleBoundsMemoryWait(t *testing.T) {
 		id := uuid.NewString()
 		h := NewHostStatsCollector(HostStatsMetadata{SandboxID: id}, delivery,
 			func(context.Context) (*cgroup.Stats, error) { return &cgroup.Stats{}, nil },
-			func() (block.MemoryUsage, bool) { return block.MemoryUsage{HeldMiBMillis: 12345}, true })
+			func() (block.MemoryUsage, bool) { return block.MemoryUsage{HeldMiBMillis: 12345}, true }, noNetBytes)
 		go h.Start(t.Context())
 		t.Cleanup(func() { h.Stop(t.Context()) })
 		start := time.Now()
@@ -205,7 +207,7 @@ func TestHostStatsLogsMemoryAnomaliesWithSandbox(t *testing.T) {
 	var usage block.MemoryUsage
 	h := NewHostStatsCollector(HostStatsMetadata{SandboxID: sandboxID, ExecutionID: "execution"}, &memoryDelivery{},
 		func(context.Context) (*cgroup.Stats, error) { return &cgroup.Stats{}, nil },
-		func() (block.MemoryUsage, bool) { return usage, true })
+		func() (block.MemoryUsage, bool) { return usage, true }, noNetBytes)
 	logged := func() int {
 		return testLogObserver.FilterMessage("held-memory accounting anomaly").
 			FilterField(logger.WithSandboxID(sandboxID)).
@@ -229,7 +231,7 @@ func TestHostStatsMemoryWaitIsNotSampled(t *testing.T) {
 		delivery := &memoryDelivery{}
 		h := NewHostStatsCollector(HostStatsMetadata{SandboxID: uuid.NewString()}, delivery,
 			func(context.Context) (*cgroup.Stats, error) { return &cgroup.Stats{}, nil },
-			func() (block.MemoryUsage, bool) { return block.MemoryUsage{HeldMiBMillis: total.Load()}, true })
+			func() (block.MemoryUsage, bool) { return block.MemoryUsage{HeldMiBMillis: total.Load()}, true }, noNetBytes)
 		go h.Start(t.Context())
 		time.Sleep(1500 * time.Millisecond)
 		synctest.Wait()
@@ -246,4 +248,43 @@ func TestHostStatsMemoryWaitIsNotSampled(t *testing.T) {
 		require.Equal(t, uint64(500_000), final.IntervalUs)
 		require.Equal(t, uint64(777), final.GuestMemoryHeldMiBMillis)
 	})
+}
+
+// The network counters are cumulative over the Firecracker process; every row
+// carries what arrived since the previous row, and a counter that goes back
+// gives zero, never a wrapped value.
+func TestHostStatsNetBytesDeltas(t *testing.T) {
+	t.Parallel()
+	delivery := &memoryDelivery{}
+	var rx, tx uint64
+	h := NewHostStatsCollector(HostStatsMetadata{}, delivery,
+		func(context.Context) (*cgroup.Stats, error) { return &cgroup.Stats{}, nil },
+		func() (block.MemoryUsage, bool) { return block.MemoryUsage{}, false },
+		func() (uint64, uint64) { return rx, tx })
+	sample := func() (uint64, uint64) {
+		t.Helper()
+		require.NoError(t, h.CollectSample(t.Context()))
+		row := delivery.rows[len(delivery.rows)-1]
+
+		return row.DeltaNetRxBytes, row.DeltaNetTxBytes
+	}
+
+	rx, tx = 1000, 20
+	gotRx, gotTx := sample()
+	require.Equal(t, uint64(1000), gotRx)
+	require.Equal(t, uint64(20), gotTx)
+
+	gotRx, gotTx = sample()
+	require.Zero(t, gotRx, "no flush since the previous row")
+	require.Zero(t, gotTx)
+
+	rx, tx = 1500, 27
+	gotRx, gotTx = sample()
+	require.Equal(t, uint64(500), gotRx)
+	require.Equal(t, uint64(7), gotTx)
+
+	rx, tx = 10, 1
+	gotRx, gotTx = sample()
+	require.Zero(t, gotRx)
+	require.Zero(t, gotTx)
 }

@@ -382,6 +382,12 @@ func runMetricsFlushLoop(
 	}
 }
 
+// NetBytes returns the bytes the guest's network device has received and sent
+// over the process's life, as far as the metrics reader has read.
+func (p *Process) NetBytes() (rx, tx uint64) {
+	return p.netRxBytes.Load(), p.netTxBytes.Load()
+}
+
 // startMetricsReader opens the metrics FIFO and starts a goroutine that reads
 // Firecracker metrics lines and exports metrics via OTEL.
 // It must be called before setMetrics so that the FIFO is open for reading
@@ -555,6 +561,8 @@ func (p *Process) startMetricsFIFOReader(ctx context.Context) {
 			// counters of that line.
 			next := accumulateBalloon(p.balloonAccum.Load(), m.Balloon)
 			p.balloonAccum.Store(&next)
+			p.netRxBytes.Add(n.RxBytesCount)
+			p.netTxBytes.Add(n.TxBytesCount)
 			p.guestResets.Add(m.I8042.ResetCount)
 			p.guestPowerOffs.Add(m.AcpiPm.PowerOffCount)
 			if crash.Group != "" {

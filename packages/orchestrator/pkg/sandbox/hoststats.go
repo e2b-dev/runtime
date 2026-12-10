@@ -44,6 +44,7 @@ func initializeHostStatsCollector(
 		hostStatsDelivery,
 		sbx.cgroupHandle.GetStats,
 		sbx.MemoryUsage,
+		sbx.process.NetBytes,
 	)
 
 	sbx.hostStatsCollector = collector

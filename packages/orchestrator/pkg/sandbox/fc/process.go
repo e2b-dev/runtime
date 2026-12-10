@@ -266,6 +266,10 @@ type Process struct {
 	guestCrashes   atomic.Uint64
 	guestCrashCode atomic.Uint64
 	metricsStarted atomic.Bool
+	// netRxBytes and netTxBytes sum the guest network device's received and
+	// sent bytes over the process's life; Firecracker reports them per flush.
+	netRxBytes atomic.Uint64
+	netTxBytes atomic.Uint64
 	// drainOnExit makes the exit wait for the metrics reader, so the guest
 	// counters above are complete when the exit is classified; drainWanted,
 	// asked at the exit, can ask for the wait too.

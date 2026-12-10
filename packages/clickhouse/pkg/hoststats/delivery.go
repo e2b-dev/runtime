@@ -40,9 +40,11 @@ const InsertSandboxHostStatQuery = `INSERT INTO sandbox_host_stats
     guest_memory_measured,
     guest_memory_held_bytes,
     delta_guest_memory_held_mib_millis,
+    delta_net_rx_bytes,
+    delta_net_tx_bytes,
     sandbox_type
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 type ClickhouseDelivery struct {
 	batcher     *batcher.Batcher[SandboxHostStat]
@@ -185,6 +187,8 @@ func (c *ClickhouseDelivery) batchInserter(ctx context.Context, stats []SandboxH
 			stat.GuestMemoryMeasured,
 			stat.GuestMemoryHeldBytes,
 			stat.DeltaGuestMemoryHeldMiBMillis,
+			stat.DeltaNetRxBytes,
+			stat.DeltaNetTxBytes,
 			stat.SandboxType,
 		)
 		if err != nil {

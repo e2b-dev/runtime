@@ -4,10 +4,15 @@ package fc
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
 // One metrics line as Firecracker writes it, trimmed to the block section.
@@ -112,4 +117,39 @@ func TestFirecrackerVsockMetricsDecodeAbsent(t *testing.T) {
 
 	require.NoError(t, json.Unmarshal([]byte(`{"block":{"read_count":1}}`), &m))
 	assert.Zero(t, m.Vsock.TxRateLimiterThrottled)
+}
+
+// Firecracker reports network bytes per flush, under the aggregate "net" key and
+// again per device. The reader must sum the aggregate's flushes over the process's
+// life and read nothing from the per-device key.
+func TestMetricsReaderSumsNetBytes(t *testing.T) {
+	t.Parallel()
+
+	p := &Process{
+		reaped:      make(chan struct{}),
+		metricsDone: make(chan struct{}),
+		files:       &storage.SandboxFiles{SandboxID: "test"},
+		metricsPath: filepath.Join(t.TempDir(), "metrics.fifo"),
+	}
+	require.NoError(t, syscall.Mkfifo(p.metricsPath, 0o600))
+	p.startMetricsFIFOReader(t.Context())
+
+	w, err := os.OpenFile(p.metricsPath, os.O_WRONLY, os.ModeNamedPipe)
+	require.NoError(t, err)
+
+	for _, line := range []string{
+		`{"utc_timestamp_ms":1,"net":{"rx_bytes_count":1000,"tx_bytes_count":20},"net_eth0":{"rx_bytes_count":1000,"tx_bytes_count":20}}`,
+		`{"utc_timestamp_ms":2,"net":{"rx_bytes_count":0,"tx_bytes_count":0}}`,
+		`{"utc_timestamp_ms":3,"net":{"rx_bytes_count":500,"tx_bytes_count":7}}`,
+	} {
+		_, err = w.WriteString(line + "\n")
+		require.NoError(t, err)
+	}
+	require.NoError(t, w.Close())
+	close(p.reaped)
+	<-p.metricsDone
+
+	rx, tx := p.NetBytes()
+	assert.Equal(t, uint64(1500), rx)
+	assert.Equal(t, uint64(27), tx)
 }

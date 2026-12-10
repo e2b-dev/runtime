@@ -41,6 +41,13 @@ type SandboxHostStat struct {
 	GuestMemoryHeldMiBMillis      uint64 `ch:"-"` // cumulative; in memory only, the insert persists the delta
 	DeltaGuestMemoryHeldMiBMillis uint64 `ch:"delta_guest_memory_held_mib_millis"`
 
+	// Bytes the guest's network device received (rx) and sent (tx). Firecracker
+	// reports them every few seconds, so most samples carry a zero delta.
+	NetRxBytes      uint64 `ch:"-"` // cumulative; in memory only, the insert persists the delta
+	NetTxBytes      uint64 `ch:"-"` // cumulative; in memory only, the insert persists the delta
+	DeltaNetRxBytes uint64 `ch:"delta_net_rx_bytes"`
+	DeltaNetTxBytes uint64 `ch:"delta_net_tx_bytes"`
+
 	SandboxType string `ch:"sandbox_type"` // "sandbox" or "build"
 }
 

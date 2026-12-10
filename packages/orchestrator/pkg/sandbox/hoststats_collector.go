@@ -21,6 +21,10 @@ import (
 // CgroupStatsFunc is a function that returns current cgroup resource usage statistics.
 type CgroupStatsFunc func(ctx context.Context) (*cgroup.Stats, error)
 
+// NetBytesFunc returns the bytes the guest's network device has received and
+// sent since the Firecracker process started.
+type NetBytesFunc func() (rx, tx uint64)
+
 const hostStatsSamplingInterval = 1 * time.Second
 
 type HostStatsCollector struct {
@@ -28,6 +32,7 @@ type HostStatsCollector struct {
 	delivery    hoststats.Delivery
 	cgroupStats CgroupStatsFunc
 	memoryUsage func() (block.MemoryUsage, bool)
+	netBytes    NetBytesFunc
 	// memoryAnomalies is the tracker's anomaly count already logged.
 	memoryAnomalies uint64
 
@@ -65,12 +70,14 @@ func NewHostStatsCollector(
 	delivery hoststats.Delivery,
 	cgroupStats CgroupStatsFunc,
 	memoryUsage func() (block.MemoryUsage, bool),
+	netBytes NetBytesFunc,
 ) *HostStatsCollector {
 	return &HostStatsCollector{
 		metadata:    metadata,
 		delivery:    delivery,
 		cgroupStats: cgroupStats,
 		memoryUsage: memoryUsage,
+		netBytes:    netBytes,
 		// Zero baseline so the first sample produces real deltas and interval.
 		prev: hoststats.SandboxHostStat{
 			Timestamp: time.Now(),
@@ -102,7 +109,7 @@ func (h *HostStatsCollector) CollectSample(ctx context.Context) error {
 	return h.pushWithMemory(ctx, stat)
 }
 
-// sampleCgroup reads the cgroup counters and fixes the sample's time and interval.
+// sampleCgroup reads the cgroup and network counters and fixes the sample's time and interval.
 // It returns false when the cgroup reports no statistics.
 func (h *HostStatsCollector) sampleCgroup(ctx context.Context) (hoststats.SandboxHostStat, bool, error) {
 	cgroupStats, err := h.cgroupStats(ctx)
@@ -114,6 +121,7 @@ func (h *HostStatsCollector) sampleCgroup(ctx context.Context) (hoststats.Sandbo
 		return hoststats.SandboxHostStat{}, false, nil
 	}
 
+	netRx, netTx := h.netBytes()
 	now := time.Now()
 
 	return hoststats.SandboxHostStat{
@@ -134,6 +142,10 @@ func (h *HostStatsCollector) sampleCgroup(ctx context.Context) (hoststats.Sandbo
 		DeltaCgroupCPUUserUsec:   saturatingSub(cgroupStats.CPUUserUsec, h.prev.CgroupCPUUserUsec),
 		DeltaCgroupCPUSystemUsec: saturatingSub(cgroupStats.CPUSystemUsec, h.prev.CgroupCPUSystemUsec),
 		IntervalUs:               uint64(now.Sub(h.prev.Timestamp).Microseconds()),
+		NetRxBytes:               netRx,
+		NetTxBytes:               netTx,
+		DeltaNetRxBytes:          saturatingSub(netRx, h.prev.NetRxBytes),
+		DeltaNetTxBytes:          saturatingSub(netTx, h.prev.NetTxBytes),
 		SandboxType:              h.metadata.SandboxType.String(),
 	}, true, nil
 }
