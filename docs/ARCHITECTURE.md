@@ -982,6 +982,8 @@ gets a response, the sandbox is fully usable. Fresh creates are internally a *re
 template's base snapshot (cold boots happen for filesystem-only templates and builds, or when
 an explicit resume requests one — see pause and resume below; template creates never do).
 
+Fresh template starts merge image environment defaults with caller environment values before sending `/init`. Caller values take precedence, including empty strings. The merge copies both input maps, so runtime changes cannot modify cached template metadata or the request. Snapshot and retained starts keep their existing environment behavior. They do not reapply image defaults over envd's saved values.
+
 A create that leaves `network.allowPublicTraffic` unset or null uses the project's
 `ProjectSettings.SandboxSettings.DefaultAllowPublicTraffic`, read from the cached team.
 A missing key, including a team cached before settings existed, keeps public traffic. An explicit value wins.

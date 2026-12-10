@@ -251,7 +251,8 @@ func (s *Server) restorePaused(
 
 		return nil, err
 	}
-	config, err := sandboxConfigOf(api, firecrackerConfigFor(meta, profile, meta.Template.KernelVersion, meta.Template.FirecrackerVersion))
+	// A retained restore keeps envd's saved environment, even when api describes the original create.
+	config, err := sandboxConfigOf(api, firecrackerConfigFor(meta, profile, meta.Template.KernelVersion, meta.Template.FirecrackerVersion), nil)
 	if err != nil {
 		releaseTemplate()
 

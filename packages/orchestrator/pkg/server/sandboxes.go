@@ -380,7 +380,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	if err := firecrackerVersionRefusal(ctx, profile, resolvedFCVersion); err != nil {
 		return nil, err
 	}
-	config, err := sandboxConfigOf(req.GetSandbox(), firecrackerConfigFor(meta, profile, req.GetSandbox().GetKernelVersion(), resolvedFCVersion))
+	config, err := sandboxConfigOf(req.GetSandbox(), firecrackerConfigFor(meta, profile, req.GetSandbox().GetKernelVersion(), resolvedFCVersion), meta.Context.EnvVars)
 	if err != nil {
 		return nil, err
 	}
@@ -668,10 +668,18 @@ func (s *Server) templateProfile(ctx context.Context, template sbxtemplate.Templ
 
 // sandboxConfigOf is the configuration a start of the sandbox api describes
 // runs with on firecracker. The start may change it, never api.
-func sandboxConfigOf(api *orchestrator.SandboxConfig, firecracker fc.Config) (*sandbox.Config, error) {
+// Fresh starts use template environment defaults. Caller values take precedence, including empty strings.
+// Snapshot starts keep envd's saved environment instead of reapplying image defaults.
+func sandboxConfigOf(api *orchestrator.SandboxConfig, firecracker fc.Config, templateEnvVars map[string]string) (*sandbox.Config, error) {
 	volumeMounts, err := createVolumeMountModelsFromAPI(api.GetVolumeMounts())
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert volume mounts: %w", err)
+	}
+
+	envVars := maps.Clone(api.GetEnvVars())
+	if !api.GetSnapshot() && len(templateEnvVars) > 0 {
+		envVars = maps.Clone(templateEnvVars)
+		maps.Copy(envVars, api.GetEnvVars())
 	}
 
 	return sandbox.NewConfig(sandbox.Config{
@@ -690,7 +698,7 @@ func sandboxConfigOf(api *orchestrator.SandboxConfig, firecracker fc.Config) (*s
 		Envd: sandbox.EnvdMetadata{
 			Version:     api.GetEnvdVersion(),
 			AccessToken: api.EnvdAccessToken,
-			Vars:        api.GetEnvVars(),
+			Vars:        envVars,
 		},
 
 		FirecrackerConfig: firecracker,
