@@ -329,7 +329,7 @@ func (o *Orchestrator) killRefusedSandbox(ctx context.Context, sbx sandbox.Sandb
 		return
 	}
 
-	if err := o.killSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), sandbox.KillReasonOrphaned); err != nil {
+	if err := o.killSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), sandbox.KillReasonOrphaned, "", ""); err != nil {
 		logger.L().Error(ctx, "failed to kill a refused sandbox after a failed restore", zap.Error(err), logger.WithSandboxID(sbx.SandboxID))
 	}
 }
@@ -408,7 +408,7 @@ func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx sandbox.Sa
 		err := o.pauseSandbox(ctx, node, sbx, opts)
 		if err != nil {
 			if dberrors.IsForeignKeyViolation(err) {
-				killErr := o.killSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), sandbox.KillReasonBaseTemplateMissing)
+				killErr := o.killSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), sandbox.KillReasonBaseTemplateMissing, "", "")
 				logger.L().Error(ctx, "Pause failed due to missing base template, killed sandbox as fallback",
 					logger.WithSandboxID(sbx.SandboxID),
 					zap.String("base_template_id", sbx.BaseTemplateID),
@@ -425,7 +425,7 @@ func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx sandbox.Sa
 
 		return nil
 	case sandbox.StateActionKill:
-		return o.killSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), reason)
+		return o.killSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), reason, opts.RequesterIP, opts.UserAgent)
 	}
 
 	return nil
@@ -481,7 +481,7 @@ func (o *Orchestrator) killOrphanSandbox(ctx context.Context, sbx sandbox.NodeSa
 		return
 	}
 
-	err := o.killSandboxOnNode(ctx, node, sbx, sandbox.KillReasonOrphaned)
+	err := o.killSandboxOnNode(ctx, node, sbx, sandbox.KillReasonOrphaned, "", "")
 	if err != nil {
 		logger.L().Error(ctx, "Failed to kill orphan sandbox on node",
 			zap.Error(err),
@@ -497,11 +497,19 @@ func (o *Orchestrator) killSandboxOnNode(
 	node *nodemanager.Node,
 	sbx sandbox.NodeSandbox,
 	reason sandbox.KillReason,
+	requesterIP string,
+	userAgent string,
 ) error {
 	killReason := reason.String()
 	req := &orchestrator.SandboxDeleteRequest{
 		SandboxId:  sbx.SandboxID,
 		KillReason: &killReason,
+	}
+	if requesterIP != "" {
+		req.RequesterIp = &requesterIP
+	}
+	if userAgent != "" {
+		req.RequesterUserAgent = &userAgent
 	}
 
 	client, ctx := node.GetSandboxClient(ctx, sbx.TeamID.String())
