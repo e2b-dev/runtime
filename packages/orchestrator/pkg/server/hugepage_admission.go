@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -126,6 +127,20 @@ func (a *hugePageAdmission) holdLocked(ramMB int64) func() {
 
 func usesHugePages(sbx *sandbox.Sandbox) bool { return sbx.Config.HugePages }
 
+// The stages at which a start the hugepage pool cannot back fails.
+const (
+	hugePagesRefusedAtAdmission   = "admission"
+	hugePagesRefusedAtGuestMemory = "guest_memory"
+)
+
+// countHugePagesRefused counts a start the hugepage pool could not back;
+// retry is whether it was refused for placement to retry this node.
+func (s *Server) countHugePagesRefused(ctx context.Context, stage string, retry bool) {
+	if s.hugePagesRefused != nil {
+		s.hugePagesRefused.Add(ctx, 1, metric.WithAttributes(attribute.String("stage", stage), attribute.Bool("retry", retry)))
+	}
+}
+
 // admitHugePages refuses a hugepage start the node cannot back before it
 // takes anything, or returns the release of the pages it holds for the start.
 // Every sandbox Create starts uses hugepages, whatever the request says.
@@ -154,6 +169,7 @@ func (s *Server) admitHugePagesMB(ctx context.Context, sandboxID string, mb int6
 	}
 
 	stopping := max(stoppingBefore, s.sandboxFactory.Sandboxes.StoppingMatching(usesHugePages))
+	s.countHugePagesRefused(ctx, hugePagesRefusedAtAdmission, stopping > 0)
 	telemetry.ReportEvent(ctx, "create refused: not enough free hugepages",
 		attribute.Int64("ram_mb", shortage.ramMB),
 		attribute.Int64("hugepages.needed", int64(shortage.neededPages)),

@@ -251,7 +251,8 @@ func TestInitCallsRecordOneTerminalExitPerStart(t *testing.T) {
 		ages := timestampAgePoints(t, version)
 		require.Len(t, ages, 1, "one timestamp age per successful start")
 		assert.Equal(t, uint64(1), ages[0].Count)
-		assert.Equal(t, 5, ages[0].Attributes.Len(), "envd.version, timeout_ms, start_type, loop and team: %v", ages[0].Attributes.ToSlice())
+		assert.True(t, hasAttr(ages[0].Attributes, "transport", "tcp"), "%v", ages[0].Attributes.ToSlice())
+		assert.Equal(t, 6, ages[0].Attributes.Len(), "envd.version, timeout_ms, start_type, loop, transport and team: %v", ages[0].Attributes.ToSlice())
 	})
 
 	t.Run("a start that never got a response ends on its last attempt", func(t *testing.T) {
@@ -466,8 +467,8 @@ func TestInitRecordsEnvdsClockCorrectionAndUnobservedCount(t *testing.T) {
 	}
 }
 
-// assertReportAttrs checks an instrument read off envd's report carries start_type, loop and
-// the baked version, and not the legacy loop's window.
+// assertReportAttrs checks an instrument read off envd's report carries start_type, loop,
+// transport and the baked version, and not the legacy loop's window.
 func assertReportAttrs(t *testing.T, attrs attribute.Set) {
 	t.Helper()
 
@@ -475,7 +476,8 @@ func assertReportAttrs(t *testing.T, attrs attribute.Set) {
 	assert.True(t, hasAttr(attrs, "loop", "legacy"), "%v", attrs.ToSlice())
 	_, ok := attrs.Value("timeout_ms")
 	assert.False(t, ok, "no timeout_ms: %v", attrs.ToSlice())
-	assert.Equal(t, 4, attrs.Len(), "envd.version, start_type, loop and team: %v", attrs.ToSlice())
+	assert.True(t, hasAttr(attrs, "transport", "tcp"), "%v", attrs.ToSlice())
+	assert.Equal(t, 5, attrs.Len(), "envd.version, start_type, loop, transport and team: %v", attrs.ToSlice())
 }
 
 func TestWaitForEnvdEndsWhenTheMemoryBackendExits(t *testing.T) {

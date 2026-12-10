@@ -341,7 +341,11 @@ image, which E2B Embed runs on port 3001 against the API alone.
   a request that pauses, kills or updates the sandbox waits up to 30 seconds for the hold
   to end and is then refused as retryable, a snapshot, a fork, eviction and the node sync
   are refused at once, and reads are served as usual. `ResolveExecutionHold` moves the
-  record to the target, releases it, or ends it. Only a chain-verified caller named in
+  record to the target, releases it, or ends it. `ListNodeExecutions` lists the executions
+  a node runs that the store records running there, for the manager to move every sandbox
+  off a node. It returns NOT_FOUND for an unknown node, UNAVAILABLE instead until the
+  replica's first node sync finished discovering the nodes, and fails when the node cannot
+  be read. Only a chain-verified caller named in
   `E2B_TLS_PLACEMENT_ALLOW` is served; the listener's own allow-list is not enough, since
   client-proxy shares it. Every call is safe to repeat.
 - **Node sandboxes**: admin `GET /nodes/{nodeID}/sandboxes` lists the sandboxes a node runs
@@ -582,7 +586,8 @@ cluster still releases its templates.
 
 `DELETE /unstable/management/clusters/{clusterID}/registration` removes the registration even
 when live projects still reference the cluster. Those projects keep their cluster ID and lose
-runtime access. If the cluster is permanently unavailable, running on another cluster requires
+runtime access, and the cluster's templates stay. When no live project references the cluster,
+the removal releases its templates as a delete does. If the cluster is permanently unavailable, running on another cluster requires
 a new project ID. Deleting the old project releases its slug for reuse, but its API keys and
 templates do not transfer to the new project.
 
@@ -737,7 +742,8 @@ Key mechanisms (all under `pkg/sandbox/`):
   and logs. They identify stale requests, not a secret credential or new auth policy.
 - **Sandbox proxy** (:5007, `pkg/proxy/`): reverse-proxies incoming traffic from client-proxy to
   the sandbox's slot IP and requested port over HTTP or configured HTTPS, enforcing per-sandbox
-  traffic access tokens through the shared ingress policy. HTTPS backends may use self-signed certificates.
+  traffic access tokens through the shared ingress policy, which removes the validated
+  `E2b-Traffic-Access-Token` header before forwarding to the guest. HTTPS backends may use self-signed certificates.
   It refuses a full-router sandbox with 503 `sandbox_feature_unsupported` before dialing the
   slot.
   Each admitted lifecycle owns its proxy handlers and backend sockets, including pending dials
@@ -761,6 +767,11 @@ batcher, whose flushing remains part of shutdown.
 
 The agent inside every VM (started by systemd very early in boot), port 49983, chi + Connect RPC.
 
+- **vsock** (`internal/vsock`): envd also serves the same handler, with the same auth, on vsock
+  port 49983 when the VM has a virtio-vsock device, and keeps only connections from the host
+  (CID 2). A taken vsock port is fatal, like a taken TCP port. Which road the orchestrator takes is
+  its own choice (see the orchestrator's envd transport).
+
 - **Process service** (`spec/process/process.proto`): start/list/connect to processes, stream
   stdout/stderr, stdin, signals, PTYs — this is what SDKs use to "run code". A start is refused
   with `unavailable` while the workload cgroups are frozen for a pause, and the freeze waits for
@@ -774,7 +785,14 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
 - **Public vs. control-plane routes**: the control routes (`/init`, `/collapse`, `/upgrade`, and the
   freeze/thaw hooks) are marked `x-internal: true` in `spec/envd.yaml`, and `/upgrade` — which the spec does not
   describe — is listed alongside them in the orchestrator's `pkg/sandbox/envd`. The orchestrator
-  reaches them over the host network at the sandbox slot IP; the sandbox proxy refuses them with a
+  reaches them over the host network at the sandbox slot IP or, when the sandbox has a vsock
+  device (`envd-vsock-device`, on cold boot; snapshots keep it) and `envd-vsock-transport` is on,
+  over Firecracker's vsock socket; a failed vsock dial falls back to the slot IP within the request
+  deadline (`orchestrator.sandbox.envd.vsock_fallback`). Template builds take the same road. On
+  Firecracker releases with the vsock limiter, an optional guest TX limit from
+  `envd-vsock-tx-throttle-config` goes with the device on cold boot and, since snapshots do not keep
+  it, is set again with `PATCH /vsock` after each snapshot load, before the vCPUs resume; a refused
+  PATCH fails the resume. The sandbox proxy refuses them with a
   404, for every method, so they are not reachable through a sandbox URL. Adding a control route
   therefore means marking it in the spec (`go generate` carries the marker into the proxy's
   rejection list) — otherwise it ships reachable from the internet.
@@ -1104,7 +1122,7 @@ sequenceDiagram
         API-->>CP: orchestrator IP and network placement (after resume), or 409 / 503 + Retry-After to the client
     end
     CP->>OP: forward to http://nodeIP:5007
-    OP->>OP: lookup sandbox, check traffic access token
+    OP->>OP: lookup sandbox, check traffic access token, remove E2b-Traffic-Access-Token
     OP->>E: http://slotIP:3000 (via veth/tap into VM)
     E-->>U: response
 ```
@@ -1594,6 +1612,11 @@ user errors). Setting `E2B_TLS_REGISTRY_PROXY_CLIENT_MODE=on` enables mutual TLS
 `registry-proxy` client hop using the builder's workload certificate and verifying the proxy's SPIFFE
 identity (`E2B_TLS_REGISTRY_PROXY_EXPECT`) and DNS name (`E2B_TLS_REGISTRY_PROXY_SERVER_NAME`),
 while TLS to the upstream registry remains end-to-end inside the tunnel.
+
+A base-image layer whose download breaks partway through fails the build as a user error that names
+the layer and its size and asks for a retry; the raw cause is logged. When the registry proxy is
+configured, the same failure stays an internal error, because the proxy can be the cause.
+Cancellations and timeouts keep their own classification.
 
 A build FROM a template follows the guest profile that claims the parent's guest OS attribute
 (`pkg/sandbox/guest`; the default profile is the Linux guest and changes nothing). A profile's

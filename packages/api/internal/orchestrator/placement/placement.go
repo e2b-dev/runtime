@@ -2,6 +2,7 @@ package placement
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"regexp"
 	"slices"
@@ -27,11 +28,62 @@ var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/api/internal/orchest
 
 var createRefusals = sharedutils.Must(telemetry.GetCounter(otel.Meter("github.com/e2b-dev/infra/packages/api/internal/orchestrator/placement"), telemetry.ApiOrchestratorCreateRefusals))
 
+var placementFailures = sharedutils.Must(telemetry.GetCounter(otel.Meter("github.com/e2b-dev/infra/packages/api/internal/orchestrator/placement"), telemetry.ApiOrchestratorPlacementFailures))
+
+// The reasons a placement ends without a node, as the failure counter labels
+// them. The first three are the causes of a NoNodesAvailableError; a placement
+// whose last create failed to map the guest memory is hugepages too.
+const (
+	// A node refused the sandbox because its hugepage pool was full.
+	failureHugePages = "hugepages"
+	// The placement memory limits turned the nodes with room left away.
+	failureMemoryLimit = "memory_limit"
+	// Nodes refused for capacity, or none could take new sandboxes.
+	failureCapacity           = "capacity"
+	failureTimeout            = "timeout"
+	failureNoCompatibleNode   = "no_compatible_node"
+	failureFeatureUnsupported = "feature_unsupported"
+	failureCreateFailed       = "create_failed"
+	failureOther              = "other"
+)
+
+// failureReason names a placement error for the failure counter.
+func failureReason(err error) string {
+	if noNodes, ok := errors.AsType[NoNodesAvailableError](err); ok {
+		if noNodes.Cause == "" {
+			return failureCapacity
+		}
+
+		return noNodes.Cause
+	}
+	if _, ok := errors.AsType[PlacementTimeoutError](err); ok {
+		return failureTimeout
+	}
+	if _, ok := errors.AsType[FailedToPlaceSandboxError](err); ok {
+		return failureNoCompatibleNode
+	}
+	if _, ok := errors.AsType[UnsupportedFeatureError](err); ok {
+		return failureFeatureUnsupported
+	}
+	if createErr, ok := errors.AsType[SandboxCreateError](err); ok {
+		if st, ok := status.FromError(createErr.LastErr); ok && st.Code() == codes.FailedPrecondition && guestMemoryPoolRefusal.MatchString(st.Message()) {
+			return failureHugePages
+		}
+
+		return failureCreateFailed
+	}
+
+	return failureOther
+}
+
 // The node reports a full hugepage pool without a typed detail: refused
 // before the start, or after mapping the guest memory failed.
 var (
 	hugePageAdmissionRefusal = regexp.MustCompile(`^this node cannot allocate [0-9]+ MiB of guest memory in hugepages$`)
 	guestMemoryPoolRefusal   = regexp.MustCompile(`^this node cannot map [0-9]+ MiB of guest memory: its memory pool is too small or in use by running sandboxes$`)
+	// Either refusal while a sandbox stopping on the node is returning pages,
+	// a ResourceExhausted that placement retries on the same node.
+	hugePageRetryableRefusal = regexp.MustCompile(`^not enough (free hugepages for [0-9]+ MiB of|memory to map the) guest memory while a sandbox is still stopping on this node, please retry$`)
 )
 
 // PlacementResult carries the outcome of a placement attempt alongside the error.
@@ -112,7 +164,12 @@ func PlaceSandboxCompletingStartedCreate(
 ) (PlacementResult, error) {
 	requirements.Features = requiredFeatures(sbxRequest)
 
-	return placeSandbox(ctx, algorithm, clusterNodes, preferredNode, sbxRequest, requirements, labelFilteringEnabled, requiredLabels, defaultRefusalBackoff, completeStartedCreateUntil)
+	result, err := placeSandbox(ctx, algorithm, clusterNodes, preferredNode, sbxRequest, requirements, labelFilteringEnabled, requiredLabels, defaultRefusalBackoff, completeStartedCreateUntil)
+	if err != nil {
+		placementFailures.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", failureReason(err))))
+	}
+
+	return result, err
 }
 
 func placeSandbox(
@@ -194,12 +251,26 @@ func placeSandbox(
 	// A node refused at the record step is excluded, so chooseNode no longer
 	// sees its full pool.
 	poolsFull := false
+	hugePagesRefused, memoryLimited := false, false
+
+	// noNodes is the capacity failure, under the strongest cause seen: a node
+	// out of hugepages, then the memory limits, then any other capacity.
+	noNodes := func() NoNodesAvailableError {
+		switch {
+		case hugePagesRefused:
+			return NoNodesAvailableError{Cause: failureHugePages}
+		case memoryLimited:
+			return NoNodesAvailableError{Cause: failureMemoryLimit}
+		default:
+			return NoNodesAvailableError{Cause: failureCapacity}
+		}
+	}
 
 	// answered reports what the nodes said to a caller that left while a
 	// detached create ran: never a timeout, so no node is pinned for a remap.
 	answered := func() (PlacementResult, error) {
 		if attempt == 0 {
-			return PlacementResult{}, NoNodesAvailableError{}
+			return PlacementResult{}, noNodes()
 		}
 
 		return PlacementResult{}, SandboxCreateError{Attempts: attempt, LastErr: lastCreateErr}
@@ -208,7 +279,7 @@ func placeSandbox(
 	// Nothing but capacity refusals before the deadline is capacity, not a slow placement.
 	deadline := func() (PlacementResult, error) {
 		if attempt == 0 && (refusals > 0 || poolsFull) {
-			return failed(NoNodesAvailableError{})
+			return failed(noNodes())
 		}
 
 		return failed(PlacementTimeoutError{Attempts: attempt})
@@ -230,7 +301,7 @@ func placeSandbox(
 					return failed(SandboxCreateError{Attempts: attempt, LastErr: lastCreateErr})
 				}
 
-				return failed(NoNodesAvailableError{})
+				return failed(noNodes())
 			}
 
 			candidatesExcluded := nodesExcluded
@@ -252,7 +323,7 @@ func placeSandbox(
 				}
 
 				if poolsFull {
-					return failed(NoNodesAvailableError{})
+					return failed(noNodes())
 				}
 
 				return failed(err)
@@ -290,6 +361,7 @@ func placeSandbox(
 			nodesExcluded[node.ID] = struct{}{}
 			node = nil
 			poolsFull = true
+			memoryLimited = true
 
 			continue
 		}
@@ -342,6 +414,7 @@ func placeSandbox(
 			failedNode.PlacementMetrics.Skip(sbxRequest.GetSandbox().GetSandboxId())
 			nodesExcluded[failedNode.ID] = struct{}{}
 			poolsFull = true
+			hugePagesRefused = true
 			logger.L().Warn(ctx, "Node's hugepage pool is full, trying another node", logger.WithSandboxID(sbxRequest.GetSandbox().GetSandboxId()), logger.WithNodeID(failedNode.ID), zap.Error(utils.UnwrapGRPCError(err)))
 			if createDetached && ctx.Err() != nil {
 				return answered()
@@ -359,6 +432,9 @@ func placeSandbox(
 		switch statusCode {
 		case codes.ResourceExhausted:
 			refusals++
+			if ok && hugePageRetryableRefusal.MatchString(st.Message()) {
+				hugePagesRefused = true
+			}
 			failedNode.PlacementMetrics.Skip(sbxRequest.GetSandbox().GetSandboxId())
 			cause := "capacity"
 			if ok && createRefusedByStatus(st) {

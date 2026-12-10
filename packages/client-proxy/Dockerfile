@@ -30,6 +30,7 @@ COPY ./shared/pkg ./shared/pkg
 COPY ./clickhouse/pkg ./clickhouse/pkg
 
 COPY ./client-proxy/internal ./client-proxy/internal
+COPY ./client-proxy/pkg ./client-proxy/pkg
 COPY ./client-proxy/*.go ./client-proxy/
 COPY ./client-proxy/Makefile ./client-proxy/Makefile
 

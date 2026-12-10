@@ -5,8 +5,12 @@ import (
 )
 
 // NoNodesAvailableError reports no capacity: no candidate node at all, or
-// nothing but ResourceExhausted refusals until the deadline.
-type NoNodesAvailableError struct{}
+// nothing but ResourceExhausted refusals until the deadline. Cause is what
+// left no room, as the placement failure counter labels it: hugepages,
+// memory_limit or capacity.
+type NoNodesAvailableError struct {
+	Cause string
+}
 
 var _ error = NoNodesAvailableError{}
 

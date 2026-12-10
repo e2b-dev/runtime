@@ -39,7 +39,7 @@ func CopyFile(
 	ctx, span := tracer.Start(ctx, "copy-file")
 	defer span.End()
 
-	return uploadFile(ctx, fmt.Sprintf("http://localhost%s", proxy.GetAddr()), sandboxID, user, sourcePath, targetPath)
+	return uploadFile(proxy.EnvdContext(ctx, sandboxID), fmt.Sprintf("http://localhost%s", proxy.GetAddr()), sandboxID, user, sourcePath, targetPath)
 }
 
 // uploadFile posts sourcePath to the envd behind proxyHost.

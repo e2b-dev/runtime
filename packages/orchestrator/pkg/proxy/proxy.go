@@ -213,6 +213,17 @@ func (p *SandboxProxy) RemoveFromPool(ctx context.Context, connectionKey string)
 	return p.retire(ctx, owner)
 }
 
+// EnvdContext tags ctx for a request to sandboxID's envd sent through this
+// proxy, so it goes over the sandbox's vsock when it can and through the proxy
+// otherwise. An unknown sandbox gets today's behaviour.
+func (p *SandboxProxy) EnvdContext(ctx context.Context, sandboxID string) context.Context {
+	if sbx, ok := p.sandboxes.Get(sandboxID); ok {
+		return sbx.EnvdContext(ctx)
+	}
+
+	return ctx
+}
+
 func (p *SandboxProxy) GetAddr() string {
 	return p.proxy.Addr
 }

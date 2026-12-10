@@ -124,6 +124,7 @@ func (s *Server) ServiceInfo(ctx context.Context, _ *emptypb.Empty) (*orchestrat
 	if slices.Contains(info.Roles, orchestratorinfo.ServiceInfoRole_Orchestrator) {
 		resp.Capabilities = append(slices.Clip(resp.GetCapabilities()), sandbox_network.CapabilityProxyEndpointAdmission)
 	}
+	resp.Capabilities = append(slices.Clip(resp.GetCapabilities()), info.Capabilities...)
 
 	return resp, nil
 }

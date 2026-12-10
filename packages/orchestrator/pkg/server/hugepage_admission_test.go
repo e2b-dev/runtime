@@ -12,6 +12,8 @@ import (
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -22,9 +24,40 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
+	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
 const testHugePageSize = 2 << 20
+
+// hugePagesRefusedReader gives s a counter of its own for hugepage refusals
+// and returns a reader of its counts, keyed stage/retry.
+func hugePagesRefusedReader(t *testing.T, s *Server) func() map[string]int64 {
+	t.Helper()
+
+	reader := sdkmetric.NewManualReader()
+	counter, err := telemetry.GetCounter(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/server"), telemetry.SandboxHugePagesRefused)
+	require.NoError(t, err)
+	s.hugePagesRefused = counter
+
+	return func() map[string]int64 {
+		var collected metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(t.Context(), &collected))
+		counts := map[string]int64{}
+		for _, scope := range collected.ScopeMetrics {
+			for _, m := range scope.Metrics {
+				sum, ok := m.Data.(metricdata.Sum[int64])
+				require.True(t, ok)
+				for _, point := range sum.DataPoints {
+					stage, _ := point.Attributes.Value("stage")
+					retry, _ := point.Attributes.Value("retry")
+					counts[stage.AsString()+"/"+retry.Emit()] = point.Value
+				}
+			}
+		}
+
+		return counts
+	}
+}
 
 // fakeMeminfo serves fixed hugepage counters and counts the reads.
 type fakeMeminfo struct {
@@ -182,6 +215,7 @@ func TestAdmitHugePagesRefusal(t *testing.T) {
 	t.Parallel()
 
 	s := hugePageAdmissionServer(t, true, pool(5120, 4000, 100))
+	refused := hugePagesRefusedReader(t, s)
 	sbx := &orchestrator.SandboxConfig{SandboxId: "sandbox-2", RamMb: 4096}
 
 	_, err := s.admitHugePages(t.Context(), sbx)
@@ -210,6 +244,8 @@ func TestAdmitHugePagesRefusal(t *testing.T) {
 
 	_, err = s.admitHugePages(t.Context(), sbx)
 	assert.Equal(t, codes.FailedPrecondition, status.Code(err), "a stopping sandbox without hugepages returns none")
+
+	assert.Equal(t, map[string]int64{"admission/false": 2, "admission/true": 1}, refused())
 }
 
 // A teardown that ends while the pool is read may have returned pages the

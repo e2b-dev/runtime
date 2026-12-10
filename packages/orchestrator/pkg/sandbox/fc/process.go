@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -23,6 +26,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapio"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
@@ -34,6 +38,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/client/operations"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/models"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fcversion"
 	"github.com/e2b-dev/infra/packages/shared/pkg/keys"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
@@ -133,6 +138,14 @@ type ProcessOptions struct {
 	// the device refuses it, and the boot goes on without.
 	ACPIPowerOff bool
 
+	// Vsock attaches a virtio-vsock device, so the host can reach envd without
+	// the sandbox network. If Firecracker refuses it, the boot goes on without.
+	Vsock bool
+
+	// VsockTxRateLimit limits what the guest sends over the vsock device; nil
+	// is no limit. Releases without HasVsockRateLimiter get none.
+	VsockTxRateLimit *RateLimiterConfig
+
 	// CPUTemplate is the custom Firecracker CPU template sent before boot. Nil is none. Only
 	// a cold boot needs it; a memory resume restores the vCPU state the template produced.
 	CPUTemplate *cputemplate.Template
@@ -195,6 +208,12 @@ type Process struct {
 	// reaped closes once the leader is reaped, before Exit resolves.
 	reaped chan struct{}
 
+	// pidfd is the leader's pidfd, or -1; nil outside NewProcess. The kernel
+	// reaps inside cmd.Wait, before reaped closes, and only the pidfd sees it
+	// at once. pidfdMu keeps it open while Reaped uses it.
+	pidfd   *int
+	pidfdMu sync.RWMutex
+
 	// sentSignals has bit N set before Stop sends signal N. The reap matches
 	// the terminating signal against it: a zombie still accepts signals and
 	// the reap races Stop, so no single flag can be ordered against the death.
@@ -205,6 +224,10 @@ type Process struct {
 	// mmdsStoreMissing is set when Resume found the restored microVM without an
 	// MMDS store; a pause records it, since its envd then keeps its token.
 	mmdsStoreMissing atomic.Bool
+
+	// vsockTxRateLimit is set on a restored vsock device before its VM runs
+	// (SetVsockTxRateLimit).
+	vsockTxRateLimit *RateLimiterConfig
 
 	// acpiPowerOff is set once Firecracker accepted the ACPI power-off
 	// device, on the cold boot's machine config or the restore's PATCH.
@@ -321,10 +344,12 @@ func NewProcess(
 		startScript.Value,
 	)
 
+	pidfd := -1
 	p := &Process{
 		Versions:              versions,
 		Exit:                  utils.NewErrorOnce(),
 		reaped:                make(chan struct{}),
+		pidfd:                 &pidfd,
 		metricsDone:           make(chan struct{}),
 		cmd:                   cmd,
 		firecrackerSocketPath: files.SandboxFirecrackerSocketPath(),
@@ -342,6 +367,7 @@ func NewProcess(
 
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setsid: true, // Create a new session
+		PidFD:  p.pidfd,
 	}
 
 	return p, nil
@@ -672,6 +698,16 @@ func (p *Process) configureGuestDevices(
 			return errors.Join(fmt.Errorf("error setting fc entropy config: %w", err), fcStopErr)
 		}
 		telemetry.ReportEvent(ctx, "set fc entropy config")
+	}
+
+	if options.Vsock {
+		// Without the device the host talks to envd over TCP, as before.
+		if err := p.client.setVsock(ctx, vsockGuestCID, filepath.Join(p.config.SandboxDir, vsockSocketName), p.vsockTxLimiter(options.VsockTxRateLimit)); err != nil {
+			logger.L().Warn(ctx, "firecracker refused the vsock device, booting without it",
+				zap.String("firecracker_version", p.Versions.FirecrackerVersion), zap.Error(err))
+		} else {
+			telemetry.ReportEvent(ctx, "set fc vsock config")
+		}
 	}
 
 	if (freePageReporting || freePageHinting) && !boot.NoBalloon {
@@ -1038,6 +1074,12 @@ func (p *Process) RestorePaused(
 	}
 	telemetry.ReportEvent(ctx, "configured tx rate limit")
 
+	if setErr := p.setRestoredVsockTxRateLimit(ctx); setErr != nil {
+		fcStopErr := p.Stop(ctx)
+
+		return errors.Join(fmt.Errorf("error setting vsock TX rate limit: %w", setErr), fcStopErr)
+	}
+
 	if setErr := p.client.setDriveRateLimit(ctx, p.Versions.RootfsDriveIDOrDefault(), driveRateLimit); setErr != nil {
 		fcStopErr := p.Stop(ctx)
 
@@ -1178,6 +1220,97 @@ func (p *Process) MmdsStoreMissing() bool {
 	return p != nil && p.mmdsStoreMissing.Load()
 }
 
+// vsockGuestCID is the guest's vsock context ID. Firecracker's vsock is a
+// userspace device behind a Unix socket, so the CID is never registered on the
+// host and every VM can use the same one. Snapshots keep it: never change it.
+const vsockGuestCID int64 = 3
+
+// vsockSocketName is the vsock device's Unix socket, in SandboxDir. Firecracker
+// sees SandboxDir as a tmpfs of its own mount namespace, so the path is the
+// same for every sandbox and restores from any snapshot. Snapshots keep it:
+// never change it.
+const vsockSocketName = "vsock.sock"
+
+// SetVsockTxRateLimit sets the limit (nil: none) the next restore puts on the
+// vsock device, if the snapshot has one, before the VM runs.
+func (p *Process) SetVsockTxRateLimit(txRateLimit *RateLimiterConfig) {
+	p.vsockTxRateLimit = txRateLimit
+}
+
+// vsockTxLimiter is config as the vsock device's TX rate limiter, or nil for
+// none or a Firecracker without it.
+func (p *Process) vsockTxLimiter(config *RateLimiterConfig) *models.RateLimiter {
+	if config == nil {
+		return nil
+	}
+	info, err := fcversion.New(p.Versions.FirecrackerVersion)
+	if err != nil || !info.HasVsockRateLimiter() {
+		return nil
+	}
+
+	return buildRateLimiter(*config)
+}
+
+// setRestoredVsockTxRateLimit puts the TX limit on a loaded snapshot's vsock
+// device. Firecracker does not save the limit in snapshots, so a restored
+// device starts unlimited. The socket exists only if the snapshot has the
+// device.
+func (p *Process) setRestoredVsockTxRateLimit(ctx context.Context) error {
+	limiter := p.vsockTxLimiter(p.vsockTxRateLimit)
+	if limiter == nil {
+		return nil
+	}
+	path, err := p.VsockSocketPath()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := p.client.setVsockTxRateLimit(ctx, limiter); err != nil {
+		return err
+	}
+	telemetry.ReportEvent(ctx, "configured vsock tx rate limit")
+
+	return nil
+}
+
+// VsockSocketPath is the vsock device's Unix socket as the host reaches it:
+// through /proc/<pid>/root, which resolves the path in Firecracker's mount
+// namespace. The file exists only if the VM has the device.
+func (p *Process) VsockSocketPath() (string, error) {
+	// Once reaped, the PID may belong to another process, maybe another
+	// sandbox's Firecracker; Exit resolves only after the metrics drain that
+	// follows the reap, so it is checked too late.
+	if p.Reaped() {
+		return "", errors.New("fc process exited")
+	}
+	pid, err := p.Pid()
+	if err != nil {
+		return "", err
+	}
+
+	return filepath.Join("/proc", strconv.Itoa(pid), "root", p.config.SandboxDir, vsockSocketName), nil
+}
+
+// Reaped reports whether the Firecracker leader has been reaped. Its PID can
+// be reused only after that.
+func (p *Process) Reaped() bool {
+	// Under the lock: handleExit closes reaped before it retires the pidfd,
+	// so a retired pidfd is always seen with reaped already closed.
+	p.pidfdMu.RLock()
+	defer p.pidfdMu.RUnlock()
+	select {
+	case <-p.reaped:
+		return true
+	default:
+	}
+
+	return p.pidfd != nil && *p.pidfd >= 0 && unix.PidfdSendSignal(*p.pidfd, 0, nil, 0) != nil
+}
+
 func (p *Process) Pid() (int, error) {
 	if p.cmd.Process == nil {
 		return 0, errors.New("fc process not started")
@@ -1190,6 +1323,12 @@ func (p *Process) Pid() (int, error) {
 // error it returns. waitErr is what cmd.Wait returned.
 func (p *Process) handleExit(ctx context.Context, waitErr error) error {
 	close(p.reaped)
+	p.pidfdMu.Lock()
+	if p.pidfd != nil && *p.pidfd >= 0 {
+		unix.Close(*p.pidfd)
+		*p.pidfd = -1
+	}
+	p.pidfdMu.Unlock()
 	drain := p.drainsOnExit()
 	metricsRead := drain && p.waitMetricsDrained(ctx)
 

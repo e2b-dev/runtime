@@ -239,6 +239,10 @@ func ValidateEgressProxy(ctx context.Context, cfg *EgressProxyConfig, resolve Ho
 const (
 	CapabilityProxyEndpointAdmission = "egress-proxy-endpoint-admission"
 	InvalidProxyEndpointPrefix       = "Invalid egress proxy config: "
+	// EgressProxyUnsupported is the message a node refuses an egress proxy
+	// with when the sandbox's network does not carry one. The API matches it
+	// to answer the caller.
+	EgressProxyUnsupported = "egress proxy is not supported on this sandbox's network"
 )
 
 // ValidatePublicProxyEndpoint preserves regional admission for older workers.

@@ -74,7 +74,8 @@ const clusterDeleteTimeout = time.Minute
 // deleteCluster refuses a protected cluster. Then, in one transaction holding
 // the cluster's assignment lock, it refuses a cluster a live team uses,
 // releases the cluster's templates and has the cluster service remove the
-// record. An assignment requested meanwhile waits and is then refused. An
+// record. With orphanProjects a live team does not refuse the removal: its
+// templates stay, and only a cluster no live team uses has them released. An assignment requested meanwhile waits and is then refused. An
 // absent cluster still has its templates released.
 func (a *APIStore) deleteCluster(ctx context.Context, clusterID uuid.UUID, orphanProjects bool) error {
 	// The local cluster's teams and environments store a NULL cluster_id. The
@@ -94,9 +95,6 @@ func (a *APIStore) deleteCluster(ctx context.Context, clusterID uuid.UUID, orpha
 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), clusterDeleteTimeout)
 	defer cancel()
-	if orphanProjects {
-		return a.removeCluster(ctx, clusterID, true)
-	}
 	txDB, tx, err := a.sqlcDB.WithTx(ctx)
 	if err != nil {
 		return fmt.Errorf("begin cluster delete: %w", err)
@@ -111,13 +109,17 @@ func (a *APIStore) deleteCluster(ctx context.Context, clusterID uuid.UUID, orpha
 		return fmt.Errorf("list cluster teams: %w", err)
 	}
 	if len(teamIDs) > 0 {
-		return errClusterInUse
+		if !orphanProjects {
+			return errClusterInUse
+		}
+
+		return a.removeCluster(ctx, clusterID, true)
 	}
 	if err := releaseClusterTemplates(ctx, txDB, clusterID); err != nil {
 		return err
 	}
 	if cluster != nil {
-		if err := a.removeCluster(ctx, clusterID, false); err != nil {
+		if err := a.removeCluster(ctx, clusterID, orphanProjects); err != nil {
 			return err
 		}
 		// A sandbox still running on the cluster may have recorded a template

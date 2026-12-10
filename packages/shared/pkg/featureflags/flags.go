@@ -359,6 +359,19 @@ var (
 	// (Expect: 100-continue). Off (the default) runs today's retry loop on every start.
 	EnvdInitHeldRequestFlag = NewBoolFlag("envd-init-held-request", false)
 
+	// EnvdVsockDeviceFlag attaches a virtio-vsock device on a cold boot, so envd
+	// also serves the host over vsock. Snapshots keep the device: every sandbox
+	// resumed from one has it, and turning the flag off affects later cold
+	// boots only. The fallback reads ENVD_VSOCK_DEVICE, for deployments without
+	// LaunchDarkly.
+	EnvdVsockDeviceFlag = NewBoolFlag("envd-vsock-device", envBoolOr("ENVD_VSOCK_DEVICE", false))
+
+	// EnvdVsockTransportFlag sends the orchestrator's calls to envd over vsock
+	// when the sandbox has the device; a failed vsock dial falls back to TCP.
+	// Read on every dial, so turning it off takes effect at once. The fallback
+	// reads ENVD_VSOCK_TRANSPORT, for deployments without LaunchDarkly.
+	EnvdVsockTransportFlag = NewBoolFlag("envd-vsock-transport", envBoolOr("ENVD_VSOCK_TRANSPORT", false))
+
 	// InPlaceCheckpointReportingFlag re-admits to the in-place checkpoint the
 	// sandboxes whose balloon runs free-page reporting, and those whose
 	// balloon could not be read. It only decides where DeferMemoryExportFlag
@@ -596,6 +609,16 @@ var (
 	MaxNetworkRuleHeaderValueLen = NewIntFlag("max-network-rule-header-value-len", 2048)
 
 	BYOPProxyEnabledFlag = NewBoolFlag("byop-proxy-enabled", true)
+
+	// BYOPProxyRouterEnabledFlag lets a sandbox with a customer egress proxy
+	// run on a Router network: a start that names one may be placed on a
+	// Router, and a network update may name one for a sandbox with a network
+	// placement. While it is off, such a start keeps the worker's own network
+	// and such an update is refused. Turn it on only once every Router accepts
+	// a binding that names a customer egress proxy. Evaluated by the
+	// orchestrator alone, per start and per update, with the team and sandbox
+	// contexts.
+	BYOPProxyRouterEnabledFlag = NewBoolFlag("byop-proxy-router-enabled", false)
 
 	// LocalhostForwardingControlFlag lets a create turn off envd's forwarding of services
 	// bound to loopback; while it is off such a create is refused. Turn it on only once
@@ -1450,7 +1473,7 @@ const (
 	// patches, and it restores snapshots taken by every older line. It starts
 	// at 0.4.0 because e2b release numbers rise across lines and v1.14-0
 	// already shipped 0.3.x; the version gates key on that number.
-	DefaultFirecrackerV1_17_0Version = "v1.17-0.4.1"
+	DefaultFirecrackerV1_17_0Version = "v1.17-0.5.0"
 	// New template builds get the current release; existing builds keep
 	// resolving within their own line below (cross-line upgrades are an
 	// operator decision via the firecracker-versions flag, never a baked
@@ -2073,6 +2096,26 @@ func GetTCPFirewallEgressThrottleConfig(ctx context.Context, ff *Client) TCPFire
 		Ops:       ops,
 		Bandwidth: bw,
 	}
+}
+
+// EnvdVsockTxThrottleConfig limits what a guest sends over its envd vsock
+// device with Firecracker's token buckets, in the same shape as
+// TCPFirewallEgressThrottleConfig: ops are packets, bandwidth is bytes. Null
+// (the default) or a bucketSize of -1 sets no limit. Firecracker releases
+// without the vsock limiter ignore it.
+var EnvdVsockTxThrottleConfig = NewJSONFlag("envd-vsock-tx-throttle-config", ldvalue.Null())
+
+// EnvdVsockTxThrottleConfigValue holds the parsed values of EnvdVsockTxThrottleConfig.
+type EnvdVsockTxThrottleConfigValue struct {
+	Ops       TokenBucketConfig
+	Bandwidth TokenBucketConfig
+}
+
+// GetEnvdVsockTxThrottleConfig fetches and parses the EnvdVsockTxThrottleConfig flag.
+func GetEnvdVsockTxThrottleConfig(ctx context.Context, ff *Client, contexts ...ldcontext.Context) EnvdVsockTxThrottleConfigValue {
+	ops, bw := parseThrottleBuckets(ff.JSONFlag(ctx, EnvdVsockTxThrottleConfig, contexts...))
+
+	return EnvdVsockTxThrottleConfigValue{Ops: ops, Bandwidth: bw}
 }
 
 // BlockDriveThrottleConfig controls per-sandbox block device (disk) throttling via Firecracker's

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.14.0 (2026-12-09)
+
+
+### Features
+
+* **envd:** serve the API on vsock as well as TCP (11a2293)
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/shirou/gopsutil/v4 to v4.26.11 (2588cc1)
+
 ## 0.13.1 (2026-12-04)
 
 

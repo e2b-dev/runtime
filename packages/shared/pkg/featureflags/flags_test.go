@@ -143,6 +143,8 @@ func TestDefaultFirecrackerV1_17_0Version_PassesEveryGate(t *testing.T) {
 	assert.True(t, info.HasInPlaceCheckpoint(), "in-place checkpoint")
 	assert.True(t, info.HasFilesystemSnapshots(), "filesystem snapshots")
 	assert.True(t, info.HasTscKhzTemplate(), "TSC frequency in CPU templates")
+	assert.True(t, info.HasVsock(), "vsock device")
+	assert.True(t, info.HasVsockRateLimiter(), "vsock TX rate limiter")
 }
 
 // testMetricReader collects the package's OTel metrics; the provider is

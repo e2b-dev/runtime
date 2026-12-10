@@ -34,6 +34,10 @@ type ServiceInfo struct {
 	MachineInfo  machineinfo.MachineInfo
 	MaxSandboxes atomic.Int64
 
+	// Capabilities are added to the capabilities that ServiceInfo reports.
+	// The edition sets them before the info service starts.
+	Capabilities []string
+
 	// machine is nil in a zero ServiceInfo, which reports Healthy and panics
 	// on a status change; tests that change status build a container.
 	machine *servicestatus.Machine

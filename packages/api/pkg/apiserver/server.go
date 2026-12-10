@@ -39,6 +39,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/ratelimit"
 	"github.com/e2b-dev/infra/packages/api/internal/oauth"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
+	"github.com/e2b-dev/infra/packages/api/pkg/identity"
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
@@ -132,6 +133,9 @@ type Runtime struct {
 	// Sandboxes is the api's sandbox lifecycle, answering as the REST API does
 	// for a team the caller has verified.
 	Sandboxes sandboxes.Service
+	// Identity resolves the public API's credentials as the REST API
+	// does.
+	Identity identity.Service
 }
 
 func NewGinServer(ctx context.Context, config cfg.Config, tel *telemetry.Client, l logger.Logger, apiStore *handlers.APIStore, adminJWTVerifier *auth.JWKSVerifier, redisClient redis.UniversalClient, ff *featureflags.Client, swagger *openapi3.T) *http.Server {
@@ -580,6 +584,14 @@ func run(opts Options) int {
 		internalOptions = append(internalOptions, e2bgrpc.WithStreamInterceptors(opts.InternalStreamGuard))
 	}
 	grpcServer := e2bgrpc.NewGRPCServer(tel, internalOptions...)
+	internalHealth := registerInternalHealth(grpcServer)
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-apiStore.StartupReady():
+			internalHealth.SetReady()
+		}
+	}()
 	placementpb.RegisterSandboxPlacementServiceServer(grpcServer, apiStore.SandboxPlacementService(placementCallers))
 	proxygrpc.RegisterSandboxServiceServer(grpcServer, handlers.NewSandboxService(apiStore, false, nil))
 	if opts.Runtime != nil {
@@ -591,6 +603,7 @@ func run(opts Options) int {
 			LookupAPIKeyProject: apiStore.LookupAPIKeyProject,
 			MTLS:                tlsProcess,
 			Sandboxes:           handlers.NewSandboxesService(apiStore),
+			Identity:            handlers.NewIdentityService(apiStore),
 		})
 		if err != nil {
 			l.Fatal(ctx, "failed to hand the runtime to the binary", zap.Error(err))
@@ -733,6 +746,7 @@ func run(opts Options) int {
 		// This is a bit of a hack, but this way we can properly propagate
 		// the health status to the load balancer.
 		apiStore.BeginDrain()
+		internalHealth.Shutdown()
 
 		// Stop the outbox now, alongside the drains below. A job still running
 		// when the process exits stays running until River rescues it 45
@@ -772,6 +786,7 @@ func run(opts Options) int {
 		// stuck stream would block past Nomad's kill_timeout. Fall back to
 		// Stop() after the budget elapses.
 		drainWG.Go(func() {
+			internalHealth.StopWatches()
 			if !e2bgrpc.GracefulStopWithTimeout(grpcServer, shutdownTimeout) {
 				l.Warn(ctx, "internal gRPC forced stop after graceful timeout", zap.Duration("budget", shutdownTimeout))
 			}

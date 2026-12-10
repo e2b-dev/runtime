@@ -51,6 +51,39 @@ func TestProjectReplacementAfterClusterRegistrationRemoval(t *testing.T) {
 	require.Equal(t, &other, teamCluster(t, db, replacement))
 }
 
+func TestClusterRegistrationRemovalReleasesTheTemplatesOnlyWhenNoTeamIsAssigned(t *testing.T) {
+	t.Parallel()
+
+	for _, teamAssigned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("team assigned %t", teamAssigned), func(t *testing.T) {
+			t.Parallel()
+
+			db := testutils.SetupDatabase(t)
+			ctx := t.Context()
+			store, _ := newManagementStore(t, db)
+			clusterID := createCluster(t, db)
+			teamID := testutils.CreateTestTeam(t, db)
+			templateID := testutils.CreateTestTemplate(t, db, teamID)
+			require.NoError(t, db.SqlcClient.TestsRawSQL(ctx, `UPDATE public.envs SET cluster_id = $2 WHERE id = $1`, templateID, clusterID))
+			if teamAssigned {
+				require.NoError(t, db.SqlcClient.TestsRawSQL(ctx, `UPDATE public.teams SET cluster_id = $2 WHERE id = $1`, teamID, clusterID))
+			}
+
+			removed := callManagement(t, store, http.MethodDelete, "/unstable/management/clusters/"+clusterID.String()+"/registration", "")
+
+			require.Equal(t, http.StatusNoContent, removed.Code, removed.Body.String())
+			var deleted bool
+			require.NoError(t, db.SqlcClient.TestsRawSQLQuery(ctx, `SELECT deleted_at IS NOT NULL FROM public.envs WHERE id = $1`,
+				func(rows pgx.Rows) error {
+					require.True(t, rows.Next())
+
+					return rows.Scan(&deleted)
+				}, templateID))
+			require.Equal(t, !teamAssigned, deleted)
+		})
+	}
+}
+
 func TestManagementDeleteClusterSoftDeletesItsEnvironmentsWhenNoTeamIsAssigned(t *testing.T) {
 	t.Parallel()
 

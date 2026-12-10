@@ -47,6 +47,12 @@ const (
 	// capacity (the node is full, or its start slots are taken). Placement
 	// retries each one.
 	ApiOrchestratorCreateRefusals CounterType = "api.orchestrator.create_refusals"
+	// ApiOrchestratorPlacementFailures counts sandbox placements that ended
+	// without a node, by reason: hugepages (a node's hugepage pool was full) |
+	// memory_limit (the placement memory limits turned the nodes with room
+	// away) | capacity (any other shortage) | timeout | no_compatible_node |
+	// feature_unsupported | create_failed | other.
+	ApiOrchestratorPlacementFailures CounterType = "api.orchestrator.placement.failures"
 	// ApiOrchestratorPlacementsWithoutHugepageCeiling counts hugepage sandboxes
 	// placed under a hugepage limit on a node the limit could not bound, by
 	// node.id and reason: no_capacity (the orchestrator reports no pool
@@ -146,6 +152,12 @@ const (
 	// memory hotplug region or memory request cannot run here, by reason and path; reason=firecracker is a
 	// firecracker-versions line below the hotplug release.
 	SandboxMemoryHotplugRefused CounterType = "orchestrator.sandbox.memory_hotplug.refused"
+	// SandboxHugePagesRefused counts sandbox starts the node's hugepage pool
+	// could not back, by stage: admission (refused before the start for want
+	// of free pages) | guest_memory (mapping the guest memory failed), and
+	// retry: true when a sandbox stopping on the node was returning pages, so
+	// the start was refused for placement to retry here.
+	SandboxHugePagesRefused CounterType = "orchestrator.sandbox.hugepages.refused"
 	// SandboxMemoryResize counts starts that changed a sandbox's plugged memory, by how far
 	// confirmation got (outcome), start_type and stage: start for the bounded wait inside the
 	// start, background for the final outcome of a confirmation the start returned before.
@@ -188,6 +200,9 @@ const (
 	OrchestratorFPHFreedCounterName CounterType = "orchestrator.sandbox.fph.freed_bytes"
 	// Guests the periodic hinter latched as unable to hint, and released.
 	OrchestratorFPHLatchCounterName CounterType = "orchestrator.sandbox.fph.latch"
+	// OrchestratorEnvdVsockFallbackCounterName counts envd dials that tried vsock
+	// and went over TCP instead.
+	OrchestratorEnvdVsockFallbackCounterName CounterType = "orchestrator.sandbox.envd.vsock_fallback"
 
 	// OrchestratorSnapshotUploadFailedCounterName counts pause-snapshot uploads
 	// that never landed durably (budget exhausted or a non-retryable error).
@@ -851,6 +866,8 @@ const (
 	// TX-only: no RX equivalent in Firecracker metrics.
 	SandboxFCNetRateLimiterEventCount HistogramType = "orchestrator.sandbox.fc.net.rate_limiter_event_count"
 	SandboxFCNetRemainingReqs         HistogramType = "orchestrator.sandbox.fc.net.remaining_reqs"
+	// Guest TX packets the envd vsock device's rate limiter held back (direction=tx).
+	SandboxFCVsockRateLimiterThrottled HistogramType = "orchestrator.sandbox.fc.vsock.rate_limiter_throttled"
 
 	// Firecracker block histograms — per-sandbox distribution per metrics flush, no sandbox_id.
 	// Symmetric read/write metrics carry a direction=read/write attribute.
@@ -979,6 +996,7 @@ var counterDesc = map[CounterType]string{
 	ApiOrchestratorPauseRefusalRestore:           "Outcomes of restoring a sandbox whose pause the node refused retryably, by outcome and caller.",
 	ApiOrchestratorNetworkUpdateUnstored:         "Network updates a node applied that the store failed to record.",
 	ApiOrchestratorCreateRefusals:                "Sandbox creates a node refused before starting them, by cause: status | capacity.",
+	ApiOrchestratorPlacementFailures:             "Sandbox placements that ended without a node, by reason (hugepages | memory_limit | capacity | timeout | no_compatible_node | feature_unsupported | create_failed | other).",
 	ApiSandboxListReads:                          "Sandbox list requests by team and by how the team's store read was served: disabled | read | shared | hit.",
 	ApiTemplateListCapExceeded:                   "Unpaginated template list requests refused because the team has more templates than the cap, by team.",
 	ApiSandboxPausedExpirySwept:                  "Expired paused sandboxes the expiry sweep visited, by outcome: deleted | would_delete | skipped_live | skipped_refreshed | failed.",
@@ -998,6 +1016,7 @@ var counterDesc = map[CounterType]string{
 	OrchestratorSandboxCrashedCounterName:        "Sandbox executions that ended without a recorded stop reason, labeled by cause (guest_reset/guest_crash/guest_poweroff/clean_exit/exit_error/external_signal/fault/memory_handler_failed/requested_signal/unknown) and by the memory handler's page-copy failure (uffd_copy_error=none/enomem/other)",
 	OrchestratorSandboxGuestRebootsCounterName:   "Guest resets the orchestrator handled, labeled by outcome, guest_os and path",
 	SandboxMemoryHotplugRefused:                  "Sandbox starts and in-place reboots refused because their memory hotplug region or memory request cannot run here, by reason (firecracker|kernel|invalid for the platform; shrink|invalid_request for a requested memory size the sandbox cannot take) and path (start|reboot)",
+	SandboxHugePagesRefused:                      "Sandbox starts the node's hugepage pool could not back, by stage (admission | guest_memory) and retry (true when a stopping sandbox was returning pages, so placement retries this node).",
 	SandboxMemoryHotplugPluggedAboveRequested:    "Pauses that found more memory plugged into a sandbox's hotplug region than it recorded asking for: its recorded size was lost (for example by a rollback to a build that drops memory_hotplug_requested_mb), so the node counts it smaller than it is",
 	SandboxMemoryResize:                          "Sandbox starts that changed their plugged memory, by outcome (settled: confirmed, envd_unsupported, firecracker_error for a permanent refusal, aborted when the sandbox stopped or the start ended, superseded when a shrink at the same start lowered the request; unsettled: plug_timeout, device_inactive, firecracker_unavailable, envd_unconfirmed, envd_mismatch), start_type and stage (start for the bounded wait, background for the final outcome of a confirmation the start returned before)",
 	SandboxMemoryShrink:                          "Sandbox starts asked to shrink their memory, by outcome (reached, floor, partial, nothing_to_unplug, envd_unsupported, envd_unavailable, firecracker_error, invalid_target, deadline, cold_boot, disabled) and start_type (resume, cold_boot)",
@@ -1009,6 +1028,7 @@ var counterDesc = map[CounterType]string{
 	OrchestratorFPHStopCounterName:               "Stops of hinting cycles the host stopped waiting for, labeled by outcome (ok, unacked, failed, skipped-exited, skipped-disabled)",
 	OrchestratorFPHFreedCounterName:              "Bytes discarded by completed free-page-hinting drains and runs (FC free_page_hint_freed before the drain and after a metrics flush that follows it), labeled by phase",
 	OrchestratorFPHLatchCounterName:              "Guests the periodic hinter latched as unable to hint after consecutive sat-out runs, released by a completed run, or dropped with the loop that held the latch (state: latched, released, dropped)",
+	OrchestratorEnvdVsockFallbackCounterName:     "Envd dials that tried vsock and fell back to TCP, labeled by reason (refused, timeout, exited, error)",
 	OrchestratorSnapshotUploadFailedCounterName:  "Number of pause-snapshot uploads that never landed durably",
 	OrchestratorDeadStructureOutcomeCounterName:  "Passes through a per-pause structure's drop site, by structure and outcome",
 	OrchestratorDeadStructureBytesCounterName:    "Bytes of per-pause structures dropped or kept at their drop site, by structure and outcome",
@@ -1093,6 +1113,7 @@ var counterUnits = map[CounterType]string{
 	ApiOrchestratorPauseRefusalRestore:           "{pause}",
 	ApiOrchestratorNetworkUpdateUnstored:         "{update}",
 	ApiOrchestratorCreateRefusals:                "{refusal}",
+	ApiOrchestratorPlacementFailures:             "{placement}",
 	ApiSandboxListReads:                          "{request}",
 	ApiTemplateListCapExceeded:                   "{request}",
 	ApiSandboxPausedExpirySwept:                  "{sandbox}",
@@ -1112,6 +1133,7 @@ var counterUnits = map[CounterType]string{
 	OrchestratorSandboxCrashedCounterName:        "{sandbox}",
 	OrchestratorSandboxGuestRebootsCounterName:   "{reset}",
 	SandboxMemoryHotplugRefused:                  "{sandbox}",
+	SandboxHugePagesRefused:                      "{refusal}",
 	SandboxMemoryHotplugPluggedAboveRequested:    "{pause}",
 	SandboxMemoryResize:                          "{sandbox}",
 	SandboxMemoryShrink:                          "{sandbox}",
@@ -1123,6 +1145,7 @@ var counterUnits = map[CounterType]string{
 	OrchestratorFPHStopCounterName:               "{stop}",
 	OrchestratorFPHFreedCounterName:              "By",
 	OrchestratorFPHLatchCounterName:              "{transition}",
+	OrchestratorEnvdVsockFallbackCounterName:     "{dial}",
 	OrchestratorSnapshotUploadFailedCounterName:  "{snapshot}",
 	OrchestratorDeadStructureOutcomeCounterName:  "{pass}",
 	OrchestratorDeadStructureBytesCounterName:    "By",
@@ -1496,6 +1519,8 @@ var histogramDesc = map[HistogramType]string{
 	SandboxFCNetRateLimiterEventCount: "Distribution of Firecracker VMM TX rate limiter events per metrics flush",
 	SandboxFCNetRemainingReqs:         "Distribution of Firecracker VMM TX queue remaining-request events per metrics flush",
 
+	SandboxFCVsockRateLimiterThrottled: "Distribution of Firecracker vsock TX ops throttled by rate limiter per metrics flush",
+
 	// Firecracker block histograms (direction=read/write attribute)
 	SandboxFCBlockBytes:                 "Distribution of Firecracker VMM block bytes per metrics flush",
 	SandboxFCBlockCount:                 "Distribution of Firecracker VMM block I/O operations per metrics flush",
@@ -1601,6 +1626,8 @@ var histogramUnits = map[HistogramType]string{
 	SandboxFCNetRateLimiterThrottled:  "{op}",
 	SandboxFCNetRateLimiterEventCount: "{event}",
 	SandboxFCNetRemainingReqs:         "{event}",
+
+	SandboxFCVsockRateLimiterThrottled: "{op}",
 
 	// Firecracker block histograms
 	SandboxFCBlockBytes:                 "{By}",

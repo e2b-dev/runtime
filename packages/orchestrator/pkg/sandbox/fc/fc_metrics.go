@@ -62,6 +62,8 @@ var (
 	fcNetRateLimiterEventCount = utils.Must(telemetry.GetHistogram(fcMeter, telemetry.SandboxFCNetRateLimiterEventCount))
 	fcNetRemainingReqs         = utils.Must(telemetry.GetHistogram(fcMeter, telemetry.SandboxFCNetRemainingReqs))
 
+	fcVsockRateLimiterThrottled = utils.Must(telemetry.GetHistogram(fcMeter, telemetry.SandboxFCVsockRateLimiterThrottled))
+
 	// Block counters.
 	fcBlockFails         = utils.Must(telemetry.GetCounter(fcMeter, telemetry.SandboxFCBlockFails))
 	fcBlockNoAvailBuffer = utils.Must(telemetry.GetCounter(fcMeter, telemetry.SandboxFCBlockNoAvailBuffer))
@@ -189,6 +191,12 @@ type firecrackerBlockMetrics struct {
 	RemainingReqsCount         uint64 `json:"remaining_reqs_count"`
 }
 
+// firecrackerVsockMetrics is the subset of the vsock device's metrics we
+// export; Firecracker releases without the vsock rate limiter omit the field.
+type firecrackerVsockMetrics struct {
+	TxRateLimiterThrottled uint64 `json:"tx_rate_limiter_throttled"`
+}
+
 // firecrackerBalloonMetrics is a subset of Firecracker's BalloonDeviceMetrics.
 // Counters are SharedIncMetric — each flush emits the delta since the previous
 // serialize, so we accumulate them in the reader.
@@ -242,6 +250,7 @@ type firecrackerMetrics struct {
 	UtcTimestampMs int64                     `json:"utc_timestamp_ms"`
 	Net            firecrackerNetMetrics     `json:"net"`
 	Block          firecrackerBlockMetrics   `json:"block"`
+	Vsock          firecrackerVsockMetrics   `json:"vsock"`
 	Balloon        firecrackerBalloonMetrics `json:"balloon"`
 	I8042          firecrackerI8042Metrics   `json:"i8042"`
 	AcpiPm         firecrackerAcpiPmMetrics  `json:"acpi_pm"`
@@ -535,6 +544,10 @@ func (p *Process) startMetricsFIFOReader(ctx context.Context) {
 			}
 			if b.NoAvailBuffer > 0 {
 				fcBlockNoAvailBuffer.Add(ctx, int64(b.NoAvailBuffer))
+			}
+
+			if v := m.Vsock.TxRateLimiterThrottled; v > 0 {
+				fcVsockRateLimiterThrottled.Record(ctx, int64(v), attrTX)
 			}
 
 			// Balloon: SharedIncMetric resets on flush, so accumulate. The

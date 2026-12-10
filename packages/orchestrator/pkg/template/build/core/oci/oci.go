@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -66,6 +67,29 @@ func (e *ImageTooLargeError) Error() string {
 			"Please reduce your Docker image size (e.g., use a smaller base image, multi-stage builds, or remove unnecessary files)",
 		humanize.Bytes(uint64(e.MaxSize)),
 	)
+}
+
+// LayerDownloadError is returned when reading an image layer from the registry
+// fails partway through the download, or the layer does not match its digest.
+// Error returns a message safe to show the user; the underlying cause stays
+// reachable through Unwrap.
+type LayerDownloadError struct {
+	Index int
+	Size  int64 // compressed size in bytes
+	Err   error
+}
+
+func (e *LayerDownloadError) Error() string {
+	return fmt.Sprintf(
+		"image layer %d (%s) did not download completely and intact from the registry. "+
+			"Please retry the build; if it keeps failing, check the image in the registry or split its largest layers into smaller ones",
+		e.Index,
+		humanize.Bytes(uint64(e.Size)),
+	)
+}
+
+func (e *LayerDownloadError) Unwrap() error {
+	return e.Err
 }
 
 // DefaultPlatform returns the OCI platform for image pulls, respecting TARGET_ARCH.
@@ -546,23 +570,24 @@ func createExport(ctx context.Context, logger logger.Logger, srcImage containerr
 				return fmt.Errorf("failed to create directory for layer %d: %w", i, err)
 			}
 
-			rc, err := l.Uncompressed()
+			uncompressed, err := l.Uncompressed()
 			if err != nil {
 				return fmt.Errorf("failed to get uncompressed layer %d: %w", i, err)
 			}
-			defer rc.Close()
-			// Use chrootarchive (same mechanism as the Docker daemon's layer unpacking).
-			// Note: layers with redundant nested whiteouts (.wh.foo + foo/.wh.bar)
-			// are not supported and fail here with ENOTDIR — same as stock Docker
-			// (both overlay2 and containerd snapshotter reject such images).
-			err = chrootarchive.UntarUncompressed(rc, layerPath, &archive.TarOptions{
-				WhiteoutFormat: archive.OverlayWhiteoutFormat,
-			})
-			if err != nil {
+			defer uncompressed.Close()
+			rc := &readErrorRecorder{r: uncompressed}
+			err = unpackLayer(rc, layerPath)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, rc.err) {
 				return fmt.Errorf("failed to untar layer %d: %w", i, err)
 			}
+			if downloadErr := layerDownloadError(ctx, rc.err, i, digest, size); downloadErr != nil {
+				return downloadErr
+			}
 
-			return nil
+			return fmt.Errorf("failed to untar layer %d: %w", i, err)
 		})
 	}
 
@@ -573,6 +598,65 @@ func createExport(ctx context.Context, logger logger.Logger, srcImage containerr
 	logger.Info(ctx, "Layers extracted")
 
 	return layerPaths, nil
+}
+
+// readErrorRecorder keeps the first error, other than io.EOF, returned while
+// reading a layer, so a failed unpack can tell a broken download from a local
+// failure however the unpacker wraps the error.
+type readErrorRecorder struct {
+	r   io.Reader
+	err error
+}
+
+func (r *readErrorRecorder) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if err != nil && r.err == nil && err != io.EOF {
+		r.err = err
+	}
+
+	return n, err
+}
+
+// unpackLayer unpacks the layer, then reads the stream past the tar end marker
+// so the registry reader verifies the layer digest.
+func unpackLayer(rc *readErrorRecorder, layerPath string) error {
+	// Use chrootarchive (same mechanism as the Docker daemon's layer unpacking).
+	// Note: layers with redundant nested whiteouts (.wh.foo + foo/.wh.bar)
+	// are not supported and fail here with ENOTDIR — same as stock Docker
+	// (both overlay2 and containerd snapshotter reject such images).
+	if err := chrootarchive.UntarUncompressed(rc, layerPath, &archive.TarOptions{
+		WhiteoutFormat: archive.OverlayWhiteoutFormat,
+	}); err != nil {
+		return err
+	}
+	if rc.err != nil {
+		return rc.err
+	}
+	_, err := io.Copy(io.Discard, rc)
+
+	return err
+}
+
+// layerDownloadError returns a LayerDownloadError for readErr, the error that
+// interrupted reading layer index, or nil when readErr is nil or must keep its
+// own classification: a cancelled or timed-out build, or an unavailable
+// registry proxy.
+func layerDownloadError(ctx context.Context, readErr error, index int, digest containerregistry.Hash, size int64) error {
+	if readErr == nil ||
+		errors.Is(readErr, context.Canceled) ||
+		errors.Is(readErr, context.DeadlineExceeded) ||
+		errors.Is(readErr, ErrRegistryProxyUnavailable) {
+		return nil
+	}
+
+	logger.L().Warn(ctx, "image layer download interrupted",
+		zap.Int("layer_index", index),
+		zap.String("layer_digest", digest.String()),
+		zap.Int64("layer_size", size),
+		zap.Error(readErr),
+	)
+
+	return &LayerDownloadError{Index: index, Size: size, Err: readErr}
 }
 
 // getDirSize returns the total disk usage of a directory in bytes using du -sb.

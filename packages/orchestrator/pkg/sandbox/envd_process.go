@@ -4,7 +4,6 @@ package sandbox
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 	"time"
 
@@ -15,9 +14,16 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/envd/process"
 )
 
+// envdProcessSlack is how long past its timeout the host keeps a process
+// stream open for envd to end the process and report it. After that the host
+// cuts the stream itself, so a guest that ignores Connect-Timeout-Ms cannot
+// hold it open.
+const envdProcessSlack = time.Second
+
 // StartEnvdShell opens a streaming Process.Start call against the sandbox's
 // envd. timeout > 0 sets Connect-Timeout-Ms so envd kills the process at
-// the deadline. Caller owns the returned stream.
+// the deadline, and the host ends the stream envdProcessSlack later. Caller
+// owns the returned stream.
 func (s *Sandbox) StartEnvdShell(
 	ctx context.Context,
 	shell string,
@@ -49,8 +55,11 @@ func (s *Sandbox) startEnvdProcess(
 	timeout time.Duration,
 	tag *string,
 ) (*connect.ServerStreamForClient[process.StartResponse], error) {
-	addr := fmt.Sprintf("http://%s:%d", s.Slot.HostIPString(), consts.DefaultEnvdServerPort)
-	pc := NewEnvdProcessClient(addr, 0)
+	var hostTimeout time.Duration
+	if timeout > 0 {
+		hostTimeout = timeout + envdProcessSlack
+	}
+	pc := NewEnvdProcessClient(s.envdServerURL(), hostTimeout)
 
 	req := connect.NewRequest(&process.StartRequest{
 		Process: &process.ProcessConfig{Cmd: shell, Args: shellArgs},
@@ -64,5 +73,5 @@ func (s *Sandbox) startEnvdProcess(
 	}
 	grpc.SetUserHeader(req.Header(), user)
 
-	return pc.Start(WithEnvdSandbox(ctx, s), req)
+	return pc.Start(s.EnvdContext(ctx), req)
 }

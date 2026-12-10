@@ -90,6 +90,7 @@ type sandboxLifecycleReader interface {
 
 type APIStore struct {
 	startupState atomic.Uint32
+	startupReady chan struct{}
 	config       cfg.Config
 	posthog      *analyticscollector.PosthogClient
 	Telemetry    *telemetry.Client
@@ -386,6 +387,7 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 	}
 
 	a := &APIStore{
+		startupReady:          make(chan struct{}),
 		config:                config,
 		orchestrator:          orch,
 		pauseLimiter:          pauseLimiter,
@@ -624,7 +626,14 @@ func (a *APIStore) GetHealth(c *gin.Context) {
 }
 
 func (a *APIStore) markStartupReady() {
-	a.startupState.CompareAndSwap(startupStateStarting, startupStateReady)
+	if a.startupState.CompareAndSwap(startupStateStarting, startupStateReady) && a.startupReady != nil {
+		close(a.startupReady)
+	}
+}
+
+// StartupReady is closed when startup finishes before a drain begins.
+func (a *APIStore) StartupReady() <-chan struct{} {
+	return a.startupReady
 }
 
 // BeginDrain permanently marks this API instance unhealthy. Startup completion
@@ -669,14 +678,44 @@ func (a *APIStore) GetUserIDFromAuthProviderToken(ctx context.Context, ginCtx *g
 	ctx, span := tracer.Start(ctx, "get user id from auth provider token")
 	defer span.End()
 
-	return a.authService.ValidateAuthProviderToken(ctx, ginCtx, token)
+	userID, apiErr := a.authService.LookupAuthProviderUser(ctx, token)
+	if apiErr != nil {
+		return uuid.UUID{}, apiErr
+	}
+
+	//nolint:contextcheck // We use the gin request context to set attributes on the parent span.
+	telemetry.SetAttributes(ginCtx.Request.Context(),
+		telemetry.WithUserID(userID.String()),
+	)
+
+	return userID, nil
 }
 
 func (a *APIStore) GetTeamFromAuthProviderToken(ctx context.Context, ginCtx *gin.Context, teamID string) (*types.Team, *api.APIError) {
 	ctx, span := tracer.Start(ctx, "get team from auth provider token")
 	defer span.End()
 
-	return a.authService.ValidateAuthProviderTeam(ctx, ginCtx, teamID)
+	userID, ok := auth.GetUserID(ginCtx)
+	if !ok {
+		return nil, &api.APIError{
+			Err:       errors.New("user ID has invalid type"),
+			ClientMsg: "Backend authentication failed",
+			Code:      http.StatusInternalServerError,
+		}
+	}
+
+	team, apiErr := a.authService.LookupAuthProviderTeam(ctx, userID, teamID)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+
+	//nolint:contextcheck // We use the gin request context to set attributes on the parent span.
+	telemetry.SetAttributes(ginCtx.Request.Context(),
+		telemetry.WithUserID(userID.String()),
+		telemetry.WithTeamID(team.TeamID()),
+	)
+
+	return team, nil
 }
 
 // GetTeamFromAdminToken resolves the team an admin request names, banned or

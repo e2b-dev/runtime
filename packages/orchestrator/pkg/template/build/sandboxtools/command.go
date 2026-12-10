@@ -161,7 +161,7 @@ func runCommandWithAllOptions(
 	}
 	grpc.SetUserHeader(runCmdReq.Header(), metadata.User)
 
-	processCtx, processCancel := context.WithCancel(ctx)
+	processCtx, processCancel := context.WithCancel(proxy.EnvdContext(ctx, sandboxID))
 	defer processCancel()
 	commandStream, err := processC.Start(sandbox.WithEnvdSandbox(processCtx, sbxlogger.SandboxMetadata{SandboxID: sandboxID}), runCmdReq)
 	// Confirm the command has executed before proceeding

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.32.0 (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/launchdarkly/go-server-sdk/v7 to v7.23.1 (040aa84)
+* **orchestrator,api:** report a guest power-off during the envd probe as its own refusal (f9a7465)
+
+
+### Performance Improvements
+
+* **api:** report a sandbox run as one analytics event behind a flag (6d4a351)
+
 ## 0.31.0 (2026-12-03)
 
 

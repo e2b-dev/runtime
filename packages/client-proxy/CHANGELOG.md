@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.32.0 (2026-12-09)
+
+
+### Features
+
+* **client-proxy:** expose sandbox route lookup and router transport on proxyserver.Runtime (f9db16a)
+* **client-proxy:** start client-proxy from an importable server package (7b8b45d)
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/launchdarkly/go-server-sdk/v7 to v7.23.1 (040aa84)
+
 ## 0.31.0 (2026-12-03)
 
 

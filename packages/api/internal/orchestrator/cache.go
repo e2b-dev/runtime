@@ -38,7 +38,7 @@ func (o *Orchestrator) keepInSync(ctx context.Context, store *sandbox.Store, ski
 
 	// Run the first sync immediately
 	logger.L().Info(ctx, "Running the initial node sync")
-	o.syncNodes(syncCtx, store, skipSyncingWithNomad)
+	o.syncNodesAndRecord(syncCtx, store, skipSyncingWithNomad)
 
 	// Sync the nodes every cacheSyncTime
 	ticker := time.NewTicker(cacheSyncTime)
@@ -60,7 +60,7 @@ func (o *Orchestrator) keepInSync(ctx context.Context, store *sandbox.Store, ski
 		// either: no round starts once stopped.
 		case <-ticker.C:
 			if ctx.Err() == nil {
-				o.syncNodes(syncCtx, store, skipSyncingWithNomad)
+				o.syncNodesAndRecord(syncCtx, store, skipSyncingWithNomad)
 			}
 		case <-refresh:
 			if ctx.Err() == nil {
@@ -98,7 +98,17 @@ func (o *Orchestrator) refreshNodes(ctx context.Context) {
 	}
 }
 
-func (o *Orchestrator) syncNodes(ctx context.Context, store *sandbox.Store, skipSyncingWithNomad bool) {
+// syncNodesAndRecord syncs the nodes and records the first sync that
+// discovered them.
+func (o *Orchestrator) syncNodesAndRecord(ctx context.Context, store *sandbox.Store, skipSyncingWithNomad bool) {
+	if o.syncNodes(ctx, store, skipSyncingWithNomad) {
+		o.nodesSynced.Store(true)
+	}
+}
+
+// syncNodes connects the discovered nodes, syncs every known one and reports
+// whether the node discovery succeeded.
+func (o *Orchestrator) syncNodes(ctx context.Context, store *sandbox.Store, skipSyncingWithNomad bool) bool {
 	ctxTimeout, cancel := context.WithTimeout(ctx, cacheSyncTime)
 	defer cancel()
 
@@ -115,7 +125,7 @@ func (o *Orchestrator) syncNodes(ctx context.Context, store *sandbox.Store, skip
 		if err != nil {
 			logger.L().Error(ctx, "Error listing orchestrator nodes", zap.Error(err))
 
-			return
+			return false
 		}
 
 		nomadNodes = nomadSD
@@ -166,6 +176,8 @@ func (o *Orchestrator) syncNodes(ctx context.Context, store *sandbox.Store, skip
 			}
 		})
 	}
+
+	return true
 }
 
 func (o *Orchestrator) syncLocalDiscoveredNodes(ctx context.Context, discovered []nodemanager.NodePlaneInstance) {

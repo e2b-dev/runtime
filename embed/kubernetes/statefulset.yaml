@@ -191,6 +191,8 @@ spec:
             - { name: E2B_ORCHESTRATOR_VERSION, valueFrom: { configMapKeyRef: { name: e2b-versions, key: E2B_ORCHESTRATOR_VERSION } } }
             - { name: DEFAULT_KERNEL_VERSION, valueFrom: { configMapKeyRef: { name: e2b-versions, key: E2B_KERNEL_VERSION } } }
             - { name: DEFAULT_FIRECRACKER_VERSION, valueFrom: { configMapKeyRef: { name: e2b-versions, key: E2B_FIRECRACKER_VERSION } } }
+            # Creates and resumes resolve through this map: keep it on the installed pin (as under Compose); the key is the pin's release line.
+            - { name: DEFAULT_FIRECRACKER_VERSIONS, value: '{"v1.17-0":"$(DEFAULT_FIRECRACKER_VERSION)"}' }
             # The launcher's sweep addresses the host cgroup tree through this mount.
             - { name: OL_CGROUP_ROOT, value: /host-cgroup/e2b }
           volumeMounts:
@@ -227,6 +229,7 @@ spec:
             - { name: AUTH_PROVIDER_CONFIG, value: '{"jwt":[]}' }
             - { name: DEFAULT_KERNEL_VERSION, valueFrom: { configMapKeyRef: { name: e2b-versions, key: E2B_KERNEL_VERSION } } }
             - { name: DEFAULT_FIRECRACKER_VERSION, valueFrom: { configMapKeyRef: { name: e2b-versions, key: E2B_FIRECRACKER_VERSION } } }
+            - { name: DEFAULT_FIRECRACKER_VERSIONS, value: '{"v1.17-0":"$(DEFAULT_FIRECRACKER_VERSION)"}' }
           startupProbe:
             httpGet: { host: 127.0.0.1, port: 3000, path: /health }
             periodSeconds: 10

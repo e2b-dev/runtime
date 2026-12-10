@@ -3,6 +3,8 @@ package authservice
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -114,4 +116,28 @@ func TestCachingIdentityLookup_SeparateKeysPerIssuerAndSubject(t *testing.T) {
 	require.Equal(t, b, got, "iss-b")
 
 	require.Equal(t, int32(2), base.calls.Load(), "underlying calls")
+}
+
+func TestProviderTokenErrorTellsARejectedTokenFromAFailedIdentityLookup(t *testing.T) {
+	t.Parallel()
+
+	rejected := errors.New("failed to verify auth provider token: token is expired")
+	failedLookup := fmt.Errorf("resolve user identity for auth provider token: %w", fmt.Errorf("%w: %w", errIdentityLookupFailed, errors.New("connection refused")))
+	notFound := fmt.Errorf("resolve user identity for auth provider token: %w", auth.ErrIdentityNotFound)
+
+	for name, tc := range map[string]struct {
+		err      error
+		wantCode int
+	}{
+		"rejected token":                {rejected, http.StatusUnauthorized},
+		"unknown identity":              {notFound, http.StatusUnauthorized},
+		"failed identity lookup":        {failedLookup, http.StatusInternalServerError},
+		"failed lookup in one strategy": {fmt.Errorf("failed to verify auth provider token: %w", errors.Join(rejected, failedLookup)), http.StatusInternalServerError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			require.Equal(t, tc.wantCode, providerTokenError(tc.err).Code)
+		})
+	}
 }

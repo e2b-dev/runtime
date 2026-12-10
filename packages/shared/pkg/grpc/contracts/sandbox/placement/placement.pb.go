@@ -72,6 +72,207 @@ func (x ResolutionAction) Number() protoreflect.EnumNumber {
 	return protoreflect.EnumNumber(x)
 }
 
+type ListNodeExecutionsRequest struct {
+	state             protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_NodeId string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *ListNodeExecutionsRequest) Reset() {
+	*x = ListNodeExecutionsRequest{}
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListNodeExecutionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListNodeExecutionsRequest) ProtoMessage() {}
+
+func (x *ListNodeExecutionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+func (x *ListNodeExecutionsRequest) GetNodeId() string {
+	if x != nil {
+		return x.xxx_hidden_NodeId
+	}
+	return ""
+}
+
+func (x *ListNodeExecutionsRequest) SetNodeId(v string) {
+	x.xxx_hidden_NodeId = v
+}
+
+type ListNodeExecutionsRequest_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+	NodeId string
+}
+
+func (b0 ListNodeExecutionsRequest_builder) Build() *ListNodeExecutionsRequest {
+	m0 := &ListNodeExecutionsRequest{}
+	b, x := &b0, m0
+	_, _ = b, x
+	x.xxx_hidden_NodeId = b.NodeId
+	return m0
+}
+
+type NodeExecution struct {
+	state                  protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_TeamId      string                 `protobuf:"bytes,1,opt,name=team_id,json=teamId"`
+	xxx_hidden_SandboxId   string                 `protobuf:"bytes,2,opt,name=sandbox_id,json=sandboxId"`
+	xxx_hidden_ExecutionId string                 `protobuf:"bytes,3,opt,name=execution_id,json=executionId"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
+}
+
+func (x *NodeExecution) Reset() {
+	*x = NodeExecution{}
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeExecution) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeExecution) ProtoMessage() {}
+
+func (x *NodeExecution) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+func (x *NodeExecution) GetTeamId() string {
+	if x != nil {
+		return x.xxx_hidden_TeamId
+	}
+	return ""
+}
+
+func (x *NodeExecution) GetSandboxId() string {
+	if x != nil {
+		return x.xxx_hidden_SandboxId
+	}
+	return ""
+}
+
+func (x *NodeExecution) GetExecutionId() string {
+	if x != nil {
+		return x.xxx_hidden_ExecutionId
+	}
+	return ""
+}
+
+func (x *NodeExecution) SetTeamId(v string) {
+	x.xxx_hidden_TeamId = v
+}
+
+func (x *NodeExecution) SetSandboxId(v string) {
+	x.xxx_hidden_SandboxId = v
+}
+
+func (x *NodeExecution) SetExecutionId(v string) {
+	x.xxx_hidden_ExecutionId = v
+}
+
+type NodeExecution_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+	TeamId      string
+	SandboxId   string
+	ExecutionId string
+}
+
+func (b0 NodeExecution_builder) Build() *NodeExecution {
+	m0 := &NodeExecution{}
+	b, x := &b0, m0
+	_, _ = b, x
+	x.xxx_hidden_TeamId = b.TeamId
+	x.xxx_hidden_SandboxId = b.SandboxId
+	x.xxx_hidden_ExecutionId = b.ExecutionId
+	return m0
+}
+
+type ListNodeExecutionsResponse struct {
+	state                 protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_Executions *[]*NodeExecution      `protobuf:"bytes,1,rep,name=executions"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
+}
+
+func (x *ListNodeExecutionsResponse) Reset() {
+	*x = ListNodeExecutionsResponse{}
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListNodeExecutionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListNodeExecutionsResponse) ProtoMessage() {}
+
+func (x *ListNodeExecutionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+func (x *ListNodeExecutionsResponse) GetExecutions() []*NodeExecution {
+	if x != nil {
+		if x.xxx_hidden_Executions != nil {
+			return *x.xxx_hidden_Executions
+		}
+	}
+	return nil
+}
+
+func (x *ListNodeExecutionsResponse) SetExecutions(v []*NodeExecution) {
+	x.xxx_hidden_Executions = &v
+}
+
+type ListNodeExecutionsResponse_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+	Executions []*NodeExecution
+}
+
+func (b0 ListNodeExecutionsResponse_builder) Build() *ListNodeExecutionsResponse {
+	m0 := &ListNodeExecutionsResponse{}
+	b, x := &b0, m0
+	_, _ = b, x
+	x.xxx_hidden_Executions = &b.Executions
+	return m0
+}
+
 type GetSandboxPlacementRequest struct {
 	state                           protoimpl.MessageState `protogen:"opaque.v1"`
 	xxx_hidden_TeamId               string                 `protobuf:"bytes,1,opt,name=team_id,json=teamId"`
@@ -85,7 +286,7 @@ type GetSandboxPlacementRequest struct {
 
 func (x *GetSandboxPlacementRequest) Reset() {
 	*x = GetSandboxPlacementRequest{}
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[0]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -97,7 +298,7 @@ func (x *GetSandboxPlacementRequest) String() string {
 func (*GetSandboxPlacementRequest) ProtoMessage() {}
 
 func (x *GetSandboxPlacementRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[0]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -198,7 +399,7 @@ type Node struct {
 
 func (x *Node) Reset() {
 	*x = Node{}
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[1]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -210,7 +411,7 @@ func (x *Node) String() string {
 func (*Node) ProtoMessage() {}
 
 func (x *Node) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[1]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -306,7 +507,7 @@ type GetSandboxPlacementResponse struct {
 
 func (x *GetSandboxPlacementResponse) Reset() {
 	*x = GetSandboxPlacementResponse{}
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[2]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -318,7 +519,7 @@ func (x *GetSandboxPlacementResponse) String() string {
 func (*GetSandboxPlacementResponse) ProtoMessage() {}
 
 func (x *GetSandboxPlacementResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[2]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -475,7 +676,7 @@ type ExecutionHold struct {
 
 func (x *ExecutionHold) Reset() {
 	*x = ExecutionHold{}
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[3]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -487,7 +688,7 @@ func (x *ExecutionHold) String() string {
 func (*ExecutionHold) ProtoMessage() {}
 
 func (x *ExecutionHold) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[3]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -585,7 +786,7 @@ type HoldExecutionRequest struct {
 
 func (x *HoldExecutionRequest) Reset() {
 	*x = HoldExecutionRequest{}
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[4]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -597,7 +798,7 @@ func (x *HoldExecutionRequest) String() string {
 func (*HoldExecutionRequest) ProtoMessage() {}
 
 func (x *HoldExecutionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[4]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -678,7 +879,7 @@ type HoldExecutionResponse struct {
 
 func (x *HoldExecutionResponse) Reset() {
 	*x = HoldExecutionResponse{}
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[5]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -690,7 +891,7 @@ func (x *HoldExecutionResponse) String() string {
 func (*HoldExecutionResponse) ProtoMessage() {}
 
 func (x *HoldExecutionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[5]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -724,7 +925,7 @@ type ResolveExecutionHoldRequest struct {
 
 func (x *ResolveExecutionHoldRequest) Reset() {
 	*x = ResolveExecutionHoldRequest{}
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[6]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -736,7 +937,7 @@ func (x *ResolveExecutionHoldRequest) String() string {
 func (*ResolveExecutionHoldRequest) ProtoMessage() {}
 
 func (x *ResolveExecutionHoldRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[6]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -818,7 +1019,7 @@ type ResolveExecutionHoldResponse struct {
 
 func (x *ResolveExecutionHoldResponse) Reset() {
 	*x = ResolveExecutionHoldResponse{}
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[7]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -830,7 +1031,7 @@ func (x *ResolveExecutionHoldResponse) String() string {
 func (*ResolveExecutionHoldResponse) ProtoMessage() {}
 
 func (x *ResolveExecutionHoldResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[7]
+	mi := &file_e2b_sandbox_placement_v1_placement_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -857,7 +1058,18 @@ var File_e2b_sandbox_placement_v1_placement_proto protoreflect.FileDescriptor
 
 const file_e2b_sandbox_placement_v1_placement_proto_rawDesc = "" +
 	"\n" +
-	"(e2b/sandbox/placement/v1/placement.proto\x12\x18e2b.sandbox.placement.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x9e\x02\n" +
+	"(e2b/sandbox/placement/v1/placement.proto\x12\x18e2b.sandbox.placement.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"=\n" +
+	"\x19ListNodeExecutionsRequest\x12 \n" +
+	"\anode_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x10\x01R\x06nodeId\"j\n" +
+	"\rNodeExecution\x12\x17\n" +
+	"\ateam_id\x18\x01 \x01(\tR\x06teamId\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x02 \x01(\tR\tsandboxId\x12!\n" +
+	"\fexecution_id\x18\x03 \x01(\tR\vexecutionId\"e\n" +
+	"\x1aListNodeExecutionsResponse\x12G\n" +
+	"\n" +
+	"executions\x18\x01 \x03(\v2'.e2b.sandbox.placement.v1.NodeExecutionR\n" +
+	"executions\"\x9e\x02\n" +
 	"\x1aGetSandboxPlacementRequest\x12!\n" +
 	"\ateam_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x06teamId\x120\n" +
 	"\n" +
@@ -901,44 +1113,51 @@ const file_e2b_sandbox_placement_v1_placement_proto_rawDesc = "" +
 	"\x1dRESOLUTION_ACTION_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16RESOLUTION_ACTION_MOVE\x10\x01\x12\x1d\n" +
 	"\x19RESOLUTION_ACTION_RELEASE\x10\x02\x12\x19\n" +
-	"\x15RESOLUTION_ACTION_END\x10\x032\x98\x03\n" +
-	"\x17SandboxPlacementService\x12\x82\x01\n" +
+	"\x15RESOLUTION_ACTION_END\x10\x032\x99\x04\n" +
+	"\x17SandboxPlacementService\x12\x7f\n" +
+	"\x12ListNodeExecutions\x123.e2b.sandbox.placement.v1.ListNodeExecutionsRequest\x1a4.e2b.sandbox.placement.v1.ListNodeExecutionsResponse\x12\x82\x01\n" +
 	"\x13GetSandboxPlacement\x124.e2b.sandbox.placement.v1.GetSandboxPlacementRequest\x1a5.e2b.sandbox.placement.v1.GetSandboxPlacementResponse\x12p\n" +
 	"\rHoldExecution\x12..e2b.sandbox.placement.v1.HoldExecutionRequest\x1a/.e2b.sandbox.placement.v1.HoldExecutionResponse\x12\x85\x01\n" +
 	"\x14ResolveExecutionHold\x125.e2b.sandbox.placement.v1.ResolveExecutionHoldRequest\x1a6.e2b.sandbox.placement.v1.ResolveExecutionHoldResponseB\x05\x92\x03\x02\b\x02b\beditionsp\xe9\a"
 
 var file_e2b_sandbox_placement_v1_placement_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_e2b_sandbox_placement_v1_placement_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_e2b_sandbox_placement_v1_placement_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_e2b_sandbox_placement_v1_placement_proto_goTypes = []any{
 	(ResolutionAction)(0),                // 0: e2b.sandbox.placement.v1.ResolutionAction
-	(*GetSandboxPlacementRequest)(nil),   // 1: e2b.sandbox.placement.v1.GetSandboxPlacementRequest
-	(*Node)(nil),                         // 2: e2b.sandbox.placement.v1.Node
-	(*GetSandboxPlacementResponse)(nil),  // 3: e2b.sandbox.placement.v1.GetSandboxPlacementResponse
-	(*ExecutionHold)(nil),                // 4: e2b.sandbox.placement.v1.ExecutionHold
-	(*HoldExecutionRequest)(nil),         // 5: e2b.sandbox.placement.v1.HoldExecutionRequest
-	(*HoldExecutionResponse)(nil),        // 6: e2b.sandbox.placement.v1.HoldExecutionResponse
-	(*ResolveExecutionHoldRequest)(nil),  // 7: e2b.sandbox.placement.v1.ResolveExecutionHoldRequest
-	(*ResolveExecutionHoldResponse)(nil), // 8: e2b.sandbox.placement.v1.ResolveExecutionHoldResponse
-	(*timestamppb.Timestamp)(nil),        // 9: google.protobuf.Timestamp
+	(*ListNodeExecutionsRequest)(nil),    // 1: e2b.sandbox.placement.v1.ListNodeExecutionsRequest
+	(*NodeExecution)(nil),                // 2: e2b.sandbox.placement.v1.NodeExecution
+	(*ListNodeExecutionsResponse)(nil),   // 3: e2b.sandbox.placement.v1.ListNodeExecutionsResponse
+	(*GetSandboxPlacementRequest)(nil),   // 4: e2b.sandbox.placement.v1.GetSandboxPlacementRequest
+	(*Node)(nil),                         // 5: e2b.sandbox.placement.v1.Node
+	(*GetSandboxPlacementResponse)(nil),  // 6: e2b.sandbox.placement.v1.GetSandboxPlacementResponse
+	(*ExecutionHold)(nil),                // 7: e2b.sandbox.placement.v1.ExecutionHold
+	(*HoldExecutionRequest)(nil),         // 8: e2b.sandbox.placement.v1.HoldExecutionRequest
+	(*HoldExecutionResponse)(nil),        // 9: e2b.sandbox.placement.v1.HoldExecutionResponse
+	(*ResolveExecutionHoldRequest)(nil),  // 10: e2b.sandbox.placement.v1.ResolveExecutionHoldRequest
+	(*ResolveExecutionHoldResponse)(nil), // 11: e2b.sandbox.placement.v1.ResolveExecutionHoldResponse
+	(*timestamppb.Timestamp)(nil),        // 12: google.protobuf.Timestamp
 }
 var file_e2b_sandbox_placement_v1_placement_proto_depIdxs = []int32{
-	2, // 0: e2b.sandbox.placement.v1.GetSandboxPlacementResponse.source:type_name -> e2b.sandbox.placement.v1.Node
-	2, // 1: e2b.sandbox.placement.v1.GetSandboxPlacementResponse.target:type_name -> e2b.sandbox.placement.v1.Node
-	4, // 2: e2b.sandbox.placement.v1.HoldExecutionRequest.hold:type_name -> e2b.sandbox.placement.v1.ExecutionHold
-	9, // 3: e2b.sandbox.placement.v1.HoldExecutionRequest.hold_until:type_name -> google.protobuf.Timestamp
-	4, // 4: e2b.sandbox.placement.v1.ResolveExecutionHoldRequest.hold:type_name -> e2b.sandbox.placement.v1.ExecutionHold
-	0, // 5: e2b.sandbox.placement.v1.ResolveExecutionHoldRequest.action:type_name -> e2b.sandbox.placement.v1.ResolutionAction
-	1, // 6: e2b.sandbox.placement.v1.SandboxPlacementService.GetSandboxPlacement:input_type -> e2b.sandbox.placement.v1.GetSandboxPlacementRequest
-	5, // 7: e2b.sandbox.placement.v1.SandboxPlacementService.HoldExecution:input_type -> e2b.sandbox.placement.v1.HoldExecutionRequest
-	7, // 8: e2b.sandbox.placement.v1.SandboxPlacementService.ResolveExecutionHold:input_type -> e2b.sandbox.placement.v1.ResolveExecutionHoldRequest
-	3, // 9: e2b.sandbox.placement.v1.SandboxPlacementService.GetSandboxPlacement:output_type -> e2b.sandbox.placement.v1.GetSandboxPlacementResponse
-	6, // 10: e2b.sandbox.placement.v1.SandboxPlacementService.HoldExecution:output_type -> e2b.sandbox.placement.v1.HoldExecutionResponse
-	8, // 11: e2b.sandbox.placement.v1.SandboxPlacementService.ResolveExecutionHold:output_type -> e2b.sandbox.placement.v1.ResolveExecutionHoldResponse
-	9, // [9:12] is the sub-list for method output_type
-	6, // [6:9] is the sub-list for method input_type
-	6, // [6:6] is the sub-list for extension type_name
-	6, // [6:6] is the sub-list for extension extendee
-	0, // [0:6] is the sub-list for field type_name
+	2,  // 0: e2b.sandbox.placement.v1.ListNodeExecutionsResponse.executions:type_name -> e2b.sandbox.placement.v1.NodeExecution
+	5,  // 1: e2b.sandbox.placement.v1.GetSandboxPlacementResponse.source:type_name -> e2b.sandbox.placement.v1.Node
+	5,  // 2: e2b.sandbox.placement.v1.GetSandboxPlacementResponse.target:type_name -> e2b.sandbox.placement.v1.Node
+	7,  // 3: e2b.sandbox.placement.v1.HoldExecutionRequest.hold:type_name -> e2b.sandbox.placement.v1.ExecutionHold
+	12, // 4: e2b.sandbox.placement.v1.HoldExecutionRequest.hold_until:type_name -> google.protobuf.Timestamp
+	7,  // 5: e2b.sandbox.placement.v1.ResolveExecutionHoldRequest.hold:type_name -> e2b.sandbox.placement.v1.ExecutionHold
+	0,  // 6: e2b.sandbox.placement.v1.ResolveExecutionHoldRequest.action:type_name -> e2b.sandbox.placement.v1.ResolutionAction
+	1,  // 7: e2b.sandbox.placement.v1.SandboxPlacementService.ListNodeExecutions:input_type -> e2b.sandbox.placement.v1.ListNodeExecutionsRequest
+	4,  // 8: e2b.sandbox.placement.v1.SandboxPlacementService.GetSandboxPlacement:input_type -> e2b.sandbox.placement.v1.GetSandboxPlacementRequest
+	8,  // 9: e2b.sandbox.placement.v1.SandboxPlacementService.HoldExecution:input_type -> e2b.sandbox.placement.v1.HoldExecutionRequest
+	10, // 10: e2b.sandbox.placement.v1.SandboxPlacementService.ResolveExecutionHold:input_type -> e2b.sandbox.placement.v1.ResolveExecutionHoldRequest
+	3,  // 11: e2b.sandbox.placement.v1.SandboxPlacementService.ListNodeExecutions:output_type -> e2b.sandbox.placement.v1.ListNodeExecutionsResponse
+	6,  // 12: e2b.sandbox.placement.v1.SandboxPlacementService.GetSandboxPlacement:output_type -> e2b.sandbox.placement.v1.GetSandboxPlacementResponse
+	9,  // 13: e2b.sandbox.placement.v1.SandboxPlacementService.HoldExecution:output_type -> e2b.sandbox.placement.v1.HoldExecutionResponse
+	11, // 14: e2b.sandbox.placement.v1.SandboxPlacementService.ResolveExecutionHold:output_type -> e2b.sandbox.placement.v1.ResolveExecutionHoldResponse
+	11, // [11:15] is the sub-list for method output_type
+	7,  // [7:11] is the sub-list for method input_type
+	7,  // [7:7] is the sub-list for extension type_name
+	7,  // [7:7] is the sub-list for extension extendee
+	0,  // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_e2b_sandbox_placement_v1_placement_proto_init() }
@@ -952,7 +1171,7 @@ func file_e2b_sandbox_placement_v1_placement_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_e2b_sandbox_placement_v1_placement_proto_rawDesc), len(file_e2b_sandbox_placement_v1_placement_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   8,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

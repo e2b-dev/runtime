@@ -72,6 +72,7 @@ func TestMemoryRefusal(t *testing.T) {
 
 	runtime := sandboxtypes.RuntimeMetadata{SandboxID: "sandbox-2", TemplateID: "template-1", BuildID: "build-1"}
 	s := memoryRefusalServer(t, true)
+	refused := hugePagesRefusedReader(t, s)
 
 	r, err := s.sandboxFactory.Sandboxes.Reserve("sandbox-1")
 	require.NoError(t, err)
@@ -106,6 +107,10 @@ func TestMemoryRefusal(t *testing.T) {
 	assert.NoError(t, s.memoryRefusal(t.Context(), errors.New("mmap memfd: cannot allocate memory"), 8192, 1, runtime), "the text alone does not count")
 	assert.NoError(t, s.memoryRefusal(t.Context(), errors.New("envd did not start"), 8192, 1, runtime))
 
+	assert.Equal(t, map[string]int64{"guest_memory/true": 2, "guest_memory/false": 1}, refused(), "only the guest-memory failures count")
+
 	off := memoryRefusalServer(t, false)
-	assert.NoError(t, off.memoryRefusal(t.Context(), guestMemoryChain(), 8192, 1, runtime), "flag off: today's path")
+	offRefused := hugePagesRefusedReader(t, off)
+	require.NoError(t, off.memoryRefusal(t.Context(), guestMemoryChain(), 8192, 1, runtime), "flag off: today's path")
+	assert.Equal(t, map[string]int64{"guest_memory/false": 1}, offRefused(), "the failure counts with the flag off, as no refusal to retry")
 }

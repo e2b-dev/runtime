@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.32.0 (2026-12-09)
+
+
+### Features
+
+* **api:** accept protected secret creation and header rules (2daf9f8)
+* **api:** add keyed sandbox creates and template checks (9c61b16)
+* **api:** add private gRPC sandbox lookup (d324f9f)
+* **api:** add private gRPC sandbox timeout updates (ab1c925)
+* **api:** add structured sandbox failure details to gRPC errors (ee7a88a)
+* **api:** allow standby nodes as migration sources (f0d18ac)
+* **api:** count failed sandbox placements by reason (931cc7d)
+* **api:** expose gRPC readiness health on internal server (c9adf2c)
+* **api:** list a node's running executions over placement gRPC (64eab59)
+* **api:** reject blocked teams on sandbox creation and extension (a526164)
+* **api:** resolve API keys and user tokens for runtime services (318e562)
+* **api:** return secret placeholders on create and lookup (dc36d86)
+* **featureflags:** make Firecracker v1.17-0.5.0 the default for new template builds (8193874)
+* **orchestrator:** allow a customer egress proxy on a Router network (9c75424)
+
+
+### Bug Fixes
+
+* **api:** kill timed-out filesystem-only sandboxes whose guest agent stays unresponsive (fd2c069)
+* **deps:** update aws-sdk-go-v2 monorepo (5608701)
+* **deps:** update aws-sdk-go-v2 monorepo (1638364)
+* **deps:** update aws-sdk-go-v2 patch updates (63168e2)
+* **deps:** update module github.com/golang-jwt/jwt/v5 to v5.4.0 (d54eff0)
+* **deps:** update module github.com/launchdarkly/go-server-sdk/v7 to v7.23.1 (040aa84)
+* **deps:** update module github.com/miekg/dns to v1.1.74 (4212926)
+* **deps:** update module github.com/shirou/gopsutil/v4 to v4.26.11 (2588cc1)
+* **envd:** count clean page cache as reclaimable for a memory shrink, active or not (94827ec)
+* **orchestrator,api:** report a guest power-off during the envd probe as its own refusal (f9a7465)
+
+
+### Performance Improvements
+
+* **api:** enable sandbox-run-analytics-event by default (861b730)
+* **api:** report a sandbox run as one analytics event behind a flag (6d4a351)
+
 ## 0.31.0 (2026-12-03)
 
 

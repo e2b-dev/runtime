@@ -1,0 +1,263 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
+	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fcversion"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
+	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
+)
+
+// The orchestrator reaches envd over the VM's vsock device when the sandbox
+// has one and envd-vsock-transport is on, so its calls do not depend on the
+// sandbox network. Every call keeps its http://<slot ip>:49983 URL; only the
+// dial changes, and a failed vsock dial falls back to that TCP address.
+
+// envdVsockDialMax bounds a vsock dial: a local Unix connect plus one line from
+// Firecracker, normally well under a millisecond.
+const envdVsockDialMax = time.Second
+
+// envdVsockReplyMax bounds Firecracker's "OK <host port>\n" reply to CONNECT.
+const envdVsockReplyMax = 32
+
+// errVsockRefused is a CONNECT that Firecracker closed or did not answer with
+// OK: nothing in the guest listens on the port (an envd without vsock, or
+// not started yet).
+var errVsockRefused = errors.New("vsock connect refused")
+
+var envdVsockFallbackCounter = utils.Must(telemetry.GetCounter(meter, telemetry.OrchestratorEnvdVsockFallbackCounterName))
+
+// envdVsockDeviceFor is whether a cold boot of a template whose metadata
+// templateMeta returns attaches the vsock device. A template still on the v1
+// layout gets none: its snapshots resume with a start script that leaves
+// SandboxDir on the host, where every such sandbox would share the socket. A
+// build has no metadata yet and writes the current layout.
+func envdVsockDeviceFor(ctx context.Context, ff *featureflags.Client, runtime sandboxtypes.RuntimeMetadata, config *Config, templateMeta func() (metadata.Template, error)) bool {
+	if meta, err := templateMeta(); err == nil && meta.Version <= metadata.DeprecatedVersion {
+		return false
+	}
+	info, err := fcversion.New(config.FirecrackerConfig.FirecrackerVersion)
+
+	return err == nil && info.HasVsock() &&
+		ff != nil && ff.BoolFlag(ctx, featureflags.EnvdVsockDeviceFlag, sandboxLDContext(runtime, config))
+}
+
+// envdVsockTxRateLimit is the limit on what the guest sends over the vsock
+// device (EnvdVsockTxThrottleConfig), or nil for none.
+func envdVsockTxRateLimit(ctx context.Context, ff *featureflags.Client, runtime sandboxtypes.RuntimeMetadata, config *Config) *fc.RateLimiterConfig {
+	if ff == nil {
+		return nil
+	}
+	v := featureflags.GetEnvdVsockTxThrottleConfig(ctx, ff, sandboxLDContext(runtime, config))
+	if v.Ops.BucketSize < 0 && v.Bandwidth.BucketSize < 0 {
+		return nil
+	}
+
+	return &fc.RateLimiterConfig{Ops: fc.TokenBucketConfig(v.Ops), Bandwidth: fc.TokenBucketConfig(v.Bandwidth)}
+}
+
+// envdDialKey holds the func(ctx) vsockTarget that names a request's vsock socket.
+type envdDialKey struct{}
+
+// vsockTarget is a vsock socket path and a check that its Firecracker was not
+// reaped: the path goes through /proc/<pid>, and a reaped PID may be reused.
+type vsockTarget struct {
+	path   string
+	reaped func() bool
+}
+
+// errVsockReaped: Firecracker was reaped by the end of the dial, so the
+// connection may have reached whatever reused its PID.
+var errVsockReaped = errors.New("firecracker reaped during the vsock dial")
+
+// EnvdContext returns ctx for an envd request of s: named for logs
+// (WithEnvdSandbox), and dialed by dialEnvd over s's vsock when it can. A
+// request tagged with it may use any URL: over vsock it reaches s's envd
+// directly, and a failed vsock dial goes to the URL over TCP as before.
+func (s *Sandbox) EnvdContext(ctx context.Context) context.Context {
+	return context.WithValue(WithEnvdSandbox(ctx, s), envdDialKey{}, s.envdVsockTarget)
+}
+
+type envdDeadlineKey struct{}
+
+// envdDeadlineTransport hands each request's deadline to dialEnvd: net/http
+// dials with the request's context values but not its deadline, and the vsock
+// attempt must leave the TCP fallback time within it.
+type envdDeadlineTransport struct{ next http.RoundTripper }
+
+func (t envdDeadlineTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if deadline, ok := req.Context().Deadline(); ok {
+		req = req.WithContext(context.WithValue(req.Context(), envdDeadlineKey{}, deadline))
+	}
+
+	return t.next.RoundTrip(req)
+}
+
+// envdVsockPath is the vsock socket the orchestrator dials envd through, or ""
+// when envd-vsock-transport is off or the VM has no vsock device.
+func (s *Sandbox) envdVsockPath(ctx context.Context) string {
+	if s.process == nil || s.featureFlags == nil ||
+		!s.featureFlags.BoolFlag(ctx, featureflags.EnvdVsockTransportFlag, sandboxLDContext(s.Runtime, s.Config)) {
+		return ""
+	}
+	path, err := s.process.VsockSocketPath()
+	if err != nil {
+		return ""
+	}
+	if _, err := os.Stat(path); err != nil {
+		return ""
+	}
+
+	return path
+}
+
+func (s *Sandbox) envdVsockTarget(ctx context.Context) vsockTarget {
+	path := s.envdVsockPath(ctx)
+	if path == "" {
+		return vsockTarget{}
+	}
+
+	return vsockTarget{path: path, reaped: s.process.Reaped}
+}
+
+// envdTransport labels envd metrics with the transport s's calls try first.
+func (s *Sandbox) envdTransport(ctx context.Context) string {
+	if s.envdVsockPath(ctx) != "" {
+		return "vsock"
+	}
+
+	return "tcp"
+}
+
+var envdTCPDialer net.Dialer
+
+// dialEnvd dials envd for one request. A request made with EnvdContext tries
+// its sandbox's vsock first; any vsock error is counted and the dial goes on
+// over TCP to addr. Every other request dials TCP, as before.
+func dialEnvd(ctx context.Context, network, addr string) (net.Conn, error) {
+	var target vsockTarget
+	if targetOf, ok := ctx.Value(envdDialKey{}).(func(context.Context) vsockTarget); ok {
+		target = targetOf(ctx)
+	}
+
+	return dialEnvdVia(ctx, target, network, addr)
+}
+
+// dialEnvdVia dials target's vsock path when it is set, and addr over TCP when
+// it is not or the vsock dial fails.
+func dialEnvdVia(ctx context.Context, target vsockTarget, network, addr string) (net.Conn, error) {
+	if target.path != "" {
+		conn, err := dialVsock(ctx, target.path)
+		// Checked after the dial: not reaped by now means not reaped while
+		// the path was resolved, so the PID was still this Firecracker's.
+		if err == nil && target.reaped != nil && target.reaped() {
+			conn.Close()
+			err = errVsockReaped
+		}
+		if err == nil {
+			return conn, nil
+		}
+		envdVsockFallbackCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", vsockFallbackReason(err))))
+	}
+
+	return envdTCPDialer.DialContext(ctx, network, addr)
+}
+
+// dialVsock connects to envd's guest vsock port through Firecracker's Unix
+// socket: it sends "CONNECT 49983\n" and reads "OK <host port>\n". It takes at most
+// half of the time left to the request's (or ctx's) deadline and at most
+// envdVsockDialMax. The reply is read a byte at a time so no byte of envd's
+// response is consumed.
+func dialVsock(ctx context.Context, path string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, vsockDialBudget(ctx, time.Now()))
+	defer cancel()
+
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", path)
+	if err != nil {
+		return nil, err
+	}
+	if err := handshakeVsock(ctx, conn); err != nil {
+		conn.Close()
+
+		return nil, err
+	}
+
+	return conn, nil
+}
+
+// vsockDialBudget is half the time left at now to the request's (or ctx's)
+// deadline, and at most envdVsockDialMax.
+func vsockDialBudget(ctx context.Context, now time.Time) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline, ok = ctx.Value(envdDeadlineKey{}).(time.Time)
+	}
+	if !ok {
+		return envdVsockDialMax
+	}
+
+	return min(envdVsockDialMax, deadline.Sub(now)/2)
+}
+
+func handshakeVsock(ctx context.Context, conn net.Conn) error {
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(conn, "CONNECT "+strconv.FormatInt(consts.DefaultEnvdServerPort, 10)+"\n"); err != nil {
+		return err
+	}
+
+	reply := make([]byte, 0, envdVsockReplyMax)
+	b := make([]byte, 1)
+	for {
+		if _, err := conn.Read(b); errors.Is(err, io.EOF) {
+			return errVsockRefused
+		} else if err != nil {
+			return err
+		}
+		if b[0] == '\n' {
+			break
+		}
+		if len(reply) == envdVsockReplyMax {
+			return fmt.Errorf("%w: reply longer than %d bytes", errVsockRefused, envdVsockReplyMax)
+		}
+		reply = append(reply, b[0])
+	}
+	if !strings.HasPrefix(string(reply), "OK ") {
+		return fmt.Errorf("%w: %q", errVsockRefused, reply)
+	}
+
+	return conn.SetDeadline(time.Time{})
+}
+
+func vsockFallbackReason(err error) string {
+	switch {
+	case errors.Is(err, errVsockRefused):
+		return "refused"
+	case errors.Is(err, errVsockReaped):
+		return "exited"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
+		return "timeout"
+	default:
+		return "error"
+	}
+}

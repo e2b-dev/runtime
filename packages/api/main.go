@@ -5,7 +5,7 @@ import "github.com/e2b-dev/infra/packages/api/pkg/apiserver"
 var (
 	commitSHA                  string
 	expectedMigrationTimestamp string
-	serviceVersion             = "0.31.0" // x-release-please-version
+	serviceVersion             = "0.32.0" // x-release-please-version
 )
 
 func main() {

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.32.0 (2026-12-09)
+
+
+### Bug Fixes
+
+* **clickhouse:** retry batch inserts that fail before any row is sent (a740a09)
+* **deps:** update module github.com/golang-jwt/jwt/v5 to v5.4.0 (d54eff0)
+* **deps:** update module github.com/launchdarkly/go-server-sdk/v7 to v7.23.1 (040aa84)
+
 ## 0.31.0 (2026-12-03)
 
 

@@ -385,21 +385,47 @@ func (placementWorkerClient) Delete(context.Context, *workerpb.SandboxDeleteRequ
 	return nil, status.Error(codes.NotFound, "no such sandbox")
 }
 
+// Every RPC refuses a caller that is not chain-verified and allow-listed
+// before it reads anything: the service has no orchestrator to read.
 func TestPlacementCaller(t *testing.T) {
 	t.Parallel()
+	hold := placementpb.ExecutionHold_builder{TeamId: uuid.NewString(), SandboxId: "sbx", ExecutionId: uuid.NewString(), OperationId: uuid.NewString(), ExpectedSourceNodeId: "node-a"}.Build()
+	calls := map[string]func(context.Context, placementpb.SandboxPlacementServiceClient) error{
+		"ListNodeExecutions": func(ctx context.Context, c placementpb.SandboxPlacementServiceClient) error {
+			_, err := c.ListNodeExecutions(ctx, placementpb.ListNodeExecutionsRequest_builder{NodeId: "node-a"}.Build())
+
+			return err
+		},
+		"GetSandboxPlacement": func(ctx context.Context, c placementpb.SandboxPlacementServiceClient) error {
+			_, err := c.GetSandboxPlacement(ctx, placementpb.GetSandboxPlacementRequest_builder{TeamId: uuid.NewString(), SandboxId: "sbx", ExpectedExecutionId: uuid.NewString(), ExpectedSourceNodeId: "node-a", TargetNodeId: "node-b"}.Build())
+
+			return err
+		},
+		"HoldExecution": func(ctx context.Context, c placementpb.SandboxPlacementServiceClient) error {
+			_, err := c.HoldExecution(ctx, holdRequest(hold))
+
+			return err
+		},
+		"ResolveExecutionHold": func(ctx context.Context, c placementpb.SandboxPlacementServiceClient) error {
+			_, err := c.ResolveExecutionHold(ctx, resolveRequest(hold, placementpb.ResolutionAction_RESOLUTION_ACTION_RELEASE, ""))
+
+			return err
+		},
+	}
 	for _, peer := range []mtls.Peer{{}, {ID: placementCaller}, {ID: "spiffe://test.internal/ns/platform/sa/client-proxy", ChainVerified: true}} {
-		t.Run(peer.ID+fmt.Sprint(peer.ChainVerified), func(t *testing.T) {
-			t.Parallel()
-			callers, err := mtls.ParseAllowList([]string{placementCaller}, mtls.WithoutWildcards())
-			require.NoError(t, err)
-			client := placementClient(t, NewSandboxPlacementService(nil, callers, nil), peer, nil)
-			_, err = client.GetSandboxPlacement(t.Context(), placementpb.GetSandboxPlacementRequest_builder{TeamId: uuid.NewString(), SandboxId: "sbx", ExpectedExecutionId: uuid.NewString(), ExpectedSourceNodeId: "node-a", TargetNodeId: "node-b"}.Build())
-			expected := codes.Unauthenticated
-			if peer.ChainVerified {
-				expected = codes.PermissionDenied
-			}
-			require.Equal(t, expected, status.Code(err))
-		})
+		for name, call := range calls {
+			t.Run(name+" "+peer.ID+fmt.Sprint(peer.ChainVerified), func(t *testing.T) {
+				t.Parallel()
+				callers, err := mtls.ParseAllowList([]string{placementCaller}, mtls.WithoutWildcards())
+				require.NoError(t, err)
+				client := placementClient(t, NewSandboxPlacementService(nil, callers, nil), peer, nil)
+				expected := codes.Unauthenticated
+				if peer.ChainVerified {
+					expected = codes.PermissionDenied
+				}
+				require.Equal(t, expected, status.Code(call(t.Context(), client)))
+			})
+		}
 	}
 }
 
@@ -563,10 +589,12 @@ func (w *placementWorker) List(context.Context, *emptypb.Empty) (*workerpb.Sandb
 // The node read lists what the node and the store agree is running on it:
 // a stale execution, an ended guest, a record placed elsewhere and a guest
 // without a record are left out, a held record carries its deadline, and a
-// node that cannot be read fails the list.
+// node that cannot be read fails the list. The migration manager's read lists
+// the same executions.
 func TestAdminNodeSandboxes(t *testing.T) {
 	t.Parallel()
-	h, _ := localPlacementHarness(t)
+	h, service := localPlacementHarness(t)
+	client := placementClient(t, service, mtls.Peer{ID: placementCaller, ChainVerified: true}, nil)
 	ctx := t.Context()
 	sbx := h.running(t)
 	stale := h.running(t)
@@ -614,8 +642,27 @@ func TestAdminNodeSandboxes(t *testing.T) {
 	assert.True(t, listed.Items[2].VolumesAttached)
 	assert.Equal(t, legacy.SandboxID, listed.Items[3].SandboxID)
 	assert.Equal(t, "legacy", listed.Items[3].NetworkMode, "a record without a Router placement runs on the legacy network")
+
+	unknown := placementpb.ListNodeExecutionsRequest_builder{NodeId: "node-" + uuid.NewString()}.Build()
+	_, err = client.ListNodeExecutions(ctx, unknown)
+	require.Equal(t, codes.Unavailable, status.Code(err), "before its first node sync the replica cannot tell an unknown node from one it has not seen")
+	h.o.nodesSynced.Store(true)
+	_, err = client.ListNodeExecutions(ctx, unknown)
+	require.Equal(t, codes.NotFound, status.Code(err))
+	executions, err := client.ListNodeExecutions(ctx, placementpb.ListNodeExecutionsRequest_builder{NodeId: h.source.ID}.Build())
+	require.NoError(t, err)
+	require.Len(t, executions.GetExecutions(), len(listed.Items))
+	for i, item := range listed.Items {
+		execution := executions.GetExecutions()[i]
+		assert.Equal(t, item.TeamID.String(), execution.GetTeamId())
+		assert.Equal(t, item.SandboxID, execution.GetSandboxId())
+		assert.Equal(t, item.ExecutionID.String(), execution.GetExecutionId())
+	}
+
 	server.Stop()
 	_, err = h.o.AdminNodeSandboxes(ctx, consts.LocalClusterID, h.source.ID)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrNodeNotFound)
+	_, err = client.ListNodeExecutions(ctx, placementpb.ListNodeExecutionsRequest_builder{NodeId: h.source.ID}.Build())
+	require.Equal(t, codes.Unavailable, status.Code(err), "a node that cannot be read is not an empty node")
 }

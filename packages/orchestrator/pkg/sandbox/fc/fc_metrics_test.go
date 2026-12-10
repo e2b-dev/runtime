@@ -77,3 +77,39 @@ func TestFirecrackerBlockMetricsDecodeZeroQueueEvents(t *testing.T) {
 	assert.Zero(t, m.Block.QueueEventCount)
 	assert.Equal(t, uint64(85), m.Block.RemainingReqsCount)
 }
+
+// The vsock section as Firecracker writes it, with the fields we do not export,
+// so the fixture fails if the json tag drifts.
+const fcVsockMetricsLine = `{
+  "vsock": {
+    "activate_fails": 0,
+    "rx_queue_event_count": 12,
+    "tx_queue_event_count": 4096,
+    "rx_bytes_count": 2048,
+    "tx_bytes_count": 81920,
+    "conns_added": 3,
+    "conns_killed": 0,
+    "tx_rate_limiter_throttled": 86
+  }
+}`
+
+func TestFirecrackerVsockMetricsDecode(t *testing.T) {
+	t.Parallel()
+
+	var m firecrackerMetrics
+	require.NoError(t, json.Unmarshal([]byte(fcVsockMetricsLine), &m))
+
+	assert.Equal(t, firecrackerVsockMetrics{TxRateLimiterThrottled: 86}, m.Vsock)
+}
+
+// Releases without the vsock rate limiter, or VMs without the device, omit it.
+func TestFirecrackerVsockMetricsDecodeAbsent(t *testing.T) {
+	t.Parallel()
+
+	var m firecrackerMetrics
+	require.NoError(t, json.Unmarshal([]byte(`{"vsock":{"conns_added":1}}`), &m))
+	assert.Zero(t, m.Vsock.TxRateLimiterThrottled)
+
+	require.NoError(t, json.Unmarshal([]byte(`{"block":{"read_count":1}}`), &m))
+	assert.Zero(t, m.Vsock.TxRateLimiterThrottled)
+}

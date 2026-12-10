@@ -40,8 +40,8 @@ type APIError = apierrors.APIError
 type Service interface {
 	ValidateAPIKey(ctx context.Context, ginCtx *gin.Context, apiKey string) (*types.Team, *APIError)
 	LookupAPIKey(ctx context.Context, apiKey string) (*types.Team, *APIError)
-	ValidateAuthProviderToken(ctx context.Context, ginCtx *gin.Context, token string) (uuid.UUID, *APIError)
-	ValidateAuthProviderTeam(ctx context.Context, ginCtx *gin.Context, teamID string) (*types.Team, *APIError)
+	LookupAuthProviderUser(ctx context.Context, token string) (uuid.UUID, *APIError)
+	LookupAuthProviderTeam(ctx context.Context, userID uuid.UUID, teamID string) (*types.Team, *APIError)
 	GetTeamByID(ctx context.Context, teamID uuid.UUID) (*types.Team, error)
 	GetTeamByIDIncludingBanned(ctx context.Context, teamID uuid.UUID) (*types.Team, error)
 	InvalidateTeamMemberCache(ctx context.Context, userID uuid.UUID, teamID string)
@@ -174,13 +174,13 @@ func (s *AuthService) GetTeamByIDIncludingBanned(ctx context.Context, teamID uui
 	return team, err
 }
 
-// ValidateAuthProviderToken verifies a JWT against the configured auth provider and resolves an internal user ID.
+// LookupAuthProviderUser verifies a JWT against the configured auth provider and resolves an internal user ID.
 //
 // When no auth provider verifier is configured (AUTH_PROVIDER_CONFIG is unset),
 // every token is denied with 401. This makes "no auth provider" a valid
 // configuration: API key flows keep working, but JWT-based
 // flows are universally rejected.
-func (s *AuthService) ValidateAuthProviderToken(ctx context.Context, ginCtx *gin.Context, token string) (uuid.UUID, *APIError) {
+func (s *AuthService) LookupAuthProviderUser(ctx context.Context, token string) (uuid.UUID, *APIError) {
 	if s.authProviderVerifier == nil {
 		return uuid.UUID{}, &APIError{
 			Err:       errors.New("auth provider is not configured"),
@@ -189,46 +189,42 @@ func (s *AuthService) ValidateAuthProviderToken(ctx context.Context, ginCtx *gin
 		}
 	}
 
-	return s.validateJWTWithProvider(ctx, ginCtx, s.authProviderVerifier, token, "auth provider")
-}
-
-func (s *AuthService) validateJWTWithProvider(ctx context.Context, ginCtx *gin.Context, v *auth.LinkedOIDCVerifier, token string, tokenSource string) (uuid.UUID, *APIError) {
-	userID, _, err := v.Verify(ctx, token)
+	userID, _, err := s.authProviderVerifier.Verify(ctx, token)
 	if err != nil {
-		return uuid.UUID{}, &APIError{
-			Err:       err,
-			ClientMsg: "Backend authentication failed",
-			Code:      http.StatusUnauthorized,
-		}
+		return uuid.UUID{}, providerTokenError(err)
 	}
 
 	if userID == uuid.Nil {
 		return uuid.UUID{}, &APIError{
-			Err:       fmt.Errorf("%s token user claim is missing or is not an internal UUID", tokenSource),
+			Err:       errors.New("auth provider token user claim is missing or is not an internal UUID"),
 			ClientMsg: "Backend authentication failed",
 			Code:      http.StatusUnauthorized,
 		}
 	}
 
-	//nolint:contextcheck // We use the gin request context to set attributes on the parent span.
-	telemetry.SetAttributes(ginCtx.Request.Context(),
-		telemetry.WithUserID(userID.String()),
-	)
-
 	return userID, nil
 }
 
-// ValidateAuthProviderTeam extracts the user ID from the gin context and fetches the team via cache + store.
-func (s *AuthService) ValidateAuthProviderTeam(ctx context.Context, ginCtx *gin.Context, teamID string) (*types.Team, *APIError) {
-	userID, ok := auth.GetUserID(ginCtx)
-	if !ok {
-		return nil, &APIError{
-			Err:       errors.New("user ID has invalid type"),
-			ClientMsg: "Backend authentication failed",
+// providerTokenError answers a token that verified but whose identity could
+// not be read as 500; any other verification failure is 401.
+func providerTokenError(err error) *APIError {
+	if errors.Is(err, errIdentityLookupFailed) {
+		return &APIError{
+			Err:       err,
+			ClientMsg: "Cannot verify the auth provider token, please try again",
 			Code:      http.StatusInternalServerError,
 		}
 	}
 
+	return &APIError{
+		Err:       err,
+		ClientMsg: "Backend authentication failed",
+		Code:      http.StatusUnauthorized,
+	}
+}
+
+// LookupAuthProviderTeam fetches the team a user is a member of via cache + store.
+func (s *AuthService) LookupAuthProviderTeam(ctx context.Context, userID uuid.UUID, teamID string) (*types.Team, *APIError) {
 	// The header may carry the public project ID; key the cache on the UUID so
 	// membership invalidation, which is keyed by UUID, evicts every spelling.
 	parsedTeamID, err := id.ParseTeamID(teamID)
@@ -255,18 +251,20 @@ func (s *AuthService) ValidateAuthProviderTeam(ctx context.Context, ginCtx *gin.
 			}
 		}
 
+		if dberrors.IsNotFoundError(err) {
+			return nil, &APIError{
+				Err:       fmt.Errorf("failed getting team: %w", err),
+				ClientMsg: "Backend authentication failed",
+				Code:      http.StatusUnauthorized,
+			}
+		}
+
 		return nil, &APIError{
 			Err:       fmt.Errorf("failed getting team: %w", err),
-			ClientMsg: "Backend authentication failed",
-			Code:      http.StatusUnauthorized,
+			ClientMsg: "Cannot verify the team membership, please try again",
+			Code:      http.StatusInternalServerError,
 		}
 	}
-
-	//nolint:contextcheck // We use the gin request context to set attributes on the parent span.
-	telemetry.SetAttributes(ginCtx.Request.Context(),
-		telemetry.WithUserID(userID.String()),
-		telemetry.WithTeamID(result.TeamID()),
-	)
 
 	return result, nil
 }

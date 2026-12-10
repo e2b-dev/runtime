@@ -1,0 +1,51 @@
+package handlers
+
+import (
+	"context"
+
+	"github.com/e2b-dev/infra/packages/api/pkg/identity"
+	"github.com/e2b-dev/infra/packages/auth/pkg/types"
+)
+
+// IdentityService serves identity.Service with the REST security schemes'
+// lookups.
+type IdentityService struct {
+	store *APIStore
+}
+
+var _ identity.Service = IdentityService{}
+
+func NewIdentityService(store *APIStore) IdentityService {
+	return IdentityService{store: store}
+}
+
+func (s IdentityService) ResolveAPIKey(ctx context.Context, key string) (identity.Team, error) {
+	team, apiErr := s.store.authService.LookupAPIKey(ctx, key)
+	if apiErr != nil {
+		return identity.Team{}, apiErr
+	}
+
+	return identityTeam(team), nil
+}
+
+func (s IdentityService) ResolveUser(ctx context.Context, token, teamID string) (identity.User, error) {
+	userID, apiErr := s.store.authService.LookupAuthProviderUser(ctx, token)
+	if apiErr != nil {
+		return identity.User{}, apiErr
+	}
+	team, apiErr := s.store.authService.LookupAuthProviderTeam(ctx, userID, teamID)
+	if apiErr != nil {
+		return identity.User{}, apiErr
+	}
+
+	return identity.User{ID: userID, Team: identityTeam(team), ReadOnly: team.ReadOnly()}, nil
+}
+
+func identityTeam(team *types.Team) identity.Team {
+	result := identity.Team{ID: team.ID, Blocked: team.IsBlocked}
+	if team.IsBlocked && team.BlockedReason != nil {
+		result.BlockedReason = *team.BlockedReason
+	}
+
+	return result
+}
