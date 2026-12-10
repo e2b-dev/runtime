@@ -54,3 +54,14 @@ func TestGuestResetFlagsFallbackOffWithoutTheirVariable(t *testing.T) {
 		require.False(t, flag.Fallback(), key)
 	}
 }
+
+// The filesystem-only checkpoint stays refused unless an operator opts in:
+// without LaunchDarkly the variable is the only way to turn it on.
+func TestFilesystemOnlyCheckpointFallbackOffWithoutItsVariable(t *testing.T) {
+	t.Parallel()
+
+	if _, set := os.LookupEnv("FILESYSTEM_ONLY_CHECKPOINT"); set {
+		t.Skip("FILESYSTEM_ONLY_CHECKPOINT is set in the test environment")
+	}
+	require.False(t, FilesystemOnlyCheckpointFlag.Fallback())
+}
