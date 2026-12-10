@@ -649,6 +649,45 @@ func TestReserve_WaiterOnAnotherStoreGetsStartedSandbox(t *testing.T) {
 	assert.True(t, sbx.EndTime.Equal(got.EndTime), "end time %s, got %s", sbx.EndTime, got.EndTime)
 }
 
+// TestReserve_LeaderLeftLetsWaiterRecontend proves the #3686 fix at the store
+// layer: when the leader publishes a failure wrapping ErrReservationLeaderLeft
+// (its own context was cut), a joined waiter decodes the sentinel rather than a
+// terminal failure, and — the pending entry cleared — a fresh Reserve wins the
+// reservation again, so the waiter can become the new leader.
+func TestReserve_LeaderLeftLetsWaiterRecontend(t *testing.T) {
+	t.Parallel()
+
+	client := redis_utils.SetupInstance(t)
+	starter, _ := newRedisStore(t, client)
+	joiner, _ := newRedisStore(t, client)
+
+	teamID, sandboxID := uuid.New(), "leader-left-sandbox"
+
+	finishStart, _, err := starter.Reserve(t.Context(), teamID, sandboxID, 10)
+	require.NoError(t, err)
+	require.NotNil(t, finishStart, "the first reserve owns the start")
+
+	_, waitForStart, err := joiner.Reserve(t.Context(), teamID, sandboxID, 10)
+	require.NoError(t, err)
+	require.NotNil(t, waitForStart, "a reserve of a pending start joins it")
+
+	// The leader gives up only because its own context was cut.
+	finishStart(Sandbox{}, fmt.Errorf("%w: placement timed out", ErrReservationLeaderLeft))
+
+	// The waiter decodes the re-contend sentinel across the store boundary,
+	// not a terminal failure.
+	_, waitErr := waitForStart(t.Context())
+	require.Error(t, waitErr)
+	require.ErrorIs(t, waitErr, ErrReservationLeaderLeft)
+
+	// Re-contending wins the reservation (the pending entry was cleared): the
+	// waiter becomes the new leader rather than inheriting the cut.
+	finishStart2, waitForStart2, err := joiner.Reserve(t.Context(), teamID, sandboxID, 10)
+	require.NoError(t, err)
+	require.NotNil(t, finishStart2, "re-contend should win the reservation")
+	require.Nil(t, waitForStart2)
+}
+
 func TestReserve_WaiterGetsStartAPIErrorPromptly(t *testing.T) {
 	t.Parallel()
 

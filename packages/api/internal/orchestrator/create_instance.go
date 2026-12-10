@@ -276,6 +276,12 @@ const (
 	resumePublishMargin    = 5 * time.Second
 )
 
+// maxReserveRecontend bounds how many times a joined waiter re-contends for the
+// start reservation after the leader left before completing (its own context
+// was cancelled). Each re-contend requires a leader to have released, so a small
+// bound covers the common hand-off while preventing a retry storm.
+const maxReserveRecontend = 2
+
 // CreateOption adjusts one CreateSandbox call.
 type CreateOption func(*createOptions)
 
@@ -378,7 +384,7 @@ func (o *Orchestrator) CreateSandbox(
 			break
 		}
 
-		joinedSbx, joinErr, retry := o.joinStart(ctx, team, sandboxID, timeout, demandFilesystemBoot, opts, waitForStart, attempt == 0)
+		joinedSbx, joinErr, retry := o.joinStart(ctx, team, sandboxID, timeout, demandFilesystemBoot, opts, waitForStart, attempt == 0, attempt < maxReserveRecontend)
 		if retry {
 			continue
 		}
@@ -408,7 +414,16 @@ func (o *Orchestrator) CreateSandbox(
 		// Don't change this handling
 		// https://go.dev/play/p/4oy02s7BDMc
 		if apiErr != nil {
-			finishStart(sbx, publishedStartError(apiErr, opts))
+			// A failure caused only by this leader's own context ending (client
+			// disconnect or deadline) says nothing about whether the sandbox can
+			// start. Publish it wrapped as ErrReservationLeaderLeft so a joined
+			// waiter with a live context re-contends instead of inheriting the
+			// cut; the caller still gets the original apiErr.
+			published := publishedStartError(apiErr, opts)
+			if ctx.Err() != nil {
+				published = fmt.Errorf("%w: %w", sandbox.ErrReservationLeaderLeft, published)
+			}
+			finishStart(sbx, published)
 		} else {
 			finishStart(sbx, nil)
 		}
