@@ -1613,10 +1613,15 @@ user errors). Setting `E2B_TLS_REGISTRY_PROXY_CLIENT_MODE=on` enables mutual TLS
 identity (`E2B_TLS_REGISTRY_PROXY_EXPECT`) and DNS name (`E2B_TLS_REGISTRY_PROXY_SERVER_NAME`),
 while TLS to the upstream registry remains end-to-end inside the tunnel.
 
-A base-image layer whose download breaks partway through fails the build as a user error that names
-the layer and its size and asks for a retry; the raw cause is logged. When the registry proxy is
-configured, the same failure stays an internal error, because the proxy can be the cause.
-Cancellations and timeouts keep their own classification.
+Base-image pulls, direct or through the Docker Hub mirror, resume interrupted registry blob
+downloads, including redirects, when the server gave a `Content-Length`. The client requests the
+remaining bytes with a `Range` header. If the server does not honor the range, it reads the full
+response and skips the bytes already delivered. It gives up after four requests in a row that
+deliver no new bytes. The registry client verifies the blob digest over the complete stream. A layer
+whose download fails after retries produces a user error that names the layer and its size and asks
+for a retry; the raw cause is logged. When the registry proxy is configured, the same failure stays
+an internal error, because the proxy can be the cause. Cancellations and timeouts keep their own
+classification.
 
 A build FROM a template follows the guest profile that claims the parent's guest OS attribute
 (`pkg/sandbox/guest`; the default profile is the Linux guest and changes nothing). A profile's

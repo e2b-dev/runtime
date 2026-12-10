@@ -272,10 +272,13 @@ func (p *Puller) Pull(ctx context.Context, tag string, registry *templatemanager
 	}
 
 	// Build options
-	opts := []remote.Option{remote.WithPlatform(platform), remote.WithContext(ctx)}
+	opts := []remote.Option{
+		remote.WithPlatform(platform),
+		remote.WithContext(ctx),
+		remote.WithTransport(NewResumingTransport(p.transport)),
+	}
 	var authHTTPClient *http.Client
 	if p.transport != nil {
-		opts = append(opts, remote.WithTransport(p.transport))
 		authHTTPClient = &http.Client{Transport: p.transport}
 	}
 

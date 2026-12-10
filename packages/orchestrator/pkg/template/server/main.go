@@ -128,7 +128,7 @@ func New(
 	}()
 
 	proxyTransport := oci.NewPuller(nil, pullerOpts...).Transport()
-	dockerhubRepository, err := dockerhub.GetRemoteRepository(ctx, dockerhub.WithTransport(proxyTransport))
+	dockerhubRepository, err := dockerhub.GetRemoteRepository(ctx, dockerhub.WithTransport(oci.NewResumingTransport(proxyTransport)))
 	if err != nil {
 		return nil, fmt.Errorf("error getting docker remote repository provider: %w", err)
 	}
