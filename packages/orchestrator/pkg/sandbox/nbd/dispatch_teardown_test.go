@@ -61,6 +61,16 @@ func TestIsExpectedTeardownError(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "closed pipe",
+			err:  io.ErrClosedPipe,
+			want: true,
+		},
+		{
+			name: "closed pipe wrapped",
+			err:  fmt.Errorf("write response: %w", io.ErrClosedPipe),
+			want: true,
+		},
+		{
 			name: "real backend error must stay Error",
 			err:  errors.New("backing store returned corrupt block"),
 			want: false,

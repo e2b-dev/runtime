@@ -389,13 +389,15 @@ func (d *Dispatch) Handle(ctx context.Context) error {
 // sandbox shutting down rather than a genuine backend or socket failure. When a
 // VM exits, in-flight commands observe the cancelled dispatch context
 // (context.Canceled / context.DeadlineExceeded) and the reply socket is closed
-// under us (net.ErrClosed, or EPIPE / "broken pipe" on a half-closed pipe).
+// under us (net.ErrClosed, io.ErrClosedPipe, or EPIPE / "broken pipe" on a
+// half-closed pipe).
 // These are expected during teardown; logging them at Error drowns out the real
 // backend failures that Error is meant to surface.
 func isExpectedTeardownError(err error) bool {
 	return errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, io.ErrClosedPipe) ||
 		errors.Is(err, syscall.EPIPE)
 }
 
