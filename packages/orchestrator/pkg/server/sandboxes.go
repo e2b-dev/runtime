@@ -2426,6 +2426,39 @@ func (s *Server) sandboxAlreadyRunning(ctx context.Context, sandboxID, execution
 	return status.Errorf(codes.AlreadyExists, "sandbox '%s' is already running on this node: %s", sandboxID, cause)
 }
 
+// isExpectedPostCrashFlushError reports whether a sandbox Close error is only
+// the expected consequence of flushing an NBD device whose VM has already
+// exited. After a crash or OOM-kill the device is in error state, so the rootfs
+// flush (fsync + BLKFLSBUF on /dev/nbdX) returns EIO or ENXIO; the VM is gone,
+// so at the post-exit cleanup these are noise, not failures.
+//
+// cleanup.Run joins every failed step with errors.Join, so errors.Is alone
+// would match if any one step hit EIO and hide the others. Every joined error
+// must be EIO/ENXIO for the whole error to count as expected.
+func isExpectedPostCrashFlushError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		errs := joined.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+
+		for _, inner := range errs {
+			if !isExpectedPostCrashFlushError(inner) {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	return errors.Is(err, syscall.EIO) || errors.Is(err, syscall.ENXIO)
+}
+
 // setupSandboxLifecycle starts the goroutine that waits for the sandbox to end
 // and tears it down. releaseTemplate lifts this sandbox's pin on its template;
 // it runs after the sandbox is closed, on every ending (kill, pause, checkpoint
@@ -2465,7 +2498,16 @@ func (s *Server) setupSandboxLifecycle(ctx context.Context, sbx *sandbox.Sandbox
 
 		cleanupErr := sbx.Close(ctx)
 		if cleanupErr != nil {
-			sbxlogger.I(sbx).Error(ctx, "failed to cleanup sandbox, will remove from cache", zap.Error(cleanupErr))
+			if isExpectedPostCrashFlushError(cleanupErr) {
+				// After a VM crash / OOM-kill the NBD device is in error state, so
+				// Close's flush of /dev/nbdX returns EIO or ENXIO. The VM already
+				// exited, so nothing is lost here. Pause/snapshot calls Close from
+				// Sandbox.Shutdown and returns its error to the caller, so a real
+				// EIO there still fails the pause.
+				sbxlogger.I(sbx).Warn(ctx, "sandbox device flush failed after VM exit (expected, ignoring)", zap.Error(cleanupErr))
+			} else {
+				sbxlogger.I(sbx).Error(ctx, "failed to cleanup sandbox, will remove from cache", zap.Error(cleanupErr))
+			}
 		}
 
 		closeErr := s.proxy.RemoveFromPool(sbx.LifecycleID)
