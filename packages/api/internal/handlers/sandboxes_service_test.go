@@ -469,9 +469,42 @@ func TestSandboxesCreate(t *testing.T) {
 
 		_, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: ref})
 		require.NoError(t, err)
-		assert.Equal(t, sandbox.SandboxTimeoutDefault, start.timeout)
+		assert.Equal(t, sandbox.SandboxTimeoutDefaultV2, start.timeout)
 		assert.Nil(t, start.data.Metadata)
 		assert.Nil(t, start.data.EnvVars)
+		assert.False(t, start.data.AutoPause)
+		assert.Nil(t, start.data.PausedTTL)
+	})
+
+	t.Run("the pause options reach the start", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, ref := f.creatable(t)
+
+		_, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{
+			TemplateID:      ref,
+			AutoPause:       new(true),
+			AutoResume:      new(true),
+			PausedRetention: new(2 * time.Hour),
+		})
+		require.NoError(t, err)
+		assert.True(t, start.data.AutoPause)
+		require.NotNil(t, start.data.AutoResume)
+		assert.Equal(t, new(2*time.Hour), start.data.PausedTTL)
+	})
+
+	t.Run("an option the REST API refuses is refused", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		start, _, ref := f.creatable(t)
+
+		_, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: ref, AutoPauseMemory: new(false)})
+		apiErr, ok := errors.AsType[*api.APIError](err)
+		require.True(t, ok, "%T: %v", err, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+		assert.Zero(t, start.calls)
 	})
 
 	t.Run("a project's localhost forwarding default applies when the control flag targets the team", func(t *testing.T) {
@@ -545,6 +578,28 @@ func TestSandboxesCreateKey(t *testing.T) {
 		assert.True(t, first.EndTime.Equal(retry.EndTime), "%s != %s", first.EndTime, retry.EndTime)
 		first.EndTime, retry.EndTime = time.Time{}, time.Time{}
 		assert.Equal(t, first, retry)
+		assert.Equal(t, int32(1), f.storage.adds.Load())
+	})
+
+	t.Run("a retry with the key and request matches after the project's defaults change", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		ref, _ := f.startable(t)
+		service := NewSandboxesService(f.api)
+		req := sandboxes.CreateSandboxRequest{Key: "start-1", TemplateID: ref}
+
+		first, err := service.Create(t.Context(), f.teamID, req)
+		require.NoError(t, err)
+		require.NoError(t, f.db.SqlcClient.TestsRawSQL(t.Context(), "INSERT INTO projection.project_settings (project_id, revision, sandbox_default_expose_localhost_ports) VALUES ($1, 1, false)", f.teamID))
+		require.NoError(t, f.api.authService.InvalidateTeamCache(t.Context(), f.teamID))
+		team, err := f.api.authService.GetTeamByIDIncludingBanned(t.Context(), f.teamID)
+		require.NoError(t, err)
+		require.NotNil(t, team.ProjectSettings.SandboxSettings.DefaultExposeLocalhostPorts, "the retry must see the new default")
+
+		retry, err := service.Create(t.Context(), f.teamID, req)
+		require.NoError(t, err)
+		assert.Equal(t, first.SandboxID, retry.SandboxID)
 		assert.Equal(t, int32(1), f.storage.adds.Load())
 	})
 

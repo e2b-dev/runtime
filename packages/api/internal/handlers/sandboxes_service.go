@@ -78,7 +78,7 @@ func (s SandboxesService) Create(ctx context.Context, teamID uuid.UUID, req sand
 
 		return sbx, asError(ctx, apiErr)
 	}
-	sbx, apiErr := idempotency.Run(ctx, s.store.redisClient, s.store.featureFlags, teamID.String(), req.Key, createFingerprint(team, req, false), func() (sandboxes.Sandbox, *api.APIError) {
+	sbx, apiErr := idempotency.Run(ctx, s.store.redisClient, s.store.featureFlags, teamID.String(), req.Key, req, func() (sandboxes.Sandbox, *api.APIError) {
 		sbx, apiErr := s.create(ctx, team, req)
 
 		return sbx, withCause(ctx, apiErr)
@@ -92,20 +92,7 @@ func createReplayMarkers(teamID uuid.UUID) []error {
 }
 
 func (s SandboxesService) create(ctx context.Context, team *types.Team, req sandboxes.CreateSandboxRequest) (sandboxes.Sandbox, *api.APIError) {
-	params := createSandboxParams{NewSandbox: api.NewSandbox{TemplateID: req.TemplateID, AllowInternetAccess: req.AllowInternetAccess}}
-	if req.AllowPublicTraffic != nil {
-		params.Network = &api.SandboxNetworkConfig{AllowPublicTraffic: req.AllowPublicTraffic}
-	}
-	if req.Timeout > 0 {
-		params.Timeout = new(int32(req.Timeout / time.Second))
-	}
-	if len(req.Metadata) > 0 {
-		params.Metadata = new(api.SandboxMetadata(req.Metadata))
-	}
-	if len(req.EnvVars) > 0 {
-		params.EnvVars = new(api.EnvVars(req.EnvVars))
-	}
-	sbx, apiErr := s.store.startNewSandbox(ctx, team, params)
+	sbx, apiErr := s.store.startNewSandbox(ctx, team, mapCreateParams(req))
 	if apiErr != nil {
 		return sandboxes.Sandbox{}, apiErr
 	}
@@ -233,6 +220,9 @@ func sandboxResult(sbx *api.Sandbox) sandboxes.Sandbox {
 		TrafficAccessToken: sharedUtils.FromPtr(sbx.TrafficAccessToken),
 		Domain:             sharedUtils.FromPtr(sbx.Domain),
 		State:              sandboxes.StateRunning,
+		Alias:              sharedUtils.FromPtr(sbx.Alias),
+		CPUCount:           sharedUtils.FromPtr(sbx.CpuCount),
+		MemoryMB:           sharedUtils.FromPtr(sbx.MemoryMB),
 	}
 }
 

@@ -72,6 +72,55 @@ type CreateSandboxRequest struct {
 	// AllowInternetAccess and AllowPublicTraffic are nil for the REST default.
 	AllowInternetAccess *bool
 	AllowPublicTraffic  *bool
+	CPUCount            *int32
+	MemoryMB            *int32
+	AutoPause           *bool
+	AutoPauseMemory     *bool
+	AutoResume          *bool
+	PausedRetention     *time.Duration
+	Network             *Network
+	IAMTokens           map[string]IAMToken
+	VolumeMounts        []VolumeMount
+}
+
+// Network has no AllowPublicTraffic: it is CreateSandboxRequest.AllowPublicTraffic.
+type Network struct {
+	AllowOut        []string
+	DenyOut         []string
+	Rules           map[string][]NetworkRule
+	EgressProxy     *EgressProxy
+	HTTPSPorts      []uint32
+	MaskRequestHost *string
+	// DNSServers is nil to allow the default nameserver; empty allows none.
+	DNSServers           *[]string
+	ExposeLocalhostPorts *bool
+}
+
+type NetworkRule struct {
+	TransformHeaders map[string]string
+}
+
+type EgressProxy struct {
+	Address  string
+	Username *string
+	Password *string
+	TLS      *EgressProxyTLS
+}
+
+type EgressProxyTLS struct {
+	Enabled    bool
+	ServerName *string
+	CACert     *string
+}
+
+type IAMToken struct {
+	Audience  string
+	TokenType string
+}
+
+type VolumeMount struct {
+	Name string
+	Path string
 }
 
 // Sandbox is a created, read or resumed sandbox. A field the REST API leaves
@@ -86,6 +135,9 @@ type Sandbox struct {
 	State              State
 	EndTime            time.Time
 	Metadata           map[string]string
+	Alias              string
+	CPUCount           int32
+	MemoryMB           int32
 }
 
 type State string
