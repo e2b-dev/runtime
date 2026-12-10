@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,10 +26,12 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
+	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/dockerhub"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -231,6 +234,18 @@ func TestResumingTransportStopsWhenRequestIsCancelled(t *testing.T) {
 func TestPullResumesInterruptedLayer(t *testing.T) {
 	t.Parallel()
 
+	for _, resume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("resume=%t", resume), func(t *testing.T) {
+			t.Parallel()
+
+			testPullResumesInterruptedLayer(t, resume)
+		})
+	}
+}
+
+func testPullResumesInterruptedLayer(t *testing.T, resume bool) {
+	t.Helper()
+
 	blob := randomBlob(t)
 	var layerTar bytes.Buffer
 	tw := tar.NewWriter(&layerTar)
@@ -269,9 +284,21 @@ func TestPullResumesInterruptedLayer(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, remote.Write(ref, image))
 
-	img, err := NewPuller(dockerhub.NewNoopRemoteRepository()).Pull(t.Context(), imageRef, nil)
+	source := ldtestdata.DataSource()
+	source.Update(source.Flag(featureflags.BaseImageLayerDownloadResumeFlag.Key()).VariationForAll(resume))
+	flags, err := featureflags.NewClientWithDatasource(source)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
+
+	img, err := NewPuller(dockerhub.NewNoopRemoteRepository(), WithFeatureFlags(flags)).Pull(t.Context(), imageRef, nil)
 	require.NoError(t, err)
 	dirs, err := createExport(t.Context(), logger.NewNopLogger(), img, t.TempDir())
+	if !resume {
+		_, ok := errors.AsType[*LayerDownloadError](err)
+		assert.True(t, ok, "LayerDownloadError in %v", err)
+
+		return
+	}
 	require.NoError(t, err)
 	require.Len(t, dirs, 1)
 

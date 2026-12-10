@@ -1623,6 +1623,10 @@ for a retry; the raw cause is logged. When the registry proxy is configured, the
 an internal error, because the proxy can be the cause. Cancellations and timeouts keep their own
 classification.
 
+The `base-image-layer-download-resume` flag defaults to `true`. To disable resuming, configure
+LaunchDarkly to serve `false`. Direct pulls read the flag for each pull. The Docker Hub mirror path
+reads it once at startup, so a change there takes effect after a restart.
+
 A build FROM a template follows the guest profile that claims the parent's guest OS attribute
 (`pkg/sandbox/guest`; the default profile is the Linux guest and changes nothing). A profile's
 `TemplateBuild` can render the recipe steps into its own guest commands, skip phases (user,

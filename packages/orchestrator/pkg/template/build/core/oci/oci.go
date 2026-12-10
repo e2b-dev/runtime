@@ -31,6 +31,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/filesystem"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/dockerhub"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	templatemanager "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/mtls"
@@ -152,6 +153,7 @@ func wrapImagePullError(ctx context.Context, err error, imageRef string) error {
 type Puller struct {
 	dockerhubRepository dockerhub.RemoteRepository
 	transport           http.RoundTripper
+	featureFlags        *featureflags.Client
 }
 
 type PullerOption func(*Puller)
@@ -221,6 +223,12 @@ func WithProxy(proxyURL *url.URL, hop mtls.ClientConfig) PullerOption {
 	return WithTransport(NewProxyTransport(proxyURL, hop))
 }
 
+// WithFeatureFlags lets direct pulls evaluate the resume flag. Without a
+// client, direct pulls still resume interrupted layer downloads.
+func WithFeatureFlags(ff *featureflags.Client) PullerOption {
+	return func(p *Puller) { p.featureFlags = ff }
+}
+
 func NewPuller(dockerhubRepository dockerhub.RemoteRepository, opts ...PullerOption) *Puller {
 	p := &Puller{dockerhubRepository: dockerhubRepository}
 	for _, opt := range opts {
@@ -271,11 +279,15 @@ func (p *Puller) Pull(ctx context.Context, tag string, registry *templatemanager
 		return img, nil
 	}
 
+	transport := p.transport
+	if p.featureFlags == nil || p.featureFlags.BoolFlag(ctx, featureflags.BaseImageLayerDownloadResumeFlag) {
+		transport = NewResumingTransport(p.transport)
+	}
+
 	// Build options
-	opts := []remote.Option{
-		remote.WithPlatform(platform),
-		remote.WithContext(ctx),
-		remote.WithTransport(NewResumingTransport(p.transport)),
+	opts := []remote.Option{remote.WithPlatform(platform), remote.WithContext(ctx)}
+	if transport != nil {
+		opts = append(opts, remote.WithTransport(transport))
 	}
 	var authHTTPClient *http.Client
 	if p.transport != nil {

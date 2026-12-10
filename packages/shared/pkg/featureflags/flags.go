@@ -1058,6 +1058,10 @@ var (
 	// BuildBaseRootfsSizeLimitMB is the maximum size of the base rootfs filesystem created from the OCI image, in MB.
 	BuildBaseRootfsSizeLimitMB = NewIntFlag("build-base-rootfs-size-limit-mb", 25000)
 
+	// BaseImageLayerDownloadResumeFlag controls whether base image pulls resume
+	// interrupted layer downloads. The Docker Hub mirror reads it at startup.
+	BaseImageLayerDownloadResumeFlag = NewBoolFlag("base-image-layer-download-resume", true)
+
 	// ClientProxyResumeParkingBudgetMs gates the retries of one resume
 	// flight, counted from its first retryable failure and read when the
 	// flight is created: no retry starts past it, an attempt under way keeps

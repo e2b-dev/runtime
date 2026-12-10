@@ -128,7 +128,13 @@ func New(
 	}()
 
 	proxyTransport := oci.NewPuller(nil, pullerOpts...).Transport()
-	dockerhubRepository, err := dockerhub.GetRemoteRepository(ctx, dockerhub.WithTransport(oci.NewResumingTransport(proxyTransport)))
+	// The mirror repository keeps this transport, so a change of the flag takes
+	// effect only after a restart.
+	mirrorTransport := proxyTransport
+	if featureFlags.BoolFlag(ctx, featureflags.BaseImageLayerDownloadResumeFlag) {
+		mirrorTransport = oci.NewResumingTransport(proxyTransport)
+	}
+	dockerhubRepository, err := dockerhub.GetRemoteRepository(ctx, dockerhub.WithTransport(mirrorTransport))
 	if err != nil {
 		return nil, fmt.Errorf("error getting docker remote repository provider: %w", err)
 	}
@@ -147,7 +153,7 @@ func New(
 		sandboxFactory,
 		templatePersistence,
 		buildPersistence,
-		oci.NewPuller(dockerhubRepository, oci.WithTransport(proxyTransport)),
+		oci.NewPuller(dockerhubRepository, oci.WithTransport(proxyTransport), oci.WithFeatureFlags(featureFlags)),
 		proxy,
 		sandboxFactory.Sandboxes,
 		templateCache,
