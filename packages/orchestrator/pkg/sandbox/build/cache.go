@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jellydator/ttlcache/v3"
@@ -60,6 +61,13 @@ type DiffStore struct {
 	// live entry depends on — e.g. the memfile diff whose DedupedMemfdCache is
 	// also serving an in-flight provisional resume.
 	pinned sync.Map // map[DiffStoreKey]struct{}
+
+	// maxParallelReadSegments caches MaxParallelBuildReadSegments for the
+	// fault-serving read path: File.readAt runs once per page fault, and
+	// evaluating the flag there (LD context construction, allocations, event
+	// bookkeeping) is measurable against a 4KiB read. Start follows the flag
+	// and refreshes this value on every change, so tuning stays live.
+	maxParallelReadSegments atomic.Int32
 }
 
 func NewDiffStore(
@@ -85,6 +93,12 @@ func NewDiffStore(
 		flags:     flags,
 		pdSizes:   make(map[DiffStoreKey]*deleteDiff),
 		pdDelay:   delay,
+	}
+	ds.maxParallelReadSegments.Store(int32(featureflags.MaxParallelBuildReadSegments.Fallback()))
+	if flags != nil {
+		// Evaluate once up front so a store read before (or without) Start
+		// sees the flag, not just the fallback; Start keeps it current.
+		ds.maxParallelReadSegments.Store(int32(flags.IntFlag(context.Background(), featureflags.MaxParallelBuildReadSegments)))
 	}
 
 	cache.OnEviction(func(ctx context.Context, _ ttlcache.EvictionReason, item *ttlcache.Item[DiffStoreKey, Diff]) {
@@ -134,6 +148,42 @@ func (s *DiffStore) Start(ctx context.Context) {
 
 	go s.cache.Start()
 	go s.startDiskSpaceEviction(ctx, s.config, s.flags)
+	go s.followMaxParallelReadSegments(ctx)
+}
+
+// followMaxParallelReadSegments keeps the cached MaxParallelBuildReadSegments
+// value current without ever evaluating the flag on the read hot path. It
+// re-reads the flag once up front (a change made before the watch began sends
+// no event) and again on every change, until ctx ends. A nil flag client —
+// only tests construct a store this way — leaves the fallback in place.
+func (s *DiffStore) followMaxParallelReadSegments(ctx context.Context) {
+	if s.flags == nil {
+		return
+	}
+
+	changes, stop := s.flags.WatchFlag(featureflags.MaxParallelBuildReadSegments.Key())
+	defer func() {
+		stop()
+		for range changes { //nolint:revive // intentional drain
+		}
+	}()
+
+	read := func() {
+		s.maxParallelReadSegments.Store(int32(s.flags.IntFlag(ctx, featureflags.MaxParallelBuildReadSegments)))
+	}
+
+	read()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-changes:
+			if !ok {
+				return
+			}
+			read()
+		}
+	}
 }
 
 func (s *DiffStore) Close() {
