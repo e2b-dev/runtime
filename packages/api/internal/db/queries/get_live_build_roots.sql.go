@@ -62,8 +62,8 @@ type GetLiveBuildRootsForTeamExcludingTemplateParams struct {
 //	    base delete through once the snapshot env is soft-deleted, and without
 //	    (3) the base ancestor would then fall out of the keep set.
 //
-// Residual (handled by the offline sweeper, not here): builds whose existence is
-// only known to the orchestrator/Redis before any DB row lands.
+// Not covered: builds whose existence is only known to the orchestrator/Redis
+// before any DB row lands. Nothing else protects them either.
 func (q *Queries) GetLiveBuildRootsForTeamExcludingTemplate(ctx context.Context, arg GetLiveBuildRootsForTeamExcludingTemplateParams) ([]uuid.UUID, error) {
 	rows, err := q.db.Query(ctx, getLiveBuildRootsForTeamExcludingTemplate, arg.TeamID, arg.TemplateID)
 	if err != nil {

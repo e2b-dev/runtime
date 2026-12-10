@@ -46,7 +46,7 @@ func TestReachabilityGuard_ProtectsReferencedAncestor(t *testing.T) {
 		},
 	}
 
-	keep, err := reachableKeepSet(context.Background(), reader, []uuid.UUID{liveRoot})
+	keep, err := reachableKeepSet(t.Context(), reader, []uuid.UUID{liveRoot})
 	require.NoError(t, err)
 
 	deletable, protected := partitionDeletableBuilds([]uuid.UUID{sharedAncestor}, keep)
@@ -69,7 +69,7 @@ func TestReachabilityGuard_OrphanIsDeletable(t *testing.T) {
 		},
 	}
 
-	keep, err := reachableKeepSet(context.Background(), reader, []uuid.UUID{liveRoot})
+	keep, err := reachableKeepSet(t.Context(), reader, []uuid.UUID{liveRoot})
 	require.NoError(t, err)
 
 	deletable, protected := partitionDeletableBuilds([]uuid.UUID{orphan}, keep)
@@ -86,10 +86,10 @@ func TestReachabilityGuard_FailsClosedOnReadError(t *testing.T) {
 
 	reader := stubAncestorReader{err: errors.New("header missing/corrupt")}
 
-	_, err := reachableKeepSet(context.Background(), reader, []uuid.UUID{uuid.New()})
+	_, err := reachableKeepSet(t.Context(), reader, []uuid.UUID{uuid.New()})
 
 	require.Error(t, err, "an unreadable live-root header must fail closed, not be treated as no-dependency")
-	assert.ErrorIs(t, err, errHeaderUnreadable)
+	require.ErrorIs(t, err, errHeaderUnreadable)
 	assert.Equal(t, "header_unreadable", failClosedReason(err))
 }
 
@@ -107,7 +107,7 @@ func TestReachabilityGuard_UnionsMultipleRoots(t *testing.T) {
 		},
 	}
 
-	keep, err := reachableKeepSet(context.Background(), reader, []uuid.UUID{root1, root2})
+	keep, err := reachableKeepSet(t.Context(), reader, []uuid.UUID{root1, root2})
 	require.NoError(t, err)
 
 	deletable, protected := partitionDeletableBuilds([]uuid.UUID{a1, a2, uuid.New()}, keep)
@@ -154,7 +154,7 @@ func TestCollectLiveRoots_UnionsAndDedups(t *testing.T) {
 		stubLiveRootSource{label: "snapshots", roots: []uuid.UUID{b, c}}, // b overlaps
 	}
 
-	roots, err := collectLiveRoots(context.Background(), sources, uuid.New(), "tpl")
+	roots, err := collectLiveRoots(t.Context(), sources, uuid.New(), "tpl")
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []uuid.UUID{a, b, c}, roots, "roots are the deduped union of all sources")
 }
@@ -171,8 +171,8 @@ func TestCollectLiveRoots_FailsClosedOnAnySourceError(t *testing.T) {
 		stubLiveRootSource{label: "snapshots", err: errors.New("query boom")},
 	}
 
-	_, err := collectLiveRoots(context.Background(), sources, uuid.New(), "tpl")
+	_, err := collectLiveRoots(t.Context(), sources, uuid.New(), "tpl")
 	require.Error(t, err, "an error from any source must fail closed")
-	assert.ErrorIs(t, err, errLiveRootsQuery)
+	require.ErrorIs(t, err, errLiveRootsQuery)
 	assert.Equal(t, "live_roots_query", failClosedReason(err))
 }

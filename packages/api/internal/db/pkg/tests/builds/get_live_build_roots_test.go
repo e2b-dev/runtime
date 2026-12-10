@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 )
 
@@ -40,10 +41,10 @@ func TestGetLiveBuildRoots_OtherActiveTemplateIsRoot(t *testing.T) {
 	doomed := testutils.CreateTestTemplate(t, db, teamID)
 	other := testutils.CreateTestTemplate(t, db, teamID)
 
-	doomedBuild := testutils.CreateTestBuild(t, ctx, db, doomed, "uploaded")
+	doomedBuild := testutils.CreateTestBuild(t, ctx, db, doomed, types.BuildStatusGroupReady)
 	testutils.CreateTestBuildAssignment(t, ctx, db, doomed, doomedBuild, "default")
 
-	otherBuild := testutils.CreateTestBuild(t, ctx, db, other, "uploaded")
+	otherBuild := testutils.CreateTestBuild(t, ctx, db, other, types.BuildStatusGroupReady)
 	testutils.CreateTestBuildAssignment(t, ctx, db, other, otherBuild, "default")
 
 	roots := liveRootIDs(t, db, teamID, doomed)
@@ -65,10 +66,10 @@ func TestGetLiveBuildRoots_InProgressBuildWithoutAssignmentIsRoot(t *testing.T) 
 	doomed := testutils.CreateTestTemplate(t, db, teamID)
 	other := testutils.CreateTestTemplate(t, db, teamID)
 
-	// 'building' -> status_group 'in_progress'; 'pending' -> 'pending'.
+	// One in-progress and one pending build.
 	// Neither has an env_build_assignments row.
-	building := testutils.CreateTestBuild(t, ctx, db, other, "building")
-	pending := testutils.CreateTestBuild(t, ctx, db, other, "pending")
+	building := testutils.CreateTestBuild(t, ctx, db, other, types.BuildStatusGroupInProgress)
+	pending := testutils.CreateTestBuild(t, ctx, db, other, types.BuildStatusGroupPending)
 
 	roots := liveRootIDs(t, db, teamID, doomed)
 
@@ -87,7 +88,7 @@ func TestGetLiveBuildRoots_SoftDeletedAndReadyUnassignedExcluded(t *testing.T) {
 	doomed := testutils.CreateTestTemplate(t, db, teamID)
 	gone := testutils.CreateTestTemplate(t, db, teamID)
 
-	goneBuild := testutils.CreateTestBuild(t, ctx, db, gone, "uploaded")
+	goneBuild := testutils.CreateTestBuild(t, ctx, db, gone, types.BuildStatusGroupReady)
 	testutils.CreateTestBuildAssignment(t, ctx, db, gone, goneBuild, "default")
 	// Soft-delete that template: its assigned build must drop out of live roots.
 	require.NoError(t, db.SqlcClient.TestsRawSQL(ctx,
@@ -95,7 +96,7 @@ func TestGetLiveBuildRoots_SoftDeletedAndReadyUnassignedExcluded(t *testing.T) {
 
 	// A terminal (ready) build with no assignment is not in-progress and has no
 	// assignment, so neither UNION source includes it.
-	readyUnassigned := testutils.CreateTestBuild(t, ctx, db, doomed, "uploaded")
+	readyUnassigned := testutils.CreateTestBuild(t, ctx, db, doomed, types.BuildStatusGroupReady)
 
 	roots := liveRootIDs(t, db, teamID, doomed)
 
@@ -114,7 +115,7 @@ func TestGetLiveBuildRoots_OtherTeamExcluded(t *testing.T) {
 
 	otherTeam := testutils.CreateTestTeam(t, db)
 	otherTeamTpl := testutils.CreateTestTemplate(t, db, otherTeam)
-	otherTeamBuild := testutils.CreateTestBuild(t, ctx, db, otherTeamTpl, "building")
+	otherTeamBuild := testutils.CreateTestBuild(t, ctx, db, otherTeamTpl, types.BuildStatusGroupInProgress)
 
 	roots := liveRootIDs(t, db, teamID, doomed)
 

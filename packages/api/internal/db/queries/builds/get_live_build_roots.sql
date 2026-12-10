@@ -23,8 +23,8 @@
 --       base delete through once the snapshot env is soft-deleted, and without
 --       (3) the base ancestor would then fall out of the keep set.
 --
--- Residual (handled by the offline sweeper, not here): builds whose existence is
--- only known to the orchestrator/Redis before any DB row lands.
+-- Not covered: builds whose existence is only known to the orchestrator/Redis
+-- before any DB row lands. Nothing else protects them either.
 SELECT DISTINCT eb.id AS build_id
 FROM "public"."env_build_assignments" eba
 JOIN "public"."env_builds" eb ON eb.id = eba.build_id
