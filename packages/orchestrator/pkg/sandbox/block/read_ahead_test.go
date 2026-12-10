@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
@@ -210,6 +211,8 @@ func readChunk(t *testing.T, c *Chunker, u *raUpstream, idx int64) {
 }
 
 // waitReadAheadIdle waits until no fetch of c is in flight or still listed.
+// The 30s bound leaves room for a busy machine and keeps the close test
+// from passing when the held fetch ends only at its default timeout.
 func waitReadAheadIdle(t *testing.T, c *Chunker) {
 	t.Helper()
 
@@ -219,7 +222,7 @@ func waitReadAheadIdle(t *testing.T, c *Chunker) {
 		c.readAhead.mu.Unlock()
 
 		return raIdle && len(sessionChunks(c, false)) == 0
-	}, 5*time.Second, time.Millisecond)
+	}, 30*time.Second, time.Millisecond)
 }
 
 // sessionChunks returns the chunk indexes of c's fetch sessions, sorted;
@@ -732,29 +735,32 @@ func TestReadAhead_CloseStopsReadAhead(t *testing.T) {
 func TestReadAhead_RetryAfterAFailedReadAheadSharesOneFetchTimeout(t *testing.T) {
 	t.Parallel()
 
-	const timeout = 500 * time.Millisecond
-	u := newRAUpstream(6)
-	c := newRAChunker(t, readAheadFlags(t, 1, 32), storage.RootFSObjectType, u)
-	c.fetchTimeout = timeout
-	defer c.Close()
-	release := u.holdChunk(2)
+	ff := readAheadFlags(t, 1, 32)
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = time.Second
+		u := newRAUpstream(6)
+		c := newRAChunker(t, ff, storage.RootFSObjectType, u)
+		c.fetchTimeout = timeout
+		defer c.Close()
+		release := u.holdChunk(2)
+		defer release()
 
-	readChunk(t, c, u, 0)
-	readChunk(t, c, u, 1)
-	require.Equal(t, []int64{2}, sessionChunks(c, true))
+		readChunk(t, c, u, 0)
+		readChunk(t, c, u, 1)
+		require.Equal(t, []int64{2}, sessionChunks(c, true))
 
-	// The read joins the read-ahead fetch of 2, which hangs until its timeout
-	// and fails. The retry must not add a second full timeout, or the read
-	// answers after the NBD request timeout.
-	start := time.Now()
-	_, err := c.Slice(t.Context(), 2*raChunk, testBlockSize, u, nil)
-	elapsed := time.Since(start)
+		// Join halfway through the held fetch's timeout. The retry has only
+		// the other half of the demand read's budget left.
+		time.Sleep(timeout / 2)
+		start := time.Now()
+		_, err := c.Slice(t.Context(), 2*raChunk, testBlockSize, u, nil)
+		elapsed := time.Since(start)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, timeout, elapsed)
 
-	require.Error(t, err)
-	assert.Less(t, elapsed, timeout*3/2)
-
-	release()
-	waitReadAheadIdle(t, c)
+		release()
+		waitReadAheadIdle(t, c)
+	})
 }
 
 func TestReadAhead_ReadJoiningALaterReadAheadCountsAsUsed(t *testing.T) {
