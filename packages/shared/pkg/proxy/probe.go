@@ -44,6 +44,7 @@ type options struct {
 	probe         bool
 	observeProbe  ProbeObserver
 	transportWrap pool.TransportWrap
+	onOutcome     pool.OutcomeRecorder
 }
 
 // WithProbe makes the proxy answer HeaderProbe requests and, when observe is
@@ -66,6 +67,14 @@ func (o options) observe(ctx context.Context, answer ProbeAnswer) {
 func WithTransportWrap(w pool.TransportWrap) Option {
 	return func(o *options) {
 		o.transportWrap = w
+	}
+}
+
+// WithOutcomeRecorder records each request's terminal outcome through r.
+// Without it outcomes are not recorded.
+func WithOutcomeRecorder(r pool.OutcomeRecorder) Option {
+	return func(o *options) {
+		o.onOutcome = r
 	}
 }
 
