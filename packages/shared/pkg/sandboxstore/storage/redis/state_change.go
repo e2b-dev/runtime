@@ -42,7 +42,7 @@ func (s *Storage) BeginRemoving(ctx context.Context, teamID uuid.UUID, sandboxID
 	lockKey := redis_utils.GetLockKey(key)
 
 	// Acquire distributed lock
-	lock, err := s.locker.Obtain(ctx, lockKey, lockTimeout)
+	lock, err := s.obtainLock(ctx, lockKey, lockTimeout)
 	if err != nil {
 		return sandboxtypes.StateTransition{}, false, fmt.Errorf("failed to obtain lock: %w", err)
 	}
@@ -75,6 +75,8 @@ func (s *Storage) BeginRemoving(ctx context.Context, teamID uuid.UUID, sandboxID
 	// equivalent check inside startTransitionScript, which is atomic with that
 	// write.
 	if opts.ExpectExecutionID != "" && sbx.ExecutionID != opts.ExpectExecutionID {
+		s.transitionMet.mismatches.Add(ctx, 1)
+
 		return transition, false, fmt.Errorf(
 			"sandbox %q is execution %q, expected %q: %w",
 			sandboxID, sbx.ExecutionID, opts.ExpectExecutionID, sandboxtypes.ErrExecutionMismatch,
@@ -124,6 +126,10 @@ func (s *Storage) BeginRemoving(ctx context.Context, teamID uuid.UUID, sandboxID
 			if opts.Action == sandboxtypes.StateActionPause && opts.RequireEnvdHealthy {
 				return transition, false, &sandboxtypes.InvalidStateTransitionError{CurrentState: sbx.State, TargetState: newState}
 			}
+
+			// This caller joins an in-flight transition to the same target state
+			// rather than starting its own; the waiter inherits its result.
+			s.transitionMet.joined.Add(ctx, 1)
 		} else if !sandboxtypes.AllowedTransitions[sbx.State][newState] {
 			return transition, false, &sandboxtypes.InvalidStateTransitionError{CurrentState: sbx.State, TargetState: newState}
 		}
@@ -185,6 +191,8 @@ func (s *Storage) BeginRemoving(ctx context.Context, teamID uuid.UUID, sandboxID
 		// The pin no longer holds: the incarnation was replaced since the check
 		// above, past a lock that expired; the script refused rather than
 		// overwrite whatever is there now, and nothing has been written.
+		s.transitionMet.mismatches.Add(ctx, 1)
+
 		return transition, false, fmt.Errorf(
 			"sandbox %q is no longer execution %q: %w",
 			sandboxID, opts.ExpectExecutionID, sandboxtypes.ErrExecutionMismatch,
@@ -246,6 +254,9 @@ func (s *Storage) FinishTransition(ctx context.Context, teamID uuid.UUID, sandbo
 	err := RunScript(ctx, s.redisClient, "finish_transition", finishTransitionScript, []string{transitionKey, resultKey, refusalClassKey(resultKey)},
 		transitionID, resultValue, int(transitionResultKeyTTL.Seconds()), refusalClass).Err()
 	if err != nil {
+		// finish_transition failed: waiters may miss the result key and fall
+		// back to the ticker or time out.
+		s.transitionMet.callbackFailures.Add(context.WithoutCancel(ctx), 1)
 		err = fmt.Errorf("failed to run finish-transition script: %w", err)
 	}
 
@@ -444,6 +455,8 @@ func (s *Storage) waitForTransition(ctx context.Context, sandboxID, transitionID
 		case <-ch:
 			return s.checkTransitionResult(ctx, resultKey)
 		case <-ticker.C:
+			s.transitionMet.fallbackPolls.Add(ctx, 1)
+
 			// Fallback poll: check whether the transition key is still present.
 			currentID, err := s.redisClient.Get(ctx, transitionKey).Result()
 			if errors.Is(err, redis.Nil) || currentID != transitionID {
