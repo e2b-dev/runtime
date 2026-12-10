@@ -90,6 +90,10 @@ type Batcher[T any] struct {
 	ch      chan T
 	doneCh  chan struct{}
 	started bool
+	// flushCancel aborts the in-flight (and any subsequent) flush. It is set in
+	// Start and invoked by StopWithContext once its drain budget expires, so a
+	// stalled flush at shutdown cannot outlast the scheduler's kill window.
+	flushCancel context.CancelFunc
 
 	flags *featureflags.Client
 	name  string
@@ -192,16 +196,34 @@ func (b *Batcher[T]) Start(ctx context.Context) error {
 	b.doneCh = make(chan struct{})
 	b.started = true
 
+	// flushCtx lets a bounded StopWithContext abort a stalled flush during the
+	// final drain. In steady state it is never cancelled, so flushes are
+	// unbounded as before.
+	flushCtx, flushCancel := context.WithCancel(ctx)
+	b.flushCancel = flushCancel
+
 	go func() {
-		b.processBatches(ctx)
+		b.processBatches(flushCtx)
 		close(b.doneCh)
 	}()
 
 	return nil
 }
 
-// Stop stops batch processing and flushes remaining items.
+// Stop stops batch processing and flushes remaining items, waiting as long as it
+// takes. Use StopWithContext to bound the final drain.
 func (b *Batcher[T]) Stop() error {
+	return b.StopWithContext(context.Background())
+}
+
+// StopWithContext stops batch processing and flushes remaining items, bounding
+// the drain (including a flush already in progress and its retries) by ctx. When
+// ctx is done before the drain finishes, the in-flight flush is cancelled and
+// the remaining batch is dropped rather than retried, so a graceful stop stays
+// within the scheduler's kill window instead of being SIGKILLed mid-drain (which
+// would lose the whole queue). It always waits on doneCh, so the flush goroutine
+// is never leaked.
+func (b *Batcher[T]) StopWithContext(ctx context.Context) error {
 	b.mu.Lock()
 	if !b.started {
 		b.mu.Unlock()
@@ -210,8 +232,23 @@ func (b *Batcher[T]) Stop() error {
 	}
 
 	b.started = false
+	flushCancel := b.flushCancel
 	close(b.ch)
 	b.mu.Unlock()
+
+	// Cancel the drain's flush when the budget expires. Stop early once the
+	// processor is done so we don't leak this goroutine on an unbounded ctx.
+	stopped := make(chan struct{})
+	defer close(stopped)
+	if flushCancel != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				flushCancel()
+			case <-stopped:
+			}
+		}()
+	}
 
 	<-b.doneCh
 
@@ -235,6 +272,37 @@ func (b *Batcher[T]) Push(item T) error {
 		return nil
 	default:
 		mItemsDropped.Add(context.Background(), 1, b.attrs)
+
+		return ErrBatcherQueueFull
+	}
+}
+
+// PushWithContext enqueues an item, blocking until the queue has room or ctx is
+// done. Unlike Push (which drops immediately when the queue is full), it gives
+// bounded back-pressure so a caller can avoid silently losing an item it cares
+// about. On ctx cancellation/timeout the item is dropped and ErrBatcherQueueFull
+// is returned, matching Push's drop accounting.
+//
+// The RLock is held for the duration of the blocking send. Stop takes the write
+// lock before closing the channel, so it cannot close ch while a send is in
+// flight here; it instead waits (bounded by ctx) for this to return. That both
+// prevents a send-on-closed panic and lets in-flight terminal events settle
+// during a graceful stop.
+func (b *Batcher[T]) PushWithContext(ctx context.Context, item T) error {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	if !b.started {
+		return ErrBatcherNotStarted
+	}
+
+	select {
+	case b.ch <- item:
+		mQueueLen.Record(ctx, int64(len(b.ch)), b.attrs)
+
+		return nil
+	case <-ctx.Done():
+		mItemsDropped.Add(ctx, 1, b.attrs)
 
 		return ErrBatcherQueueFull
 	}
