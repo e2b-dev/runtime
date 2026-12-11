@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -476,6 +477,9 @@ func (s *Sandbox) processExited() <-chan struct{} {
 func (s *Sandbox) driveMemoryResize(ctx context.Context, r *memoryResize, startType StartType, until time.Time) (outcome string, settled bool) {
 	exited := s.processExited()
 	outcome = r.pendingOutcome()
+	// Kept apart from outcome, which starts at what an earlier stage left pending: only a step of
+	// this stage shows that Firecracker answered within this wait.
+	standing := ""
 	for {
 		select {
 		case <-exited:
@@ -491,15 +495,16 @@ func (s *Sandbox) driveMemoryResize(ctx context.Context, r *memoryResize, startT
 			return memoryResizeSuperseded, true
 		}
 		// Checked after the stops, so an exit that comes with the deadline still aborts. A step taken
-		// now would call Firecracker with a context past its deadline, and that call's error would read
-		// as Firecracker failing when the wait only ran out.
+		// now would call Firecracker with a context past its deadline, and in the stage's first step
+		// that call's error would read as Firecracker failing when the wait only ran out.
 		if !time.Now().Before(until) {
 			return outcome, false
 		}
-		outcome, settled = s.memoryResizeStep(ctx, r, startType, until)
+		outcome, settled = s.memoryResizeStep(ctx, r, startType, until, standing)
 		if settled {
 			return outcome, true
 		}
+		standing = outcome
 		wait := time.Until(until)
 		if wait <= 0 {
 			return outcome, false
@@ -544,15 +549,26 @@ func firecrackerOutcome(err error) (string, bool) {
 // Firecracker's status until the request is plugged, then read envd's report.
 //
 // Every Firecracker call is bounded by until, the start's wait or the background budget, so a slow
-// one cannot hold the stage past it.
-func (s *Sandbox) memoryResizeStep(ctx context.Context, r *memoryResize, startType StartType, until time.Time) (string, bool) {
+// one cannot hold the stage past it. A call that deadline cuts fails with its context's error,
+// whether Firecracker was slow to answer or the call began with no time left. That is the wait
+// running out, not Firecracker failing, so the confirmation stays at standing, the outcome the
+// stage's last step left. The stage's first step ("" for standing) has none to keep: Firecracker's
+// calls held the whole wait, and the cut one reads as failed.
+func (s *Sandbox) memoryResizeStep(ctx context.Context, r *memoryResize, startType StartType, until time.Time, standing string) (string, bool) {
 	ops := s.memoryHotplug()
 	fcCtx, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
+	failed := func(err error) (string, bool) {
+		if standing != "" && fcCtx.Err() != nil && errors.Is(err, fcCtx.Err()) {
+			return standing, false
+		}
+
+		return r.failed(err)
+	}
 	if r.coldBoot && !r.sent {
 		err := ops.RequestMemoryHotplug(fcCtx, r.requestedMB)
 		if err != nil {
-			return r.failed(err)
+			return failed(err)
 		}
 		r.sent = true
 		r.event("size_sent", attribute.Int64("requested_mb", r.requestedMB))
@@ -561,7 +577,7 @@ func (s *Sandbox) memoryResizeStep(ctx context.Context, r *memoryResize, startTy
 	if !r.plugged {
 		status, err := ops.MemoryHotplugStatus(fcCtx)
 		if err != nil {
-			return r.failed(err)
+			return failed(err)
 		}
 		r.lastStatus = status
 		s.lastPluggedMB.Store(status.PluggedMB)

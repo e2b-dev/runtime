@@ -35,6 +35,8 @@ type fakeHotplug struct {
 	refuse      int
 	plugAfter   int
 	statusHangs bool
+	// takes is how long a call is in flight before Firecracker answers it.
+	takes time.Duration
 	// plugAt, when set, is the moment the guest plugs a taken request, in place of plugAfter.
 	plugAt     time.Time
 	requests   []int64
@@ -44,6 +46,23 @@ type fakeHotplug struct {
 	requestErr error
 }
 
+// inFlight waits out takes. It fails with the context's error when the context ends first, or has
+// ended already: Firecracker's client fails such a call before it sends anything.
+func (f *fakeHotplug) inFlight(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if f.takes == 0 {
+		return nil
+	}
+	select {
+	case <-time.After(f.takes):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func fcFault(code int, message string) error {
 	e := operations.NewPatchMemoryHotplugDefault(code)
 	e.Payload = &models.Error{FaultMessage: message}
@@ -51,7 +70,10 @@ func fcFault(code int, message string) error {
 	return fmt.Errorf("error requesting memory hotplug: %w", e)
 }
 
-func (f *fakeHotplug) RequestMemoryHotplug(_ context.Context, mb int64) error {
+func (f *fakeHotplug) RequestMemoryHotplug(ctx context.Context, mb int64) error {
+	if err := f.inFlight(ctx); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, mb)
@@ -69,8 +91,7 @@ func (f *fakeHotplug) RequestMemoryHotplug(_ context.Context, mb int64) error {
 }
 
 func (f *fakeHotplug) MemoryHotplugStatus(ctx context.Context) (fc.MemoryHotplugStatus, error) {
-	// Firecracker's client fails a call whose context has already ended before it sends anything.
-	if err := ctx.Err(); err != nil {
+	if err := f.inFlight(ctx); err != nil {
 		return fc.MemoryHotplugStatus{}, err
 	}
 	if f.statusHangs {
@@ -229,25 +250,28 @@ func TestDriveMemoryResizeShortfalls(t *testing.T) {
 	}
 }
 
-// A wait that runs out while the guest is still plugging reads as plug_timeout. The last sleep ends
-// at the deadline when the poll is longer than the time left, and a status read made then, with a
-// context already past its deadline, used to fail and turn the outcome into firecracker_unavailable.
-// A Firecracker call that fails within the wait keeps its own label.
+// A wait that runs out reads as where the confirmation stood, plug_timeout while the guest is still
+// plugging, not as Firecracker failing. No call is made once the last sleep ended at the deadline,
+// and a call the deadline cuts in flight, which fails with its context's error, leaves the outcome
+// of the step before it. A Firecracker call that fails within the wait keeps its own label.
 func TestDriveMemoryResizeRunsOutAsAPlugTimeout(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		hotplug *fakeHotplug
-		want    string
+		hotplug  *fakeHotplug
+		coldBoot bool
+		want     string
 	}{
-		"the guest is still plugging":   {hotplug: &fakeHotplug{requested: 2048, plugAfter: 1 << 30}, want: memoryResizePlugTimeout},
-		"firecracker cannot be reached": {hotplug: &fakeHotplug{statusErr: errors.New("dial unix: connection refused")}, want: memoryResizeFirecrackerUnavailable},
+		"the guest is still plugging":                   {hotplug: &fakeHotplug{requested: 2048, plugAfter: 1 << 30}, want: memoryResizePlugTimeout},
+		"firecracker cannot be reached":                 {hotplug: &fakeHotplug{statusErr: errors.New("dial unix: connection refused")}, want: memoryResizeFirecrackerUnavailable},
+		"a status read is in flight":                    {hotplug: &fakeHotplug{requested: 2048, plugAfter: 1 << 30, takes: 30 * time.Millisecond}, want: memoryResizePlugTimeout},
+		"a request to a device not active is in flight": {hotplug: &fakeHotplug{refuse: 1 << 30, takes: 30 * time.Millisecond}, coldBoot: true, want: memoryResizeDeviceInactive},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			synctest.Test(t, func(t *testing.T) {
-				r := &memoryResize{requestedMB: 2048, statusPoll: 100 * time.Millisecond}
+				r := &memoryResize{requestedMB: 2048, coldBoot: tc.coldBoot, statusPoll: 100 * time.Millisecond}
 				s, _ := resizeSandbox(tc.hotplug, r, "")
 				began := time.Now()
 				outcome, settled := s.driveMemoryResize(t.Context(), r, StartTypeResume, began.Add(150*time.Millisecond))
@@ -311,7 +335,8 @@ func TestCompleteMemoryResizeIsBounded(t *testing.T) {
 }
 
 // A Firecracker status read that hangs is cut at the stage's deadline, so it cannot hold the start
-// past its wait.
+// past its wait. Firecracker answered nothing in that wait, so the cut reads as Firecracker
+// unavailable.
 func TestMemoryResizeBoundsAHangingStatusRead(t *testing.T) {
 	t.Parallel()
 
