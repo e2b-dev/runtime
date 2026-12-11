@@ -35,6 +35,14 @@ var file_e2b_validate_v1_predefined_timestamp_rules_proto_extTypes = []protoimpl
 		Tag:           "varint,50000,opt,name=in_representable_range",
 		Filename:      "e2b/validate/v1/predefined_timestamp_rules.proto",
 	},
+	{
+		ExtendedType:  (*validate.TimestampRules)(nil),
+		ExtensionType: (*bool)(nil),
+		Field:         50001,
+		Name:          "e2b.validate.v1.utc_month_start",
+		Tag:           "varint,50001,opt,name=utc_month_start",
+		Filename:      "e2b/validate/v1/predefined_timestamp_rules.proto",
+	},
 }
 
 // Extension fields to validate.TimestampRules.
@@ -46,6 +54,14 @@ var (
 	//
 	// optional bool in_representable_range = 50000;
 	E_InRepresentableRange = &file_e2b_validate_v1_predefined_timestamp_rules_proto_extTypes[0]
+	// Restricts a timestamp to the start of a month in UTC: day one at
+	// 00:00:00.000. CEL reads the parts in UTC when given no time zone, and
+	// none finer than the millisecond, so an instant less than a millisecond
+	// after a month start passes. Like in_representable_range, this does not
+	// reject malformed raw nanos. Go must compare the time.Time for exactness.
+	//
+	// optional bool utc_month_start = 50001;
+	E_UtcMonthStart = &file_e2b_validate_v1_predefined_timestamp_rules_proto_extTypes[1]
 )
 
 var File_e2b_validate_v1_predefined_timestamp_rules_proto protoreflect.FileDescriptor
@@ -55,17 +71,21 @@ const file_e2b_validate_v1_predefined_timestamp_rules_proto_rawDesc = "" +
 	"0e2b/validate/v1/predefined_timestamp_rules.proto\x12\x0fe2b.validate.v1\x1a\x1bbuf/validate/validate.proto:\x88\x02\n" +
 	"\x16in_representable_range\x12\x1c.buf.validate.TimestampRules\x18І\x03 \x01(\bB\xb1\x01\xc2H\xad\x01\n" +
 	"\xaa\x01\n" +
-	" timestamp.in_representable_range\x12\x19must be a valid timestamp\x1ak!rule || (this >= timestamp('0001-01-01T00:00:00Z') && this <= timestamp('9999-12-31T23:59:59.999999999Z'))R\x14inRepresentableRangeb\beditionsp\xe8\a"
+	" timestamp.in_representable_range\x12\x19must be a valid timestamp\x1ak!rule || (this >= timestamp('0001-01-01T00:00:00Z') && this <= timestamp('9999-12-31T23:59:59.999999999Z'))R\x14inRepresentableRange:\x99\x02\n" +
+	"\x0futc_month_start\x12\x1c.buf.validate.TimestampRules\x18ц\x03 \x01(\bB\xd0\x01\xc2H\xcc\x01\n" +
+	"\xc9\x01\n" +
+	"\x19timestamp.utc_month_start\x12 must be the start of a UTC month\x1a\x89\x01!rule || (this.getDate() == 1 && this.getHours() == 0 && this.getMinutes() == 0 && this.getSeconds() == 0 && this.getMilliseconds() == 0)R\rutcMonthStartb\beditionsp\xe8\a"
 
 var file_e2b_validate_v1_predefined_timestamp_rules_proto_goTypes = []any{
 	(*validate.TimestampRules)(nil), // 0: buf.validate.TimestampRules
 }
 var file_e2b_validate_v1_predefined_timestamp_rules_proto_depIdxs = []int32{
 	0, // 0: e2b.validate.v1.in_representable_range:extendee -> buf.validate.TimestampRules
-	1, // [1:1] is the sub-list for method output_type
-	1, // [1:1] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	0, // [0:1] is the sub-list for extension extendee
+	0, // 1: e2b.validate.v1.utc_month_start:extendee -> buf.validate.TimestampRules
+	2, // [2:2] is the sub-list for method output_type
+	2, // [2:2] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	0, // [0:2] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
 }
 
@@ -81,7 +101,7 @@ func file_e2b_validate_v1_predefined_timestamp_rules_proto_init() {
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_e2b_validate_v1_predefined_timestamp_rules_proto_rawDesc), len(file_e2b_validate_v1_predefined_timestamp_rules_proto_rawDesc)),
 			NumEnums:      0,
 			NumMessages:   0,
-			NumExtensions: 1,
+			NumExtensions: 2,
 			NumServices:   0,
 		},
 		GoTypes:           file_e2b_validate_v1_predefined_timestamp_rules_proto_goTypes,
