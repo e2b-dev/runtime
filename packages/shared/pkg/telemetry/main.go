@@ -82,6 +82,7 @@ func lowMemoryCardinalityLimit(kind sdkmetric.InstrumentKind) (int, bool) {
 type options struct {
 	resourceAttributes []attribute.KeyValue
 	deltaTemporality   bool
+	producers          []sdkmetric.Producer
 }
 
 type Option func(*options)
@@ -110,6 +111,18 @@ func WithDeltaTemporality() Option {
 	}
 }
 
+// WithMetricProducer exports the metrics that producer collects beside the
+// client's own, at every export. The Prometheus bridge,
+// go.opentelemetry.io/contrib/bridges/prometheus, is one: it reads a
+// Prometheus registry, such as the default one that libraries instrumented
+// with Prometheus record in. The producer's metrics keep the temporality and
+// the aggregation it gives them.
+func WithMetricProducer(producer sdkmetric.Producer) Option {
+	return func(o *options) {
+		o.producers = append(o.producers, producer)
+	}
+}
+
 // New creates a telemetry client that exports traces, metrics, and logs via gRPC.
 // Telemetry is enabled when the OTEL_COLLECTOR_GRPC_ENDPOINT environment variable is set
 // (e.g. "localhost:4317"). When unset, a noop client is returned with zero overhead.
@@ -134,6 +147,9 @@ func NewWithOptions(ctx context.Context, nodeID, serviceName, serviceCommit, ser
 	if o.deltaTemporality {
 		exporterOpts = append(exporterOpts, otlpmetricgrpc.WithTemporalitySelector(lowMemoryTemporality))
 		readerOpts = append(readerOpts, sdkmetric.WithCardinalityLimitSelector(lowMemoryCardinalityLimit))
+	}
+	for _, producer := range o.producers {
+		readerOpts = append(readerOpts, sdkmetric.WithProducer(producer))
 	}
 
 	metricsExporter, err := NewMeterExporter(ctx, exporterOpts...)
