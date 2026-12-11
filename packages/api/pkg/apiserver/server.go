@@ -576,6 +576,8 @@ func run(opts Options) int {
 	internalOptions := append(grpcTLSOptions(tlsConfig.internalGRPC),
 		e2bgrpc.WithRecoveryHandler(func(any) error { return status.Error(codes.Internal, "internal error") }),
 		e2bgrpc.WithUnaryInterceptors(protovalidatemw.UnaryServerInterceptor(validator)),
+		// A sandbox create relayed over this listener carries a REST body of up to maxUploadLimit.
+		e2bgrpc.WithMaxMessageSize(maxUploadLimit+1<<20),
 	)
 	if opts.InternalUnaryGuard != nil {
 		internalOptions = append(internalOptions, e2bgrpc.WithUnaryInterceptors(opts.InternalUnaryGuard))
