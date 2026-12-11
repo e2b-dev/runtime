@@ -93,6 +93,11 @@ type Options struct {
 	// chunk was accessed less than Grace ago (atime) — the anti-churn floor for an
 	// old build that was recently resumed. Tests set it to 0 to disable both.
 	Grace time.Duration
+	// NewBuildAge extends the create-time (btime) filter whatever Grace is: a
+	// build whose folder was created less than max(Grace, NewBuildAge) ago is
+	// never deleted. A new build may still be writing its first chunks, and a
+	// build with no chunks sorts coldest. Tests leave it at 0.
+	NewBuildAge time.Duration
 
 	DryRun bool
 	// MaxConcurrentScan bounds parallel build readdirs; MaxConcurrentStat bounds

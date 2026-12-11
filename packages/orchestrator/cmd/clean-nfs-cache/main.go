@@ -207,6 +207,8 @@ func openIndexClient(ctx context.Context, log logger.Logger, opts cleaner.Option
 
 func configure(ctx context.Context) (cleaner.Options, logger.Logger, *telemetry.Client, *cleaner.Metrics, *sdkmetric.MeterProvider, error) {
 	var opts cleaner.Options
+	// A new build may still be writing its first chunks: never delete one, even at grace 0.
+	opts.NewBuildAge = time.Hour
 	var featureFlagPresent bool
 	var badIndexMode string
 
@@ -224,7 +226,7 @@ func configure(ctx context.Context) (cleaner.Options, logger.Logger, *telemetry.
 	flags.IntVar(&opts.BuildSampleMin, "build-sample-min", 0, "floor of the per-run survey sample (0 = no floor); only applies when build-sample-max > 0")
 	flags.IntVar(&opts.BuildSamplePercent, "build-sample-pct", 100, "target build dirs to scan per run, as a percent of the root's build count; only applies when build-sample-max > 0")
 	flags.IntVar(&opts.BuildSampleMax, "build-sample-max", 0, "cap on build dirs scanned per run; 0 (default) = no limit (scan every build). Set > 0 to bound readdir/stat at huge caches, then min/pct apply")
-	flags.DurationVar(&opts.Grace, "grace", cleaner.GracePeriod, "never delete a build that has been warm within this window — warmth is the most-recent sampled chunk access (atime), or create time (btime) for a build with no chunks yet. Skips new and recently-used builds; 0 = no floor")
+	flags.DurationVar(&opts.Grace, "grace", 0, "never delete a build that has been warm within this window — warmth is the most-recent sampled chunk access (atime), or create time (btime) for a build with no chunks yet. Skips new and recently-used builds; 0 (default) = no atime floor, and builds created within the last hour are still skipped")
 	flags.BoolVar(&opts.Verify, "verify", false, "before each cold delete, stat the build's non-chunk files and record their size vs the flat estimate (chunk sizes are trusted from filenames); off by default")
 	flags.StringVar(&opts.IndexMode, "index-mode", cleaner.IndexOff, "last-use index in Redis (REDIS_URL / REDIS_CLUSTER_URL): off = sample as before; index = check the coldest builds the index proposes on disk and delete the cold ones, then sample whatever is left")
 	flags.DurationVar(&opts.RunBudget, "run-budget", 0, "wall-time budget for one run: once spent, stop queueing deletes and starting batches; with build-sample-max > 0 and no max-cache-bytes, a run that misses its target scans further samples while time remains. Set it below the schedule interval so the next run starts on time, and well above the time to list the root and scan one sample, or the first batch has little time to delete; 0 = no budget, one sample")

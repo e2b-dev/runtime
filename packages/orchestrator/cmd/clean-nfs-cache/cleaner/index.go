@@ -179,7 +179,7 @@ func (c *Cleaner) indexDelete(ctx context.Context, e cacheindex.Entry, floorSec 
 	if c.folderAge != nil {
 		age = c.folderAge
 	}
-	if a := age(buildPath); c.Grace > 0 && a < c.Grace {
+	if a := age(buildPath); a < max(c.Grace, c.NewBuildAge) {
 		if a > 0 { // a folder younger than grace was recreated: keep it until it ages
 			c.keepWarm(ctx, e.BuildID)
 		}

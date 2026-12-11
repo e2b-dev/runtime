@@ -122,6 +122,15 @@ func TestScanBuild_EmptyDirReaped(t *testing.T) {
 		require.NoDirExists(t, filepath.Join(root, "leftover"))
 	})
 
+	t.Run("keeps a new dir at grace 0", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "new-build", "stale-junk"), 0o755))
+
+		require.NoError(t, newTestCleaner(root, func(o *Options) { o.NewBuildAge = time.Hour }).Clean(t.Context()))
+		require.DirExists(t, filepath.Join(root, "new-build"))
+	})
+
 	t.Run("dry run does not reap", func(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()

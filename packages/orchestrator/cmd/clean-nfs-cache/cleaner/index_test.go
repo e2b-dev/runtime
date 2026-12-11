@@ -28,6 +28,9 @@ import (
 
 const chunk = 4 << 20
 
+// GracePeriod is a non-zero Grace for the tests that exercise the floor.
+const GracePeriod = 48 * time.Hour
+
 // writeBuild writes a build of n 4 MiB chunks, all with the given atime.
 func writeBuild(t *testing.T, root string, n int, atime time.Time) string {
 	t.Helper()
@@ -271,6 +274,23 @@ func TestIndexDeleteKeepsARecreatedFolder(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.InDelta(t, time.Now().Unix(), score, 60)
+}
+
+// At grace 0 the index has no floor, but a folder created within NewBuildAge is
+// still kept: it may be a new build writing its first chunks.
+func TestIndexDeleteKeepsANewFolderAtGraceZero(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	root := t.TempDir()
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	b := writeBuild(t, root, 1, old) // the folder itself is created now
+	idx := newIndex(t)
+	require.NoError(t, idx.Seed(ctx, map[string]int64{b: old.Unix()}))
+	c := indexCleaner(root, idx, func(o *Options) { o.NewBuildAge = time.Hour })
+
+	c.indexDelete(ctx, entryOf(t, idx, b), time.Now().Unix())
+
+	require.DirExists(t, filepath.Join(root, b))
 }
 
 func TestIndexDeleteRecreatedFolderInDryRunWritesNothing(t *testing.T) {

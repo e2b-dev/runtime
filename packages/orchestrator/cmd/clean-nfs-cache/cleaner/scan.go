@@ -18,11 +18,6 @@ import (
 
 const readdirPage = 2048
 
-// GracePeriod is the default Grace: a build whose folder was created within this
-// window is filtered out (by btime), and one whose warmest chunk was accessed
-// within it is never deleted (by atime) — protecting new and recently-used builds.
-const GracePeriod = 48 * time.Hour
-
 // baseNames are the two chunk data dirs every build has, by base name.
 var baseNames = []string{storage.MemfileName, storage.RootfsName}
 
@@ -72,8 +67,8 @@ func (c *Cleaner) scanWorker(ctx context.Context, ids []string, out *[]build, do
 	}
 }
 
-// scanBuild classifies one build. A build whose folder was created within Grace
-// (by btime) is filtered out entirely up front — it may be a new, in-progress
+// scanBuild classifies one build. A build whose folder was created within
+// max(Grace, NewBuildAge) (by btime) is filtered out entirely up front — it may be a new, in-progress
 // build still writing its first chunks, and skipping it here also avoids a
 // data-dir readdir. Otherwise it sizes the build from its chunk filenames and
 // samples their warmest atime; a build with no chunks sorts coldest (warmest 0)
@@ -87,9 +82,9 @@ func (c *Cleaner) scanWorker(ctx context.Context, ids []string, out *[]build, do
 func (c *Cleaner) scanBuild(ctx context.Context, buildID string, reqs chan<- *statReq) (build, bool) {
 	buildPath := filepath.Join(c.Path, buildID)
 
-	if c.Grace > 0 {
+	if floor := max(c.Grace, c.NewBuildAge); floor > 0 {
 		c.metrics.recordStatx(ctx)
-		if c.buildAge(buildPath) < c.Grace {
+		if c.buildAge(buildPath) < floor {
 			c.metrics.recordGraced(ctx)
 			if c.MaxCacheBytes > 0 {
 				c.CacheBytes.Add(c.sizeChunks(ctx, buildPath))
