@@ -299,7 +299,52 @@ func TestEnvdServesVsock(t *testing.T) {
 		"0.14.202612101200-0123456789a": true, // a build on a later line
 		"garbage":                       true, // not admissible: unknown, so tried
 	} {
-		assert.Equal(t, want, envdServesVsock(reported), "reported %q", reported)
+		assert.Equal(t, want, envdServesVsock(reported, ""), "reported %q", reported)
+	}
+
+	for _, c := range []struct {
+		name               string
+		reported, expected string
+		want               bool
+	}{
+		{"a template that kept an old envd, before any report", "", "0.10.2", false},
+		{"a build before its cached layer's envd reports", "", "0.14.0", true},
+		{"the report wins over an old template", "0.14.0", "0.10.2", true},
+		{"the report wins over a new template", "0.12.0", "0.14.0", false},
+		{"an inadmissible report falls back to the template", "garbage", "0.10.2", false},
+	} {
+		assert.Equal(t, c.want, envdServesVsock(c.reported, c.expected), c.name)
+	}
+}
+
+func TestEnvdMayServeVsockReadsTheStagedEnvd(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name                         string
+		offline, delivered, reported string
+		want                         bool
+	}{
+		{name: "an old template with no upgrade, before any report", want: false},
+		{name: "an offline upgrade to a vsock envd on an old template", offline: "0.14.0", want: true},
+		{name: "a delivered vsock envd on an old template", delivered: "0.14.0", want: true},
+		{name: "the report wins over the staged envd", offline: "0.14.0", reported: "0.12.0", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := &Sandbox{Metadata: &Metadata{Config: &Config{Envd: EnvdMetadata{Version: "0.10.2"}}}}
+			if tc.offline != "" {
+				s.offlineEnvdVersion.Store(&tc.offline)
+			}
+			if tc.delivered != "" {
+				s.MarkEnvdDelivered(tc.delivered)
+			}
+			if tc.reported != "" {
+				s.setLiveEnvdVersion(tc.reported)
+			}
+			assert.Equal(t, tc.want, s.envdMayServeVsock())
+		})
 	}
 }
 

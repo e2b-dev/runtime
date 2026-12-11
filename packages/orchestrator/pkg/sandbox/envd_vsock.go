@@ -114,15 +114,16 @@ func (t envdDeadlineTransport) RoundTrip(req *http.Request) (*http.Response, err
 }
 
 // envdVsockPath is the vsock socket the orchestrator dials envd through, or ""
-// when envd-vsock-transport is off, the VM has no vsock device, or its envd
-// reported a version without vsock. A build boots a cached layer with the envd
-// it was made with before replacing it, so the device can outlive the listener.
+// when envd-vsock-transport is off, the VM has no vsock device, or its envd has
+// a version without vsock. The device can outlive the listener: a build boots a
+// cached layer with the envd it was made with before replacing it, and a
+// template may keep its own older envd.
 func (s *Sandbox) envdVsockPath(ctx context.Context) string {
 	if s.process == nil || s.featureFlags == nil ||
 		!s.featureFlags.BoolFlag(ctx, featureflags.EnvdVsockTransportFlag, sandboxLDContext(s.Runtime, s.Config)) {
 		return ""
 	}
-	if !envdServesVsock(s.LiveEnvdVersion()) {
+	if !s.envdMayServeVsock() {
 		return ""
 	}
 	path, err := s.process.VsockSocketPath()
@@ -136,10 +137,21 @@ func (s *Sandbox) envdVsockPath(ctx context.Context) string {
 	return path
 }
 
-// envdServesVsock is false only for an envd that reported a version below both
-// MinEnvdVersionForVsock and MinEnvdBuildForVsock; with no admissible report it is tried.
-func envdServesVsock(reported string) bool {
-	v, ok := admissibleEnvdVersion(reported)
+// envdMayServeVsock judges this life's envd by RunningEnvdVersion (its report, else the
+// binary this orchestrator staged for the boot), else by the template's version.
+func (s *Sandbox) envdMayServeVsock() bool {
+	return envdServesVsock(s.RunningEnvdVersion(), s.Config.Envd.Version)
+}
+
+// envdServesVsock is false only for an envd version below both MinEnvdVersionForVsock
+// and MinEnvdBuildForVsock: running, else the template's expected one. An envd that
+// never reports, as some older ones do not, and that no upgrade replaced, is judged by
+// the template. With neither version known, vsock is tried.
+func envdServesVsock(running, expected string) bool {
+	v, ok := admissibleEnvdVersion(running)
+	if !ok {
+		v, ok = admissibleEnvdVersion(expected)
+	}
 	if !ok {
 		return true
 	}
