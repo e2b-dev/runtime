@@ -17,7 +17,7 @@ import (
 
 // setupReservationStorageWithoutSubManager wires the reservation store so that
 // PubSub messages are never delivered in-process. Used to exercise the safety-net path.
-func setupReservationStorageWithoutSubManager(t *testing.T) (*ReservationStorage, goredis.UniversalClient) {
+func setupReservationStorageWithoutSubManager(t *testing.T) *ReservationStorage {
 	t.Helper()
 
 	client := redis_utils.SetupInstance(t)
@@ -25,15 +25,79 @@ func setupReservationStorageWithoutSubManager(t *testing.T) (*ReservationStorage
 	storageInstance := newTestSandboxStorage(t, client)
 	t.Cleanup(func() { storageInstance.Close(context.WithoutCancel(t.Context())) })
 
-	storage := NewReservationStorage(client, storageInstance.Notifier())
+	return NewReservationStorage(client, storageInstance.Notifier())
+}
 
-	return storage, client
+const (
+	// neverPoll is a fallback poll interval that outlasts the test binary.
+	neverPoll = 24 * time.Hour
+
+	// waitTimeout bounds a wait for something the test expects to happen. A
+	// passing run never waits it out.
+	waitTimeout = 30 * time.Second
+)
+
+// setupParkingReservationStorage returns a reservation store whose waiters
+// wake only on a notification or a done context, and the counter that
+// waitForParkedWaiters reads.
+func setupParkingReservationStorage(t *testing.T) (*ReservationStorage, *cmdCounter) {
+	t.Helper()
+
+	client := redis_utils.SetupInstance(t)
+
+	counter := &cmdCounter{}
+	client.AddHook(counter)
+
+	storage := startTestReservationStorage(t, client)
+	storage.pollInterval = neverPoll
+
+	return storage, counter
+}
+
+// waitForParkedWaiters blocks until count waiters on a store built by
+// setupParkingReservationStorage have each finished the probe that found the
+// reservation pending, whose last read is the ZSCORE. From then on a waiter
+// sees a later write only when something wakes it.
+func waitForParkedWaiters(t *testing.T, counter *cmdCounter, count int) {
+	t.Helper()
+
+	require.Eventually(t, func() bool {
+		return counter.ZScores() >= count
+	}, waitTimeout, time.Millisecond, "waiters did not finish their first probe")
+}
+
+type waitOutcome struct {
+	result []byte
+	err    error
+}
+
+func startWaiter(ctx context.Context, storage *ReservationStorage, teamID uuid.UUID, sandboxID string) <-chan waitOutcome {
+	outcome := make(chan waitOutcome, 1)
+	go func() {
+		result, err := storage.WaitForStart(ctx, teamID, sandboxID)
+		outcome <- waitOutcome{result: result, err: err}
+	}()
+
+	return outcome
+}
+
+func requireOutcome(t *testing.T, waiter <-chan waitOutcome) waitOutcome {
+	t.Helper()
+
+	select {
+	case outcome := <-waiter:
+		return outcome
+	case <-time.After(waitTimeout):
+		require.Fail(t, "waiter did not return")
+
+		return waitOutcome{}
+	}
 }
 
 func TestWaitForStart_WokenByFinishStartPublish(t *testing.T) {
 	t.Parallel()
 
-	storage, _ := setupTestReservationStorage(t)
+	storage, counter := setupParkingReservationStorage(t)
 	teamID := uuid.New()
 	sbxID := "pubsub-finish"
 
@@ -45,35 +109,20 @@ func TestWaitForStart_WokenByFinishStartPublish(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, reserved)
 
-	waiterDone := make(chan struct{})
-	var got []byte
-	var waitErr error
-	go func() {
-		got, waitErr = storage.WaitForStart(t.Context(), teamID, sbxID)
-		close(waiterDone)
-	}()
+	waiter := startWaiter(t.Context(), storage, teamID, sbxID)
+	waitForParkedWaiters(t, counter, 1)
 
-	waitForSubscribers(t, storage, 1)
-
-	start := time.Now()
 	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testResult))
 
-	select {
-	case <-waiterDone:
-		elapsed := time.Since(start)
-		require.NoError(t, waitErr)
-		assert.Equal(t, testResult, got)
-		assert.Less(t, elapsed, 500*time.Millisecond,
-			"waiter should wake via PubSub, not the fallback ticker")
-	case <-time.After(3 * time.Second):
-		require.Fail(t, "waiter did not wake in time")
-	}
+	outcome := requireOutcome(t, waiter)
+	require.NoError(t, outcome.err)
+	assert.Equal(t, testResult, outcome.result)
 }
 
 func TestWaitForStart_WokenByReleasePublish(t *testing.T) {
 	t.Parallel()
 
-	storage, _ := setupTestReservationStorage(t)
+	storage, counter := setupParkingReservationStorage(t)
 	teamID := uuid.New()
 	sbxID := "pubsub-release"
 
@@ -85,31 +134,20 @@ func TestWaitForStart_WokenByReleasePublish(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, reserved)
 
-	waiterErr := make(chan error, 1)
-	go func() {
-		_, err := storage.WaitForStart(t.Context(), teamID, sbxID)
-		waiterErr <- err
-	}()
-	waitForSubscribers(t, storage, 1)
+	waiter := startWaiter(t.Context(), storage, teamID, sbxID)
+	waitForParkedWaiters(t, counter, 1)
 
-	start := time.Now()
 	require.NoError(t, storage.Release(t.Context(), teamID, sbxID))
 
-	select {
-	case err := <-waiterErr:
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no longer pending")
-		assert.Less(t, time.Since(start), 500*time.Millisecond,
-			"release should wake the waiter via PubSub")
-	case <-time.After(3 * time.Second):
-		require.Fail(t, "waiter did not wake in time")
-	}
+	outcome := requireOutcome(t, waiter)
+	require.Error(t, outcome.err)
+	assert.Contains(t, outcome.err.Error(), "no longer pending")
 }
 
 func TestWaitForStart_FallbackTickerWhenPubSubMissed(t *testing.T) {
 	t.Parallel()
 
-	storage, _ := setupReservationStorageWithoutSubManager(t)
+	storage := setupReservationStorageWithoutSubManager(t)
 	teamID := uuid.New()
 	sbxID := "pubsub-fallback"
 
@@ -152,7 +190,11 @@ func TestWaitForStart_FallbackTickerWhenPubSubMissed(t *testing.T) {
 func TestWaitForStart_ResultLandedBeforeSubscribe(t *testing.T) {
 	t.Parallel()
 
-	storage, _ := setupTestReservationStorage(t)
+	// No notification is delivered and no fallback poll comes, so only the
+	// initial probe can return the result.
+	storage := setupReservationStorageWithoutSubManager(t)
+	storage.pollInterval = neverPoll
+
 	teamID := uuid.New()
 	sbxID := "pubsub-race"
 
@@ -164,35 +206,21 @@ func TestWaitForStart_ResultLandedBeforeSubscribe(t *testing.T) {
 
 	// Finish BEFORE the waiter ever subscribes.
 	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testResult))
-	// Give the in-process publisher worker a moment to drain.
-	time.Sleep(50 * time.Millisecond)
 
-	done := make(chan struct{})
-	var got []byte
-	var waitErr error
-	start := time.Now()
-	go func() {
-		got, waitErr = storage.WaitForStart(t.Context(), teamID, sbxID)
-		close(done)
-	}()
+	ctx, cancel := context.WithTimeout(t.Context(), waitTimeout)
+	defer cancel()
 
-	select {
-	case <-done:
-		require.NoError(t, waitErr)
-		assert.Equal(t, testResult, got)
-		assert.Less(t, time.Since(start), 200*time.Millisecond,
-			"initial post-subscribe check must catch a pre-existing result")
-	case <-time.After(3 * time.Second):
-		require.Fail(t, "waiter did not return")
-	}
+	got, err := storage.WaitForStart(ctx, teamID, sbxID)
+	require.NoError(t, err)
+	assert.Equal(t, testResult, got)
 }
 
-// TestWaitForStart_ContextCancellation asserts ctx.Done is the only path
-// out under normal load; cancellation must unblock immediately.
+// TestWaitForStart_ContextCancellation asserts that cancelling the context
+// ends a wait that nothing else wakes.
 func TestWaitForStart_ContextCancellation(t *testing.T) {
 	t.Parallel()
 
-	storage, _ := setupTestReservationStorage(t)
+	storage, counter := setupParkingReservationStorage(t)
 	teamID := uuid.New()
 	sbxID := "pubsub-cancel"
 
@@ -203,15 +231,15 @@ func TestWaitForStart_ContextCancellation(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, reserved)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	start := time.Now()
-	_, err = storage.WaitForStart(ctx, teamID, sbxID)
-	elapsed := time.Since(start)
+	waiter := startWaiter(ctx, storage, teamID, sbxID)
+	waitForParkedWaiters(t, counter, 1)
 
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Less(t, elapsed, 500*time.Millisecond, "cancellation should be immediate")
+	cancel()
+
+	require.ErrorIs(t, requireOutcome(t, waiter).err, context.Canceled)
 }
 
 // TestWaitForStart_MultipleWaitersOnePublish confirms the fan-out wakes
@@ -219,7 +247,7 @@ func TestWaitForStart_ContextCancellation(t *testing.T) {
 func TestWaitForStart_MultipleWaitersOnePublish(t *testing.T) {
 	t.Parallel()
 
-	storage, _ := setupTestReservationStorage(t)
+	storage, counter := setupParkingReservationStorage(t)
 	teamID := uuid.New()
 	sbxID := "pubsub-multi"
 	const numWaiters = 10
@@ -233,32 +261,18 @@ func TestWaitForStart_MultipleWaitersOnePublish(t *testing.T) {
 		require.False(t, reserved)
 	}
 
-	var wg sync.WaitGroup
-	errs := make([]error, numWaiters)
-	completions := make([]time.Duration, numWaiters)
-	for i := range numWaiters {
-		wg.Go(func() {
-			start := time.Now()
-			_, errs[i] = storage.WaitForStart(t.Context(), teamID, sbxID)
-			completions[i] = time.Since(start)
-		})
+	waiters := make([]<-chan waitOutcome, numWaiters)
+	for i := range waiters {
+		waiters[i] = startWaiter(t.Context(), storage, teamID, sbxID)
 	}
 
-	waitForSubscribers(t, storage, numWaiters)
+	waitForParkedWaiters(t, counter, numWaiters)
 	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testResult))
 
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-
-	select {
-	case <-done:
-		for i := range numWaiters {
-			require.NoError(t, errs[i])
-			assert.Less(t, completions[i], 600*time.Millisecond,
-				"waiter %d should be woken by PubSub", i)
-		}
-	case <-time.After(3 * time.Second):
-		require.Fail(t, "not all waiters completed")
+	for i, waiter := range waiters {
+		outcome := requireOutcome(t, waiter)
+		require.NoError(t, outcome.err, "waiter %d", i)
+		assert.Equal(t, testResult, outcome.result, "waiter %d", i)
 	}
 }
 
@@ -313,8 +327,8 @@ func TestWaitForStart_RedisOpsBounded(t *testing.T) {
 		"expected bounded reads; got %d (regression: polling is back)", got)
 }
 
-// cmdCounter is a redis.Hook that counts read-side operations on the
-// client. We only care about the waiter's reads, not the producer's
+// cmdCounter is a redis.Hook that counts the read-side operations the client
+// has completed. We only care about the waiter's reads, not the producer's
 // writes, so we only count GET and ZSCORE.
 type cmdCounter struct {
 	mu  sync.Mutex
@@ -336,39 +350,46 @@ func (c *cmdCounter) Reads() int {
 	return c.get + c.zs
 }
 
+func (c *cmdCounter) ZScores() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.zs
+}
+
 func (c *cmdCounter) DialHook(next goredis.DialHook) goredis.DialHook {
 	return next
 }
 
 func (c *cmdCounter) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
 	return func(ctx context.Context, cmd goredis.Cmder) error {
-		c.mu.Lock()
+		err := next(ctx, cmd)
+		c.record(cmd)
+
+		return err
+	}
+}
+
+func (c *cmdCounter) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		err := next(ctx, cmds)
+		c.record(cmds...)
+
+		return err
+	}
+}
+
+func (c *cmdCounter) record(cmds ...goredis.Cmder) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for _, cmd := range cmds {
 		switch cmd.Name() {
 		case "get":
 			c.get++
 		case "zscore":
 			c.zs++
 		}
-		c.mu.Unlock()
-
-		return next(ctx, cmd)
-	}
-}
-
-func (c *cmdCounter) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
-	return func(ctx context.Context, cmds []goredis.Cmder) error {
-		c.mu.Lock()
-		for _, cmd := range cmds {
-			switch cmd.Name() {
-			case "get":
-				c.get++
-			case "zscore":
-				c.zs++
-			}
-		}
-		c.mu.Unlock()
-
-		return next(ctx, cmds)
 	}
 }
 

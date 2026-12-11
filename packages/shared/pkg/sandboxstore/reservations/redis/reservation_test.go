@@ -34,6 +34,14 @@ func setupTestReservationStorage(t *testing.T) (*ReservationStorage, goredis.Uni
 	t.Helper()
 	client := redis_utils.SetupInstance(t)
 
+	return startTestReservationStorage(t, client), client
+}
+
+// startTestReservationStorage returns a reservation store on client whose
+// notifier already delivers publishes.
+func startTestReservationStorage(t *testing.T, client goredis.UniversalClient) *ReservationStorage {
+	t.Helper()
+
 	storageInstance := newTestSandboxStorage(t, client)
 	go storageInstance.Start(t.Context())
 	t.Cleanup(func() { storageInstance.Close(context.WithoutCancel(t.Context())) })
@@ -41,9 +49,7 @@ func setupTestReservationStorage(t *testing.T) (*ReservationStorage, goredis.Uni
 	notifier := storageInstance.Notifier()
 	waitForNotifierLive(t, notifier)
 
-	storage := NewReservationStorage(client, &subscribeCountingNotifier{Notifier: notifier})
-
-	return storage, client
+	return NewReservationStorage(client, notifier)
 }
 
 // waitForNotifierLive blocks until a publish reaches an in-process subscriber.
@@ -66,34 +72,6 @@ func waitForNotifierLive(t *testing.T, notifier Notifier) {
 			return false
 		}
 	}, 10*time.Second, time.Millisecond, "storage notifier never delivered a publish")
-}
-
-// subscribeCountingNotifier counts Subscribe calls so a test can wait for its
-// waiters to register before publishing.
-type subscribeCountingNotifier struct {
-	Notifier
-
-	subscribed atomic.Int64
-}
-
-func (n *subscribeCountingNotifier) Subscribe(routingKey string) (<-chan struct{}, func()) {
-	ch, cleanup := n.Notifier.Subscribe(routingKey)
-	n.subscribed.Add(1)
-
-	return ch, cleanup
-}
-
-// waitForSubscribers blocks until at least count waiters have subscribed on a
-// storage built by setupTestReservationStorage.
-func waitForSubscribers(t *testing.T, storage *ReservationStorage, count int64) {
-	t.Helper()
-
-	notifier, ok := storage.notifier.(*subscribeCountingNotifier)
-	require.True(t, ok, "storage was not built by setupTestReservationStorage")
-
-	require.Eventually(t, func() bool {
-		return notifier.subscribed.Load() >= count
-	}, 5*time.Second, time.Millisecond, "waiters did not subscribe")
 }
 
 func newTestSandboxStorage(t *testing.T, client goredis.UniversalClient) *storage_redis.Storage {

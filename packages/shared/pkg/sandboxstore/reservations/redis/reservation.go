@@ -49,12 +49,17 @@ type Notifier interface {
 type ReservationStorage struct {
 	redisClient redis.UniversalClient
 	notifier    Notifier
+
+	// pollInterval is fallbackPollInterval. It is a field so that a test can
+	// leave the notifier as a waiter's only wakeup.
+	pollInterval time.Duration
 }
 
 func NewReservationStorage(redisClient redis.UniversalClient, notifier Notifier) *ReservationStorage {
 	return &ReservationStorage{
-		redisClient: redisClient,
-		notifier:    notifier,
+		redisClient:  redisClient,
+		notifier:     notifier,
+		pollInterval: fallbackPollInterval,
 	}
 }
 
@@ -193,7 +198,7 @@ func (s *ReservationStorage) WaitForStart(ctx context.Context, teamID uuid.UUID,
 		return result, err
 	}
 
-	ticker := time.NewTicker(fallbackPollInterval)
+	ticker := time.NewTicker(s.pollInterval)
 	defer ticker.Stop()
 
 	for {
