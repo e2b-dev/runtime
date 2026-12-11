@@ -136,8 +136,12 @@ func TestPauseProcessMemory_CarriesFreeIndexToRelease(t *testing.T) {
 	dirty := roaring.New()
 	dirty.AddRange(0, numPages)
 
+	// Parallel tests record this histogram on the same process-wide reader;
+	// only this test's sample carries its name as the mode.
+	balloonMode := t.Name()
+
 	before := deadStructureOutcomeTotal(t, "dedup_index", "dropped")
-	samplesBefore := processMemorySamples(t, "none")
+	samplesBefore := processMemorySamples(t, balloonMode)
 	diff, diffHeader, _, _, swapDone, err := pauseProcessMemory(
 		t.Context(),
 		uuid.New(),
@@ -152,12 +156,12 @@ func TestPauseProcessMemory_CarriesFreeIndexToRelease(t *testing.T) {
 		true,
 		true,
 		false,
-		"none",
+		balloonMode,
 		"",
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = diff.Close() })
-	assert.Equal(t, samplesBefore+1, processMemorySamples(t, "none"), "the process_memory sample carries the balloon_mode it was handed")
+	assert.Equal(t, samplesBefore+1, processMemorySamples(t, balloonMode), "the process_memory sample carries the balloon_mode it was handed")
 
 	_, err = diffHeader.WaitWithContext(t.Context())
 	require.NoError(t, err)
