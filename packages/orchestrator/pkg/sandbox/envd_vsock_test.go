@@ -379,6 +379,34 @@ func TestEnvdVsockPathOffWithoutTransportFlag(t *testing.T) {
 	}
 	assert.Empty(t, s.envdVsockPath(t.Context()))
 	assert.Equal(t, "tcp", s.envdTransport(t.Context()))
+	assert.Equal(t, 100*time.Millisecond, s.EnvdTimeout(t.Context(), 100*time.Millisecond), "a TCP-only request keeps its timeout")
+}
+
+func TestEnvdTimeoutGivesEachTransportItsTime(t *testing.T) {
+	t.Parallel()
+
+	const perTransport = 100 * time.Millisecond
+	tests := map[string]struct {
+		vsockFirst bool
+		wantVsock  time.Duration
+	}{
+		"TCP only keeps its timeout":                   {vsockFirst: false},
+		"vsock first leaves TCP its time after a miss": {vsockFirst: true, wantVsock: perTransport},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			timeout := envdTimeout(tc.vsockFirst, perTransport)
+			var vsock time.Duration
+			if tc.vsockFirst {
+				now := time.Now()
+				vsock = vsockDialBudget(context.WithValue(t.Context(), envdDeadlineKey{}, now.Add(timeout)), now)
+			}
+			assert.Equal(t, tc.wantVsock, vsock, "vsock's time")
+			assert.Equal(t, perTransport, timeout-vsock, "TCP's time")
+		})
+	}
 }
 
 // fakeFirecrackerEnvd is Firecracker's vsock socket with envd behind it: it

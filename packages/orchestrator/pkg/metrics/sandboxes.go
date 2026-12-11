@@ -218,7 +218,7 @@ func (so *SandboxObserver) startObserving() (metric.Registration, error) {
 
 				wg.Go(func() error {
 					// Make sure the sandbox doesn't change while we are getting metrics (the slot could be assigned to another sandbox)
-					sbxMetrics, err := sbx.Checks().GetMetrics(ctx, timeoutGetMetrics)
+					sbxMetrics, err := sbx.Checks().GetMetrics(ctx, sbx.EnvdTimeout(ctx, timeoutGetMetrics))
 					if err != nil {
 						// Sandbox has stopped
 						if errors.Is(err, sandbox.ErrChecksStopped) {

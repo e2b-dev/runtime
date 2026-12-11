@@ -200,6 +200,23 @@ func (s *Sandbox) envdTransport(ctx context.Context) string {
 	return "tcp"
 }
 
+// EnvdTimeout is the timeout for an envd request that gives each transport it
+// may dial perTransport. A vsock dial takes half the time left (vsockDialBudget),
+// so a request that tries vsock first gets twice perTransport: a guest that is
+// slow to answer vsock right after a restore keeps the whole perTransport for
+// TCP, instead of both sharing it.
+func (s *Sandbox) EnvdTimeout(ctx context.Context, perTransport time.Duration) time.Duration {
+	return envdTimeout(s.envdVsockPath(ctx) != "", perTransport)
+}
+
+func envdTimeout(vsockFirst bool, perTransport time.Duration) time.Duration {
+	if vsockFirst {
+		return 2 * perTransport
+	}
+
+	return perTransport
+}
+
 var envdTCPDialer net.Dialer
 
 // dialEnvd dials envd for one request. A request made with EnvdContext tries

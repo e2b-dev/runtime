@@ -789,7 +789,8 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
   device (`envd-vsock-device`, on cold boot; snapshots keep it) and `envd-vsock-transport` is on,
   over Firecracker's vsock socket; a failed vsock dial falls back to the slot IP within the request
   deadline (`orchestrator.sandbox.envd.vsock_fallback`; the first fallback of each sandbox is also
-  logged). A sandbox whose envd version is below the first with vsock (release 0.14.0, or build
+  logged). The health check and the metrics poll give each transport their whole 100 ms, so a call
+  that tries vsock first waits up to 200 ms. A sandbox whose envd version is below the first with vsock (release 0.14.0, or build
   0.13.202612091420) is not dialed over vsock: the version envd reported, else the envd binary the
   orchestrator installed for this boot by an upgrade, else the template's. A build boots its cached base layer with that layer's envd before replacing it, and a
   template may keep its own older envd. Template builds take the same road. On
