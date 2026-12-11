@@ -55,6 +55,7 @@ type HostStatsMetadata struct {
 	// lowers the size after the collector is built.
 	CurrentMemoryMB func() int64
 	SandboxType     sandboxtypes.SandboxType
+	Workload        sandboxtypes.Workload
 }
 
 func (m HostStatsMetadata) memoryMB() int64 {
@@ -147,6 +148,9 @@ func (h *HostStatsCollector) sampleCgroup(ctx context.Context) (hoststats.Sandbo
 		DeltaNetRxBytes:          saturatingSub(netRx, h.prev.NetRxBytes),
 		DeltaNetTxBytes:          saturatingSub(netTx, h.prev.NetTxBytes),
 		SandboxType:              h.metadata.SandboxType.String(),
+		WorkloadType:             h.metadata.Workload.Type,
+		WorkloadID:               h.metadata.Workload.ID,
+		WorkloadRevision:         h.metadata.Workload.Revision,
 	}, true, nil
 }
 
@@ -207,6 +211,9 @@ func (h *HostStatsCollector) Start(ctx context.Context) {
 		SandboxVCPUCount:   h.metadata.VCPUCount,
 		SandboxMemoryMB:    h.metadata.memoryMB(),
 		SandboxType:        h.metadata.SandboxType.String(),
+		WorkloadType:       h.metadata.Workload.Type,
+		WorkloadID:         h.metadata.Workload.ID,
+		WorkloadRevision:   h.metadata.Workload.Revision,
 	}
 	if err := h.delivery.Push(initial); err != nil {
 		logger.L().Error(ctx, "failed to push initial host stats baseline",

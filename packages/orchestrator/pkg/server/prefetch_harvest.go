@@ -517,6 +517,7 @@ func (h *prefetchHarvester) resumeMapping(
 		// original sandbox's build, so tag it with buildID for correct attribution.
 		BuildID:     buildID,
 		SandboxType: sbx.Runtime.SandboxType,
+		Workload:    sbx.Runtime.Workload,
 	}
 
 	// Suppress volume mounts on the throwaway. The throwaway is network-isolated

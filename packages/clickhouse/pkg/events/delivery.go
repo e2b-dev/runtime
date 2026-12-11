@@ -33,9 +33,15 @@ const InsertSandboxEventQuery = `INSERT INTO sandbox_events
     type,
     version,
     id,
-    events_ttl_days
+    events_ttl_days,
+    workload_type,
+    workload_id,
+    workload_revision
 )
 VALUES (
+    ?,
+    ?,
+    ?,
     ?,
     ?,
     ?,
@@ -129,6 +135,9 @@ func (c *ClickhouseDelivery) Publish(_ context.Context, _ string, event events.S
 		SandboxTeamID:      event.SandboxTeamID,
 		SandboxExecutionID: event.SandboxExecutionID,
 		EventsTTLDays:      events.RetentionDays(event.EventsTTLDays),
+		WorkloadType:       event.WorkloadType,
+		WorkloadID:         event.WorkloadID,
+		WorkloadRevision:   event.WorkloadRevision,
 	})
 }
 
@@ -179,6 +188,9 @@ func (c *ClickhouseDelivery) batchInserter(ctx context.Context, events []Sandbox
 			event.Version,
 			event.ID,
 			event.EventsTTLDays,
+			event.WorkloadType,
+			event.WorkloadID,
+			event.WorkloadRevision,
 		)
 		if err != nil {
 			span.RecordError(err)

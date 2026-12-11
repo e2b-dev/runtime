@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -217,5 +218,21 @@ func TestSandboxMemory(t *testing.T) {
 			assert.Equal(t, tt.wantTotal, total)
 			assert.Equal(t, tt.wantUsed, used)
 		})
+	}
+}
+
+// The gauges carry the workload attributes the metrics view copies into the
+// sandbox gauge table.
+func TestSandboxAttributesNameWorkload(t *testing.T) {
+	t.Parallel()
+
+	set := attribute.NewSet(sandboxAttributes(sandboxtypes.RuntimeMetadata{
+		SandboxID: "sbx",
+		Workload:  sandboxtypes.Workload{Type: "batch", ID: "job-1", Revision: "7"},
+	})...)
+	for key, want := range map[attribute.Key]string{"workload_type": "batch", "workload_id": "job-1", "workload_revision": "7"} {
+		got, ok := set.Value(key)
+		require.True(t, ok, key)
+		assert.Equal(t, want, got.AsString(), key)
 	}
 }

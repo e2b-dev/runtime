@@ -61,6 +61,7 @@ func (r serverResumeFreshSteps) resume(ctx context.Context, template sbxtemplate
 			TeamID:      sbx.Runtime.TeamID,
 			BuildID:     sbx.Runtime.BuildID,
 			SandboxType: sbx.Runtime.SandboxType,
+			Workload:    sbx.Runtime.Workload,
 		},
 		sbx.GetStartedAt(),
 		sbx.GetEndAt(),

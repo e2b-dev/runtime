@@ -40,6 +40,7 @@ func initializeHostStatsCollector(
 			MemoryMB:        sbx.MemoryMB(),
 			CurrentMemoryMB: sbx.MemoryMB,
 			SandboxType:     runtime.SandboxType,
+			Workload:        runtime.Workload,
 		},
 		hostStatsDelivery,
 		sbx.cgroupHandle.GetStats,

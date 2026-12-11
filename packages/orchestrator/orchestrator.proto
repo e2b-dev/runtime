@@ -82,6 +82,14 @@ message SandboxConfig {
   // Sandbox workload identity configuration requested at create time. Absent on
   // older serialized configs, which decode as no workload identity.
   optional SandboxIam iam = 27;
+
+  // The workload the sandbox's telemetry names, set only by a trusted caller.
+  // Unrelated to iam. Each value is valid only in the form the orchestrator
+  // accepts; an invalid one is ignored. Without a valid workload_type and
+  // workload_id, the orchestrator names the sandbox itself as the workload.
+  optional string workload_id = 31;
+  optional string workload_revision = 32;
+  optional string workload_type = 33;
 }
 
 // Sandbox workload identity configuration. A non-empty tokens map defines the

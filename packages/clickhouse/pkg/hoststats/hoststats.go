@@ -49,6 +49,10 @@ type SandboxHostStat struct {
 	DeltaNetTxBytes uint64 `ch:"delta_net_tx_bytes"`
 
 	SandboxType string `ch:"sandbox_type"` // "sandbox" or "build"
+
+	WorkloadType     string `ch:"workload_type"`
+	WorkloadID       string `ch:"workload_id"`
+	WorkloadRevision string `ch:"workload_revision"`
 }
 
 // Delivery is the interface for delivering host stats to storage backend

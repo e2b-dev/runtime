@@ -75,6 +75,7 @@ func TestAPIStoreLogsUsesSourceSandboxIdentity(t *testing.T) {
 	t.Cleanup(collector.Close)
 
 	router, sbx := sandboxLogRouter(t, collector.URL)
+	sbx.Runtime.Workload = sandboxtypes.Workload{Type: "batch", ID: "job-1", Revision: "7"}
 	payload := map[string]any{
 		"instanceID":  sbx.Runtime.SandboxID,
 		"sandboxID":   "untrusted-sandbox",
@@ -94,6 +95,10 @@ func TestAPIStoreLogsUsesSourceSandboxIdentity(t *testing.T) {
 		"build.id":    "untrusted-build",
 		"internal":    true,
 		"message":     "hello",
+
+		"workload_id":       "untrusted-job",
+		"workload_revision": 99,
+		"workload_type":     "untrusted",
 	}
 	body, err := json.Marshal(payload)
 	require.NoError(t, err)
@@ -112,6 +117,9 @@ func TestAPIStoreLogsUsesSourceSandboxIdentity(t *testing.T) {
 	assert.Equal(t, sbx.Runtime.TemplateID, result.payload["envID"])
 	assert.Equal(t, sbx.Runtime.TeamID, result.payload["teamID"])
 	assert.Equal(t, sbx.Runtime.BuildID, result.payload["buildID"])
+	assert.Equal(t, "batch", result.payload["workload_type"])
+	assert.Equal(t, "job-1", result.payload["workload_id"])
+	assert.Equal(t, "7", result.payload["workload_revision"])
 
 	for _, field := range []string{
 		"sandboxID", "sandbox_id", "sandbox.id",
@@ -174,7 +182,7 @@ func TestAPIStoreLogsOmitsUnknownBuildAndCountsMissingTeam(t *testing.T) { //nol
 		t.Context(),
 		http.MethodPost,
 		"/logs",
-		strings.NewReader(`{"instanceID":"sandbox-1","buildID":"untrusted-build","team_id":"untrusted-team","message":"hello"}`),
+		strings.NewReader(`{"instanceID":"sandbox-1","buildID":"untrusted-build","team_id":"untrusted-team","workload_id":"untrusted-job","workload_revision":99,"workload_type":"untrusted","message":"hello"}`),
 	)
 	request.Header.Set("Content-Type", "application/json")
 	request.RemoteAddr = net.JoinHostPort(hostIP.String(), "4321")
@@ -187,6 +195,9 @@ func TestAPIStoreLogsOmitsUnknownBuildAndCountsMissingTeam(t *testing.T) { //nol
 	assert.NotContains(t, result.payload, "buildID")
 	assert.NotContains(t, result.payload, "team_id")
 	assert.Empty(t, result.payload["teamID"])
+	assert.Empty(t, result.payload["workload_type"], "the guest cannot name a workload the sandbox does not have")
+	assert.Empty(t, result.payload["workload_id"])
+	assert.Empty(t, result.payload["workload_revision"])
 
 	var metrics metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(t.Context(), &metrics))

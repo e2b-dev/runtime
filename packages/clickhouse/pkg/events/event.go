@@ -21,4 +21,8 @@ type SandboxEvent struct {
 	SandboxTeamID      uuid.UUID      `ch:"sandbox_team_id"`
 
 	EventsTTLDays int64 `ch:"events_ttl_days"`
+
+	WorkloadType     string `ch:"workload_type"`
+	WorkloadID       string `ch:"workload_id"`
+	WorkloadRevision string `ch:"workload_revision"`
 }

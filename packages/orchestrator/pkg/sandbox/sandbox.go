@@ -876,11 +876,7 @@ func (s *Sandbox) LastPluggedMB() int64 {
 }
 
 func (s *Sandbox) LoggerMetadata() sbxlogger.SandboxMetadata {
-	return sbxlogger.SandboxMetadata{
-		SandboxID:  s.Runtime.SandboxID,
-		TemplateID: s.Runtime.TemplateID,
-		TeamID:     s.Runtime.TeamID,
-	}
+	return s.Runtime.LoggerMetadata()
 }
 
 // log returns the internal orchestrator logger tagged with this sandbox's
@@ -1427,6 +1423,7 @@ func (f *Factory) CreateSandbox(
 	ctx, span := tracer.Start(ctx, "create sandbox")
 	defer span.End()
 	defer handleSpanError(span, &e)
+	runtime.Workload = sandboxtypes.ResolveWorkload(runtime.SandboxType, runtime.SandboxID, runtime.BuildID, runtime.Workload)
 
 	// A cold boot creates its own devices; a memory image's recorded ids do not apply.
 	config.FirecrackerConfig = config.FirecrackerConfig.ForColdBoot()
@@ -1697,11 +1694,7 @@ func (f *Factory) CreateSandbox(
 	}
 	err = fcHandle.Create(
 		ctx,
-		sbxlogger.SandboxMetadata{
-			SandboxID:  runtime.SandboxID,
-			TemplateID: runtime.TemplateID,
-			TeamID:     runtime.TeamID,
-		},
+		runtime.LoggerMetadata(),
 		config.RamMB,
 		config.HugePages,
 		config.FreePageReporting,
@@ -2042,6 +2035,7 @@ func (f *Factory) ResumeSandbox(
 	ctx, span := tracer.Start(ctx, "resume sandbox")
 	defer span.End()
 	defer handleSpanError(span, &e)
+	runtime.Workload = sandboxtypes.ResolveWorkload(runtime.SandboxType, runtime.SandboxID, runtime.BuildID, runtime.Workload)
 
 	// The neighbours this resume competes with, sampled before it adds its own
 	// work; the host's CPU share over the resume is read when it ends.
@@ -2702,11 +2696,7 @@ func (f *Factory) ResumeSandbox(
 
 		cancelUffdStartCtx(fc.UffdExitError{Err: errors.Join(uffdWaitErr, context.Cause(uffdStartCtx))})
 	}()
-	fcMetadata := sbxlogger.SandboxMetadata{
-		SandboxID:  runtime.SandboxID,
-		TemplateID: runtime.TemplateID,
-		TeamID:     runtime.TeamID,
-	}
+	fcMetadata := runtime.LoggerMetadata()
 	txRateLimit := fc.RateLimiterConfig{
 		Ops:       fc.TokenBucketConfig(resumeThrottleConfig.Ops),
 		Bandwidth: fc.TokenBucketConfig(resumeThrottleConfig.Bandwidth),

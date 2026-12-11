@@ -265,6 +265,11 @@ func (s *Server) restorePaused(
 			TeamID:      api.GetTeamId(),
 			BuildID:     buildID,
 			SandboxType: sandboxtypes.SandboxTypeSandbox,
+			Workload: sandboxtypes.Workload{
+				Type:     api.GetWorkloadType(),
+				ID:       api.GetWorkloadId(),
+				Revision: api.GetWorkloadRevision(),
+			},
 		},
 		startedAt, endAt, api,
 		sandbox.WithVMPaused(), sandbox.WithLifecycleID(lifecycleID), sandbox.WithExecutionStartedAt(startedAt),

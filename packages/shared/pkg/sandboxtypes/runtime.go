@@ -2,9 +2,12 @@
 package sandboxtypes
 
 import (
+	"regexp"
+
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 )
 
 // SandboxType distinguishes build sandboxes from regular sandboxes.
@@ -62,6 +65,72 @@ type RuntimeMetadata struct {
 
 	BuildID     string
 	SandboxType SandboxType
+
+	// Workload is what the sandbox's telemetry names as its workload. The
+	// sandbox factory resolves it with ResolveWorkload.
+	Workload Workload
+}
+
+// Workload names what runs a sandbox: a kind, an identifier of that kind and
+// an optional revision of it.
+type Workload struct {
+	Type     string
+	ID       string
+	Revision string
+}
+
+const (
+	WorkloadTypeSandbox = "sandbox"
+	WorkloadTypeBuild   = "build"
+)
+
+var (
+	workloadTypePattern  = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+	workloadValuePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+)
+
+// ValidWorkloadType reports whether value is a lowercase letter followed by at
+// most 31 lowercase letters, digits or underscores.
+func ValidWorkloadType(value string) bool {
+	return workloadTypePattern.MatchString(value)
+}
+
+// ValidWorkloadValue reports whether value can be a workload ID or revision: a
+// letter or digit followed by at most 127 letters, digits, dots, underscores,
+// colons or hyphens.
+func ValidWorkloadValue(value string) bool {
+	return workloadValuePattern.MatchString(value)
+}
+
+// ResolveWorkload returns the workload a sandbox's telemetry names. The
+// requested workload applies when its type and ID are valid, with its revision
+// only when that is valid too. Otherwise a build sandbox names its build and
+// any other sandbox names itself, both without a revision.
+func ResolveWorkload(sandboxType SandboxType, sandboxID, buildID string, requested Workload) Workload {
+	if ValidWorkloadType(requested.Type) && ValidWorkloadValue(requested.ID) {
+		resolved := Workload{Type: requested.Type, ID: requested.ID}
+		if ValidWorkloadValue(requested.Revision) {
+			resolved.Revision = requested.Revision
+		}
+
+		return resolved
+	}
+	if sandboxType == SandboxTypeBuild {
+		return Workload{Type: WorkloadTypeBuild, ID: buildID}
+	}
+
+	return Workload{Type: WorkloadTypeSandbox, ID: sandboxID}
+}
+
+func (r RuntimeMetadata) LoggerMetadata() sbxlogger.SandboxMetadata {
+	return sbxlogger.SandboxMetadata{
+		SandboxID:        r.SandboxID,
+		TemplateID:       r.TemplateID,
+		TeamID:           r.TeamID,
+		WorkloadType:     r.Workload.Type,
+		WorkloadID:       r.Workload.ID,
+		WorkloadRevision: r.Workload.Revision,
+	}
 }
 
 // LogFields returns the identity fields for every line logged on this

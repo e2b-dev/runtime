@@ -21,6 +21,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/envd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -227,7 +228,7 @@ func (so *SandboxObserver) startObserving() (metric.Registration, error) {
 						return err
 					}
 
-					attributes := metric.WithAttributes(attribute.String("sandbox_id", sbx.Runtime.SandboxID), attribute.String("team_id", sbx.Runtime.TeamID), attribute.String("build_id", sbx.Runtime.BuildID), attribute.String("sandbox_type", sbx.Runtime.SandboxType.String()))
+					attributes := metric.WithAttributes(sandboxAttributes(sbx.Runtime)...)
 
 					ok, err = utils.IsGTEVersion(sbx.Config.Envd.Version, minEnvVersionForMetricsTimestamp)
 					if err != nil {
@@ -352,6 +353,19 @@ func (so *SandboxObserver) startObserving() (metric.Registration, error) {
 }
 
 const meterExporterShutdownTimeout = 10 * time.Second
+
+// sandboxAttributes names the sandbox and its workload on each of its gauges.
+func sandboxAttributes(runtime sandboxtypes.RuntimeMetadata) []attribute.KeyValue {
+	return []attribute.KeyValue{
+		attribute.String("sandbox_id", runtime.SandboxID),
+		attribute.String("team_id", runtime.TeamID),
+		attribute.String("build_id", runtime.BuildID),
+		attribute.String("sandbox_type", runtime.SandboxType.String()),
+		attribute.String("workload_type", runtime.Workload.Type),
+		attribute.String("workload_id", runtime.Workload.ID),
+		attribute.String("workload_revision", runtime.Workload.Revision),
+	}
+}
 
 func (so *SandboxObserver) Close(ctx context.Context) error {
 	if so.meterExporter == nil {

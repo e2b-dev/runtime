@@ -399,6 +399,11 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 		TeamID:      req.GetSandbox().GetTeamId(),
 		BuildID:     req.GetSandbox().GetBuildId(),
 		SandboxType: sandboxtypes.SandboxTypeSandbox,
+		Workload: sandboxtypes.Workload{
+			Type:     req.GetSandbox().GetWorkloadType(),
+			ID:       req.GetSandbox().GetWorkloadId(),
+			Revision: req.GetSandbox().GetWorkloadRevision(),
+		},
 	}
 
 	fsOnly = meta.IsFilesystemOnly()
@@ -607,6 +612,9 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			SandboxBuildID:     buildId,
 			SandboxTeamID:      teamID,
 			EventsTTLDays:      eventsTTLDays,
+			WorkloadType:       sbx.Runtime.Workload.Type,
+			WorkloadID:         sbx.Runtime.Workload.ID,
+			WorkloadRevision:   sbx.Runtime.Workload.Revision,
 		},
 	)
 
@@ -834,6 +842,9 @@ func (s *Server) Update(ctx context.Context, req *orchestrator.SandboxUpdateRequ
 					SandboxBuildID:     buildId,
 					SandboxTeamID:      teamID,
 					EventsTTLDays:      eventsTTLDays,
+					WorkloadType:       sbx.Runtime.Workload.Type,
+					WorkloadID:         sbx.Runtime.Workload.ID,
+					WorkloadRevision:   sbx.Runtime.Workload.Revision,
 				},
 			)
 		}
@@ -1178,6 +1189,9 @@ func (s *Server) emitSandboxKilled(ctx context.Context, sbx *sandbox.Sandbox, ki
 			SandboxBuildID:     buildId,
 			SandboxTeamID:      teamID,
 			EventsTTLDays:      eventsTTLDays,
+			WorkloadType:       sbx.Runtime.Workload.Type,
+			WorkloadID:         sbx.Runtime.Workload.ID,
+			WorkloadRevision:   sbx.Runtime.Workload.Revision,
 		},
 	)
 }
@@ -2083,6 +2097,9 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 			SandboxBuildID:     buildId,
 			SandboxTeamID:      teamID,
 			EventsTTLDays:      eventsTTLDays,
+			WorkloadType:       sbx.Runtime.Workload.Type,
+			WorkloadID:         sbx.Runtime.Workload.ID,
+			WorkloadRevision:   sbx.Runtime.Workload.Revision,
 		},
 	)
 
@@ -3479,6 +3496,9 @@ func (s *Server) publishSandboxEvent(ctx context.Context, sbx *sandbox.Sandbox, 
 			SandboxBuildID:     buildId,
 			SandboxTeamID:      teamID,
 			EventsTTLDays:      eventsTTLDays,
+			WorkloadType:       sbx.Runtime.Workload.Type,
+			WorkloadID:         sbx.Runtime.Workload.ID,
+			WorkloadRevision:   sbx.Runtime.Workload.Revision,
 		},
 	)
 }

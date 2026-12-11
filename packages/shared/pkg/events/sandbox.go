@@ -68,4 +68,10 @@ type SandboxEvent struct {
 
 	// Retention of the event in days
 	EventsTTLDays int64 `json:"events_ttl_days,omitempty"`
+
+	// The workload the sandbox's telemetry names. Left out of the JSON form,
+	// which is the payload delivered to customer webhooks.
+	WorkloadType     string `json:"-"`
+	WorkloadID       string `json:"-"`
+	WorkloadRevision string `json:"-"`
 }

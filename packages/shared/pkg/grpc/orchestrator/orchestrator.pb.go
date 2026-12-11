@@ -154,9 +154,16 @@ type SandboxConfig struct {
 	EventsTtlDays int64 `protobuf:"varint,26,opt,name=events_ttl_days,json=eventsTtlDays,proto3" json:"events_ttl_days,omitempty"`
 	// Sandbox workload identity configuration requested at create time. Absent on
 	// older serialized configs, which decode as no workload identity.
-	Iam           *SandboxIam `protobuf:"bytes,27,opt,name=iam,proto3,oneof" json:"iam,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Iam *SandboxIam `protobuf:"bytes,27,opt,name=iam,proto3,oneof" json:"iam,omitempty"`
+	// The workload the sandbox's telemetry names, set only by a trusted caller.
+	// Unrelated to iam. Each value is valid only in the form the orchestrator
+	// accepts; an invalid one is ignored. Without a valid workload_type and
+	// workload_id, the orchestrator names the sandbox itself as the workload.
+	WorkloadId       *string `protobuf:"bytes,31,opt,name=workload_id,json=workloadId,proto3,oneof" json:"workload_id,omitempty"`
+	WorkloadRevision *string `protobuf:"bytes,32,opt,name=workload_revision,json=workloadRevision,proto3,oneof" json:"workload_revision,omitempty"`
+	WorkloadType     *string `protobuf:"bytes,33,opt,name=workload_type,json=workloadType,proto3,oneof" json:"workload_type,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *SandboxConfig) Reset() {
@@ -398,6 +405,27 @@ func (x *SandboxConfig) GetIam() *SandboxIam {
 		return x.Iam
 	}
 	return nil
+}
+
+func (x *SandboxConfig) GetWorkloadId() string {
+	if x != nil && x.WorkloadId != nil {
+		return *x.WorkloadId
+	}
+	return ""
+}
+
+func (x *SandboxConfig) GetWorkloadRevision() string {
+	if x != nil && x.WorkloadRevision != nil {
+		return *x.WorkloadRevision
+	}
+	return ""
+}
+
+func (x *SandboxConfig) GetWorkloadType() string {
+	if x != nil && x.WorkloadType != nil {
+		return *x.WorkloadType
+	}
+	return ""
 }
 
 // Sandbox workload identity configuration. A non-empty tokens map defines the
@@ -2064,7 +2092,7 @@ var File_orchestrator_proto protoreflect.FileDescriptor
 
 const file_orchestrator_proto_rawDesc = "" +
 	"\n" +
-	"\x12orchestrator.proto\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xbb\v\n" +
+	"\x12orchestrator.proto\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xf5\f\n" +
 	"\rSandboxConfig\x12\x1f\n" +
 	"\vtemplate_id\x18\x01 \x01(\tR\n" +
 	"templateId\x12\x19\n" +
@@ -2101,7 +2129,11 @@ const file_orchestrator_proto_rawDesc = "" +
 	"autoResume\x88\x01\x01\x12;\n" +
 	"\x1aauto_pause_filesystem_only\x18\x19 \x01(\bR\x17autoPauseFilesystemOnly\x12&\n" +
 	"\x0fevents_ttl_days\x18\x1a \x01(\x03R\reventsTtlDays\x12\"\n" +
-	"\x03iam\x18\x1b \x01(\v2\v.SandboxIamH\x06R\x03iam\x88\x01\x01\x1a:\n" +
+	"\x03iam\x18\x1b \x01(\v2\v.SandboxIamH\x06R\x03iam\x88\x01\x01\x12$\n" +
+	"\vworkload_id\x18\x1f \x01(\tH\aR\n" +
+	"workloadId\x88\x01\x01\x120\n" +
+	"\x11workload_revision\x18  \x01(\tH\bR\x10workloadRevision\x88\x01\x01\x12(\n" +
+	"\rworkload_type\x18! \x01(\tH\tR\fworkloadType\x88\x01\x01\x1a:\n" +
 	"\fEnvVarsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a;\n" +
@@ -2115,7 +2147,10 @@ const file_orchestrator_proto_rawDesc = "" +
 	"\n" +
 	"\b_networkB\x0e\n" +
 	"\f_auto_resumeB\x06\n" +
-	"\x04_iam\"\x8a\x01\n" +
+	"\x04_iamB\x0e\n" +
+	"\f_workload_idB\x14\n" +
+	"\x12_workload_revisionB\x10\n" +
+	"\x0e_workload_type\"\x8a\x01\n" +
 	"\n" +
 	"SandboxIam\x12/\n" +
 	"\x06tokens\x18\x01 \x03(\v2\x17.SandboxIam.TokensEntryR\x06tokens\x1aK\n" +

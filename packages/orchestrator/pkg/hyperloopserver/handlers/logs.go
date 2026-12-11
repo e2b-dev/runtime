@@ -18,6 +18,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 )
 
 var (
@@ -105,13 +106,7 @@ func (h *APIStore) Logs(c *gin.Context) {
 	}
 
 	// Downstream normalization relies on one trusted value for each identity field.
-	setTrustedLogIdentity(
-		payload,
-		sbxID,
-		sbx.Runtime.TemplateID,
-		sbx.Runtime.TeamID,
-		sbx.Runtime.BuildID,
-	)
+	setTrustedLogIdentity(payload, sbx.Runtime)
 	if sbx.Runtime.TeamID == "" {
 		recordLogForwardWrite(ctx, "ingest", "degraded", "missing_team_id")
 	}
@@ -173,24 +168,28 @@ func (h *APIStore) Logs(c *gin.Context) {
 	c.Status(http.StatusOK)
 }
 
-func setTrustedLogIdentity(payload map[string]any, sandboxID, templateID, teamID, buildID string) {
+func setTrustedLogIdentity(payload map[string]any, runtime sandboxtypes.RuntimeMetadata) {
 	for _, field := range [...]string{
 		"instanceID", "sandboxID", "sandbox_id", "sandbox.id",
 		"envID", "env_id", "env.id", "templateID", "template_id", "template.id",
 		"teamID", "team_id", "team.id",
 		"buildID", "build_id", "build.id",
+		"workload_id", "workload_revision", "workload_type",
 		// The collector routes on internal; only the platform may set it.
 		"internal",
 	} {
 		delete(payload, field)
 	}
 
-	payload["instanceID"] = sandboxID
-	payload["envID"] = templateID
-	payload["teamID"] = teamID
-	if buildID != "" {
-		payload["buildID"] = buildID
+	payload["instanceID"] = runtime.SandboxID
+	payload["envID"] = runtime.TemplateID
+	payload["teamID"] = runtime.TeamID
+	if runtime.BuildID != "" {
+		payload["buildID"] = runtime.BuildID
 	}
+	payload["workload_type"] = runtime.Workload.Type
+	payload["workload_id"] = runtime.Workload.ID
+	payload["workload_revision"] = runtime.Workload.Revision
 }
 
 func (h *APIStore) tryAcquireShadow(maxInflight int64) bool {

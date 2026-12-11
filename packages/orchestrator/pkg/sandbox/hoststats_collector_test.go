@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/cgroup"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 )
 
 type memoryDelivery struct {
@@ -287,4 +289,43 @@ func TestHostStatsNetBytesDeltas(t *testing.T) {
 	gotRx, gotTx = sample()
 	require.Zero(t, gotRx)
 	require.Zero(t, gotTx)
+}
+
+// Every row a collector writes, the baseline included, names the sandbox's
+// workload.
+func TestHostStatsRowsCarryWorkload(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		want := sandboxtypes.Workload{Type: "batch", ID: "job-1", Revision: "7"}
+		delivery := &memoryDelivery{}
+		h := NewHostStatsCollector(HostStatsMetadata{Workload: want}, delivery,
+			func(context.Context) (*cgroup.Stats, error) { return &cgroup.Stats{}, nil },
+			func() (block.MemoryUsage, bool) { return block.MemoryUsage{}, false },
+			func() (uint64, uint64) { return 0, 0 })
+		go h.Start(t.Context())
+		time.Sleep(1500 * time.Millisecond)
+		synctest.Wait()
+		h.Stop(t.Context())
+		require.GreaterOrEqual(t, len(delivery.rows), 2)
+		for _, row := range delivery.rows {
+			got := sandboxtypes.Workload{Type: row.WorkloadType, ID: row.WorkloadID, Revision: row.WorkloadRevision}
+			assert.Equal(t, want, got)
+		}
+	})
+}
+
+// Lines the orchestrator writes into a sandbox's log stream, such as lifecycle
+// and out-of-memory messages, name the sandbox's workload.
+func TestLoggerMetadataCarriesWorkload(t *testing.T) {
+	t.Parallel()
+
+	sbx := &Sandbox{Metadata: &Metadata{Runtime: sandboxtypes.RuntimeMetadata{
+		SandboxID: "sbx",
+		Workload:  sandboxtypes.Workload{Type: "batch", ID: "job-1", Revision: "7"},
+	}}}
+
+	metadata := sbx.LoggerMetadata()
+	assert.Equal(t, "batch", metadata.WorkloadType)
+	assert.Equal(t, "job-1", metadata.WorkloadID)
+	assert.Equal(t, "7", metadata.WorkloadRevision)
 }

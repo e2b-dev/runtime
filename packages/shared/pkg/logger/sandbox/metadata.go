@@ -10,6 +10,10 @@ type SandboxMetadata struct {
 	SandboxID  string
 	TemplateID string
 	TeamID     string
+
+	WorkloadType     string
+	WorkloadID       string
+	WorkloadRevision string
 }
 
 type LoggerMetadata interface {
@@ -21,7 +25,7 @@ func (sm SandboxMetadata) LoggerMetadata() SandboxMetadata {
 }
 
 func (sm SandboxMetadata) Fields() []zap.Field {
-	return []zap.Field{
+	fields := []zap.Field{
 		logger.WithSandboxID(sm.SandboxID),
 		logger.WithTemplateID(sm.TemplateID),
 		logger.WithTeamID(sm.TeamID),
@@ -31,4 +35,13 @@ func (sm SandboxMetadata) Fields() []zap.Field {
 		zap.String("instanceID", sm.SandboxID), //nolint:revive // read by Vector under this name
 		zap.String("envID", sm.TemplateID),     //nolint:revive // read by Vector under this name
 	}
+	if sm.WorkloadType != "" {
+		fields = append(fields,
+			zap.String("workload_type", sm.WorkloadType),
+			zap.String("workload_id", sm.WorkloadID),
+			zap.String("workload_revision", sm.WorkloadRevision),
+		)
+	}
+
+	return fields
 }

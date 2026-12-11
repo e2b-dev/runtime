@@ -1,6 +1,7 @@
 package sandboxtypes
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -142,5 +143,71 @@ func TestSandboxType_EgressClass(t *testing.T) {
 
 			require.Equal(t, tt.want, tt.sandboxType.EgressClass())
 		})
+	}
+}
+
+// Every sandbox names a workload: a requested one when its type and ID are
+// valid, otherwise its build for a build sandbox and itself for any other.
+func TestResolveWorkload(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		sandboxType SandboxType
+		requested   Workload
+		want        Workload
+	}{
+		{name: "sandbox", sandboxType: SandboxTypeSandbox, want: Workload{Type: "sandbox", ID: "sbx-1"}},
+		{name: "untyped sandbox", want: Workload{Type: "sandbox", ID: "sbx-1"}},
+		{name: "build", sandboxType: SandboxTypeBuild, want: Workload{Type: "build", ID: "build-1"}},
+		{
+			name:      "requested",
+			requested: Workload{Type: "batch", ID: "job-1", Revision: "7"},
+			want:      Workload{Type: "batch", ID: "job-1", Revision: "7"},
+		},
+		{
+			name:        "requested on a build sandbox",
+			sandboxType: SandboxTypeBuild,
+			requested:   Workload{Type: "batch", ID: "job-1"},
+			want:        Workload{Type: "batch", ID: "job-1"},
+		},
+		{
+			name:      "invalid revision is dropped",
+			requested: Workload{Type: "batch", ID: "job-1", Revision: "seven days"},
+			want:      Workload{Type: "batch", ID: "job-1"},
+		},
+		{name: "type without ID", requested: Workload{Type: "batch"}, want: Workload{Type: "sandbox", ID: "sbx-1"}},
+		{name: "ID without type", requested: Workload{ID: "job-1", Revision: "7"}, want: Workload{Type: "sandbox", ID: "sbx-1"}},
+		{name: "invalid type", requested: Workload{Type: "Batch", ID: "job-1"}, want: Workload{Type: "sandbox", ID: "sbx-1"}},
+		{name: "invalid ID", requested: Workload{Type: "batch", ID: "job 1"}, want: Workload{Type: "sandbox", ID: "sbx-1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, ResolveWorkload(tt.sandboxType, "sbx-1", "build-1", tt.requested))
+		})
+	}
+}
+
+func TestValidWorkloadType(t *testing.T) {
+	t.Parallel()
+
+	for _, valid := range []string{"batch", "a", "service_2", "a" + strings.Repeat("b", 31)} {
+		assert.True(t, ValidWorkloadType(valid), valid)
+	}
+	for _, invalid := range []string{"", "Batch", "2batch", "_batch", "batch-job", "batch job", "a" + strings.Repeat("b", 32), "batch\n"} {
+		assert.False(t, ValidWorkloadType(invalid), invalid)
+	}
+}
+
+func TestValidWorkloadValue(t *testing.T) {
+	t.Parallel()
+
+	for _, valid := range []string{"7", "job-1", "0a1b2c3d-0000-4000-8000-000000000000", "ns:job_1.v2", "a" + strings.Repeat("b", 127)} {
+		assert.True(t, ValidWorkloadValue(valid), valid)
+	}
+	for _, invalid := range []string{"", "-job", ".job", "job 1", "job/1", "a" + strings.Repeat("b", 128), "job\n"} {
+		assert.False(t, ValidWorkloadValue(invalid), invalid)
 	}
 }
