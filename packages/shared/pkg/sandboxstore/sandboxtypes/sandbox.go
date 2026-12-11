@@ -8,6 +8,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxconfig"
+	runtimetypes "github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 )
 
 func NewSandbox(
@@ -147,6 +148,12 @@ type Sandbox struct {
 	// Iam records the sandbox workload identity configuration. Persisted so it
 	// survives re-sync and is carried into the paused snapshot.
 	Iam *sandboxconfig.SandboxIam `json:"iam,omitempty"`
+	// WorkloadType, WorkloadID and WorkloadRevision are the workload the
+	// creator named, empty when it named none. Persisted so they are carried
+	// into the paused snapshot.
+	WorkloadType     string `json:"workloadType,omitempty"`
+	WorkloadID       string `json:"workloadID,omitempty"`
+	WorkloadRevision string `json:"workloadRevision,omitempty"`
 	// PausedTTL is how long the sandbox may stay paused after this run ends
 	// before it expires. Nil means it never expires.
 	PausedTTL *time.Duration `json:"pausedTtl,omitempty"`
@@ -204,11 +211,21 @@ func (s Sandbox) Held(now time.Time) bool {
 }
 
 func (s Sandbox) LoggerMetadata() sbxlogger.SandboxMetadata {
+	workload := runtimetypes.ResolveWorkload(runtimetypes.SandboxTypeSandbox, s.SandboxID, s.BuildID.String(), s.Workload())
+
 	return sbxlogger.SandboxMetadata{
-		SandboxID:  s.SandboxID,
-		TemplateID: s.TemplateID,
-		TeamID:     s.TeamID.String(),
+		SandboxID:        s.SandboxID,
+		TemplateID:       s.TemplateID,
+		TeamID:           s.TeamID.String(),
+		WorkloadType:     workload.Type,
+		WorkloadID:       workload.ID,
+		WorkloadRevision: workload.Revision,
 	}
+}
+
+// Workload is the workload the creator named.
+func (s Sandbox) Workload() runtimetypes.Workload {
+	return runtimetypes.Workload{Type: s.WorkloadType, ID: s.WorkloadID, Revision: s.WorkloadRevision}
 }
 
 func (s Sandbox) IsExpired(now time.Time) bool {

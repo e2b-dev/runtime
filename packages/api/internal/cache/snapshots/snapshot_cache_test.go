@@ -2,6 +2,7 @@ package snapshotcache
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -13,9 +14,10 @@ import (
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 )
 
-// An older replica writes entries without the format mark, under the same key. The
-// cache must refetch those from the database instead of serving them, serve entries
-// that carry the mark, and keep invalidating the one shared key.
+// An older replica writes entries without the format mark, or with an earlier one,
+// under the same key. The cache must refetch those from the database instead of
+// serving them, serve entries that carry the mark, and keep invalidating the one
+// shared key.
 func TestSnapshotCacheFormatMark(t *testing.T) {
 	t.Parallel()
 
@@ -30,21 +32,27 @@ func TestSnapshotCacheFormatMark(t *testing.T) {
 		require.NoError(t, redisClient.Set(t.Context(), key(id), data, time.Minute).Err())
 	}
 
-	t.Run("an entry without the mark is refetched and rewritten", func(t *testing.T) {
-		t.Parallel()
+	for name, format := range map[string]int{
+		"an entry without the mark is refetched and rewritten":     0,
+		"an entry with an earlier mark is refetched and rewritten": SnapshotInfoFormat - 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-		// The database has no snapshot for it, so a refetch answers not found.
-		seed(t, "old-format", SnapshotInfo{Snapshot: queries.Snapshot{SandboxID: "old-format"}})
-		_, err := c.Get(t.Context(), "old-format")
-		require.ErrorIs(t, err, ErrSnapshotNotFound)
+			// The database has no snapshot for it, so a refetch answers not found.
+			id := fmt.Sprintf("old-format-%d", format)
+			seed(t, id, SnapshotInfo{Snapshot: queries.Snapshot{SandboxID: id}, Format: format})
+			_, err := c.Get(t.Context(), id)
+			require.ErrorIs(t, err, ErrSnapshotNotFound)
 
-		data, err := redisClient.Get(t.Context(), key("old-format")).Bytes()
-		require.NoError(t, err)
-		var stored SnapshotInfo
-		require.NoError(t, json.Unmarshal(data, &stored)) //nolint:musttag // Snapshot rows use their Go field names in the shared cache format.
-		assert.Equal(t, SnapshotInfoFormat, stored.Format)
-		assert.True(t, stored.NotFound)
-	})
+			data, err := redisClient.Get(t.Context(), key(id)).Bytes()
+			require.NoError(t, err)
+			var stored SnapshotInfo
+			require.NoError(t, json.Unmarshal(data, &stored)) //nolint:musttag // Snapshot rows use their Go field names in the shared cache format.
+			assert.Equal(t, SnapshotInfoFormat, stored.Format)
+			assert.True(t, stored.NotFound)
+		})
+	}
 
 	t.Run("an entry with the mark is served", func(t *testing.T) {
 		t.Parallel()

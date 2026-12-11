@@ -74,3 +74,24 @@ func TestBuildUpsertSnapshotParams_StartMemoryMB(t *testing.T) {
 		assert.Equal(t, tt.want, params.StartMemoryMb)
 	}
 }
+
+// A pause writes the workload the creator named into the paused-sandbox
+// config, so the resume can restore it.
+func TestBuildUpsertSnapshotParams_PreservesWorkload(t *testing.T) {
+	t.Parallel()
+
+	sbx := sandbox.Sandbox{
+		SandboxID:        "sbx-1",
+		BaseTemplateID:   "tmpl",
+		BuildID:          uuid.New(),
+		WorkloadType:     "batch",
+		WorkloadID:       "job-1",
+		WorkloadRevision: "7",
+	}
+
+	params := buildUpsertSnapshotParams(sbx, &nodemanager.Node{ID: "node-1"}, false, false)
+
+	assert.Equal(t, "batch", params.Config.WorkloadType)
+	assert.Equal(t, "job-1", params.Config.WorkloadID)
+	assert.Equal(t, "7", params.Config.WorkloadRevision)
+}

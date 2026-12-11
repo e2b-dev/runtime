@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -206,4 +207,27 @@ func TestCreateFingerprintKeepsAnInheritedLocalhostDefaultBesideTheRequest(t *te
 			assert.Equal(t, test.want, createFingerprint(team, request, test.setsLocalhost))
 		})
 	}
+}
+
+// A retry that a client sent before the workload fields existed must still
+// match its first attempt, so a request without them encodes exactly as
+// before. A request that names a workload is a different request.
+func TestCreateFingerprintOfARequestWithoutWorkloadIsUnchanged(t *testing.T) {
+	t.Parallel()
+
+	team := &types.Team{Team: &dbtypes.Team{ID: uuid.New()}}
+	request := sandboxes.CreateSandboxRequest{TemplateID: "base", Key: "inv-1"}
+
+	encoded, err := json.Marshal(createFingerprint(team, request, false))
+	require.NoError(t, err)
+	//nolint:testifylint // the fingerprint hashes these exact bytes, so JSON equivalence is not enough
+	assert.Equal(t, `{"Key":"inv-1","TemplateID":"base","Timeout":0,"Metadata":null,"EnvVars":null,"AllowInternetAccess":null,"AllowPublicTraffic":null,"CPUCount":null,"MemoryMB":null,"AutoPause":null,"AutoPauseMemory":null,"AutoResume":null,"PausedRetention":null,"Network":null,"IAMTokens":null,"VolumeMounts":null}`, string(encoded))
+
+	request.WorkloadType = "batch"
+	request.WorkloadID = "job-1"
+	request.WorkloadRevision = "7"
+	withWorkload, err := json.Marshal(createFingerprint(team, request, false))
+	require.NoError(t, err)
+	assert.NotEqual(t, string(encoded), string(withWorkload))
+	assert.Contains(t, string(withWorkload), `"WorkloadType":"batch","WorkloadID":"job-1","WorkloadRevision":"7"`)
 }

@@ -7,6 +7,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 )
 
 func mapCreateParams(req sandboxes.CreateSandboxRequest) createSandboxParams {
@@ -24,6 +25,11 @@ func mapCreateParams(req sandboxes.CreateSandboxRequest) createSandboxParams {
 		},
 		defaultTimeout: sandbox.SandboxTimeoutDefaultV2,
 		pausedTTL:      req.PausedRetention,
+		workload: sandboxtypes.Workload{
+			Type:     req.WorkloadType,
+			ID:       req.WorkloadID,
+			Revision: req.WorkloadRevision,
+		},
 	}
 	if req.Timeout > 0 {
 		params.Timeout = new(int32(req.Timeout / time.Second))

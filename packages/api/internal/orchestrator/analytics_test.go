@@ -16,6 +16,8 @@ import (
 	"github.com/posthog/posthog-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 
@@ -23,6 +25,8 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 )
 
 func TestSbxStopTime(t *testing.T) {
@@ -624,4 +628,40 @@ func TestRunAnalyticsEndToEndPosthogEvents(t *testing.T) {
 		assert.Equal(t, "closed_instance", captures[0].Event)
 		assert.Equal(t, sandbox.StateActionKill.Name, captures[0].Properties["state_action"])
 	})
+}
+
+// A sandbox's created line names the workload its creator named, and a
+// sandbox whose creator named none names itself.
+func TestLogSandboxCreatedNamesTheWorkload(t *testing.T) { //nolint:paralleltest // swaps the process-wide sandbox loggers
+	core, logs := observer.New(zapcore.DebugLevel)
+	sbxlogger.SetSandboxLoggerExternal(logger.NewTracedLoggerFromCore(core))
+	sbxlogger.SetSandboxLoggerInternal(logger.NewTracedLoggerFromCore(core))
+	t.Cleanup(func() {
+		sbxlogger.SetSandboxLoggerExternal(logger.NewNopLogger())
+		sbxlogger.SetSandboxLoggerInternal(logger.NewNopLogger())
+	})
+
+	logSandboxCreated(t.Context(), sandbox.Sandbox{SandboxID: "sbx-plain", TemplateID: "tpl", TeamID: uuid.New()})
+	logSandboxCreated(t.Context(), sandbox.Sandbox{
+		SandboxID:        "sbx-workload",
+		TemplateID:       "tpl",
+		TeamID:           uuid.New(),
+		WorkloadType:     "batch",
+		WorkloadID:       "job-1",
+		WorkloadRevision: "7",
+	})
+
+	want := map[any]map[string]any{
+		"sbx-plain":    {"workload_type": "sandbox", "workload_id": "sbx-plain", "workload_revision": ""},
+		"sbx-workload": {"workload_type": "batch", "workload_id": "job-1", "workload_revision": "7"},
+	}
+	entries := logs.All()
+	require.Len(t, entries, 4)
+	for _, entry := range entries {
+		fields := entry.ContextMap()
+		require.Contains(t, want, fields["sandbox.id"])
+		for key, value := range want[fields["sandbox.id"]] {
+			assert.Equal(t, value, fields[key], "%s %s", entry.Message, key)
+		}
+	}
 }

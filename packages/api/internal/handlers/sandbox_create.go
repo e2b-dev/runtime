@@ -46,6 +46,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/middleware/otel/metrics"
 	"github.com/e2b-dev/infra/packages/shared/pkg/networktransform"
 	sandbox_network "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-network"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	sharedUtils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -175,6 +176,9 @@ type createSandboxParams struct {
 	// pausedTTL comes from the v2 body only, as only the v2 request carries it.
 	pausedTTL *time.Duration
 	request   requestHooks
+	// workload comes only from the trusted service API, never from a REST
+	// body.
+	workload sandboxtypes.Workload
 }
 
 func templateRefusal(apiErr *api.APIError) *api.APIError {
@@ -230,10 +234,14 @@ func (a *APIStore) startNewSandbox(ctx context.Context, teamInfo *typesteam.Team
 
 	p.request.set("instanceID", sandboxID)
 
+	workload := sandboxtypes.ResolveWorkload(sandboxtypes.SandboxTypeSandbox, sandboxID, env.BuildID, p.workload)
 	sbxlogger.E(&sbxlogger.SandboxMetadata{
-		SandboxID:  sandboxID,
-		TemplateID: env.TemplateID,
-		TeamID:     teamInfo.Team.ID.String(),
+		SandboxID:        sandboxID,
+		TemplateID:       env.TemplateID,
+		TeamID:           teamInfo.Team.ID.String(),
+		WorkloadType:     workload.Type,
+		WorkloadID:       workload.ID,
+		WorkloadRevision: workload.Revision,
 	}).Debug(ctx, "Started creating sandbox")
 
 	alias := firstAlias(env.Aliases)
@@ -423,6 +431,7 @@ func (a *APIStore) startNewSandbox(ctx context.Context, teamInfo *typesteam.Team
 			EnvdAccessToken:         envdAccessToken,
 			Iam:                     iamCfg,
 			PausedTTL:               p.pausedTTL,
+			Workload:                p.workload,
 		}, nil
 	}
 

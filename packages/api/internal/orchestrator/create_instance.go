@@ -34,6 +34,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sandbox_network "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-network"
 	redisreservations "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/reservations/redis"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	ut "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -68,7 +69,9 @@ type SandboxMetadata struct {
 	EnvdAccessToken         *string
 	// Iam records the sandbox workload identity configuration requested at create
 	// time. Nil means workload identity is disabled.
-	Iam             *types.SandboxIam
+	Iam *types.SandboxIam
+	// Workload is the workload the creator named, empty when it named none.
+	Workload        sandboxtypes.Workload
 	PausedTTL       *time.Duration
 	PausedTTLStored bool
 	NodeID          *string
@@ -104,6 +107,14 @@ func iamToProto(iam *types.SandboxIam) *orchestrator.SandboxIam {
 	}
 
 	return &orchestrator.SandboxIam{Tokens: protoTokens}
+}
+
+func nonEmpty(value string) *string {
+	if value == "" {
+		return nil
+	}
+
+	return &value
 }
 
 // buildEgressConfig constructs the orchestrator egress configuration from
@@ -514,6 +525,9 @@ func (o *Orchestrator) CreateSandbox(
 			TotalDiskSizeMb:         ut.FromPtr(sbxData.Build.TotalDiskSizeMb),
 			VolumeMounts:            sbxData.VolumeMounts,
 			Iam:                     iamToProto(sbxData.Iam),
+			WorkloadType:            nonEmpty(sbxData.Workload.Type),
+			WorkloadId:              nonEmpty(sbxData.Workload.ID),
+			WorkloadRevision:        nonEmpty(sbxData.Workload.Revision),
 		},
 		StartTime: timestamppb.New(startTime),
 		EndTime:   timestamppb.New(endTime),
@@ -727,6 +741,9 @@ func (o *Orchestrator) CreateSandbox(
 		nodemanager.ConvertOrchestratorMountsToDatabaseMounts(sbxData.VolumeMounts),
 		sbxData.Iam,
 	)
+	sbx.WorkloadType = sbxData.Workload.Type
+	sbx.WorkloadID = sbxData.Workload.ID
+	sbx.WorkloadRevision = sbxData.Workload.Revision
 	sbx.FirecrackerVersionResolved = resolvedFCVersion
 	sbx.NetworkPlacement = placed.Response.GetNetworkPlacement()
 	sbx.PausedTTL = sbxData.PausedTTL

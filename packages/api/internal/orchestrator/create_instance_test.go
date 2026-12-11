@@ -44,6 +44,7 @@ import (
 	sandbox_network "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-network"
 	redisreservations "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/reservations/redis"
 	sandboxredis "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/storage/redis"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
@@ -1556,6 +1557,49 @@ func TestCreateSandbox_RetainsWinningPlacement(t *testing.T) {
 			require.Nil(t, apiErr)
 			requirePlacement(t, nil, sbx.NetworkPlacement)
 			requirePlacement(t, nil, storedPlacement(t, o, team.ID, sandboxID))
+		})
+	}
+}
+
+// A create sends the workload the creator named to the node and keeps it on
+// the record, which a pause stores. A create without one sends no field, and
+// an empty revision is left out.
+func TestCreateSandbox_CarriesWorkload(t *testing.T) {
+	t.Parallel()
+
+	for name, workload := range map[string]sandboxtypes.Workload{
+		"workload":         {Type: "batch", ID: "job-1", Revision: "7"},
+		"without revision": {Type: "batch", ID: "job-1"},
+		"no workload":      {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			rpc := &cpuRecordingSandboxClient{}
+			o := newCreateSandboxTestOrchestrator(t, func(node *nodemanager.TestNode) { node.SetSandboxClient(rpc) })
+			fetcher := func(_ context.Context) (SandboxMetadata, *api.APIError) {
+				return SandboxMetadata{
+					TemplateID:     "tpl",
+					BaseTemplateID: "base-tpl",
+					Build:          testBuild(),
+					Workload:       workload,
+				}, nil
+			}
+			now := time.Now()
+
+			sbx, apiErr := o.CreateSandbox(t.Context(), "sbx-workload-"+uuid.New().String()[:8], uuid.New().String(),
+				testTeam(), fetcher, now, now.Add(time.Hour), time.Hour, false, false, sandbox.CreationMetadata{})
+			require.Nil(t, apiErr)
+
+			request := rpc.request.Load()
+			require.NotNil(t, request)
+			config := request.GetSandbox()
+			assert.Equal(t, workload.Type != "", config.WorkloadType != nil)
+			assert.Equal(t, workload.ID != "", config.WorkloadId != nil)
+			assert.Equal(t, workload.Revision != "", config.WorkloadRevision != nil)
+			sent := sandboxtypes.Workload{Type: config.GetWorkloadType(), ID: config.GetWorkloadId(), Revision: config.GetWorkloadRevision()}
+			assert.Equal(t, workload, sent)
+			assert.Equal(t, workload, sbx.Workload())
 		})
 	}
 }

@@ -24,9 +24,10 @@ const (
 	snapshotCacheKeyPrefix = "snapshot:last:v2"
 
 	// SnapshotInfoFormat marks an entry written with the build's max_ram_mb and
-	// start_memory_mb. The key stays shared with older replicas so their
-	// invalidations still reach it; an entry without the mark is refetched.
-	SnapshotInfoFormat = 1
+	// start_memory_mb and the paused config's workload. The key stays shared
+	// with older replicas so their invalidations still reach it; an entry
+	// below the mark is refetched.
+	SnapshotInfoFormat = 2
 )
 
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/api/internal/cache/snapshots")

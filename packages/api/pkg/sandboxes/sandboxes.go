@@ -81,6 +81,14 @@ type CreateSandboxRequest struct {
 	Network             *Network
 	IAMTokens           map[string]IAMToken
 	VolumeMounts        []VolumeMount
+	// WorkloadType, WorkloadID and WorkloadRevision name the workload the
+	// sandbox's telemetry carries. Only a trusted caller sets them; the REST
+	// API has no field for them. Left out of the JSON form when empty, so the
+	// idempotency fingerprint of a request without them is unchanged. Without
+	// a valid type and ID, the sandbox names itself.
+	WorkloadType     string `json:",omitempty"`
+	WorkloadID       string `json:",omitempty"`
+	WorkloadRevision string `json:",omitempty"`
 }
 
 // Network has no AllowPublicTraffic: it is CreateSandboxRequest.AllowPublicTraffic.

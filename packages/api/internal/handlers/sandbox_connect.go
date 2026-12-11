@@ -237,11 +237,7 @@ func (a *APIStore) connectSandbox(c *gin.Context, sandboxID api.SandboxID, timeo
 		return
 	}
 
-	sbxlogger.E(&sbxlogger.SandboxMetadata{
-		SandboxID:  sandboxID,
-		TemplateID: lastSnapshot.Snapshot.EnvID,
-		TeamID:     teamID.String(),
-	}).Debug(ctx, "Started resuming sandbox")
+	sbxlogger.E(resumeLoggerMetadata(sandboxID, teamID, lastSnapshot.Snapshot)).Debug(ctx, "Started resuming sandbox")
 
 	sbx, createErr := a.startSandbox(
 		ctx,

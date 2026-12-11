@@ -146,3 +146,26 @@ func TestPausedSandboxConfigHTTPSPortsRoundTrip(t *testing.T) {
 	require.NotNil(t, decoded.Network.Ingress)
 	assert.Equal(t, httpsPorts, decoded.Network.Ingress.HTTPSPorts)
 }
+
+// A paused config written before the workload keys existed decodes to no
+// workload, and one with them decodes to the stored values.
+func TestPausedSandboxConfigWorkload(t *testing.T) {
+	t.Parallel()
+
+	var old PausedSandboxConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"version":"v1","autoPauseFilesystemOnly":true}`), &old))
+	assert.Empty(t, old.WorkloadType)
+	assert.Empty(t, old.WorkloadID)
+	assert.Empty(t, old.WorkloadRevision)
+
+	encoded, err := json.Marshal(PausedSandboxConfig{Version: "v1"})
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), "workload", "a sandbox without a workload writes no key")
+
+	stored := PausedSandboxConfig{Version: "v1", WorkloadType: "batch", WorkloadID: "job-1", WorkloadRevision: "7"}
+	encoded, err = json.Marshal(stored)
+	require.NoError(t, err)
+	var decoded PausedSandboxConfig
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	assert.Equal(t, stored, decoded)
+}

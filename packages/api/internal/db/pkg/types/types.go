@@ -147,6 +147,13 @@ type PausedSandboxConfig struct {
 	// stored subject. Pre-existing rows omit the key and decode to nil.
 	Iam *SandboxIam `json:"iam,omitempty"`
 
+	// WorkloadType, WorkloadID and WorkloadRevision preserve the workload the
+	// creator named across pause/resume. Pre-existing rows omit the keys and
+	// decode to empty.
+	WorkloadType     string `json:"workloadType,omitempty"`
+	WorkloadID       string `json:"workloadId,omitempty"`
+	WorkloadRevision string `json:"workloadRevision,omitempty"`
+
 	// PausedTTL is how long, in seconds, the sandbox may stay paused after a
 	// run ends before it expires. snapshots.expires_at holds the resulting
 	// time. Nil means it never expires.

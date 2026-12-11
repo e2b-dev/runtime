@@ -316,11 +316,7 @@ func recordProperties(properties posthog.Properties, sbx sandbox.Sandbox) postho
 }
 
 func logSandboxCreated(ctx context.Context, sbx sandbox.Sandbox) {
-	logMetadata := &sbxlogger.SandboxMetadata{
-		SandboxID:  sbx.SandboxID,
-		TemplateID: sbx.TemplateID,
-		TeamID:     sbx.TeamID.String(),
-	}
+	logMetadata := sbx.LoggerMetadata()
 
 	endTimeStr := sbx.EndTime.Format("2006-01-02 15:04:05 -07:00")
 	sbxlogger.E(logMetadata).Info(ctx, "Sandbox created", zap.String("end_time", endTimeStr))

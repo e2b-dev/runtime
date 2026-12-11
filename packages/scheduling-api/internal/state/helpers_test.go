@@ -186,8 +186,11 @@ func fullRecord(teamID uuid.UUID, sandboxID string) sandboxtypes.Sandbox {
 		Iam: &sandboxconfig.SandboxIam{Tokens: map[string]sandboxconfig.SandboxIamToken{
 			"token": {Audience: "audience", TokenType: "type"},
 		}},
-		PausedTTL:       &pausedTTL,
-		PausedTTLStored: true,
+		WorkloadType:     "batch",
+		WorkloadID:       "job-1",
+		WorkloadRevision: "7",
+		PausedTTL:        &pausedTTL,
+		PausedTTLStored:  true,
 		NetworkPlacement: &orchestrator.SandboxNetworkPlacement{
 			ExecutionId:    "placement-execution",
 			NetworkMode:    "mode",

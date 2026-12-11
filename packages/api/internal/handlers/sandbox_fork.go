@@ -164,11 +164,7 @@ func (a *APIStore) PostSandboxesSandboxIDFork(c *gin.Context, sandboxID api.Sand
 			return &apierrors.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error forking sandbox", Retryable: apierrors.UndefinedRetry}
 		}
 
-		sbxlogger.E(&sbxlogger.SandboxMetadata{
-			SandboxID:  sandboxID,
-			TemplateID: original.TemplateID,
-			TeamID:     teamID.String(),
-		}).Debug(ctx, "Creating forked sandboxes from snapshot", zap.Int("count", forkCount))
+		sbxlogger.E(original.LoggerMetadata()).Debug(ctx, "Creating forked sandboxes from snapshot", zap.Int("count", forkCount))
 
 		// All forks boot in parallel from the same immutable snapshot, each
 		// succeeding or failing independently.

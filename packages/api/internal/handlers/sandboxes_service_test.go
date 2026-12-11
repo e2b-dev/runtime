@@ -46,6 +46,7 @@ import (
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 	redisreservations "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/reservations/redis"
 	sandboxredis "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/storage/redis"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	sharedutils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -445,10 +446,13 @@ func TestSandboxesCreate(t *testing.T) {
 		start, templateID, ref := f.creatable(t)
 
 		sbx, err := NewSandboxesService(f.api).Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{
-			TemplateID: ref,
-			Timeout:    2 * time.Minute,
-			Metadata:   map[string]string{"owner": "seam"},
-			EnvVars:    map[string]string{"FOO": "bar"},
+			TemplateID:       ref,
+			Timeout:          2 * time.Minute,
+			Metadata:         map[string]string{"owner": "seam"},
+			EnvVars:          map[string]string{"FOO": "bar"},
+			WorkloadType:     "batch",
+			WorkloadID:       "job-1",
+			WorkloadRevision: "7",
 		})
 		require.NoError(t, err)
 		require.Equal(t, 1, start.calls)
@@ -459,6 +463,7 @@ func TestSandboxesCreate(t *testing.T) {
 		assert.Equal(t, 2*time.Minute, start.timeout)
 		assert.Equal(t, map[string]string{"owner": "seam"}, start.data.Metadata)
 		assert.Equal(t, map[string]string{"FOO": "bar"}, start.data.EnvVars)
+		assert.Equal(t, sandboxtypes.Workload{Type: "batch", ID: "job-1", Revision: "7"}, start.data.Workload)
 	})
 
 	t.Run("a zero request takes the REST defaults", func(t *testing.T) {
@@ -474,6 +479,7 @@ func TestSandboxesCreate(t *testing.T) {
 		assert.Nil(t, start.data.EnvVars)
 		assert.False(t, start.data.AutoPause)
 		assert.Nil(t, start.data.PausedTTL)
+		assert.Zero(t, start.data.Workload)
 	})
 
 	t.Run("the pause options reach the start", func(t *testing.T) {

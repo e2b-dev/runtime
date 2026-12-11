@@ -29,6 +29,7 @@ import (
 	proxygrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/proxy"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
@@ -222,11 +223,7 @@ func (a *APIStore) resumeSandbox(ctx context.Context, team *typesteam.Team, sand
 		return nil, apiErr
 	}
 
-	sbxlogger.E(&sbxlogger.SandboxMetadata{
-		SandboxID:  sandboxID,
-		TemplateID: lastSnapshot.Snapshot.EnvID,
-		TeamID:     teamID.String(),
-	}).Debug(ctx, "Started resuming sandbox")
+	sbxlogger.E(resumeLoggerMetadata(sandboxID, teamID, lastSnapshot.Snapshot)).Debug(ctx, "Started resuming sandbox")
 
 	sbx, createErr := a.startSandbox(
 		ctx,
@@ -427,6 +424,23 @@ func resolveFilesystemBoot(ctx context.Context, flags featureFlagsClient, memory
 // for resume operations. sandboxID is the ID the sandbox will run under — it
 // differs from snapshotSandboxID when forking — and scopes the envd access token.
 // The returned callback is called inside the sandbox lock to prevent race conditions.
+func resumeLoggerMetadata(sandboxID string, teamID uuid.UUID, snap queries.Snapshot) sbxlogger.SandboxMetadata {
+	var requested sandboxtypes.Workload
+	if snap.Config != nil {
+		requested = sandboxtypes.Workload{Type: snap.Config.WorkloadType, ID: snap.Config.WorkloadID, Revision: snap.Config.WorkloadRevision}
+	}
+	workload := sandboxtypes.ResolveWorkload(sandboxtypes.SandboxTypeSandbox, sandboxID, "", requested)
+
+	return sbxlogger.SandboxMetadata{
+		SandboxID:        sandboxID,
+		TemplateID:       snap.EnvID,
+		TeamID:           teamID.String(),
+		WorkloadType:     workload.Type,
+		WorkloadID:       workload.ID,
+		WorkloadRevision: workload.Revision,
+	}
+}
+
 func (a *APIStore) buildResumeSandboxDataFromSnapshot(snapshotSandboxID, sandboxID string, autoPauseOverride, memory *bool) orchestrator.SandboxDataFetcher {
 	return func(ctx context.Context) (orchestrator.SandboxMetadata, *api.APIError) {
 		lastSnapshot, err := a.snapshotCache.Get(ctx, snapshotSandboxID)
@@ -484,6 +498,9 @@ func (a *APIStore) buildResumeSandboxDataFromSnapshot(snapshotSandboxID, sandbox
 		var iam *types.SandboxIam
 		// A fork inherits the parent's TTL, as it does the rest of the config.
 		var pausedTTL *time.Duration
+		// Only a resume of the same sandbox keeps the workload its creator
+		// named: that creator did not start a fork.
+		var workload sandboxtypes.Workload
 		if snap.Config != nil {
 			network = snap.Config.Network
 			autoResume = snap.Config.AutoResume
@@ -492,6 +509,9 @@ func (a *APIStore) buildResumeSandboxDataFromSnapshot(snapshotSandboxID, sandbox
 			iam = snap.Config.Iam
 			if snap.Config.PausedTTL != nil {
 				pausedTTL = new(time.Duration(*snap.Config.PausedTTL) * time.Second)
+			}
+			if snapshotSandboxID == sandboxID {
+				workload = sandboxtypes.Workload{Type: snap.Config.WorkloadType, ID: snap.Config.WorkloadID, Revision: snap.Config.WorkloadRevision}
 			}
 		}
 
@@ -509,6 +529,7 @@ func (a *APIStore) buildResumeSandboxDataFromSnapshot(snapshotSandboxID, sandbox
 			VolumeMounts:            convertDatabaseMountsToOrchestratorMounts(volumes),
 			EnvdAccessToken:         envdAccessToken,
 			Iam:                     iam,
+			Workload:                workload,
 			PausedTTL:               pausedTTL,
 			PausedTTLStored:         pausedTTL != nil,
 			NodeID:                  &nodeID,
