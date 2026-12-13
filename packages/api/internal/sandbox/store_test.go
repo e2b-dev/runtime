@@ -412,6 +412,13 @@ func TestRemove_StaleExecutionKeepsSuccessorReservation(t *testing.T) {
 	reserved, err := reservations.Reserve(ctx, teamID, sandboxID, 1)
 	require.NoError(t, err)
 	require.True(t, reserved)
+
+	// The successor reserved the ID but has not published its record yet.
+	store.Remove(ctx, teamID, sandboxID, uuid.NewString())
+	_, claimed, err := store.ClaimKill(ctx, teamID, sandboxID)
+	require.NoError(t, err)
+	require.False(t, claimed, "a delayed removal must not let a kill interrupt the start")
+
 	reserved, err = reservations.Reserve(ctx, teamID, sandboxID, 1)
 	require.NoError(t, err)
 	require.False(t, reserved)
@@ -526,6 +533,13 @@ func TestRemove_HeldRecordKeepsReservation(t *testing.T) {
 				t.Helper()
 				hold := Hold{TeamID: sbx.TeamID, SandboxID: sbx.SandboxID, ExecutionID: sbx.ExecutionID, SourceNodeID: sbx.NodeID, ID: "op"}
 				require.NoError(t, store.HoldExecution(t.Context(), hold, time.Now().Add(time.Minute)))
+			},
+		},
+		{
+			name: "storage error",
+			refuse: func(t *testing.T, _ *Store, storage *MockStorage, _ Sandbox) {
+				t.Helper()
+				storage.SetRemoveError(errors.New("failed to obtain lock"))
 			},
 		},
 		{

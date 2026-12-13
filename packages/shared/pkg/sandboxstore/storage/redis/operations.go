@@ -265,13 +265,10 @@ const removeRecordRetries = 3
 // member, under the sandbox's lock. It removes the record of the expected
 // execution, or of any execution when none is expected; a record of another
 // execution is left whole, index entry included, and
-// sandboxtypes.ErrExecutionMismatch returned. A sandbox already gone is a
-// success, as is a record of another team, whose key carries no team.
+// sandboxtypes.ErrExecutionMismatch returned. A sandbox already gone or
+// belonging to another team returns sandboxtypes.ErrNotFound.
 func (s *Storage) Remove(ctx context.Context, teamID uuid.UUID, sandboxID, expectedExecutionID string) (err error) {
 	err = s.refuseOtherTeam(ctx, teamID.String(), sandboxID)
-	if errors.Is(err, sandboxtypes.ErrNotFound) {
-		return nil
-	}
 	if err != nil {
 		return err
 	}
@@ -304,7 +301,7 @@ func (s *Storage) removeUnderLock(ctx context.Context, lock *storageLock, teamID
 	if deleted == "" {
 		// Gone, or another team's record under the key, which is none of
 		// this sandbox's.
-		return nil
+		return sandboxtypes.ErrNotFound
 	}
 
 	// Only the deleted execution's member: one left by a record already gone

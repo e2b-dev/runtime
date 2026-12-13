@@ -28,7 +28,8 @@ type Storage interface {
 	Get(ctx context.Context, teamID uuid.UUID, sandboxID string) (Sandbox, error)
 	// Remove deletes the record of the expected execution, or of any when
 	// none is expected; another execution's is left whole and
-	// ErrExecutionMismatch returned. A sandbox already gone is a success.
+	// ErrExecutionMismatch returned. A missing record returns ErrNotFound
+	// so the caller leaves any pending start alone.
 	Remove(ctx context.Context, teamID uuid.UUID, sandboxID, expectedExecutionID string) error
 
 	TeamItems(ctx context.Context, teamID uuid.UUID, states []State) ([]Sandbox, error)

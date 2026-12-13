@@ -24,8 +24,8 @@ func addRecord(t *testing.T, storage *Storage, sbx sandboxtypes.Sandbox) string 
 }
 
 // Remove deletes the record, its index entry and its expiration member, for
-// the execution the caller names or for any when it names none, and is a
-// success on a sandbox already gone.
+// the execution the caller names or for any when it names none, and reports
+// a sandbox already gone.
 func TestRemoveNamedOrAnyExecution(t *testing.T) {
 	t.Parallel()
 
@@ -49,7 +49,7 @@ func TestRemoveNamedOrAnyExecution(t *testing.T) {
 		requireMemberAbsent(t, client, sandboxExpirationMember(sbx))
 		require.False(t, lockHeld(t, storage.locker, redis_utils.GetLockKey(key)))
 
-		require.NoError(t, storage.Remove(t.Context(), teamID, sbx.SandboxID, expected), "a sandbox already gone")
+		require.ErrorIs(t, storage.Remove(t.Context(), teamID, sbx.SandboxID, expected), sandboxtypes.ErrNotFound)
 	}
 }
 
