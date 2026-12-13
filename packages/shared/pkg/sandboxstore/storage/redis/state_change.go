@@ -59,7 +59,18 @@ func (s *Storage) BeginRemoving(ctx context.Context, teamID uuid.UUID, sandboxID
 		}
 	}()
 
-	_, sbx, err := s.readRecord(ctx, key, teamID, sandboxID)
+	vals, err := s.redisClient.MGet(ctx, key, transitionKey).Result()
+	if err != nil {
+		return sandboxtypes.StateTransition{}, false, fmt.Errorf("failed to get sandbox from Redis: %w", err)
+	}
+	if vals[0] == nil {
+		return sandboxtypes.StateTransition{}, false, fmt.Errorf("sandbox %q: %w", sandboxID, sandboxtypes.ErrNotFound)
+	}
+	rawRecord, ok := vals[0].(string)
+	if !ok {
+		return sandboxtypes.StateTransition{}, false, fmt.Errorf("unexpected sandbox record type %T", vals[0])
+	}
+	sbx, err := decodeOwnedRecord([]byte(rawRecord), teamID, sandboxID)
 	if err != nil {
 		return sandboxtypes.StateTransition{}, false, err
 	}
@@ -88,10 +99,11 @@ func (s *Storage) BeginRemoving(ctx context.Context, teamID uuid.UUID, sandboxID
 		return transition, false, fmt.Errorf("sandbox %q: %w", sandboxID, sandboxtypes.ErrLifecycleHeld)
 	}
 
-	// Check if there's an existing transition
-	transactionID, err := s.redisClient.Get(ctx, transitionKey).Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return transition, false, fmt.Errorf("failed to check transition key: %w", err)
+	var transactionID string
+	if vals[1] != nil {
+		if tid, ok := vals[1].(string); ok {
+			transactionID = tid
+		}
 	}
 
 	// Resolve eviction under the lock + re-check expiry

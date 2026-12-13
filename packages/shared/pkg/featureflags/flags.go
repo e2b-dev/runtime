@@ -1156,7 +1156,7 @@ var (
 	// 0 or negative keeps pgxpool's default (0, or the value in the DSN).
 	DBMaxConnLifetimeJitterSeconds = NewIntFlag("db-max-conn-lifetime-jitter-seconds", 0)
 
-	// MaxConcurrentSnapshotBuildQueries limits concurrent GetSnapshotBuilds calls (e.g. sandbox delete).
+	// MaxConcurrentSnapshotBuildQueries limits concurrent snapshot deletion DB queries.
 	// 0 or negative disables throttling (unlimited concurrency).
 	MaxConcurrentSnapshotBuildQueries = NewIntFlag("max-concurrent-snapshot-build-queries", 0)
 

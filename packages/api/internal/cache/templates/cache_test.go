@@ -53,6 +53,36 @@ func TestTemplateCache_InvalidateDoesNotInvalidateAliases(t *testing.T) {
 	assert.Equal(t, int64(1), exists, "alias key should survive template invalidation")
 }
 
+func TestTemplateCache_InvalidateSnapshotTemplate(t *testing.T) {
+	t.Parallel()
+	db := testutils.SetupDatabase(t)
+	redisClient := redis_utils.SetupInstance(t)
+	ctx := t.Context()
+
+	teamID := testutils.CreateTestTeam(t, db)
+	templateID := testutils.CreateTestTemplate(t, db, teamID)
+	buildID := testutils.CreateTestBuild(t, ctx, db, templateID, types.BuildStatusGroupReady)
+	testutils.CreateTestBuildAssignment(t, ctx, db, templateID, buildID, "default")
+
+	tc := NewTemplateCache(db.SqlcClient, redisClient)
+	defer tc.Close(ctx)
+
+	_, _, err := tc.Get(ctx, templateID, nil, teamID, consts.LocalClusterID)
+	require.NoError(t, err)
+	_, err = tc.GetMetadata(ctx, templateID)
+	require.NoError(t, err)
+
+	infoKey := tc.cache.RedisKey(buildCacheKey(templateID, id.DefaultTag))
+	metaKey := tc.metadataCache.cache.RedisKey(templateID)
+	require.Equal(t, int64(1), redisClient.Exists(ctx, infoKey).Val())
+	require.Equal(t, int64(1), redisClient.Exists(ctx, metaKey).Val())
+
+	tc.InvalidateSnapshotTemplate(ctx, templateID)
+
+	assert.Zero(t, redisClient.Exists(ctx, infoKey).Val())
+	assert.Zero(t, redisClient.Exists(ctx, metaKey).Val())
+}
+
 // TestTemplateCache_InvalidateAllTagsDeletesRedisEntries tests that
 // InvalidateAllTags deletes Redis entries.
 func TestTemplateCache_InvalidateAllTagsDeletesRedisEntries(t *testing.T) {

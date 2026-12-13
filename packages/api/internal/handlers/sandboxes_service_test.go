@@ -17,6 +17,7 @@ import (
 	"github.com/launchdarkly/go-sdk-common/v3/ldlog"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
@@ -86,11 +87,42 @@ type killFixture struct {
 	team    *authtypes.Team
 }
 
-func newKillFixture(t *testing.T) killFixture {
+type scanCountHook struct {
+	count *atomic.Int64
+}
+
+func (h scanCountHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h scanCountHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "scan" {
+			h.count.Add(1)
+		}
+
+		return next(ctx, cmd)
+	}
+}
+
+func (h scanCountHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		for _, cmd := range cmds {
+			if cmd.Name() == "scan" {
+				h.count.Add(1)
+			}
+		}
+
+		return next(ctx, cmds)
+	}
+}
+
+func newKillFixture(t *testing.T, hooks ...redis.Hook) killFixture {
 	t.Helper()
 
 	db := testutils.SetupDatabase(t)
 	redisClient := redis_utils.SetupInstance(t)
+	for _, h := range hooks {
+		redisClient.AddHook(h)
+	}
 	redisStorage, err := sandboxredis.NewStorage(redisClient, noop.NewMeterProvider())
 	require.NoError(t, err)
 	go redisStorage.Start(t.Context())
@@ -118,14 +150,14 @@ func newKillFixture(t *testing.T) killFixture {
 			db:    db,
 			store: store,
 			api: &APIStore{
-				redisClient:           redisClient,
-				authService:           authService,
-				sqlcDB:                db.SqlcClient,
-				orchestrator:          orchestrator.NewTestOrchestratorWithStore(store),
-				templateCache:         templatecache.NewTemplateCache(db.SqlcClient, redisClient),
-				snapshotCache:         snapshotcache.NewSnapshotCache(db.SqlcClient, redisClient),
-				snapshotBuildQuerySem: sem,
-				accessTokenGenerator:  tokens,
+				redisClient:          redisClient,
+				authService:          authService,
+				sqlcDB:               db.SqlcClient,
+				orchestrator:         orchestrator.NewTestOrchestratorWithStore(store),
+				templateCache:        templatecache.NewTemplateCache(db.SqlcClient, redisClient),
+				snapshotCache:        snapshotcache.NewSnapshotCache(db.SqlcClient, redisClient),
+				snapshotDeleteSem:    sem,
+				accessTokenGenerator: tokens,
 			},
 			teamID: teamID,
 			base:   testutils.CreateTestTemplate(t, db, teamID),
@@ -164,10 +196,13 @@ func TestSandboxesKill(t *testing.T) {
 	t.Run("a paused sandbox is deleted and stays claimed", func(t *testing.T) {
 		t.Parallel()
 
-		f := newKillFixture(t)
+		var scanCount atomic.Int64
+		f := newKillFixture(t, scanCountHook{count: &scanCount})
 		sandboxID := f.pausedWithExpiry(t, time.Hour)
+		scanCount.Store(0)
 
 		require.NoError(t, NewSandboxesService(f.api).Kill(t.Context(), f.teamID, sandboxID))
+		assert.Zero(t, scanCount.Load())
 		assert.True(t, f.resumeBlocked(t, sandboxID))
 		requireAPIError(t, NewSandboxesService(f.api).Kill(t.Context(), f.teamID, sandboxID), http.StatusNotFound, utils.SandboxNotFoundMsg(sandboxID))
 	})

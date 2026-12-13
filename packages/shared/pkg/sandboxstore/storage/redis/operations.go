@@ -204,6 +204,18 @@ func (s *Storage) cleanupAdd(ctx context.Context, sbx sandboxtypes.Sandbox) erro
 	return nil
 }
 
+func decodeOwnedRecord(data []byte, teamID uuid.UUID, sandboxID string) (sandboxtypes.Sandbox, error) {
+	var sbx sandboxtypes.Sandbox
+	if err := json.Unmarshal(data, &sbx); err != nil {
+		return sandboxtypes.Sandbox{}, fmt.Errorf("failed to unmarshal sandbox: %w", err)
+	}
+	if sbx.TeamID != teamID {
+		return sandboxtypes.Sandbox{}, fmt.Errorf("sandbox %q: %w", sandboxID, sandboxtypes.ErrNotFound)
+	}
+
+	return sbx, nil
+}
+
 // readRecord reads and decodes the record under key, the tenant guard
 // included: an absent record and another team's are both
 // sandboxtypes.ErrNotFound, since the key carries no team and the record's
@@ -217,12 +229,9 @@ func (s *Storage) readRecord(ctx context.Context, key string, teamID uuid.UUID, 
 	if err != nil {
 		return nil, sandboxtypes.Sandbox{}, fmt.Errorf("failed to get sandbox from Redis: %w", err)
 	}
-	var sbx sandboxtypes.Sandbox
-	if err := json.Unmarshal(data, &sbx); err != nil {
-		return nil, sandboxtypes.Sandbox{}, fmt.Errorf("failed to unmarshal sandbox: %w", err)
-	}
-	if sbx.TeamID != teamID {
-		return nil, sandboxtypes.Sandbox{}, fmt.Errorf("sandbox %q: %w", sandboxID, sandboxtypes.ErrNotFound)
+	sbx, err := decodeOwnedRecord(data, teamID, sandboxID)
+	if err != nil {
+		return nil, sandboxtypes.Sandbox{}, err
 	}
 
 	return data, sbx, nil
