@@ -47,6 +47,16 @@ const MinEnvdVersionForHeldInit = "0.10.0"
 // loopback until its template is rebuilt.
 const MinEnvdVersionForExposeLocalhostPorts = "0.12.0"
 
+// MinEnvdVersionForInitBodyLimit is the first envd that caps every non-streaming
+// request body at its server edge (bodylimit middleware, consts.EnvdMaxInitBodyBytes),
+// so an unauthenticated guest process can no longer OOM-kill envd by streaming an
+// unbounded body into POST /init. The cap is safe for all legitimate /init traffic --
+// the public API bounds a sandbox's env vars below it at admission -- so nothing gates
+// behaviour on this; it exists so X-Envd-Version and rollout logic can tell which fleet
+// nodes enforce the body limit. This change ships on top of envd 0.13.1, so the body
+// limit first appears in the next release.
+const MinEnvdVersionForInitBodyLimit = "0.13.2"
+
 func sanitizeVersion(version string) string {
 	if len(version) > 0 && version[0] != 'v' {
 		version = "v" + version
