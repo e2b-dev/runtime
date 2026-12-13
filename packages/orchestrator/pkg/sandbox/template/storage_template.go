@@ -59,6 +59,8 @@ type storageTemplate struct {
 	kind layerKind
 	// layerMark is guarded by the cache's extendMu.
 	layerMark layerMark
+	// Held under extendMu until the upload lands or this instance closes.
+	failedDiffs []func()
 
 	closeOnce sync.Once
 	closeErr  error
@@ -360,7 +362,16 @@ func (t *storageTemplate) Close(ctx context.Context) error {
 	return t.closeErr
 }
 
+func (t *storageTemplate) releaseFailedDiffs() {
+	for _, release := range t.failedDiffs {
+		release()
+	}
+	t.failedDiffs = nil
+}
+
 func (t *storageTemplate) close(ctx context.Context) error {
+	defer t.releaseFailedDiffs()
+
 	// Fetch owns four independent results. Join the metadata child before any
 	// teardown too: otherwise Close can remove the private cache directory and
 	// return while newStorageFile is still writing the metadata file into it.

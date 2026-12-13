@@ -1051,8 +1051,8 @@ func TestUploadFinisher_LandedIsNotUndone(t *testing.T) {
 			releaseSandbox := admit(t, c, tmpl)
 			defer releaseSandbox()
 
-			c.uploadFinisher(tmpl, pinForTest(t, c, tmpl))(UploadLanded)
-			c.uploadFinisher(tmpl, pinForTest(t, c, tmpl))(later)
+			c.uploadFinisher(tmpl, pinForTest(t, c, tmpl), nil)(UploadLanded)
+			c.uploadFinisher(tmpl, pinForTest(t, c, tmpl), nil)(later)
 			assert.True(t, tmpl.lm.landed())
 		})
 	}

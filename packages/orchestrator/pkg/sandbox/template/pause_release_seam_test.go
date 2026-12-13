@@ -6,13 +6,16 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -55,6 +58,63 @@ func pauseInto(t *testing.T, c *Cache, buildID string, lineage SnapshotLineage) 
 	require.NoError(t, err)
 
 	return finishUpload
+}
+
+func TestAddSnapshot_DiskPressureDuringUpload(t *testing.T) {
+	t.Parallel()
+
+	flags, td := newDropProvisionalFlags(t, false)
+	td.Update(td.Flag(featureflags.BuildCacheMaxUsagePercentage.String()).ValueForAll(ldvalue.Int(0)))
+
+	for _, outcome := range []UploadOutcome{UploadLanded, UploadAbandoned, UploadFailed} {
+		synctest.Test(t, func(t *testing.T) {
+			c, evicted := newPinTestCache(templateExpiration)
+			c.config.BuilderConfig.StorageConfig.TemplateCacheDir = t.TempDir()
+			c.flags = flags
+			c.config.Services = []string{"orchestrator"}
+			dir, id := t.TempDir(), uuid.NewString()
+			store, err := build.NewDiffStore(c.config, flags, dir, buildCacheTTL, buildCacheDelayEviction)
+			require.NoError(t, err)
+			c.buildStore = store
+			store.Start(t.Context())
+			t.Cleanup(store.Close)
+
+			local := func(kind build.DiffType) build.Diff {
+				f, err := build.NewLocalDiffFile(dir, id, kind)
+				require.NoError(t, err)
+				_, err = f.Write(make([]byte, 4096))
+				require.NoError(t, err)
+				d, err := f.CloseToDiff(4096)
+				require.NoError(t, err)
+
+				return d
+			}
+			mem, root := local(build.Memfile), local(build.Rootfs)
+			swapped := make(chan struct{})
+			finish, err := c.AddSnapshot(t.Context(), id, SnapshotLineage{Origin: storage.ObjectOriginPause},
+				resolvedHeader(mustHeader(t, uuid.New())), resolvedHeader(mustHeader(t, uuid.New())),
+				pathFile(filepath.Join(dir, "snapfile")), pathFile(filepath.Join(dir, "metadata.json")),
+				mem, root, mustHeader(t, uuid.New()), &build.NoDiff{}, time.Time{}, func() { close(swapped) })
+			require.NoError(t, err)
+			<-swapped
+
+			time.Sleep(buildCacheDelayEviction + 3*time.Second)
+			for _, d := range []build.Diff{mem, root} {
+				path, err := d.CachePath(t.Context())
+				require.NoError(t, err)
+				assert.FileExists(t, path)
+			}
+			finish(outcome)
+			time.Sleep(buildCacheDelayEviction + 3*time.Second)
+			assert.Equal(t, outcome == UploadFailed, store.Has(mem))
+			assert.Equal(t, outcome == UploadFailed, store.Has(root))
+			c.Invalidate(id)
+			require.Equal(t, id, <-evicted)
+			time.Sleep(buildCacheDelayEviction + 3*time.Second)
+			assert.False(t, store.Has(mem))
+			assert.False(t, store.Has(root))
+		})
+	}
 }
 
 func resident(c *Cache, key string) bool {
