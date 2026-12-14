@@ -78,7 +78,7 @@ func populate(t *testing.T, pool *Pool) {
 func offerReused(t *testing.T, pool *Pool, slot *Slot) {
 	t.Helper()
 
-	slot.UseNonDNSUDPMode(pool.modeFollower.Provider())
+	pool.policyFollower.Configure(slot)
 	pool.reusedSlots <- slot
 	reusableSlotsAvailableCounter.Add(t.Context(), 1)
 }
@@ -111,7 +111,7 @@ func TestPool_NonDNSUDPFlagChangeReachesHandedOutSlot(t *testing.T) { //nolint:p
 	slot := &Slot{Idx: idx, Firewall: fw, config: config}
 	t.Cleanup(func() { _ = slot.CloseFirewall(context.WithoutCancel(t.Context())) })
 
-	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, config, WithNonDNSUDPFlag(ff))
+	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, config, WithFirewallFlags(ff))
 	offerReused(t, pool, slot)
 	populate(t, pool)
 
@@ -161,7 +161,7 @@ func TestPool_NonDNSUDPFlagChangeHonoursTeamTargetingPerSlot(t *testing.T) { //n
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ff.Close(context.WithoutCancel(t.Context())) })
 
-	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, targeted.config, WithNonDNSUDPFlag(ff))
+	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, targeted.config, WithFirewallFlags(ff))
 	offerReused(t, pool, targeted)
 	offerReused(t, pool, other)
 	populate(t, pool)
@@ -194,7 +194,7 @@ func TestPool_NonDNSUDPFlagChangeHonoursTeamTargetingPerSlot(t *testing.T) { //n
 func TestPool_NonDNSUDPFlagChangeSkipsASlotBeingReleased(t *testing.T) { //nolint:paralleltest // mutates the caller's netns via LockOSThread + netns.Set; cannot run in parallel
 	slot := newFirewallTestSlot(t, "fw-non-dns-udp-releasing")
 	ff, td := nonDNSUDPFlagSource(t, NonDNSUDPModeDrop)
-	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithNonDNSUDPFlag(ff))
+	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithFirewallFlags(ff))
 	offerReused(t, pool, slot)
 
 	var rebuilds atomic.Int32
@@ -212,11 +212,11 @@ func TestPool_NonDNSUDPFlagChangeSkipsASlotBeingReleased(t *testing.T) { //nolin
 
 	require.NoError(t, pool.ReturnAsync(t.Context(), slot, noopRelease, 2*time.Second))
 	setNonDNSUDPFlag(td, NonDNSUDPModeOff)
-	pool.modeFollower.Reapply(t.Context())
+	pool.policyFollower.Reapply(t.Context())
 	require.Equal(t, int32(1), rebuilds.Load(), "a slot being released is not rebuilt by the flag change")
 	// A walk that listed the slot before its return reaches it after: the
 	// slot itself declines.
-	rebuilt, err := slot.reapplyNonDNSUDPMode(t.Context())
+	rebuilt, err := slot.reapplyPolicy(t.Context())
 	require.NoError(t, err)
 	require.False(t, rebuilt, "a slot already on its way back declines a rebuild")
 	require.Equal(t, int32(1), rebuilds.Load())
@@ -233,7 +233,7 @@ func TestPool_NonDNSUDPFlagChangeSkipsASlotBeingReleased(t *testing.T) { //nolin
 func TestPool_ReturnAsyncDoesNotWaitOnAFirewallRebuild(t *testing.T) { //nolint:paralleltest // mutates the caller's netns via LockOSThread + netns.Set; cannot run in parallel
 	slot := newFirewallTestSlot(t, "fw-non-dns-udp-return")
 	ff, _ := nonDNSUDPFlagSource(t, NonDNSUDPModeOff)
-	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithNonDNSUDPFlag(ff))
+	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithFirewallFlags(ff))
 	offerReused(t, pool, slot)
 
 	got, err := pool.Get(t.Context(), &orchestrator.SandboxNetworkConfig{}, sandboxtypes.EgressClassSandbox)
@@ -262,7 +262,7 @@ func TestPool_ReturnAsyncDoesNotWaitOnAFirewallRebuild(t *testing.T) { //nolint:
 func TestPool_PopulateWaitsForAFlagChangeRebuild(t *testing.T) { //nolint:paralleltest // mutates the caller's netns via LockOSThread + netns.Set; cannot run in parallel
 	slot := newFirewallTestSlot(t, "fw-non-dns-udp-populate-join")
 	ff, td := nonDNSUDPFlagSource(t, NonDNSUDPModeDrop)
-	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithNonDNSUDPFlag(ff))
+	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithFirewallFlags(ff))
 	offerReused(t, pool, slot)
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -288,12 +288,12 @@ func TestPool_PopulateWaitsForAFlagChangeRebuild(t *testing.T) { //nolint:parall
 	releaseRebuild := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(releaseRebuild)
 	slot.firewallMu.Lock()
-	tenantMode := slot.tenantMode
-	slot.tenantMode = func() NonDNSUDPMode {
+	tenantPolicy := slot.tenantPolicy
+	slot.tenantPolicy = func() (NonDNSUDPMode, []string) {
 		close(entered)
 		<-release
 
-		return tenantMode()
+		return tenantPolicy()
 	}
 	slot.firewallMu.Unlock()
 
@@ -349,9 +349,10 @@ func TestSlot_RememberTenantKeepsOnlyTheFlagContexts(t *testing.T) {
 	request, cancel := context.WithCancel(featureflags.AddToContext(t.Context(), featureflags.TeamContext(teamID)))
 	defer cancel()
 	request = context.WithValue(request, tenantRequestKey{}, "request value")
-	slot.rememberTenant(request, nil)
+	slot.rememberTenant(request, nil, nil)
 
-	require.Equal(t, NonDNSUDPModeDrop, slot.tenantMode(), "the team's targeting is kept")
+	mode, _ := slot.tenantPolicy()
+	require.Equal(t, NonDNSUDPModeDrop, mode, "the team's targeting is kept")
 	evaluatedWith := <-evaluated
 	require.Nil(t, evaluatedWith.Value(tenantRequestKey{}), "a value of the request is not kept, so neither the request context nor one derived from it is")
 	require.Nil(t, evaluatedWith.Done(), "nor is its cancellation")
@@ -371,7 +372,7 @@ func failNextFlush(slot *Slot) {
 func TestSlot_FailedEgressApplyKeepsThePreviousTenantMemory(t *testing.T) { //nolint:paralleltest // mutates the caller's netns via LockOSThread + netns.Set; cannot run in parallel
 	slot := newFirewallTestSlot(t, "fw-non-dns-udp-failed-apply")
 	ff, td := nonDNSUDPFlagSource(t, NonDNSUDPModeOff)
-	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithNonDNSUDPFlag(ff))
+	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithFirewallFlags(ff))
 	offerReused(t, pool, slot)
 	populate(t, pool)
 
@@ -381,7 +382,7 @@ func TestSlot_FailedEgressApplyKeepsThePreviousTenantMemory(t *testing.T) { //no
 	require.Error(t, slot.ConfigureInternet(t.Context(), &orchestrator.SandboxNetworkConfig{
 		Egress: &orchestrator.SandboxNetworkEgressConfig{DeniedCidrs: []string{"192.168.0.0/16"}},
 	}))
-	require.Nil(t, slot.tenantMode, "a failed hand-out leaves no tenant to re-evaluate")
+	require.Nil(t, slot.tenantPolicy, "a failed hand-out leaves no tenant to re-evaluate")
 	require.Nil(t, slot.tenantEgress)
 
 	installed := &orchestrator.SandboxNetworkEgressConfig{DeniedCidrs: []string{"10.0.0.0/8"}}
@@ -408,7 +409,7 @@ func TestSlot_FailedEgressApplyKeepsThePreviousTenantMemory(t *testing.T) { //no
 // The walk's summary counts the slots the walk reached: none at debug level
 // when no slot is handed out, and only those dispatched before the context
 // ended when the walk is cut short, not the handed-out count.
-func TestNonDNSUDPModeFollower_ReapplySummaryCountsTheSlotsReached(t *testing.T) { //nolint:paralleltest // replaces the global logger
+func TestFirewallPolicyFollower_ReapplySummaryCountsTheSlotsReached(t *testing.T) { //nolint:paralleltest // replaces the global logger
 	core, logs := observer.New(zapcore.DebugLevel)
 	t.Cleanup(logger.ReplaceGlobals(t.Context(), logger.NewTracedLoggerFromCore(core)))
 	summary := func() observer.LoggedEntry {
@@ -423,7 +424,7 @@ func TestNonDNSUDPModeFollower_ReapplySummaryCountsTheSlotsReached(t *testing.T)
 		return entries[0]
 	}
 
-	follower := NewNonDNSUDPModeFollower(nil)
+	follower := NewFirewallPolicyFollower(nil)
 	follower.Reapply(t.Context())
 	entry := summary()
 	require.Equal(t, zapcore.DebugLevel, entry.Level, "no slot handed out: a debug line")
@@ -441,7 +442,7 @@ func TestNonDNSUDPModeFollower_ReapplySummaryCountsTheSlotsReached(t *testing.T)
 	require.EqualValues(t, 0, entry.ContextMap()["failed"])
 }
 
-func (f *NonDNSUDPModeFollower) awaitingRetry(slot *Slot) bool {
+func (f *FirewallPolicyFollower) awaitingRetry(slot *Slot) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -450,7 +451,7 @@ func (f *NonDNSUDPModeFollower) awaitingRetry(slot *Slot) bool {
 	return awaiting
 }
 
-func (f *NonDNSUDPModeFollower) reachedRetryCap() bool {
+func (f *FirewallPolicyFollower) reachedRetryCap() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -472,7 +473,7 @@ func requireRetryWaitAround(t *testing.T, nominal, wait time.Duration) {
 func TestPool_NonDNSUDPFailedModeUpdateIsRetried(t *testing.T) { //nolint:paralleltest // mutates the caller's netns via LockOSThread + netns.Set; cannot run in parallel
 	slot := newFirewallTestSlot(t, "fw-non-dns-udp-retry")
 	ff, td := nonDNSUDPFlagSource(t, NonDNSUDPModeDrop)
-	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithNonDNSUDPFlag(ff))
+	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithFirewallFlags(ff))
 	offerReused(t, pool, slot)
 	populate(t, pool)
 
@@ -492,7 +493,7 @@ func TestPool_NonDNSUDPFailedModeUpdateIsRetried(t *testing.T) { //nolint:parall
 	awaitNonDNSUDPMode(t, slot, NonDNSUDPModeOff)
 	require.Equal(t, defaultChain, filterChainShapes(t, slot.NamespaceID()), "the retry installed the flag's mode")
 	require.Equal(t, int32(3), rebuilds.Load(), "one failed replacement, then one retry")
-	require.Eventually(t, func() bool { return !pool.modeFollower.awaitingRetry(slot) },
+	require.Eventually(t, func() bool { return !pool.policyFollower.awaitingRetry(slot) },
 		10*time.Second, 10*time.Millisecond, "a successful retry forgets the slot")
 }
 
@@ -504,7 +505,7 @@ func follow(t *testing.T, pool *Pool) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		pool.modeFollower.Follow(ctx)
+		pool.policyFollower.Follow(ctx)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -517,7 +518,7 @@ func follow(t *testing.T, pool *Pool) {
 func TestPool_NonDNSUDPFlagChangeBeforeFollowStartsReachesHandedOutSlot(t *testing.T) { //nolint:paralleltest // mutates the caller's netns via LockOSThread + netns.Set; cannot run in parallel
 	slot := newFirewallTestSlot(t, "fw-non-dns-udp-follow-start")
 	ff, td := nonDNSUDPFlagSource(t, NonDNSUDPModeDrop)
-	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithNonDNSUDPFlag(ff))
+	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithFirewallFlags(ff))
 	offerReused(t, pool, slot)
 
 	got, err := pool.Get(t.Context(), &orchestrator.SandboxNetworkConfig{}, sandboxtypes.EgressClassSandbox)
@@ -535,7 +536,7 @@ func TestPool_NonDNSUDPFlagChangeBeforeFollowStartsReachesHandedOutSlot(t *testi
 func TestPool_NonDNSUDPFailedFirstReapplyIsRetried(t *testing.T) { //nolint:paralleltest // mutates the caller's netns via LockOSThread + netns.Set; cannot run in parallel
 	slot := newFirewallTestSlot(t, "fw-non-dns-udp-follow-retry")
 	ff, td := nonDNSUDPFlagSource(t, NonDNSUDPModeDrop)
-	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithNonDNSUDPFlag(ff))
+	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithFirewallFlags(ff))
 	offerReused(t, pool, slot)
 
 	var rebuilds atomic.Int32
@@ -560,7 +561,7 @@ func TestPool_NonDNSUDPFailedFirstReapplyIsRetried(t *testing.T) { //nolint:para
 func TestPool_NonDNSUDPRetrySkipsASlotReturnedToThePool(t *testing.T) { //nolint:paralleltest // mutates the caller's netns via LockOSThread + netns.Set; cannot run in parallel
 	slot := newFirewallTestSlot(t, "fw-non-dns-udp-retry-returned")
 	ff, td := nonDNSUDPFlagSource(t, NonDNSUDPModeDrop)
-	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithNonDNSUDPFlag(ff))
+	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, slot.config, WithFirewallFlags(ff))
 	offerReused(t, pool, slot)
 
 	var rebuilds atomic.Int32
@@ -577,15 +578,15 @@ func TestPool_NonDNSUDPRetrySkipsASlotReturnedToThePool(t *testing.T) { //nolint
 
 	failNextFlush(slot)
 	setNonDNSUDPFlag(td, NonDNSUDPModeOff)
-	pool.modeFollower.Reapply(t.Context())
+	pool.policyFollower.Reapply(t.Context())
 	require.Equal(t, int32(2), rebuilds.Load(), "the flag change attempted a replacement")
 	require.Equal(t, NonDNSUDPModeDrop, slot.Firewall.NonDNSUDPMode(), "which failed: the kernel kept the drop chain")
-	require.True(t, pool.modeFollower.awaitingRetry(slot), "the failed slot awaits a retry")
+	require.True(t, pool.policyFollower.awaitingRetry(slot), "the failed slot awaits a retry")
 	handles := ruleHandles(filterChainRules(t, slot.NamespaceID()))
 
 	require.NoError(t, pool.ReturnAsync(t.Context(), slot, noopRelease, 2*time.Second))
-	require.False(t, pool.modeFollower.awaitingRetry(slot), "a slot on its way back is forgotten at once")
-	pool.modeFollower.retryFailed(t.Context())
+	require.False(t, pool.policyFollower.awaitingRetry(slot), "a slot on its way back is forgotten at once")
+	pool.policyFollower.retryFailed(t.Context())
 	require.Equal(t, int32(2), rebuilds.Load(), "the retry does not rebuild a slot returned to the pool")
 	require.Equal(t, handles, ruleHandles(filterChainRules(t, slot.NamespaceID())), "its chain is left to the release")
 
@@ -597,12 +598,12 @@ func TestPool_NonDNSUDPRetrySkipsASlotReturnedToThePool(t *testing.T) { //nolint
 // A slot in the retry set of a follower that has not walked a flag change
 // yet is retried after the initial wait: the schedule starts there on its
 // own, so the jitter has something to draw from.
-func TestNonDNSUDPModeFollower_RetriesASlotSeededBeforeAnyFlagChange(t *testing.T) {
+func TestFirewallPolicyFollower_RetriesASlotSeededBeforeAnyFlagChange(t *testing.T) {
 	t.Parallel()
 
-	follower := NewNonDNSUDPModeFollower(nil)
+	follower := NewFirewallPolicyFollower(nil)
 	slot := &Slot{Idx: 1}
-	slot.tenantMode = func() NonDNSUDPMode { return NonDNSUDPModeOff }
+	slot.tenantPolicy = func() (NonDNSUDPMode, []string) { return NonDNSUDPModeOff, nil }
 	follower.HandOut(slot)
 	follower.mu.Lock()
 	follower.failed[slot] = struct{}{}
@@ -618,16 +619,16 @@ func TestNonDNSUDPModeFollower_RetriesASlotSeededBeforeAnyFlagChange(t *testing.
 // The retry waits start at a quarter second and double to a cap of thirty
 // seconds, each jittered by half either way; the cap is noted once reached;
 // a flag change starts them over, and a slot taken back awaits no retry.
-func TestNonDNSUDPModeFollower_RetryBackoff(t *testing.T) {
+func TestFirewallPolicyFollower_RetryBackoff(t *testing.T) {
 	t.Parallel()
 
-	follower := NewNonDNSUDPModeFollower(nil)
+	follower := NewFirewallPolicyFollower(nil)
 	_, pending := follower.nextRetry()
 	require.False(t, pending, "nothing failed, nothing to retry")
 
 	// Handed out with a tenant but no firewall: every re-apply fails.
 	slot := &Slot{Idx: 1}
-	slot.tenantMode = func() NonDNSUDPMode { return NonDNSUDPModeOff }
+	slot.tenantPolicy = func() (NonDNSUDPMode, []string) { return NonDNSUDPModeOff, nil }
 	follower.HandOut(slot)
 	follower.Reapply(t.Context())
 	require.True(t, follower.awaitingRetry(slot), "the failed slot awaits a retry")
@@ -653,4 +654,94 @@ func TestNonDNSUDPModeFollower_RetryBackoff(t *testing.T) {
 	follower.TakeBack(slot)
 	_, pending = follower.nextRetry()
 	require.False(t, pending, "a slot taken back awaits no retry")
+}
+
+// Targeting and revocation reach a running slot without an egress API update.
+func TestPool_InternalCIDRsFlagChangeReachesHandedOutSlot(t *testing.T) {
+	t.Setenv("ALLOW_SANDBOX_INTERNAL_CIDRS", "10.1.0.0/16")
+	targeted := newFirewallTestSlot(t, "fw-internal-cidrs-targeted")
+	other := newFirewallTestSlot(t, "fw-internal-cidrs-other")
+	ff, td := nonDNSUDPFlagSource(t, NonDNSUDPModeOff)
+	setCIDRs := func(enabled bool) {
+		value := ldvalue.ArrayOf()
+		if enabled {
+			value = ldvalue.ArrayOf(ldvalue.String("10.20.0.0/24"))
+		}
+		td.Update(td.Flag(featureflags.AllowSandboxInternalCIDRsListFlag.Key()).
+			Variations(ldvalue.ArrayOf(), value).FallthroughVariationIndex(0).
+			IfMatchContext(featureflags.TeamKind, "key", ldvalue.String("team-a")).
+			AndMatchContext(featureflags.SandboxKind, "key", ldvalue.String("sandbox-a")).ThenReturnIndex(1))
+	}
+	setCIDRs(false)
+	pool := NewPool(NewSlotsPoolSize, ReusedSlotsPoolSize, parkedStorage{}, targeted.config, WithFirewallFlags(ff))
+	offerReused(t, pool, targeted)
+	offerReused(t, pool, other)
+	populate(t, pool)
+	for _, sandbox := range []string{"sandbox-a", "sandbox-b"} {
+		ctx := featureflags.AddToContext(t.Context(), featureflags.TeamContext("team-a"), featureflags.SandboxContext(sandbox))
+		_, err := pool.Get(ctx, &orchestrator.SandboxNetworkConfig{}, sandboxtypes.EgressClassSandbox)
+		require.NoError(t, err)
+	}
+	assertAllowed := func(slot *Slot, allowed bool) {
+		t.Helper()
+		slot.Firewall.mu.Lock()
+		defer slot.Firewall.mu.Unlock()
+		elements, err := slot.Firewall.conn.GetSetElements(slot.Firewall.predefinedAllowSet.Set())
+		require.NoError(t, err)
+		assertIPv4SetMembership(t, elements, []ipv4SetProbe{
+			{netip.MustParseAddr("10.1.0.1"), true},
+			{netip.MustParseAddr("10.20.0.1"), allowed},
+		})
+	}
+	awaitPolicy := func(allowed bool) {
+		t.Helper()
+		want := []string{"10.1.0.0/16"}
+		if allowed {
+			want = append(want, "10.20.0.0/24")
+		}
+		require.Eventually(t, func() bool {
+			targeted.firewallMu.Lock()
+			defer targeted.firewallMu.Unlock()
+
+			return slices.Equal(want, targeted.tenantInternalCIDRs)
+		}, 10*time.Second, 10*time.Millisecond)
+		assertAllowed(targeted, allowed)
+		assertAllowed(other, false)
+	}
+	setCIDRs(true)
+	awaitPolicy(true)
+	setCIDRs(false)
+	awaitPolicy(false)
+
+	// A grant installed only by the follower must also be removed on release.
+	setCIDRs(true)
+	awaitPolicy(true)
+	pool.policyFollower.TakeBack(targeted)
+	require.NoError(t, targeted.ResetInternet(t.Context()))
+	assertAllowed(targeted, false)
+}
+
+func TestSlot_FailedInternalCIDRsApplyKeepsPreviousPolicy(t *testing.T) { //nolint:paralleltest // builds real netns state
+	slot := newFirewallTestSlot(t, "fw-internal-cidrs-retry")
+	ff, td := nonDNSUDPFlagSource(t, NonDNSUDPModeOff)
+	follower := NewFirewallPolicyFollower(ff)
+	follower.Configure(slot)
+	follower.HandOut(slot)
+	require.NoError(t, slot.ConfigureInternet(t.Context(), &orchestrator.SandboxNetworkConfig{}))
+
+	td.Update(td.Flag(featureflags.AllowSandboxInternalCIDRsListFlag.Key()).
+		ValueForAll(ldvalue.ArrayOf(ldvalue.String("10.20.0.0/24"))))
+	failNextFlush(slot)
+	follower.Reapply(t.Context())
+	require.True(t, follower.awaitingRetry(slot))
+	require.Empty(t, slot.tenantInternalCIDRs, "a rejected update does not advance the applied policy")
+	elements, err := slot.Firewall.conn.GetSetElements(slot.Firewall.predefinedAllowSet.Set())
+	require.NoError(t, err)
+	require.False(t, intervalSetContainsIPv4(t, elements, netip.MustParseAddr("10.20.0.1")))
+
+	follower.retryFailed(t.Context())
+	require.False(t, follower.awaitingRetry(slot))
+	elements, err = slot.Firewall.conn.GetSetElements(slot.Firewall.predefinedAllowSet.Set())
+	require.NoError(t, err)
+	require.True(t, intervalSetContainsIPv4(t, elements, netip.MustParseAddr("10.20.0.1")))
 }

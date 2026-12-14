@@ -351,7 +351,7 @@ func TestCreateNetworkV2_SlotFirewallHasNonDNSUDPRule(t *testing.T) { //nolint:p
 
 	ff, _ := nonDNSUDPFlagClient(t, network.NonDNSUDPModeDrop)
 	slot := makeTestSlot(t, reserveNSTestIdx(t))
-	pool := NewV2Pool(&slotStorage{slot: slot}, testConfig(), hf, nil, WithNonDNSUDPFlag(ff))
+	pool := NewV2Pool(&slotStorage{slot: slot}, testConfig(), hf, nil, WithFirewallFlags(ff))
 	got, err := pool.createNetworkSlot(ctx)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = pool.cleanup(context.WithoutCancel(t.Context()), got) })

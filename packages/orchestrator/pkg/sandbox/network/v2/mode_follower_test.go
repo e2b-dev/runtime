@@ -41,7 +41,7 @@ func TestV2Pool_NonDNSUDPFlagChangeReachesHandedOutSlot(t *testing.T) { //nolint
 	hf := newTestHostFirewall(t, testConfig())
 	ff, td := nonDNSUDPFlagClient(t, network.NonDNSUDPModeDrop)
 	slot := makeTestSlot(t, reserveNSTestIdx(t))
-	pool := NewV2Pool(&onceStorage{slot: slot}, testConfig(), hf, nil, WithNonDNSUDPFlag(ff))
+	pool := NewV2Pool(&onceStorage{slot: slot}, testConfig(), hf, nil, WithFirewallFlags(ff))
 
 	ctx, cancel := context.WithCancel(t.Context())
 	populated := make(chan struct{})
