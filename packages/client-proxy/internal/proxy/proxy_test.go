@@ -157,6 +157,24 @@ func TestClientProxyMaskRequestHost(t *testing.T) {
 			want:        new("49983-sbx.e2b.app"),
 		},
 		{
+			name:        "flag disabled masks project host with the data plane domain",
+			flagEnabled: false,
+			host:        "7mfb0gpp6c8dsaasre0asc7n3s.hosts.e2b.app",
+			want:        new("49983-sbx.plane.e2b.dev"),
+		},
+		{
+			name:        "flag enabled still masks project host with the data plane domain",
+			flagEnabled: true,
+			host:        "7mfb0gpp6c8dsaasre0asc7n3s.hosts.e2b.app:443",
+			want:        new("49983-sbx.plane.e2b.dev"),
+		},
+		{
+			name:        "leaves project label under a domain not listed unchanged",
+			flagEnabled: true,
+			host:        "7mfb0gpp6c8dsaasre0asc7n3s.e2b.app",
+			want:        nil,
+		},
+		{
 			name:        "flag enabled preserves sandbox shared host",
 			flagEnabled: true,
 			host:        "sandbox.e2b.app",
@@ -194,9 +212,67 @@ func TestClientProxyMaskRequestHost(t *testing.T) {
 
 			ff := newFFWithOrchAcceptsCombinedHost(t, tt.flagEnabled)
 
-			require.Equal(t, tt.want, clientProxyMaskRequestHost(t.Context(), ff, tt.host, "sbx", 49983))
+			require.Equal(t, tt.want, clientProxyMaskRequestHost(t.Context(), ff, tt.host, "sbx", 49983, projectHosts{domains: []string{"hosts.e2b.app"}, dataPlaneDomain: "plane.e2b.dev"}))
 		})
 	}
+}
+
+func TestClientProxyTargetReadsProjectHosts(t *testing.T) {
+	t.Parallel()
+
+	routing := http.Header{"E2b-Sandbox-Id": {"isv6ril5xadwn1k9t2jye"}, "E2b-Sandbox-Port": {"49983"}}
+	request := &http.Request{Host: "7mfb0gpp6c8dsaasre0asc7n3s.hosts.e2b.app", Header: routing}
+
+	sandboxID, port, err := clientProxyTarget(projectHosts{domains: []string{"hosts.e2b.app"}, dataPlaneDomain: "plane.e2b.dev"})(request)
+	require.NoError(t, err)
+	assert.Equal(t, "isv6ril5xadwn1k9t2jye", sandboxID)
+	assert.Equal(t, uint64(49983), port)
+
+	_, _, err = clientProxyTarget(projectHosts{})(request)
+	require.ErrorIs(t, err, reverseproxy.ErrInvalidHost)
+}
+
+// The orchestrator, and so the sandbox, receives a project host as the
+// sandbox's host under the data plane domain, a name the plane serves, with the
+// project host in X-Forwarded-Host.
+func TestNewClientProxy_ProjectHost(t *testing.T) {
+	t.Parallel()
+
+	const (
+		projectHost = "7mfb0gpp6c8dsaasre0asc7n3s.hosts.example"
+		sandboxID   = "isv6ril5xadwn1k9t2jye"
+	)
+
+	var gotHost, gotForwarded atomic.Value
+	orchestrator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost.Store(r.Host)
+		gotForwarded.Store(r.Header.Get(headerForwardedHost))
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(orchestrator.Close)
+	node := orchestrator.Listener.Addr().(*net.TCPAddr)
+
+	p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "project-host", 0, uint16(node.Port), fixedCatalog{route: &catalog.SandboxInfo{OrchestratorIP: node.IP.String()}}, nil, newFF(t), nil,
+		WithProjectHosts([]string{"hosts.example"}, "plane.example."))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, p.Close()) })
+	frontend := httptest.NewServer(p.Handler)
+	t.Cleanup(frontend.Close)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, frontend.URL+"/", nil)
+	require.NoError(t, err)
+	req.Host = projectHost
+	req.Header.Set("E2b-Sandbox-Id", sandboxID)
+	req.Header.Set("E2b-Sandbox-Port", "3000")
+
+	resp, err := frontend.Client().Do(req)
+	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	require.NoError(t, resp.Body.Close())
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "3000-"+sandboxID+".plane.example", gotHost.Load())
+	assert.Equal(t, projectHost, gotForwarded.Load())
 }
 
 func TestCatalogResolution_CatalogMiss(t *testing.T) {

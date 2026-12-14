@@ -81,7 +81,31 @@ func routeHost(route *catalog.SandboxInfo, orchestratorProxyPort uint16) (string
 	return net.JoinHostPort(nodeIP, strconv.Itoa(int(orchestratorProxyPort))), nil
 }
 
-func clientProxyMaskRequestHost(ctx context.Context, featureFlags *featureflags.Client, host string, sandboxID string, port uint64) *string {
+// projectHosts is how client-proxy serves project hosts: the domains they are
+// under, and the domain this plane serves sandbox hosts under.
+type projectHosts struct {
+	domains         []string
+	dataPlaneDomain string
+}
+
+// clientProxyTarget reads a request's sandbox and port. It also reads the
+// project hosts under p.domains from the routing headers.
+func clientProxyTarget(p projectHosts) func(*http.Request) (string, uint64, error) {
+	return reverseproxy.GetTargetFromRequest(reverseproxy.WithProjectHostDomains(p.domains...))
+}
+
+func clientProxyMaskRequestHost(ctx context.Context, featureFlags *featureflags.Client, host string, sandboxID string, port uint64, p projectHosts) *string {
+	// The orchestrator proxy and the Router parse the Host again and cannot
+	// read a project host, so a project host is always rewritten, whatever the
+	// flag says. The rewrite uses this plane's domain because the sandbox sees
+	// this Host: <port>-<id>.<data plane domain> is a name the plane serves,
+	// while no <port>-<id> name under a project host domain is.
+	if _, ok := reverseproxy.ProjectHostDomain(host, p.domains); ok {
+		orchestratorHost := fmt.Sprintf("%d-%s.%s", port, sandboxID, p.dataPlaneDomain)
+
+		return &orchestratorHost
+	}
+
 	domain, sharedHost := reverseproxy.SandboxSharedHostDomain(host)
 	if !sharedHost || featureFlags.BoolFlag(ctx, featureflags.OrchAcceptsCombinedHostFlag) {
 		return nil
@@ -214,7 +238,8 @@ const RouterConnectionKey = "client-proxy-router"
 type Option func(*options)
 
 type options struct {
-	routerHop func(*http.Transport) *http.Transport
+	routerHop    func(*http.Transport) *http.Transport
+	projectHosts projectHosts
 }
 
 // WithRouterHop builds the transport of full-router traffic through wrap,
@@ -222,6 +247,17 @@ type options struct {
 func WithRouterHop(wrap func(base *http.Transport) *http.Transport) Option {
 	return func(o *options) {
 		o.routerHop = wrap
+	}
+}
+
+// WithProjectHosts serves the project hosts under domains,
+// <project>.<domain>, which name the sandbox in the routing headers, and
+// sends each on as <port>-<sandbox ID>.<dataPlaneDomain>, the sandbox's host
+// on this plane. Without it, client-proxy serves none. cfg.Parse refuses
+// domains without a data plane domain.
+func WithProjectHosts(domains []string, dataPlaneDomain string) Option {
+	return func(o *options) {
+		o.projectHosts = projectHosts{domains: domains, dataPlaneDomain: strings.TrimSuffix(strings.TrimSpace(dataPlaneDomain), ".")}
 	}
 }
 
@@ -267,7 +303,7 @@ func NewClientProxy(meterProvider metric.MeterProvider, serviceName string, port
 		}))
 	}
 
-	getTargetFromRequest := reverseproxy.GetTargetFromRequest()
+	getTargetFromRequest := clientProxyTarget(o.projectHosts)
 	forwardedHostDomains = normalizeForwardedHostDomains(forwardedHostDomains)
 	proxy := reverseproxy.New(
 		port,
@@ -381,6 +417,7 @@ func NewClientProxy(meterProvider metric.MeterProvider, serviceName string, port
 					r.Host,
 					sandboxId,
 					port,
+					o.projectHosts,
 				),
 			}, nil
 		},

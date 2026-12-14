@@ -857,8 +857,18 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
 ### Client proxy (`packages/client-proxy`)
 
 The stateless edge for all sandbox traffic (port 3002; health on 3003). Terminates
-`https://<port>-<sandboxID>.<domain>` requests (host parsing in `packages/shared/pkg/proxy/host.go`),
-looks the sandbox up in the Redis routing record to find the owning node, and reverse-proxies to
+`https://<port>-<sandboxID>.<domain>` requests (host parsing in `packages/shared/pkg/proxy/host.go`).
+The shared host `sandbox.<domain>` names the sandbox in the `E2b-Sandbox-Id` and
+`E2b-Sandbox-Port` headers instead. So does a project host, `<project>.<domain>`: one label
+directly under a domain the proxy lists, and that label is a public project ID without its `prj_`
+prefix. The host parser reads project hosts only under the domains a proxy passes it
+(`WithProjectHostDomains`), and a listed domain serves project hosts only: every other host under
+it, a `<port>-<sandboxID>` host and the shared host included, is refused. client-proxy is the
+only proxy that passes any: those in `PROJECT_HOST_DOMAINS`, empty by default. It always sends a
+project host on as `<port>-<sandboxID>.<DATA_PLANE_DOMAIN>`, the sandbox's host on its plane, which
+the plane serves, so the proxies behind it never see a project host and the sandbox sees a host its
+links can use. `PROJECT_HOST_DOMAINS` needs `DATA_PLANE_DOMAIN`.
+client-proxy then looks the sandbox up in the Redis routing record to find the owning node, and reverse-proxies to
 that node's orchestrator proxy on :5007 by default. `ORCHESTRATOR_PROXY_PORT` selects a
 different downstream port when the node proxy listens elsewhere. If the sandbox is not in the record (paused), it calls
 the API's `ResumeSandbox` gRPC — paused sandboxes wake transparently on traffic.
