@@ -1154,6 +1154,11 @@ by `execution_id` and `lifecycle_id` in a Lua script, so a stale lifecycle never
 record of a newer execution, or of the lifecycle its execution moved to. A record without a
 `lifecycle_id`, written before the field was populated, is owned by its execution alone. On a
 miss client-proxy goes to the auto-resume path (`ResumeSandbox` gRPC to the API).
+A `GET` or `HEAD` of envd's `/health`, or a browser's preflight for one, never resumes: the SDKs
+send it to learn whether the sandbox is running. Its miss sets `route_only` on `ResumeSandbox`, so
+the API routes a sandbox that is running, or that becomes running once a pause or snapshot ends,
+and answers NotFound instead of starting one; a paused sandbox gets the not-found page (502).
+Route-only lookups never share a flight with resumes.
 
 `Publish` is for a lifecycle that must know its record landed, such as a migration target: it
 reads the record back and writes it again when it is missing or another lifecycle's. It is not

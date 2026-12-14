@@ -128,14 +128,17 @@ type resumeFlightKey struct {
 	sandboxId   string
 	sandboxPort uint64
 	credentials [sha256.Size]byte
+	// A route-only lookup answers NotFound where a resume would start the
+	// sandbox, so the two never share a flight.
+	routeOnly bool
 }
 
-func newResumeFlightKey(sandboxId string, sandboxPort uint64, trafficAccessToken string, envdAccessToken string) resumeFlightKey {
+func newResumeFlightKey(sandboxId string, sandboxPort uint64, trafficAccessToken string, envdAccessToken string, routeOnly bool) resumeFlightKey {
 	digest := sha256.New()
 	writeLengthPrefixed(digest, trafficAccessToken)
 	writeLengthPrefixed(digest, envdAccessToken)
 
-	key := resumeFlightKey{sandboxId: sandboxId, sandboxPort: sandboxPort}
+	key := resumeFlightKey{sandboxId: sandboxId, sandboxPort: sandboxPort, routeOnly: routeOnly}
 	digest.Sum(key.credentials[:0])
 
 	return key
@@ -350,7 +353,7 @@ func (r *resumeFlights) Resume(ctx context.Context, sandboxId string, sandboxPor
 		return nil, err
 	}
 
-	key := newResumeFlightKey(sandboxId, sandboxPort, trafficAccessToken, envdAccessToken)
+	key := newResumeFlightKey(sandboxId, sandboxPort, trafficAccessToken, envdAccessToken, isRouteOnly(ctx))
 
 	r.mu.Lock()
 	if r.closed {

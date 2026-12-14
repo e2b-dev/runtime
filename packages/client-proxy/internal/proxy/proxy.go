@@ -22,6 +22,7 @@ import (
 	proxygrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/proxy"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	reverseproxy "github.com/e2b-dev/infra/packages/shared/pkg/proxy"
+	"github.com/e2b-dev/infra/packages/shared/pkg/proxy/cors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/proxy/pool"
 	catalog "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-catalog"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -89,6 +90,23 @@ func clientProxyMaskRequestHost(ctx context.Context, featureFlags *featureflags.
 	orchestratorHost := fmt.Sprintf("%d-%s.%s", port, sandboxID, domain)
 
 	return &orchestratorHost
+}
+
+// isEnvdHealthCheck reports a request for envd's /health, or a browser's
+// preflight for one. The SDKs send it to learn whether the sandbox is
+// running, so it must not resume a paused sandbox: the check would make its
+// own answer true.
+func isEnvdHealthCheck(r *http.Request, port uint64) bool {
+	if port != uint64(consts.DefaultEnvdServerPort) || r.URL.Path != "/health" {
+		return false
+	}
+
+	method := r.Method
+	if cors.IsPreflight(r) {
+		method = r.Header.Get("Access-Control-Request-Method")
+	}
+
+	return method == http.MethodGet || method == http.MethodHead
 }
 
 // catalogResolution returns the sandbox's route: the routing record on a
@@ -268,8 +286,13 @@ func NewClientProxy(meterProvider metric.MeterProvider, serviceName string, port
 
 			trafficAccessToken := r.Header.Get(proxygrpc.MetadataTrafficAccessToken)
 			envdAccessToken := r.Header.Get(proxygrpc.MetadataEnvdHTTPAccessToken)
+			routeOnly := isEnvdHealthCheck(r, port)
+			resolveCtx := ctx
+			if routeOnly {
+				resolveCtx = withRouteOnly(ctx)
+			}
 			var host string
-			route, err := catalogResolution(ctx, sandboxId, port, trafficAccessToken, envdAccessToken, sandboxes, resumer)
+			route, err := catalogResolution(resolveCtx, sandboxId, port, trafficAccessToken, envdAccessToken, sandboxes, resumer)
 			if err == nil {
 				host, err = routeHost(route, orchestratorProxyPort)
 			}
@@ -314,11 +337,12 @@ func NewClientProxy(meterProvider metric.MeterProvider, serviceName string, port
 					l.Warn(ctx, "sandbox route unavailable", zap.Error(err))
 
 					return nil, reverseproxy.NewErrSandboxNotFound(sandboxId, reverseproxy.PresenceHeld)
-				case errors.Is(err, ErrNodeNotFound) && resumer != nil:
+				case errors.Is(err, ErrNodeNotFound) && resumer != nil && !routeOnly:
 					return nil, reverseproxy.NewErrSandboxNotFound(sandboxId, reverseproxy.PresenceAbsent)
 				case errors.Is(err, ErrNodeNotFound):
-					// Without a resumer a catalog miss says nothing about
-					// a paused sandbox.
+					// Without a resumer, or after a lookup that would not
+					// resume, a catalog miss says nothing about a paused
+					// sandbox.
 					return nil, reverseproxy.NewErrSandboxNotFound(sandboxId, reverseproxy.PresenceUnknown)
 				default:
 					l.Warn(ctx, "failed to resolve node ip with Redis resolution", zap.Error(err))

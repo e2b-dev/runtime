@@ -1091,6 +1091,119 @@ func TestNewClientProxy_AnswersProbeRequests(t *testing.T) {
 	}
 }
 
+// lifecycleResumer answers like the API for one sandbox: a route-only lookup
+// routes it only while running, a resume always routes it. It counts both.
+type lifecycleResumer struct {
+	route   *catalog.SandboxInfo
+	running bool
+
+	lookups atomic.Int32
+	resumes atomic.Int32
+}
+
+func (l *lifecycleResumer) Resume(ctx context.Context, _ string, _ uint64, _ string, _ string) (*catalog.SandboxInfo, error) {
+	if isRouteOnly(ctx) {
+		l.lookups.Add(1)
+		if !l.running {
+			return nil, status.Error(codes.NotFound, "sandbox not running")
+		}
+
+		return l.route, nil
+	}
+	l.resumes.Add(1)
+
+	return l.route, nil
+}
+
+// The SDKs ask envd's /health whether a sandbox is running; a paused
+// sandbox answers the not-found page instead of being resumed by the
+// question. A browser's preflight for it is answered by the proxy without a
+// resume either. Any other request still resumes it.
+func TestNewClientProxy_EnvdHealthCheckDoesNotResume(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		method          string
+		url             string
+		preflightMethod string
+		wantResume      bool
+		wantStatus      int
+	}{
+		{name: "GET /health on the envd port", method: http.MethodGet, url: "http://49983-sbx.e2b.app/health", wantStatus: http.StatusBadGateway},
+		{name: "HEAD /health on the envd port", method: http.MethodHead, url: "http://49983-sbx.e2b.app/health", wantStatus: http.StatusBadGateway},
+		{name: "preflight for GET /health", method: http.MethodOptions, url: "http://49983-sbx.e2b.app/health", preflightMethod: http.MethodGet, wantStatus: http.StatusNoContent},
+		{name: "preflight for HEAD /health", method: http.MethodOptions, url: "http://49983-sbx.e2b.app/health", preflightMethod: http.MethodHead, wantStatus: http.StatusNoContent},
+		{name: "preflight for POST /health", method: http.MethodOptions, url: "http://49983-sbx.e2b.app/health", preflightMethod: http.MethodPost, wantResume: true},
+		{name: "bare OPTIONS /health", method: http.MethodOptions, url: "http://49983-sbx.e2b.app/health", wantResume: true},
+		{name: "preflight for another envd route", method: http.MethodOptions, url: "http://49983-sbx.e2b.app/files", preflightMethod: http.MethodGet, wantResume: true},
+		{name: "another envd route", method: http.MethodGet, url: "http://49983-sbx.e2b.app/files", wantResume: true},
+		{name: "POST /health on the envd port", method: http.MethodPost, url: "http://49983-sbx.e2b.app/health", wantResume: true},
+		{name: "/health on a user port", method: http.MethodGet, url: "http://3000-sbx.e2b.app/health", wantResume: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			node, _ := countingServer(t, "orchestrator", "")
+			resumer := &lifecycleResumer{route: &catalog.SandboxInfo{OrchestratorIP: node.IP.String()}}
+			p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "health", 0, uint16(node.Port), errorCatalog{err: catalog.ErrSandboxNotFound}, resumer, newFF(t), nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, p.Close()) })
+
+			req := httptest.NewRequestWithContext(t.Context(), tt.method, tt.url, nil)
+			if tt.preflightMethod != "" {
+				req.Header.Set("Origin", "https://app.example.com")
+				req.Header.Set("Access-Control-Request-Method", tt.preflightMethod)
+			}
+			rr := httptest.NewRecorder()
+			p.Handler.ServeHTTP(rr, req)
+
+			if tt.wantResume {
+				require.Equal(t, int32(1), resumer.resumes.Load())
+
+				return
+			}
+			require.Zero(t, resumer.resumes.Load())
+			assert.Equal(t, int32(1), resumer.lookups.Load())
+			assert.Equal(t, tt.wantStatus, rr.Code)
+		})
+	}
+}
+
+// A running sandbox without a routing record (its write failed, or a
+// snapshot that keeps it running deleted it until the snapshot ends) is
+// still routed on /health: the check asks the API for the route of a
+// running sandbox, so it does not report a live sandbox as gone.
+func TestNewClientProxy_EnvdHealthCheckRoutesARunningSandboxWithoutRecord(t *testing.T) {
+	t.Parallel()
+
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(node.Close)
+	addr := node.Listener.Addr().(*net.TCPAddr)
+
+	resumer := &lifecycleResumer{route: &catalog.SandboxInfo{OrchestratorIP: addr.IP.String()}, running: true}
+	p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "health", 0, uint16(addr.Port), errorCatalog{err: catalog.ErrSandboxNotFound}, resumer, newFF(t), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, p.Close()) })
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://49983-sbx.e2b.app/health", nil)
+	rr := httptest.NewRecorder()
+	p.Handler.ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusNoContent, rr.Code)
+	assert.Equal(t, int32(1), resumer.lookups.Load())
+	assert.Zero(t, resumer.resumes.Load())
+}
+
 func resumeError(err error) func(*net.TCPAddr) SandboxResumer {
 	return func(*net.TCPAddr) SandboxResumer {
 		return stubResumer{err: err}

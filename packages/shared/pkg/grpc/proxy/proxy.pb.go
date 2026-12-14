@@ -26,7 +26,12 @@ const (
 type SandboxResumeRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Sandbox ID to resume.
-	SandboxId     string `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	SandboxId string `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	// Answer with the route of a sandbox that is running, or that becomes
+	// running when the transition under way ends, and never start one: a
+	// sandbox that would need a resume answers NotFound. For requests that
+	// only ask whether the sandbox runs, such as envd's /health.
+	RouteOnly     bool `protobuf:"varint,3,opt,name=route_only,json=routeOnly,proto3" json:"route_only,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -66,6 +71,13 @@ func (x *SandboxResumeRequest) GetSandboxId() string {
 		return x.SandboxId
 	}
 	return ""
+}
+
+func (x *SandboxResumeRequest) GetRouteOnly() bool {
+	if x != nil {
+		return x.RouteOnly
+	}
+	return false
 }
 
 // Response with routing info for the resumed/running sandbox.
@@ -130,10 +142,12 @@ var File_proxy_proto protoreflect.FileDescriptor
 
 const file_proxy_proto_rawDesc = "" +
 	"\n" +
-	"\vproxy.proto\x12\x05proxy\x1a\x12orchestrator.proto\"L\n" +
+	"\vproxy.proto\x12\x05proxy\x1a\x12orchestrator.proto\"k\n" +
 	"\x14SandboxResumeRequest\x12\x1d\n" +
 	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxIdJ\x04\b\x02\x10\x03R\x0ftimeout_seconds\"\x87\x01\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1d\n" +
+	"\n" +
+	"route_only\x18\x03 \x01(\bR\trouteOnlyJ\x04\b\x02\x10\x03R\x0ftimeout_seconds\"\x87\x01\n" +
 	"\x15SandboxResumeResponse\x12'\n" +
 	"\x0forchestrator_ip\x18\x01 \x01(\tR\x0eorchestratorIp\x12E\n" +
 	"\x11network_placement\x18\x02 \x01(\v2\x18.SandboxNetworkPlacementR\x10networkPlacement2\\\n" +

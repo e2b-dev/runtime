@@ -153,6 +153,33 @@ func TestResumeSandbox_RunningSourceOfFilesystemOnlySnapshotIsRouted(t *testing.
 	assert.Equal(t, 1, backend.routed)
 }
 
+// A route-only lookup routes a running sandbox like any resume request.
+func TestResumeSandbox_RouteOnlyRoutesARunningSandbox(t *testing.T) {
+	t.Parallel()
+
+	backend := &autoResumeBackendStub{sbx: sandbox.Sandbox{State: sandbox.StateRunning}, resp: &proxygrpc.SandboxResumeResponse{OrchestratorIp: "10.0.0.1"}}
+	svc, sandboxID := newFilesystemOnlyResumeService(t, backend)
+
+	resp, err := svc.ResumeSandbox(t.Context(), &proxygrpc.SandboxResumeRequest{SandboxId: sandboxID, RouteOnly: true})
+	require.NoError(t, err)
+	assert.Equal(t, "10.0.0.1", resp.GetOrchestratorIp())
+	assert.Equal(t, 1, backend.routed)
+}
+
+// A route-only lookup of a sandbox that is not running answers NotFound
+// before the start path, which would refuse this filesystem-only snapshot
+// with FailedPrecondition.
+func TestResumeSandbox_RouteOnlyDoesNotStartAPausedSandbox(t *testing.T) {
+	t.Parallel()
+
+	backend := &autoResumeBackendStub{sbxErr: sandbox.ErrNotFound}
+	svc, sandboxID := newFilesystemOnlyResumeService(t, backend)
+
+	_, err := svc.ResumeSandbox(t.Context(), &proxygrpc.SandboxResumeRequest{SandboxId: sandboxID, RouteOnly: true})
+	require.Error(t, err)
+	assert.Equal(t, codes.NotFound, status.Code(err))
+}
+
 // Once a resume is actually needed, a filesystem-only snapshot is refused:
 // cold-booting it implicitly would lose the memory the caller may expect.
 func TestResumeSandbox_PausedFilesystemOnlySnapshotIsRefused(t *testing.T) {
