@@ -70,6 +70,11 @@ func (id ProjectID) String() string {
 	return strings.ToLower(publicID.String())
 }
 
+// Label returns the lowercase project ID without its prj_ prefix for use as a DNS label.
+func (id ProjectID) Label() string {
+	return strings.TrimPrefix(id.String(), projectIDPrefix)
+}
+
 // String returns the lowercase public workspace ID.
 func (id WorkspaceID) String() string {
 	u := uuid.UUID(id)
@@ -99,6 +104,11 @@ func ParseProjectID(s string) (ProjectID, error) {
 	}
 
 	return ProjectID(uuid.UUID(publicID.UUID())), nil
+}
+
+// ParseProjectLabel parses a lowercase project DNS label without the prj_ prefix.
+func ParseProjectLabel(label string) (ProjectID, error) {
+	return ParseProjectID(projectIDPrefix + label)
 }
 
 // ParseWorkspaceID parses a lowercase public workspace ID.

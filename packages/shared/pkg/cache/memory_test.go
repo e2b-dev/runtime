@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -93,6 +94,28 @@ func TestCache_SetWithTTL(t *testing.T) {
 	// Value should be gone
 	_, found = cache.GetWithoutTouch("key1")
 	assert.False(t, found)
+}
+
+func TestCache_GetOrSet_DisableTouchOnHit(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		cache := NewMemoryCache(Config[string]{TTL: 5 * time.Minute, DisableTouchOnHit: true})
+		defer cache.Close(t.Context())
+
+		load := func(context.Context, string) (string, error) { return "fresh", nil }
+		cache.Set("key", "original")
+
+		time.Sleep(4 * time.Minute)
+		value, err := cache.GetOrSet(t.Context(), "key", load)
+		require.NoError(t, err)
+		require.Equal(t, "original", value)
+
+		time.Sleep(2 * time.Minute)
+		value, err = cache.GetOrSet(t.Context(), "key", load)
+		require.NoError(t, err)
+		assert.Equal(t, "fresh", value)
+	})
 }
 
 func TestCache_Delete(t *testing.T) {

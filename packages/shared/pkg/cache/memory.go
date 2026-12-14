@@ -21,6 +21,8 @@ type (
 type Config[V any] struct {
 	// TTL is the time-to-live for cache entries
 	TTL time.Duration
+	// DisableTouchOnHit keeps cache hits from extending the TTL.
+	DisableTouchOnHit bool
 	// RefreshInterval is the interval at which cache entries are refreshed in the background
 	// If 0, no background refresh is performed
 	RefreshInterval time.Duration
@@ -50,7 +52,11 @@ type MemoryCache[V any] struct {
 
 // NewMemoryCache creates a new Cache with the given configuration
 func NewMemoryCache[V any](config Config[V]) *MemoryCache[V] {
-	cache := ttlcache.New(ttlcache.WithTTL[string, *Item[V]](config.TTL))
+	opts := []ttlcache.Option[string, *Item[V]]{ttlcache.WithTTL[string, *Item[V]](config.TTL)}
+	if config.DisableTouchOnHit {
+		opts = append(opts, ttlcache.WithDisableTouchOnHit[string, *Item[V]]())
+	}
+	cache := ttlcache.New(opts...)
 	go cache.Start()
 
 	if config.RefreshTimeout == 0 {
