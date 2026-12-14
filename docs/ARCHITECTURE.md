@@ -789,7 +789,10 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
   device (`envd-vsock-device`, on cold boot; snapshots keep it) and `envd-vsock-transport` is on,
   over Firecracker's vsock socket; a failed vsock dial falls back to the slot IP within the request
   deadline (`orchestrator.sandbox.envd.vsock_fallback`; the first fallback of each sandbox is also
-  logged). The health check and the metrics poll give each transport their whole 100 ms, so a call
+  logged). A refused vsock dial (the guest runs, envd does not listen on vsock yet, as on a cold
+  boot) keeps trying vsock every 5 ms while the TCP dial connects, until the request's deadline or
+  another vsock error; vsock is preferred, and only a request that ends up on TCP counts as a
+  fallback. The health check and the metrics poll give each transport their whole 100 ms, so a call
   that tries vsock first waits up to 200 ms. A sandbox whose envd version is below the first with vsock (release 0.14.0, or build
   0.13.202612091420) is not dialed over vsock: the version envd reported, else the envd binary the
   orchestrator installed for this boot by an upgrade, else the template's. A build boots its cached base layer with that layer's envd before replacing it, and a

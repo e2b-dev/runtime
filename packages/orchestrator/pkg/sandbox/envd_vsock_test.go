@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,6 +108,38 @@ func TestDialVsock(t *testing.T) {
 	})
 }
 
+func TestVsockRetryDeadline(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	tests := map[string]struct {
+		requestDeadline time.Time
+		bounded         bool
+		want            time.Time
+	}{
+		"a request that ends first ends the retry": {requestDeadline: now.Add(10 * time.Millisecond), bounded: true, want: now.Add(10 * time.Millisecond)},
+		"capped while the request has time":        {requestDeadline: now.Add(time.Second), bounded: true, want: now.Add(envdVsockRetryMax)},
+		"capped without a request deadline":        {want: now.Add(envdVsockRetryMax)},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tc.want, vsockRetryDeadline(now, tc.requestDeadline, tc.bounded))
+		})
+	}
+
+	t.Run("a retry near the request's end dials for half the time left", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.WithValue(t.Context(), envdDeadlineKey{}, now.Add(10*time.Millisecond))
+		ctx, cancel := context.WithDeadline(ctx, vsockRetryDeadline(now, now.Add(10*time.Millisecond), true))
+		defer cancel()
+
+		assert.Equal(t, 5*time.Millisecond, vsockDialBudget(ctx, now))
+	})
+}
+
 func TestVsockDialBudget(t *testing.T) {
 	t.Parallel()
 
@@ -171,6 +204,188 @@ func tcpEnvd(t *testing.T) string {
 	}()
 
 	return ln.Addr().String()
+}
+
+// fakeBootingVsock is Firecracker's vsock socket for a guest whose envd starts
+// listening on vsock after refusals connections: it closes those, as Firecracker
+// does while nothing in the guest listens, and then answers OK, or with stall
+// holds every later connection unanswered. It returns the socket path and the
+// number of connections seen.
+func fakeBootingVsock(t *testing.T, refusals int64, stall bool) (string, *atomic.Int64) {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "v.sock")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+
+	var seen atomic.Int64
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				if _, err := bufio.NewReader(conn).ReadString('\n'); err != nil {
+					return
+				}
+				if seen.Add(1) <= refusals {
+					return
+				}
+				if !stall {
+					_, _ = conn.Write([]byte("OK 1\nHTTP"))
+				}
+				time.Sleep(time.Second)
+			}()
+		}
+	}()
+
+	return path, &seen
+}
+
+// pipeAfter is a TCP dial that ignores its context and connects after d.
+func pipeAfter(d time.Duration, peer chan<- net.Conn) func(context.Context) (net.Conn, error) {
+	return func(context.Context) (net.Conn, error) {
+		time.Sleep(d)
+		c, p := net.Pipe()
+		if peer != nil {
+			peer <- p
+		}
+
+		return c, nil
+	}
+}
+
+func TestDialEnvdRetriesVsockAfterRefusal(t *testing.T) {
+	t.Parallel()
+
+	collect := func(reasons *[]string) func(context.Context, string, error) {
+		return func(_ context.Context, reason string, _ error) { *reasons = append(*reasons, reason) }
+	}
+	bounded := func(t *testing.T) context.Context {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		t.Cleanup(cancel)
+
+		return ctx
+	}
+
+	t.Run("vsock that answers while TCP still connects wins and is no fallback", func(t *testing.T) {
+		t.Parallel()
+
+		path, _ := fakeBootingVsock(t, 2, false)
+		cancelled := make(chan struct{})
+		pendingTCP := func(ctx context.Context) (net.Conn, error) {
+			<-ctx.Done()
+			close(cancelled)
+
+			return nil, ctx.Err()
+		}
+		var reasons []string
+
+		conn, err := dialEnvdWith(bounded(t), vsockTarget{path: path, onFallback: collect(&reasons)}, pendingTCP)
+		require.NoError(t, err)
+		defer conn.Close()
+		assert.Equal(t, "unix", conn.RemoteAddr().Network())
+		assert.Empty(t, reasons)
+		select {
+		case <-cancelled:
+		case <-time.After(time.Second):
+			require.Fail(t, "the TCP dial was not cancelled after vsock connected")
+		}
+	})
+
+	t.Run("TCP that connects first wins and counts the refusal", func(t *testing.T) {
+		t.Parallel()
+
+		path, _ := fakeBootingVsock(t, 1<<30, false)
+		var reasons []string
+
+		conn, err := dialEnvdWith(bounded(t), vsockTarget{path: path, onFallback: collect(&reasons)}, pipeAfter(30*time.Millisecond, nil))
+		require.NoError(t, err)
+		defer conn.Close()
+		assert.Equal(t, "pipe", conn.RemoteAddr().Network())
+		assert.Equal(t, []string{"refused"}, reasons)
+	})
+
+	t.Run("a TCP connection that loses to vsock is closed", func(t *testing.T) {
+		t.Parallel()
+
+		path, _ := fakeBootingVsock(t, 1, false)
+		peer := make(chan net.Conn, 1)
+
+		conn, err := dialEnvdWith(bounded(t), vsockTarget{path: path}, pipeAfter(200*time.Millisecond, peer))
+		require.NoError(t, err)
+		defer conn.Close()
+		require.Equal(t, "unix", conn.RemoteAddr().Network())
+		p := <-peer
+		read := make(chan error, 1)
+		go func() {
+			_, err := p.Read(make([]byte, 1))
+			read <- err
+		}()
+		select {
+		case err := <-read:
+			require.ErrorIs(t, err, io.EOF)
+		case <-time.After(time.Second):
+			p.Close()
+			require.Fail(t, "the TCP connection that lost to vsock was not closed")
+		}
+	})
+
+	t.Run("a TCP error after a refusal is returned", func(t *testing.T) {
+		t.Parallel()
+
+		path, _ := fakeBootingVsock(t, 1<<30, false)
+		errTCP := errors.New("connection refused")
+		var reasons []string
+
+		_, err := dialEnvdWith(bounded(t), vsockTarget{path: path, onFallback: collect(&reasons)},
+			func(context.Context) (net.Conn, error) { return nil, errTCP })
+		require.ErrorIs(t, err, errTCP)
+		assert.Equal(t, []string{"refused"}, reasons)
+	})
+
+	t.Run("vsock retries stop at the request deadline", func(t *testing.T) {
+		t.Parallel()
+
+		// net/http dials without the request's deadline; dialEnvd sees it only as
+		// envdDeadlineKey, and a TCP dial waiting on ARP outlives the request.
+		path, seen := fakeBootingVsock(t, 1<<30, false)
+		ctx := context.WithValue(t.Context(), envdDeadlineKey{}, time.Now().Add(30*time.Millisecond))
+
+		conn, err := dialEnvdWith(ctx, vsockTarget{path: path}, pipeAfter(300*time.Millisecond, nil))
+		require.NoError(t, err)
+		defer conn.Close()
+		assert.Less(t, seen.Load(), int64(20), "about one try per 5 ms for 30 ms, not for the whole 300 ms TCP dial")
+	})
+
+	t.Run("a vsock error other than a refusal stops the retries and is the reason", func(t *testing.T) {
+		t.Parallel()
+
+		path, seen := fakeBootingVsock(t, 1, true)
+		var reasons []string
+
+		conn, err := dialEnvdWith(bounded(t), vsockTarget{path: path, onFallback: collect(&reasons)}, pipeAfter(200*time.Millisecond, nil))
+		require.NoError(t, err)
+		defer conn.Close()
+		assert.Equal(t, []string{"timeout"}, reasons)
+		assert.Equal(t, int64(2), seen.Load())
+	})
+
+	t.Run("a vsock failure other than a refusal goes to TCP without retrying vsock", func(t *testing.T) {
+		t.Parallel()
+
+		path, seen := fakeBootingVsock(t, 0, false)
+
+		conn, err := dialEnvdWith(bounded(t), vsockTarget{path: path, reaped: func() bool { return true }}, pipeAfter(30*time.Millisecond, nil))
+		require.NoError(t, err)
+		defer conn.Close()
+		assert.Equal(t, "pipe", conn.RemoteAddr().Network())
+		assert.Equal(t, int64(1), seen.Load())
+	})
 }
 
 func TestDialEnvdVia(t *testing.T) {
