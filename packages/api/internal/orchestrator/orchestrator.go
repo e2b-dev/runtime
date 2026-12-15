@@ -68,6 +68,7 @@ type Orchestrator struct {
 	nodesSynced                   atomic.Bool
 	placementAlgorithm            *placement.BestOfK
 	featureFlagsClient            *featureflags.Client
+	enrichEgress                  EgressEnricher
 	analytics                     *analyticscollector.Analytics
 	posthogClient                 *analyticscollector.PosthogClient
 	sqlcDB                        *sqlcdb.Client
@@ -169,6 +170,7 @@ func New(
 	analyticsCreds, nodeCreds credentials.TransportCredentials,
 	// A concrete type: a nil *grpc.ClientConn in an interface would not be nil.
 	schedulingConn *grpc.ClientConn,
+	enrichEgress EgressEnricher,
 ) (*Orchestrator, error) {
 	analyticsInstance, err := analyticscollector.NewAnalytics(
 		config.AnalyticsCollectorHost,
@@ -223,6 +225,7 @@ func New(
 		placementAlgorithm:   bestOfKAlgorithm,
 		scoreHugepages:       config.BestOfKHugepageMemory,
 		featureFlagsClient:   featureFlags,
+		enrichEgress:         enrichEgress,
 		accessTokenGenerator: accessTokenGenerator,
 		sqlcDB:               sqlcDB,
 		snapshotCache:        snapshotCache,

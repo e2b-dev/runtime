@@ -38,6 +38,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/ratelimit"
 	"github.com/e2b-dev/infra/packages/api/internal/oauth"
+	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	"github.com/e2b-dev/infra/packages/api/pkg/identity"
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
@@ -114,10 +115,15 @@ type Options struct {
 	// after the api's gRPC listeners stopped taking requests, nil for
 	// nothing. An error fails the start.
 	Runtime func(ctx context.Context, rt Runtime) (func(context.Context) error, error)
+	// EnrichSandboxEgress can replace the egress and IAM sent at sandbox start.
+	// Network updates use only the resulting egress.
+	EnrichSandboxEgress func(ctx context.Context, sbx *SandboxEgress)
 	// Internal RPC guards run after service mTLS has established the peer.
 	InternalUnaryGuard  grpc.UnaryServerInterceptor
 	InternalStreamGuard grpc.StreamServerInterceptor
 }
+
+type SandboxEgress = orchestrator.SandboxEgress
 
 // Runtime is what Options.Runtime receives: the api's internal gRPC server,
 // for services of its own, and the clients the api runs on.
@@ -541,7 +547,7 @@ func run(opts Options) int {
 	// Create an instance of our handler which satisfies the generated interface
 	//  (use the outer context rather than the signal handling
 	//   context so it doesn't exit first.)
-	apiStore := handlers.NewAPIStore(ctx, tel, redisClient, featureFlags, config, tlsConfig.hops)
+	apiStore := handlers.NewAPIStore(ctx, tel, redisClient, featureFlags, config, tlsConfig.hops, opts.EnrichSandboxEgress)
 	cleanupFns = append(cleanupFns, apiStore.Close)
 
 	riverOutbox, err := apiStore.NewOutbox(l)

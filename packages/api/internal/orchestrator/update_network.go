@@ -47,8 +47,9 @@ func (o *Orchestrator) UpdateSandboxNetworkConfig(
 	ApplyValidatedEgressProxy(egressConfig, egressProxy)
 	network := &types.SandboxNetworkConfig{Egress: egressConfig}
 	orchNetwork := buildNetworkConfig(network, allowInternetAccess, nil)
-	egress := orchNetwork.GetEgress()
-	features := placement.EgressUpdateFeatures(egress)
+	sbxEgress := SandboxEgress{TeamID: teamID, SandboxID: sandboxID, Egress: orchNetwork.GetEgress()}
+	o.applyEgress(ctx, &sbxEgress, network)
+	features := placement.EgressUpdateFeatures(sbxEgress.Egress)
 
 	// The node is found, and connected if the cache misses it, before the
 	// store lock is taken: discovery can take its own budget, which the lock
@@ -107,7 +108,7 @@ func (o *Orchestrator) UpdateSandboxNetworkConfig(
 		// updates reach the node in the order they are stored.
 		nodeCtx, cancel := context.WithTimeout(ctx, networkUpdateNodeTimeout)
 		defer cancel()
-		if apiErr := o.updateSandboxNetworkOnNode(nodeCtx, node, sbx, egress); apiErr != nil {
+		if apiErr := o.updateSandboxNetworkOnNode(nodeCtx, node, sbx, sbxEgress.Egress); apiErr != nil {
 			return sbx, apiErr
 		}
 		applied = true
