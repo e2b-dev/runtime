@@ -237,6 +237,7 @@ func NewGinServer(ctx context.Context, config cfg.Config, tel *telemetry.Client,
 	AuthenticationFunc := auth.CreateAuthenticationFunc(
 		[]auth.Authenticator{
 			auth.NewApiKeyAuthenticator(apiStore.GetTeamFromAPIKey),
+			auth.NewProjectTokenAuthenticator(apiStore.GetTeamFromProjectToken),
 			auth.NewAuthProviderBearerAuthenticator(apiStore.GetUserIDFromAuthProviderToken),
 			auth.NewAuthProviderTeamAuthenticator(apiStore.GetTeamFromAuthProviderToken),
 			auth.NewAdminApiKeyAuthenticator(config.AdminToken),

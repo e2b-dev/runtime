@@ -255,9 +255,10 @@ func TestAPIGroupsCoverTeamScopedOperations(t *testing.T) {
 				require.NotEmpty(t, *operation.Security, path)
 				for _, security := range *operation.Security {
 					_, apiKey := security["ApiKeyAuth"]
+					_, project := security["ProjectTokenAuth"]
 					_, userTeam := security["AuthProviderTeamAuth"]
 					_, adminTeam := security["AdminTeamAuth"]
-					assert.True(t, apiKey || userTeam || adminTeam, "grouped auth must identify a team: %s %s", method, path)
+					assert.True(t, apiKey || project || userTeam || adminTeam, "grouped auth must identify a team: %s %s", method, path)
 				}
 				count++
 			} else {

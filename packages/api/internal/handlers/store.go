@@ -122,6 +122,7 @@ type APIStore struct {
 	templateBuildsCache       *templatecache.TemplatesBuildCache
 	snapshotCache             *snapshotcache.SnapshotCache
 	authService               authservice.Service
+	projectTokens             *projectTokenVerifier
 	managementService         *management.Service
 	teamService               *team.Service
 	riverClient               *river.Client[pgx.Tx] // set by NewOutbox
@@ -344,6 +345,10 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 	if err != nil {
 		logger.L().Fatal(ctx, "Initializing auth service", zap.Error(err))
 	}
+	projectTokens, err := newProjectTokenVerifier(ctx, config.ProjectTokenBundleURL, config.ProjectTokenAudience)
+	if err != nil {
+		logger.L().Fatal(ctx, "Initializing project token verifier", zap.Error(err))
+	}
 	templateCache := templatecache.NewTemplateCache(sqlcDB, redisClient)
 	templateSpawnCounter := utils.NewTemplateSpawnCounter(ctx, time.Minute, sqlcDB)
 
@@ -403,6 +408,7 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 		templateBuildsCache:  templateBuildsCache,
 		snapshotCache:        snapshotCache,
 		authService:          authService,
+		projectTokens:        projectTokens,
 		managementService:    management.NewService(authDB, sqlcDB, authService, clusterService, tel.MeterProvider),
 		teamService:          team.NewService(sqlcDB, authService, orch, templateManager, banRequestBudget),
 		templateSpawnCounter: templateSpawnCounter,

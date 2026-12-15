@@ -33,6 +33,10 @@ func NewApiKeyAuthenticator(validationFunc func(context.Context, *gin.Context, s
 	return internalauthmiddleware.NewApiKeyAuthenticator(validationFunc)
 }
 
+func NewProjectTokenAuthenticator(validationFunc func(context.Context, *gin.Context, string) (*types.Team, *APIError)) Authenticator {
+	return internalauthmiddleware.NewProjectTokenAuthenticator(validationFunc)
+}
+
 func NewAuthProviderBearerAuthenticator(validationFunc func(context.Context, *gin.Context, string) (uuid.UUID, *APIError)) Authenticator {
 	return internalauthmiddleware.NewAuthProviderBearerAuthenticator(validationFunc)
 }
