@@ -12,6 +12,7 @@ const (
 	resultOwnerKey   = "result-owner"
 	resultKey        = "result"
 	killedKey        = "killed"
+	waitersKey       = "waiters"
 	notifySuffix     = "notify"
 )
 
@@ -56,4 +57,10 @@ func getReservationRoutingKey(teamID, sandboxID string) string {
 // e.g. sandbox:storage:{teamID}:reservations:sandboxID:killed
 func getKillClaimKey(teamID, sandboxID string) string {
 	return redis_utils.CreateKey(getReservationPrefix(teamID), sandboxID, killedKey)
+}
+
+// getWaiterKey returns the same-slot waiter marker key for WaitForStart.
+// e.g. sandbox:storage:{teamID}:reservations:sandboxID:waiters
+func getWaiterKey(teamID, sandboxID string) string {
+	return redis_utils.CreateKey(getReservationPrefix(teamID), sandboxID, waitersKey)
 }

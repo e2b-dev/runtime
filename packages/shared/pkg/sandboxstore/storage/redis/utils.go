@@ -171,3 +171,11 @@ func transitionRoutingKey(resultKey string) string {
 func getLockRoutingKey(lockKey string) string {
 	return redis_utils.CreateKey(lockKeyPrefix, lockKey, notifySuffix)
 }
+
+func lockWaiterKey(lockKey string) string {
+	return redis_utils.CreateKey(lockKey, "waiters")
+}
+
+func transitionWaiterKey(resultKey string) string {
+	return redis_utils.CreateKey(resultKey, "waiters")
+}

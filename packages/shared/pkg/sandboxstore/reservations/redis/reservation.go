@@ -147,9 +147,10 @@ func (s *ReservationStorage) Release(ctx context.Context, teamID uuid.UUID, sand
 	teamIDStr := teamID.String()
 	pendingSetKey := getPendingSetKey(teamIDStr)
 	resultKeyStr := getResultKey(teamIDStr, sandboxID)
+	waiterKeyStr := getWaiterKey(teamIDStr, sandboxID)
 
 	released, err := storage_redis.RunScript(ctx, s.redisClient, "release", releaseScript,
-		[]string{pendingSetKey, getPendingOwnersKey(teamIDStr), resultKeyStr, getResultOwnerKey(teamIDStr, sandboxID)},
+		[]string{pendingSetKey, getPendingOwnersKey(teamIDStr), resultKeyStr, getResultOwnerKey(teamIDStr, sandboxID), waiterKeyStr},
 		sandboxID, executionID,
 	).Int()
 	if err != nil {
@@ -162,8 +163,9 @@ func (s *ReservationStorage) Release(ctx context.Context, teamID uuid.UUID, sand
 		return nil
 	}
 
-	// Wake any in-process waiter so it checks the pending set immediately.
-	s.notifier.Publish(ctx, getReservationRoutingKey(teamIDStr, sandboxID))
+	if released == 2 {
+		s.notifier.Publish(ctx, getReservationRoutingKey(teamIDStr, sandboxID))
+	}
 
 	return nil
 }
@@ -172,11 +174,12 @@ func (s *ReservationStorage) FinishStart(ctx context.Context, teamID uuid.UUID, 
 	teamIDStr := teamID.String()
 	pendingSetKey := getPendingSetKey(teamIDStr)
 	resultKeyStr := getResultKey(teamIDStr, sandboxID)
+	waiterKeyStr := getWaiterKey(teamIDStr, sandboxID)
 	routingKey := getReservationRoutingKey(teamIDStr, sandboxID)
 
 	ttlSeconds := int(resultTTL.Seconds())
 	finished, err := storage_redis.RunScript(ctx, s.redisClient, "finish_start", finishStartScript,
-		[]string{pendingSetKey, getPendingOwnersKey(teamIDStr), resultKeyStr, getResultOwnerKey(teamIDStr, sandboxID)},
+		[]string{pendingSetKey, getPendingOwnersKey(teamIDStr), resultKeyStr, getResultOwnerKey(teamIDStr, sandboxID), waiterKeyStr},
 		sandboxID, result, ttlSeconds, executionID,
 	).Int()
 	if err != nil {
@@ -189,9 +192,9 @@ func (s *ReservationStorage) FinishStart(ctx context.Context, teamID uuid.UUID, 
 		return nil
 	}
 
-	// Wake any in-process waiter immediately. Drop-tolerant: the
-	// fallback ticker covers a saturated publish queue.
-	s.notifier.Publish(ctx, routingKey)
+	if finished == 2 {
+		s.notifier.Publish(ctx, routingKey)
+	}
 
 	return nil
 }
@@ -200,30 +203,39 @@ func (s *ReservationStorage) WaitForStart(ctx context.Context, teamID uuid.UUID,
 	teamIDStr := teamID.String()
 	resultKeyStr := getResultKey(teamIDStr, sandboxID)
 	pendingSetKey := getPendingSetKey(teamIDStr)
+	waiterKeyStr := getWaiterKey(teamIDStr, sandboxID)
 	routingKey := getReservationRoutingKey(teamIDStr, sandboxID)
 
 	ch, cleanup := s.notifier.Subscribe(routingKey)
 	defer cleanup()
 
-	// Initial probe: the producer may have finished before we subscribed,
-	// or we may be a late waiter joining after the result was already set.
-	if done, result, err := s.tryReadResult(ctx, resultKeyStr, pendingSetKey, sandboxID); done {
-		return result, err
-	}
-
 	ticker := time.NewTicker(s.pollInterval)
 	defer ticker.Stop()
 
+	registerWaiter := true
 	for {
+		// A late waiter can already have a result when it subscribes. Check
+		// before registering so a completed start never needs a new marker.
+		if done, result, err := s.tryReadResult(ctx, resultKeyStr, pendingSetKey, sandboxID); done {
+			return result, err
+		}
+
+		if registerWaiter {
+			// Register waiter before re-probing so a FinishStart or Release that runs
+			// after we subscribed sees the marker and publishes.
+			_ = s.redisClient.Set(ctx, waiterKeyStr, "1", StaleTTL+resultTTL).Err()
+			registerWaiter = false
+
+			continue
+		}
+
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-ch:
+			// The previous owner consumed the marker. A successor may already be pending.
+			registerWaiter = true
 		case <-ticker.C:
-		}
-
-		if done, result, err := s.tryReadResult(ctx, resultKeyStr, pendingSetKey, sandboxID); done {
-			return result, err
 		}
 	}
 }

@@ -144,6 +144,36 @@ func TestWaitForStart_WokenByReleasePublish(t *testing.T) {
 	assert.Contains(t, outcome.err.Error(), "no longer pending")
 }
 
+func TestWaitForStart_WakesAfterSandboxIDReuse(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	storage, counter := setupParkingReservationStorage(t)
+	team := uuid.New()
+	id := "re-reserve"
+	reserved, err := storage.Reserve(ctx, team, id, "previous", 10)
+	require.NoError(t, err)
+	require.True(t, reserved)
+	waiter := startWaiter(ctx, storage, team, id)
+	waitForParkedWaiters(t, counter, 2)
+
+	// A delayed release notification can arrive after the next owner has reserved the same ID.
+	delayed := NewReservationStorage(storage.redisClient, &countingNotifier{})
+	require.NoError(t, delayed.Release(ctx, team, id, "previous"))
+	reserved, err = storage.Reserve(ctx, team, id, "current", 10)
+	require.NoError(t, err)
+	require.True(t, reserved)
+	storage.notifier.Publish(ctx, getReservationRoutingKey(team.String(), id))
+	require.Eventually(t, func() bool {
+		return storage.redisClient.Exists(ctx, getWaiterKey(team.String(), id)).Val() == 1
+	}, 2*time.Second, time.Millisecond, "successor has no waiter marker")
+
+	require.NoError(t, storage.FinishStart(ctx, team, id, "current", testResult))
+	got := requireOutcome(t, waiter)
+	require.NoError(t, got.err)
+	require.Equal(t, testResult, got.result)
+}
+
 func TestWaitForStart_FallbackTickerWhenPubSubMissed(t *testing.T) {
 	t.Parallel()
 
@@ -164,7 +194,7 @@ func TestWaitForStart_FallbackTickerWhenPubSubMissed(t *testing.T) {
 	// the fallback ticker.
 	teamIDStr := teamID.String()
 	err = finishStartScript.Run(t.Context(), storage.redisClient,
-		[]string{getPendingSetKey(teamIDStr), getPendingOwnersKey(teamIDStr), getResultKey(teamIDStr, sbxID), getResultOwnerKey(teamIDStr, sbxID)},
+		[]string{getPendingSetKey(teamIDStr), getPendingOwnersKey(teamIDStr), getResultKey(teamIDStr, sbxID), getResultOwnerKey(teamIDStr, sbxID), getWaiterKey(teamIDStr, sbxID)},
 		sbxID, testResult, int(resultTTL.Seconds()), testExecutionID,
 	).Err()
 	require.NoError(t, err)
@@ -396,3 +426,110 @@ func (c *cmdCounter) record(cmds ...goredis.Cmder) {
 // Compile-time assertion that the storage Notifier satisfies the local
 // Notifier seam. If this breaks, the orchestrator wiring needs to change too.
 var _ Notifier = (*storage_redis.Notifier)(nil)
+
+type countingNotifier struct {
+	mu        sync.Mutex
+	published int
+}
+
+func (*countingNotifier) Subscribe(string) (<-chan struct{}, func()) {
+	return make(chan struct{}), func() {}
+}
+
+func (n *countingNotifier) Publish(context.Context, string) {
+	n.mu.Lock()
+	n.published++
+	n.mu.Unlock()
+}
+
+func TestFinishStartAndRelease_UncontendedSkipPublish(t *testing.T) {
+	t.Parallel()
+
+	client := redis_utils.SetupInstance(t)
+	notifier := &countingNotifier{}
+	storage := NewReservationStorage(client, notifier)
+	teamID := uuid.New()
+
+	reserved, err := storage.Reserve(t.Context(), teamID, "sbx-uncontended-finish", "exec-1", 10)
+	require.NoError(t, err)
+	require.True(t, reserved)
+	require.NoError(t, storage.FinishStart(t.Context(), teamID, "sbx-uncontended-finish", "exec-1", []byte("ok")))
+	require.NoError(t, storage.Release(t.Context(), teamID, "sbx-uncontended-finish", "exec-1"))
+	require.Zero(t, notifier.published)
+
+	reserved, err = storage.Reserve(t.Context(), teamID, "sbx-uncontended-release", "exec-2", 10)
+	require.NoError(t, err)
+	require.True(t, reserved)
+	require.NoError(t, storage.Release(t.Context(), teamID, "sbx-uncontended-release", "exec-2"))
+	require.Zero(t, notifier.published)
+
+	reserved, err = storage.Reserve(t.Context(), teamID, "sbx-contended-finish", "exec-3", 10)
+	require.NoError(t, err)
+	require.True(t, reserved)
+	require.NoError(t, client.Set(t.Context(), getWaiterKey(teamID.String(), "sbx-contended-finish"), "1", time.Minute).Err())
+	require.NoError(t, storage.FinishStart(t.Context(), teamID, "sbx-contended-finish", "exec-3", []byte("ok")))
+	require.Equal(t, 1, notifier.published)
+
+	reserved, err = storage.Reserve(t.Context(), teamID, "sbx-contended-release", "exec-4", 10)
+	require.NoError(t, err)
+	require.True(t, reserved)
+	require.NoError(t, client.Set(t.Context(), getWaiterKey(teamID.String(), "sbx-contended-release"), "1", time.Minute).Err())
+	require.NoError(t, storage.Release(t.Context(), teamID, "sbx-contended-release", "exec-4"))
+	require.Equal(t, 2, notifier.published)
+}
+
+func TestFinishStartAndRelease_NonOwnerPreservesWaiterMarkerAndSkipsPublish(t *testing.T) {
+	t.Parallel()
+
+	t.Run("FinishStart", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		client := redis_utils.SetupInstance(t)
+		notifier := &countingNotifier{}
+		storage := NewReservationStorage(client, notifier)
+		teamID := uuid.New()
+		sbxID := "sbx-nonowner-finish"
+
+		reserved, err := storage.Reserve(ctx, teamID, sbxID, "owner-exec", 10)
+		require.NoError(t, err)
+		require.True(t, reserved)
+
+		waiterKey := getWaiterKey(teamID.String(), sbxID)
+		require.NoError(t, client.Set(ctx, waiterKey, "1", time.Minute).Err())
+
+		require.NoError(t, storage.FinishStart(ctx, teamID, sbxID, "other-exec", []byte("stale")))
+		require.Zero(t, notifier.published)
+		require.Equal(t, int64(1), client.Exists(ctx, waiterKey).Val())
+
+		require.NoError(t, storage.FinishStart(ctx, teamID, sbxID, "owner-exec", []byte("ok")))
+		require.Equal(t, 1, notifier.published)
+		require.Zero(t, client.Exists(ctx, waiterKey).Val())
+	})
+
+	t.Run("Release", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		client := redis_utils.SetupInstance(t)
+		notifier := &countingNotifier{}
+		storage := NewReservationStorage(client, notifier)
+		teamID := uuid.New()
+		sbxID := "sbx-nonowner-release"
+
+		reserved, err := storage.Reserve(ctx, teamID, sbxID, "owner-exec", 10)
+		require.NoError(t, err)
+		require.True(t, reserved)
+
+		waiterKey := getWaiterKey(teamID.String(), sbxID)
+		require.NoError(t, client.Set(ctx, waiterKey, "1", time.Minute).Err())
+
+		require.NoError(t, storage.Release(ctx, teamID, sbxID, "other-exec"))
+		require.Zero(t, notifier.published)
+		require.Equal(t, int64(1), client.Exists(ctx, waiterKey).Val())
+
+		require.NoError(t, storage.Release(ctx, teamID, sbxID, "owner-exec"))
+		require.Equal(t, 1, notifier.published)
+		require.Zero(t, client.Exists(ctx, waiterKey).Val())
+	})
+}

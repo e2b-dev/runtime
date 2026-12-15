@@ -610,16 +610,7 @@ func decodeUpdateToken(token sandboxtypes.UpdateToken) (updateToken, error) {
 // storageLock.Release does. By value, so an instance that did not take the
 // lock can release it.
 func (s *Storage) releaseLockValue(ctx context.Context, lockKey, lockValue string) error {
-	released, err := RunScript(ctx, s.redisClient, "release_lock", releaseLockScript, []string{lockKey}, lockValue).Int64()
-	if err != nil {
-		return err
-	}
-	if released == 0 {
-		return redislock.ErrLockNotHeld
-	}
-	s.locker.notifier.Publish(ctx, getLockRoutingKey(lockKey))
-
-	return nil
+	return releaseStorageLock(ctx, s.redisClient, s.locker.notifier, lockKey, lockValue)
 }
 
 func (s *Storage) TeamsWithSandboxCount(ctx context.Context) (map[uuid.UUID]int64, error) {

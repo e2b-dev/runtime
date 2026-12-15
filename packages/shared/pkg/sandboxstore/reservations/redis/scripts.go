@@ -140,8 +140,9 @@ var (
 	// The team index can lose an execution before its Release runs. A new
 	// start can already own the same sandbox ID, even in the same second.
 	// Compare the owner in the script that changes pending and result.
-	// KEYS: pending zset, pending owners, result, result owner.
+	// KEYS: pending zset, pending owners, result, result owner, waiter.
 	// ARGV: sandbox ID, result, TTL, execution ID.
+	// Replies: 0 not owner/not pending, 1 finished with no waiters, 2 finished with waiters.
 	finishStartScript = redis.NewScript(`
 		local owner = redis.call('HGET', KEYS[2], ARGV[1])
 		if (owner or '') ~= ARGV[4] then
@@ -154,12 +155,16 @@ var (
 		redis.call('HDEL', KEYS[2], ARGV[1])
 		redis.call('SET', KEYS[3], ARGV[2], 'EX', ARGV[3])
 		redis.call('SET', KEYS[4], ARGV[4], 'EX', ARGV[3])
+		if redis.call('DEL', KEYS[5]) > 0 then
+			return 2
+		end
 		return 1
 	`)
 
 	// Release also protects the result of an already completed successor.
-	// KEYS: pending zset, pending owners, result, result owner.
+	// KEYS: pending zset, pending owners, result, result owner, waiter.
 	// ARGV: sandbox ID, execution ID.
+	// Replies: 0 not owner, 1 released with no waiters, 2 released with waiters.
 	releaseScript = redis.NewScript(`
 		-- An old Reserve deletes the result but not its owner key. Never
 		-- use that key to authorize a release of a pending start.
@@ -175,6 +180,9 @@ var (
 		redis.call('ZREM', KEYS[1], ARGV[1])
 		redis.call('HDEL', KEYS[2], ARGV[1])
 		redis.call('DEL', KEYS[3], KEYS[4])
+		if redis.call('DEL', KEYS[5]) > 0 then
+			return 2
+		end
 		return 1
 	`)
 )

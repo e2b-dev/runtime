@@ -215,6 +215,7 @@ func TestStorageLock_ReleaseUsesNotifier(t *testing.T) {
 	lockKey := redis_utils.GetLockKey(recordKey("fake-notifier"))
 	lock, err := locker.Obtain(t.Context(), lockKey, testLockTimeout)
 	require.NoError(t, err)
+	require.NoError(t, client.Set(t.Context(), lockWaiterKey(lockKey), "1", testLockTimeout).Err())
 	require.NoError(t, lock.Release(context.WithoutCancel(t.Context())))
 
 	mu.Lock()

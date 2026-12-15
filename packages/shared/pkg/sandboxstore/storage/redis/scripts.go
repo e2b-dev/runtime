@@ -64,24 +64,32 @@ var (
 	`)
 
 	// releaseLockScript deletes a lock key only while it holds the releaser's
-	// value. KEYS[1] = lock key, ARGV[1] = lock value. Replies 1 released, 0
-	// not held.
+	// value, and atomically consumes its same-slot waiter marker.
+	// KEYS[1] = lock key, KEYS[2] = waiter key, ARGV[1] = lock value.
+	// Replies: 0 not held, 1 released with no waiters, 2 released with waiters.
 	releaseLockScript = redis.NewScript(`
-		if redis.call('GET', KEYS[1]) == ARGV[1] then
-			return redis.call('DEL', KEYS[1])
+		if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+			return 0
 		end
-		return 0
+		redis.call('DEL', KEYS[1])
+		if redis.call('DEL', KEYS[2]) > 0 then
+			return 2
+		end
+		return 1
 	`)
 
+	// finishTransitionScript writes the transition result, deletes the marker
+	// when still owned by ARGV[1], and consumes the same-slot waiter marker.
+	// Replies: number of waiter keys removed (0 or 1).
 	finishTransitionScript = redis.NewScript(`
 		redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
 		if ARGV[4] ~= '' then
 			redis.call('SET', KEYS[3], ARGV[4], 'EX', ARGV[3])
 		end
 		if redis.call('GET', KEYS[1]) == ARGV[1] then
-			return redis.call('DEL', KEYS[1])
+			redis.call('DEL', KEYS[1])
 		end
-		return 0
+		return redis.call('DEL', KEYS[4])
 	`)
 
 	// addSandboxScript atomically stores a record; its index entry lives in

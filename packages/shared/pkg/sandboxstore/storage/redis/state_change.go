@@ -255,19 +255,20 @@ func (s *Storage) FinishTransition(ctx context.Context, teamID uuid.UUID, sandbo
 	}
 
 	// Publish the result before waiters can observe completion; expired owners cannot delete a successor's key.
-	err := RunScript(ctx, s.redisClient, "finish_transition", finishTransitionScript, []string{transitionKey, resultKey, refusalClassKey(resultKey)},
-		transitionID, resultValue, int(transitionResultKeyTTL.Seconds()), refusalClass).Err()
+	hadWaiters, err := RunScript(ctx, s.redisClient, "finish_transition", finishTransitionScript,
+		[]string{transitionKey, resultKey, refusalClassKey(resultKey), transitionWaiterKey(resultKey)},
+		transitionID, resultValue, int(transitionResultKeyTTL.Seconds()), refusalClass).Int64()
 	if err != nil {
 		err = fmt.Errorf("failed to run finish-transition script: %w", err)
 	}
 
 	// Notify subscribers that the transition is complete so waitForTransition
 	// goroutines wake up immediately rather than waiting for the next poll tick.
-	// The routing key is published as the payload so the single global channel
-	// can serve all sandboxes across all teams. The publish is handed off to
-	// the shared publisher worker; on overflow the 1s fallback ticker in
-	// waitForTransition covers any dropped notification.
-	s.publisher.Publish(ctx, transitionRoutingKey(resultKey))
+	// Only publish when a waiter registered on this transition (or on script
+	// error) so uncontended transitions avoid cluster-wide PubSub fanout.
+	if err != nil || hadWaiters > 0 {
+		s.publisher.Publish(ctx, transitionRoutingKey(resultKey))
+	}
 
 	return errors.Join(restoreErr, err)
 }
@@ -446,6 +447,10 @@ func (s *Storage) waitForTransition(ctx context.Context, sandboxID, transitionID
 	// from other transitions for the same sandbox cannot wake us.
 	ch, cleanup := s.subManager.subscribe(routingKey)
 	defer cleanup()
+
+	// Register waiter before checking transitionKey so a FinishTransition that
+	// runs after we subscribed sees the marker and publishes.
+	_ = s.redisClient.Set(ctx, transitionWaiterKey(resultKey), "1", transitionKeyTTL).Err()
 
 	// Initial check: the transition may have completed before we subscribed.
 	currentID, err := s.redisClient.Get(ctx, transitionKey).Result()
