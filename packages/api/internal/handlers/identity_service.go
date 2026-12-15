@@ -3,6 +3,9 @@ package handlers
 import (
 	"context"
 
+	"github.com/google/uuid"
+
+	"github.com/e2b-dev/infra/packages/api/internal/authservice"
 	"github.com/e2b-dev/infra/packages/api/pkg/identity"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 )
@@ -21,6 +24,15 @@ func NewIdentityService(store *APIStore) IdentityService {
 
 func (s IdentityService) ResolveAPIKey(ctx context.Context, key string) (identity.Team, error) {
 	team, apiErr := s.store.authService.LookupAPIKey(ctx, key)
+	if apiErr != nil {
+		return identity.Team{}, apiErr
+	}
+
+	return identityTeam(team), nil
+}
+
+func (s IdentityService) ResolveTeam(ctx context.Context, teamID uuid.UUID) (identity.Team, error) {
+	team, apiErr := authservice.LookupTeamByID(ctx, s.store.authService, teamID)
 	if apiErr != nil {
 		return identity.Team{}, apiErr
 	}
