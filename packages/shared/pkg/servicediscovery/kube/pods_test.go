@@ -186,3 +186,26 @@ func TestKubernetesDiscovery_FiltersMissingIP(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, nodes)
 }
+
+func TestNewReadyPods(t *testing.T) {
+	t.Parallel()
+
+	for name, shape := range podReadinessShapes() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			serving := newOrchestratorPod("serving", "10.0.0.1", corev1.PodRunning)
+			serving.Status.Conditions = []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			}
+			other := newOrchestratorPod("other", "10.0.0.2", corev1.PodRunning)
+			shape(other)
+
+			d := NewReadyPods(fake.NewSimpleClientset(other, serving), testNamespace, testLabelSelector)
+			nodes, err := d.ListInstances(t.Context())
+			require.NoError(t, err)
+			require.Len(t, nodes, 1)
+			assert.Equal(t, serving.Name, nodes[0].WorkloadID)
+		})
+	}
+}

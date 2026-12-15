@@ -372,14 +372,18 @@ func TestGetSandboxesSandboxIDOmitsRandomizedPlaceholderHeaders(t *testing.T) {
 		StartTime: now, EndTime: now.Add(time.Hour), MaxInstanceLength: time.Hour,
 		ClusterID: consts.LocalClusterID, State: sandbox.StateRunning, Network: network,
 	}))
-	seedPausedSnapshot(t, redisClient, nil, queries.Snapshot{
-		SandboxID: "pausedprotected", TeamID: teamID, BaseEnvID: "template",
-		Config: &dbtypes.PausedSandboxConfig{Network: network},
-	})
 
 	for _, id := range []string{"runningprotected", "pausedprotected"} {
 		t.Run(id, func(t *testing.T) {
 			t.Parallel()
+
+			// A parallel subtest can wait longer than the cache refresh interval.
+			if id == "pausedprotected" {
+				seedPausedSnapshot(t, redisClient, nil, queries.Snapshot{
+					SandboxID: id, TeamID: teamID, BaseEnvID: "template",
+					Config: &dbtypes.PausedSandboxConfig{Network: network},
+				})
+			}
 
 			body, raw := getSandboxBody(t, store, teamID, authtypes.TeamRoleMember, id)
 			var detail api.SandboxNetworkConfig

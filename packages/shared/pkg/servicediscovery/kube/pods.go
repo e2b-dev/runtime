@@ -3,6 +3,7 @@ package kube
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"go.opentelemetry.io/otel"
 	corev1 "k8s.io/api/core/v1"
@@ -37,6 +38,7 @@ type k8sDiscovery struct {
 	// pod IP. One lister, two wirings.
 	port        uint16
 	preferPodIP bool
+	readyOnly   bool
 }
 
 // NewPods creates a Kubernetes-backed servicediscovery.Discoverer.
@@ -49,6 +51,11 @@ func NewPods(client kubernetes.Interface, namespace, labelSelector string) servi
 		labelSelector: labelSelector,
 		port:          consts.OrchestratorAPIPort,
 	}
+}
+
+// NewReadyPods selects only serving, non-terminating replicas for work distribution.
+func NewReadyPods(client kubernetes.Interface, namespace, labelSelector string) *k8sDiscovery {
+	return &k8sDiscovery{client: client, namespace: namespace, labelSelector: labelSelector, preferPodIP: true, readyOnly: true}
 }
 
 // NewPodsOnPort is NewPods for a consumer that carries its own port
@@ -77,6 +84,12 @@ func (d *k8sDiscovery) ListInstances(ctx context.Context) ([]servicediscovery.In
 	out := make([]servicediscovery.Instance, 0, len(pods.Items))
 	for _, p := range pods.Items {
 		if p.Status.Phase != corev1.PodRunning {
+			continue
+		}
+
+		if d.readyOnly && (p.DeletionTimestamp != nil || !slices.ContainsFunc(p.Status.Conditions, func(c corev1.PodCondition) bool {
+			return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
+		})) {
 			continue
 		}
 

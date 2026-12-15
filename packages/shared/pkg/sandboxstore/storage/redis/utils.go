@@ -11,12 +11,13 @@ import (
 )
 
 const (
-	sandboxKeyPrefix    = "sandbox:storage"
-	transitionKeyPrefix = "transition"
-	lockKeyPrefix       = "lock"
-	notifySuffix        = "notify"
-	indexKey            = "index"
-	recordSuffix        = "record"
+	sandboxKeyPrefix        = "sandbox:storage"
+	transitionKeyPrefix     = "transition"
+	lockKeyPrefix           = "lock"
+	notifySuffix            = "notify"
+	indexKey                = "index"
+	recordSuffix            = "record"
+	globalExpirationBuckets = 64
 )
 
 var (
@@ -25,14 +26,38 @@ var (
 	// payload so one connection per API pod is sufficient.
 	globalStorageNotifyChannel = redis_utils.CreateKey(sandboxKeyPrefix, notifySuffix)
 
-	globalTeamsSet      = redis_utils.CreateKey(sandboxKeyPrefix, "global:teams")
-	globalExpirationSet = redis_utils.CreateKey(sandboxKeyPrefix, "global:expiration")
+	globalTeamsSet             = redis_utils.CreateKey(sandboxKeyPrefix, "global:teams")
+	globalExpirationSet        = redis_utils.CreateKey(sandboxKeyPrefix, "global:expiration")
+	globalExpirationBucketKeys = buildExpirationBucketKeys()
+	allExpirationSetKeys       = buildAllExpirationSetKeys()
 
 	// SchemeMarkerKey holds the oldest release that may run against the
 	// store's keys; Start writes it when absent, and warns, since a release
 	// older than the scheme kills sandbox-form records' sandboxes as orphans.
 	SchemeMarkerKey = redis_utils.CreateKey(sandboxKeyPrefix, "scheme", "min-release")
 )
+
+func buildExpirationBucketKeys() [globalExpirationBuckets]string {
+	var keys [globalExpirationBuckets]string
+	for i := range globalExpirationBuckets {
+		keys[i] = fmt.Sprintf("%s:v1:%06b:members", globalExpirationSet, i)
+	}
+
+	return keys
+}
+
+func buildAllExpirationSetKeys() []string {
+	keys := make([]string, 0, globalExpirationBuckets+1)
+	keys = append(keys, globalExpirationSet)
+	keys = append(keys, globalExpirationBucketKeys[:]...)
+
+	return keys
+}
+
+// ExpirationSetKey returns the sharded expiration index key for sandboxID.
+func ExpirationSetKey(sandboxID string) string {
+	return globalExpirationBucketKeys[int(redis_utils.HashSlot(sandboxID))%globalExpirationBuckets]
+}
 
 // SchemeMinRelease is the release Start records under SchemeMarkerKey.
 const SchemeMinRelease = "r1"

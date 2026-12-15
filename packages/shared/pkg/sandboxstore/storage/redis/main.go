@@ -6,12 +6,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jellydator/ttlcache/v3"
+	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -42,15 +45,52 @@ const (
 	// fill the client's connection pool on every shard, queueing request-path
 	// commands behind them.
 	maxConcurrentReconciles = 64
+
+	// globalTeamsRefreshInterval debounces redundant ZADD writes to global:teams
+	// for an already-listed team while keeping scores well inside StaleCutoff.
+	globalTeamsRefreshInterval  = min(time.Minute, sandboxtypes.StaleCutoff/4)
+	globalTeamsDebounceCapacity = 100_000
 )
 
 var _ sandboxtypes.Storage = (*Storage)(nil)
 
+type boolFlagClient interface {
+	BoolFlag(ctx context.Context, flag featureflags.BoolFlag, contexts ...ldcontext.Context) bool
+}
+
+type noopBoolFlagClient struct{}
+
+func (noopBoolFlagClient) BoolFlag(_ context.Context, flag featureflags.BoolFlag, _ ...ldcontext.Context) bool {
+	return flag.Fallback()
+}
+
+type StorageOption func(*Storage)
+
+// WithFeatureFlags provides the feature flag client used for gradual storage rollouts.
+func WithFeatureFlags(ff *featureflags.Client) StorageOption {
+	return func(s *Storage) {
+		if ff != nil {
+			s.featureFlags = ff
+		}
+	}
+}
+
+// WithExpirationReader partitions continuous eviction sweeps by zero-based reader position.
+// A single reader, including one-shot callers, scans the entire index.
+func WithExpirationReader(position func(context.Context) (index, count int)) StorageOption {
+	return func(s *Storage) {
+		if position != nil {
+			s.readerPosition = position
+		}
+	}
+}
+
 type Storage struct {
-	redisClient redis.UniversalClient
-	locker      *storageLocker
-	subManager  *subscriptionManager
-	publisher   *publisher
+	redisClient  redis.UniversalClient
+	featureFlags boolFlagClient
+	locker       *storageLocker
+	subManager   *subscriptionManager
+	publisher    *publisher
 
 	reconcileSlots *semaphore.Weighted
 
@@ -69,8 +109,43 @@ type Storage struct {
 	// a record, so it removes one only after a grace period.
 	danglingSince map[recordRef]time.Time
 
+	teamIndexListed       *ttlcache.Cache[string, struct{}]
+	expirationSweepCursor [globalExpirationBuckets + 1]atomic.Uint32
+	readerPosition        func(context.Context) (int, int)
+
 	// faults is the test hook of faults.go; nil in production.
 	faults func(faultPoint) error
+}
+
+// newTeamIndexListedCache is deliberately never started: Get treats expired
+// entries as misses, Set refreshes them in place, and WithCapacity bounds
+// memory without spawning an eviction goroutine that could race Close.
+func newTeamIndexListedCache(ttl time.Duration) *ttlcache.Cache[string, struct{}] {
+	return ttlcache.New(
+		ttlcache.WithTTL[string, struct{}](ttl),
+		ttlcache.WithDisableTouchOnHit[string, struct{}](),
+		ttlcache.WithCapacity[string, struct{}](globalTeamsDebounceCapacity),
+	)
+}
+
+func (s *Storage) shouldListTeam(teamID string) bool {
+	return s.teamIndexListed.Get(teamID) == nil
+}
+
+func (s *Storage) markTeamListed(teamID string) {
+	s.teamIndexListed.Set(teamID, struct{}{}, ttlcache.DefaultTTL)
+}
+
+func (s *Storage) shardedExpirationIndexEnabled(ctx context.Context) bool {
+	return s.featureFlags.BoolFlag(ctx, featureflags.ValkeyShardedExpirationIndexFlag)
+}
+
+func (s *Storage) expirationWriteKey(ctx context.Context, sandboxID string) string {
+	if s.shardedExpirationIndexEnabled(ctx) {
+		return ExpirationSetKey(sandboxID)
+	}
+
+	return globalExpirationSet
 }
 
 // expirationIndexMetrics observes global expiration index consistency.
@@ -143,6 +218,7 @@ const meterScope = "github.com/e2b-dev/infra/packages/api/internal/sandbox/stora
 func NewStorage(
 	redisClient redis.UniversalClient,
 	meterProvider metric.MeterProvider,
+	opts ...StorageOption,
 ) (*Storage, error) {
 	meter := meterProvider.Meter(meterScope)
 
@@ -160,15 +236,21 @@ func NewStorage(
 	// A misnamed instrument panics at construction, as the package-level
 	// instruments do.
 	s := &Storage{
-		redisClient:    redisClient,
-		locker:         newStorageLocker(redisClient, subManager, pub),
-		subManager:     subManager,
-		publisher:      pub,
-		reconcileSlots: semaphore.NewWeighted(maxConcurrentReconciles),
-		metrics:        metrics,
-		writeAnomalies: utils.Must(telemetry.GetCounter(meter, telemetry.ApiRedisStorageWriteAnomalies)),
-		listGets:       utils.Must(telemetry.GetHistogram(meter, telemetry.ApiRedisStorageListGets)),
-		indexHeal:      utils.Must(telemetry.GetCounter(meter, telemetry.ApiRedisStorageIndexHeal)),
+		redisClient:     redisClient,
+		featureFlags:    noopBoolFlagClient{},
+		readerPosition:  func(context.Context) (int, int) { return 0, 1 },
+		locker:          newStorageLocker(redisClient, subManager, pub),
+		subManager:      subManager,
+		publisher:       pub,
+		reconcileSlots:  semaphore.NewWeighted(maxConcurrentReconciles),
+		metrics:         metrics,
+		writeAnomalies:  utils.Must(telemetry.GetCounter(meter, telemetry.ApiRedisStorageWriteAnomalies)),
+		listGets:        utils.Must(telemetry.GetHistogram(meter, telemetry.ApiRedisStorageListGets)),
+		indexHeal:       utils.Must(telemetry.GetCounter(meter, telemetry.ApiRedisStorageIndexHeal)),
+		teamIndexListed: newTeamIndexListedCache(globalTeamsRefreshInterval),
+	}
+	for _, opt := range opts {
+		opt(s)
 	}
 
 	// The census and the repairs of the last sweep, and the repairs of the
@@ -268,6 +350,7 @@ func (s *Storage) initCounters(ctx context.Context) {
 func (s *Storage) Close(ctx context.Context) {
 	s.subManager.close()
 	s.publisher.close(ctx)
+	s.teamIndexListed.DeleteAll()
 }
 
 // Reconcile returns a list of sandboxes that are considered orphans on the current node.

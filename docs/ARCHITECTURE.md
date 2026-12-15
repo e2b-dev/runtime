@@ -180,6 +180,21 @@ image, which E2B Embed runs on port 3001 against the API alone.
   default, zero, gives every request its own read with the same store commands as before.
   Only the two list endpoints use the snapshot; the evictor, reconcile, template delete and
   team teardown keep reading the store directly.
+- **Expiration readers**. On Kubernetes, stage `VALKEY_SPLIT_EXPIRATION_READERS=true`
+  on API pods before enabling sharded expiration writes. Check that the local
+  service account can list ready `app.kubernetes.io/name=api` pods in `POD_NAMESPACE`
+  and that the list includes `POD_NAME`. The API rechecks membership every two
+  seconds. A failed list or missing pod restores full scans. Check for fallback
+  warnings and verify the scan load before enabling sharded writes.
+- **Expiration rollback**. Disable `valkey-sharded-expiration-index` on every API and
+  scheduling API replica. Keep binaries that read both index layouts. Wait for all
+  writers to observe the change and finish in-flight writes. An older reader only
+  checks `sandbox:storage:global:expiration`, so it misses sharded deadlines.
+  Before downgrading either service, read `ZCARD` from the primary for each of the
+  64 keys `sandbox:storage:global:expiration:v1:<bits>:members`. Use six binary
+  digits from `000000` through `111111`. Require zero for every key and repeat
+  the check before reverting. A missing reply or an error blocks the downgrade.
+  An empty due scan cannot rule out future deadlines. Never delete buckets to drain them.
 - **Sandbox store keys**: a sandbox's record, lock and transition keys are tagged with its
   own sandbox ID, so one team's sandboxes do not share one Redis Cluster slot and thread; the
   team index and reservations stay under the team tag. Releases before 0.30.0 tagged records

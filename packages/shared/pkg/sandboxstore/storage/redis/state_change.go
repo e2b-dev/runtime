@@ -313,12 +313,23 @@ func (s *Storage) RestoreRunning(ctx context.Context, transition sandboxtypes.St
 		return restored, nil
 	}
 
-	if err := s.redisClient.ZAdd(ctx, globalExpirationSet, redis.Z{
+	retryMember := redis.Z{
 		Score:  float64(restored.RefusedUntil.UnixMilli()),
 		Member: sandboxExpirationMember(restored),
-	}).Err(); err != nil {
+	}
+	expKey := s.expirationWriteKey(ctx, restored.SandboxID)
+	if err := s.redisClient.ZAdd(ctx, expKey, retryMember).Err(); err != nil {
 		// RefusedUntil on the committed record still holds eviction until the retry.
 		logger.L().Warn(ctx, "Failed to index restored sandbox retry window", zap.Error(err), logger.WithSandboxID(restored.SandboxID))
+	}
+	// After a flag change, the old index can still list this sandbox as
+	// due. That entry would consume a sweep slot on every poll until retry.
+	otherKey := globalExpirationSet
+	if expKey == globalExpirationSet {
+		otherKey = ExpirationSetKey(restored.SandboxID)
+	}
+	if err := s.redisClient.ZAddXX(ctx, otherKey, retryMember).Err(); err != nil {
+		logger.L().Warn(ctx, "Failed to update the other expiration index for a restored sandbox", zap.Error(err), logger.WithSandboxID(restored.SandboxID))
 	}
 
 	return restored, nil

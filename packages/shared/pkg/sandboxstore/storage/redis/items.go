@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -24,63 +25,95 @@ const transitionRecheckDelay = 10 * time.Second
 
 // memberRef is a parsed member of the global expiration index.
 type memberRef struct {
+	key         string
 	member      string
 	teamID      string
 	sandboxID   string
 	executionID string
 }
 
-func parseMemberRef(member string) (memberRef, bool) {
+type expiredEntry struct {
+	key    string
+	member string
+}
+
+type expiredMemberAction uint8
+
+const (
+	expiredActionEmit expiredMemberAction = iota + 1
+	expiredActionSweepOrphan
+	expiredActionSweepDeadExecution
+	expiredActionRescore
+	expiredActionDefer
+)
+
+type expiredMemberDecision struct {
+	action expiredMemberAction
+	nextAt time.Time
+}
+
+type expiredIndexRepairs struct {
+	invalidByKey        map[string][]any
+	orphansByKey        map[string][]any
+	deadExecutionsByKey map[string][]any
+	deferralsByKey      map[string][]redis.Z
+	rescoresByKey       map[string][]redis.Z
+	reinstallChecks     []memberRef
+}
+
+func newExpiredIndexRepairs() expiredIndexRepairs {
+	return expiredIndexRepairs{
+		invalidByKey:        make(map[string][]any),
+		orphansByKey:        make(map[string][]any),
+		deadExecutionsByKey: make(map[string][]any),
+		deferralsByKey:      make(map[string][]redis.Z),
+		rescoresByKey:       make(map[string][]redis.Z),
+	}
+}
+
+func parseMemberRef(key, member string) (memberRef, bool) {
 	teamID, sandboxID, executionID, ok := parseExpirationMember(member)
 	if !ok {
 		return memberRef{}, false
 	}
 
-	return memberRef{member: member, teamID: teamID, sandboxID: sandboxID, executionID: executionID}, true
+	return memberRef{key: key, member: member, teamID: teamID, sandboxID: sandboxID, executionID: executionID}, true
 }
 
 func (r memberRef) record() recordRef {
 	return recordRef{TeamID: r.teamID, SandboxID: r.sandboxID}
 }
 
-func membersOf(refs []memberRef) []any {
-	members := make([]any, len(refs))
-	for i, ref := range refs {
-		members[i] = ref.member
+func (s *Storage) removeExpirationMember(ctx context.Context, sandboxID, member string) error {
+	pipe := s.redisClient.Pipeline()
+	bucketCmd := pipe.ZRem(ctx, ExpirationSetKey(sandboxID), member)
+	legacyCmd := pipe.ZRem(ctx, globalExpirationSet, member)
+	if _, err := pipe.Exec(ctx); err != nil && bucketCmd.Err() == nil && legacyCmd.Err() == nil {
+		return err
 	}
 
-	return members
+	return errors.Join(bucketCmd.Err(), legacyCmd.Err())
 }
 
 // ExpiredItems returns running sandboxes whose EndTime has passed.
-// It bounds per-cycle work via LIMIT and cleans up orphaned ZSET entries.
+// It bounds per-cycle work via LIMIT across the legacy and sharded expiration
+// buckets and cleans up orphaned ZSET entries.
 func (s *Storage) ExpiredItems(ctx context.Context) ([]sandboxtypes.Sandbox, error) {
 	now := time.Now()
-	nowMs := float64(now.UnixMilli())
-
-	// Fetch members whose score (EndTime in ms) is <= now, bounded to 256 per cycle.
-	expiredMembers, err := s.redisClient.ZRangeByScore(ctx, globalExpirationSet, &redis.ZRangeBy{
-		Min:   "-inf",
-		Max:   fmt.Sprintf("%v", nowMs),
-		Count: expiredItemsBatchSize,
-	}).Result()
-	if err != nil {
-		return nil, fmt.Errorf("failed to query global expiration index: %w", err)
+	expiredEntries, err := s.readExpiredIndexEntries(ctx, now)
+	if err != nil || len(expiredEntries) == 0 {
+		return nil, err
 	}
 
-	if len(expiredMembers) == 0 {
-		return nil, nil
-	}
-
-	var invalid []any
-	members := make([]memberRef, 0, len(expiredMembers))
-	refs := make([]recordRef, 0, len(expiredMembers))
-	for _, member := range expiredMembers {
-		ref, ok := parseMemberRef(member)
+	repairs := newExpiredIndexRepairs()
+	members := make([]memberRef, 0, len(expiredEntries))
+	refs := make([]recordRef, 0, len(expiredEntries))
+	for _, entry := range expiredEntries {
+		ref, ok := parseMemberRef(entry.key, entry.member)
 		if !ok {
 			// Unparseable: sweep it so it stops consuming the scan window on every tick
-			logger.L().Warn(ctx, "Removing invalid expiration index member", zap.String("member", member))
-			invalid = append(invalid, member)
+			logger.L().Warn(ctx, "Removing invalid expiration index member", zap.String("member", entry.member))
+			repairs.invalidByKey[entry.key] = append(repairs.invalidByKey[entry.key], entry.member)
 
 			continue
 		}
@@ -101,138 +134,247 @@ func (s *Storage) ExpiredItems(ctx context.Context) ([]sandboxtypes.Sandbox, err
 	}
 
 	var result []sandboxtypes.Sandbox
-	var rescores []redis.Z  // live members whose score drifted from EndTime
-	var deferrals []redis.Z // expired members whose sandbox is still in a transition or held
-	var orphans, deadExecutions []memberRef
+	emitted := make(map[recordRef]struct{})
 
 	for _, ref := range members {
-		// Sandbox key gone but ZSET entry remains — orphaned. Members are
-		// execution-scoped, so this removal can never unindex a fresh
-		// execution concurrently re-added under the same sandbox ID.
-		if _, ok := gone[ref.record()]; ok {
-			orphans = append(orphans, ref)
-
-			continue
+		_, isAbsent := gone[ref.record()]
+		var record *sandboxtypes.Sandbox
+		if sbx, ok := found[ref.record()]; ok {
+			record = &sbx
 		}
 
-		// A record the reader skipped and logged: nothing is swept or killed
-		// for it, and its member leaves the expired window for a while, so
-		// the next ticks do not read and log it again.
-		sbx, ok := found[ref.record()]
-		if !ok {
-			deferrals = append(deferrals, redis.Z{
-				Score:  float64(now.Add(transitionRecheckDelay).UnixMilli()),
+		decision := classifyExpiredMember(ref, isAbsent, record, now)
+		switch decision.action {
+		case expiredActionSweepOrphan:
+			repairs.reinstallChecks = append(repairs.reinstallChecks, ref)
+			repairs.orphansByKey[ref.key] = append(repairs.orphansByKey[ref.key], ref.member)
+		case expiredActionSweepDeadExecution:
+			repairs.reinstallChecks = append(repairs.reinstallChecks, ref)
+			repairs.deadExecutionsByKey[ref.key] = append(repairs.deadExecutionsByKey[ref.key], ref.member)
+		case expiredActionRescore:
+			logger.L().Debug(ctx, "ExpiredItems: Sandbox marked as expried in index, but state say otherwise", logger.WithSandboxID(record.SandboxID), logger.Time("end_time", record.EndTime))
+			repairs.rescoresByKey[ref.key] = append(repairs.rescoresByKey[ref.key], redis.Z{
+				Score:  float64(decision.nextAt.UnixMilli()),
 				Member: ref.member,
 			})
-
-			continue
-		}
-
-		// Member names a dead execution; the live execution has its own member.
-		if ref.executionID != sbx.ExecutionID {
-			deadExecutions = append(deadExecutions, ref)
-
-			continue
-		}
-
-		// In case that index have failed to be updated
-		if !sbx.IsExpired(now) {
-			logger.L().Debug(ctx, "ExpiredItems: Sandbox marked as expried in index, but state say otherwise", logger.WithSandboxID(sbx.SandboxID), logger.Time("end_time", sbx.EndTime))
-
-			// Re-score the drifted member to the stored EndTime so it
-			// stops occupying the expired scan window on every tick.
-			// XX: never resurrect a member a concurrent Remove deleted.
-			rescores = append(rescores, redis.Z{
-				Score:  float64(sbx.EndTime.UnixMilli()),
+		case expiredActionDefer:
+			repairs.deferralsByKey[ref.key] = append(repairs.deferralsByKey[ref.key], redis.Z{
+				Score:  float64(decision.nextAt.UnixMilli()),
 				Member: ref.member,
 			})
+		case expiredActionEmit:
+			if record.State != sandboxtypes.StateRunning {
+				logger.L().Debug(ctx, "ExpiredItems: Sandbox is in transition state for more than stale cutoff, removing", logger.WithSandboxID(record.SandboxID), logger.Time("end_time", record.EndTime))
+			}
+			if _, dup := emitted[ref.record()]; dup {
+				continue
+			}
+			emitted[ref.record()] = struct{}{}
+			result = append(result, *record)
+		}
+	}
+
+	s.applyExpiredIndexRepairs(ctx, repairs)
+
+	return result, nil
+}
+
+func (s *Storage) expirationSweepKeys(ctx context.Context, now time.Time) ([]string, int) {
+	index, count := s.readerPosition(ctx)
+	if count <= 1 || count > globalExpirationBuckets || index < 0 || index >= count {
+		return allExpirationSetKeys, 0
+	}
+
+	// Move each stripe to the next reader every second. A stalled evictor can
+	// stay Ready, and peers can temporarily see different pod lists.
+	first := (index + int(now.Unix()%int64(count)) + count) % count
+	keys := make([]string, 1, 2+globalExpirationBuckets/count)
+	keys[0] = globalExpirationSet
+	for i := first; i < globalExpirationBuckets; i += count {
+		keys = append(keys, globalExpirationBucketKeys[i])
+	}
+
+	return keys, first + 1
+}
+
+// readExpiredIndexEntries reads up to expiredItemsBatchSize due members across
+// the legacy and sharded expiration index keys in rotating cursor order using
+// at most two pipelined round trips (ZCOUNT across all keys, then ZRANGEBYSCORE
+// only for keys allocated budget), isolating per-bucket read failures while
+// surfacing errors when no entries were collected.
+func (s *Storage) readExpiredIndexEntries(ctx context.Context, now time.Time) ([]expiredEntry, error) {
+	maxScore := fmt.Sprintf("%v", float64(now.UnixMilli()))
+	keys, stripe := s.expirationSweepKeys(ctx, now)
+	numKeys := len(keys)
+	// A shared cursor can revisit a stripe at the same offset forever when
+	// its other readers stall and the first key consumes the entire batch.
+	start := int((s.expirationSweepCursor[stripe].Add(1) - 1) % uint32(numKeys))
+
+	countPipe := s.redisClient.Pipeline()
+	countCmds := make([]*redis.IntCmd, numKeys)
+	for i := range numKeys {
+		key := keys[(start+i)%numKeys]
+		countCmds[i] = countPipe.ZCount(ctx, key, "-inf", maxScore)
+	}
+
+	_, countExecErr := countPipe.Exec(ctx)
+
+	type bucketRead struct {
+		key   string
+		count int64
+	}
+	var reads []bucketRead
+	remaining := int64(expiredItemsBatchSize)
+	var firstErr error
+	anyCountCmdErr := false
+	for i, cmd := range countCmds {
+		key := keys[(start+i)%numKeys]
+		if err := cmd.Err(); err != nil {
+			anyCountCmdErr = true
+			if firstErr == nil {
+				firstErr = err
+			}
+			logger.L().Warn(ctx, "Failed to count expiration index bucket", zap.Error(err), zap.String("key", key))
 
 			continue
 		}
+		if remaining <= 0 {
+			continue
+		}
+		if count := cmd.Val(); count > 0 {
+			take := min(count, remaining)
+			reads = append(reads, bucketRead{key: key, count: take})
+			remaining -= take
+		}
+	}
+	if countExecErr != nil && !anyCountCmdErr {
+		return nil, fmt.Errorf("failed to query global expiration index: %w", countExecErr)
+	}
+	if len(reads) == 0 {
+		if firstErr != nil {
+			return nil, fmt.Errorf("failed to query global expiration index: %w", firstErr)
+		}
 
-		// Eviction refuses a held sandbox for as long as its operation runs,
-		// so it leaves the window instead of being tried on every tick.
-		if sbx.Held(now) {
-			deferrals = append(deferrals, redis.Z{
-				Score:  float64(now.Add(transitionRecheckDelay).UnixMilli()),
-				Member: ref.member,
-			})
+		return nil, nil
+	}
+
+	rangePipe := s.redisClient.Pipeline()
+	rangeCmds := make([]*redis.StringSliceCmd, len(reads))
+	for i, r := range reads {
+		rangeCmds[i] = rangePipe.ZRangeByScore(ctx, r.key, &redis.ZRangeBy{
+			Min:   "-inf",
+			Max:   maxScore,
+			Count: r.count,
+		})
+	}
+
+	_, rangeExecErr := rangePipe.Exec(ctx)
+
+	expiredEntries := make([]expiredEntry, 0, expiredItemsBatchSize)
+	anyRangeCmdErr := false
+	for i, cmd := range rangeCmds {
+		if err := cmd.Err(); err != nil {
+			anyRangeCmdErr = true
+			if firstErr == nil {
+				firstErr = err
+			}
+			logger.L().Warn(ctx, "Failed to query expiration index bucket", zap.Error(err), zap.String("key", reads[i].key))
 
 			continue
 		}
+		for _, member := range cmd.Val() {
+			expiredEntries = append(expiredEntries, expiredEntry{key: reads[i].key, member: member})
+			if len(expiredEntries) >= expiredItemsBatchSize {
+				break
+			}
+		}
+	}
+	if rangeExecErr != nil && !anyRangeCmdErr {
+		return nil, fmt.Errorf("failed to query global expiration index: %w", rangeExecErr)
+	}
+	if len(expiredEntries) == 0 && firstErr != nil {
+		return nil, fmt.Errorf("failed to query global expiration index: %w", firstErr)
+	}
 
-		// Only evict running sandboxes
-		if sbx.State != sandboxtypes.StateRunning {
-			// If the sandbox is in transitioning state for more than stale cutoff, it's likely failed removal. Let it be cleaned up by the regular expiration process.
-			if time.Since(sbx.EndTime) <= sandboxtypes.StaleCutoff {
-				// Let the current removal finish, but move the member out of
-				// the expired window for a while (never past the stale cutoff),
-				// so transitions cannot fill the window.
-				recheckAt := now.Add(transitionRecheckDelay)
-				if staleAt := sbx.EndTime.Add(sandboxtypes.StaleCutoff); staleAt.Before(recheckAt) {
-					recheckAt = staleAt
-				}
-				deferrals = append(deferrals, redis.Z{
-					Score:  float64(recheckAt.UnixMilli()),
-					Member: ref.member,
-				})
+	return expiredEntries, nil
+}
+
+// classifyExpiredMember decides how ExpiredItems handles one observed index
+// member given its record state at now: missing execution, skipped record,
+// replaced execution, rescheduled EndTime, held or transitioning sandbox, or
+// ready for eviction.
+func classifyExpiredMember(ref memberRef, absent bool, record *sandboxtypes.Sandbox, now time.Time) expiredMemberDecision {
+	if absent {
+		return expiredMemberDecision{action: expiredActionSweepOrphan}
+	}
+	if record == nil {
+		return expiredMemberDecision{action: expiredActionDefer, nextAt: now.Add(transitionRecheckDelay)}
+	}
+	if ref.executionID != record.ExecutionID {
+		return expiredMemberDecision{action: expiredActionSweepDeadExecution}
+	}
+	if !record.IsExpired(now) {
+		return expiredMemberDecision{action: expiredActionRescore, nextAt: record.EndTime}
+	}
+	if record.Held(now) {
+		return expiredMemberDecision{action: expiredActionDefer, nextAt: now.Add(transitionRecheckDelay)}
+	}
+	if record.State != sandboxtypes.StateRunning && now.Sub(record.EndTime) <= sandboxtypes.StaleCutoff {
+		recheckAt := now.Add(transitionRecheckDelay)
+		if staleAt := record.EndTime.Add(sandboxtypes.StaleCutoff); staleAt.Before(recheckAt) {
+			recheckAt = staleAt
+		}
+
+		return expiredMemberDecision{action: expiredActionDefer, nextAt: recheckAt}
+	}
+
+	return expiredMemberDecision{action: expiredActionEmit}
+}
+
+func (s *Storage) applyExpiredIndexRepairs(ctx context.Context, repairs expiredIndexRepairs) {
+	// Remove stale members so the set doesn't grow unboundedly. Each class is
+	// one ZREM per key, whose reply is the count actually removed.
+	for _, class := range []struct {
+		byKey  map[string][]any
+		reason metric.MeasurementOption
+	}{
+		{repairs.invalidByKey, s.metrics.sweptInvalid},
+		{repairs.orphansByKey, s.metrics.sweptOrphan},
+		{repairs.deadExecutionsByKey, s.metrics.sweptDeadExecution},
+	} {
+		for key, batch := range class.byKey {
+			removed, err := s.redisClient.ZRem(ctx, key, batch...).Result()
+			if err != nil {
+				logger.L().Warn(ctx, "Failed to clean up stale expiration index entries", zap.Error(err), zap.Int("count", len(batch)))
 
 				continue
 			}
-
-			logger.L().Debug(ctx, "ExpiredItems: Sandbox is in transition state for more than stale cutoff, removing", logger.WithSandboxID(sbx.SandboxID), logger.Time("end_time", sbx.EndTime))
-		}
-
-		result = append(result, sbx)
-	}
-
-	// Remove stale members so the set doesn't grow unboundedly. Each class is
-	// one ZREM, whose reply is the count actually removed.
-	for _, class := range []struct {
-		members []any
-		reason  metric.MeasurementOption
-	}{
-		{invalid, s.metrics.sweptInvalid},
-		{membersOf(orphans), s.metrics.sweptOrphan},
-		{membersOf(deadExecutions), s.metrics.sweptDeadExecution},
-	} {
-		if len(class.members) == 0 {
-			continue
-		}
-
-		removed, err := s.redisClient.ZRem(ctx, globalExpirationSet, class.members...).Result()
-		if err != nil {
-			logger.L().Warn(ctx, "Failed to clean up stale expiration index entries", zap.Error(err), zap.Int("count", len(class.members)))
-
-			continue
-		}
-		if removed > 0 {
-			s.metrics.indexSwept.Add(ctx, removed, class.reason)
+			if removed > 0 {
+				s.metrics.indexSwept.Add(ctx, removed, class.reason)
+			}
 		}
 	}
 
 	// An Add that stored a member's execution between the read above and the
 	// removal lost the member to it; its record is read again now.
-	s.restoreReinstalled(ctx, append(orphans, deadExecutions...))
+	s.restoreReinstalled(ctx, repairs.reinstallChecks)
 
-	if len(deferrals) > 0 {
+	for key, batch := range repairs.deferralsByKey {
 		// XX: never resurrect a member a concurrent Remove deleted.
-		if err := s.redisClient.ZAddXX(ctx, globalExpirationSet, deferrals...).Err(); err != nil {
-			logger.L().Warn(ctx, "Failed to defer expiration index entries of sandboxes in transition or held", zap.Error(err), zap.Int("count", len(deferrals)))
+		if err := s.redisClient.ZAddXX(ctx, key, batch...).Err(); err != nil {
+			logger.L().Warn(ctx, "Failed to defer expiration index entries of sandboxes in transition or held", zap.Error(err), zap.Int("count", len(batch)))
 		} else {
-			s.metrics.indexDeferred.Add(ctx, int64(len(deferrals)))
+			s.metrics.indexDeferred.Add(ctx, int64(len(batch)))
 		}
 	}
 
-	if len(rescores) > 0 {
-		if err := s.redisClient.ZAddXX(ctx, globalExpirationSet, rescores...).Err(); err != nil {
-			logger.L().Warn(ctx, "Failed to re-score drifted expiration index entries", zap.Error(err), zap.Int("count", len(rescores)))
+	for key, batch := range repairs.rescoresByKey {
+		if err := s.redisClient.ZAddXX(ctx, key, batch...).Err(); err != nil {
+			logger.L().Warn(ctx, "Failed to re-score drifted expiration index entries", zap.Error(err), zap.Int("count", len(batch)))
 		} else {
-			s.metrics.indexRescored.Add(ctx, int64(len(rescores)))
+			s.metrics.indexRescored.Add(ctx, int64(len(batch)))
 		}
 	}
-
-	return result, nil
 }
 
 // restoreReinstalled puts back the member of each execution among refs whose
@@ -268,7 +410,7 @@ func (s *Storage) restoreReinstalled(ctx context.Context, refs []memberRef) {
 	}
 
 	dueNow := float64(time.Now().UnixMilli())
-	var members []redis.Z
+	byKey := make(map[string][]redis.Z)
 	for _, ref := range refs {
 		sbx, ok := found[ref.record()]
 		if !ok || sbx.ExecutionID != ref.executionID {
@@ -276,14 +418,13 @@ func (s *Storage) restoreReinstalled(ctx context.Context, refs []memberRef) {
 		}
 
 		logger.L().Warn(ctx, "Expiration index member of an execution reinstalled during its removal put back", logger.WithSandboxID(sbx.SandboxID), zap.String("execution_id", sbx.ExecutionID))
-		members = append(members, redis.Z{Score: dueNow, Member: ref.member})
+		expKey := s.expirationWriteKey(ctx, sbx.SandboxID)
+		byKey[expKey] = append(byKey[expKey], redis.Z{Score: dueNow, Member: ref.member})
 	}
 
-	if len(members) == 0 {
-		return
-	}
-
-	if err := s.redisClient.ZAddNX(ctx, globalExpirationSet, members...).Err(); err != nil {
-		logger.L().Warn(ctx, "Failed to put back expiration index members of reinstalled executions", zap.Error(err), zap.Int("count", len(members)))
+	for expKey, members := range byKey {
+		if err := s.redisClient.ZAddNX(ctx, expKey, members...).Err(); err != nil {
+			logger.L().Warn(ctx, "Failed to put back expiration index members of reinstalled executions", zap.Error(err), zap.Int("count", len(members)))
+		}
 	}
 }

@@ -164,7 +164,7 @@ func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, featur
 	if err != nil {
 		return fmt.Errorf("gRPC listener initialization failed: %w", err)
 	}
-	storage, err := storageredis.NewStorage(redisClient, tel.MeterProvider)
+	storage, err := storageredis.NewStorage(redisClient, tel.MeterProvider, storageredis.WithFeatureFlags(featureFlags))
 	if err != nil {
 		_ = listener.Close()
 

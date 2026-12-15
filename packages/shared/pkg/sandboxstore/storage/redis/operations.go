@@ -71,9 +71,10 @@ func (s *Storage) Add(ctx context.Context, sbx sandboxtypes.Sandbox) (err error)
 	// sweeps a member whose record never appears. The member is scoped to
 	// this execution, so no removal of an older one can unindex it, and a
 	// create's write never lowers the score a stored record has reached.
+	expKey := s.expirationWriteKey(ctx, sbx.SandboxID)
 	member := redis.Z{Score: float64(sbx.EndTime.UnixMilli()), Member: sandboxExpirationMember(sbx)}
 	err = s.run(faultAddAfterLocks, func() error {
-		return s.redisClient.ZAddNX(ctx, globalExpirationSet, member).Err()
+		return s.redisClient.ZAddNX(ctx, expKey, member).Err()
 	})
 	if err != nil {
 		return fmt.Errorf("failed to add sandbox to global expiration index: %w", err)
@@ -142,25 +143,38 @@ func (s *Storage) Add(ctx context.Context, sbx sandboxtypes.Sandbox) (err error)
 	// set stands. A refused write has no record to index. A failure here
 	// leaves the record to the healer, which re-indexes a stored record
 	// without a member and re-lists its team.
-	err = s.run(faultAddAfterIndex, func() error {
-		pipe := s.redisClient.Pipeline()
-		var asserted *redis.IntCmd
-		if written != 2 {
-			asserted = pipe.ZAddNX(ctx, globalExpirationSet, redis.Z{Score: float64(time.Now().UnixMilli()), Member: member.Member})
-		}
-		teamListed := pipe.ZAdd(ctx, globalTeamsSet, redis.Z{Score: float64(time.Now().Unix()), Member: teamID})
-		// A pipeline that failed as a whole answered no command: its error
-		// is every command's. One that was answered carries each failure on
-		// its command.
-		if _, execErr := pipe.Exec(ctx); execErr != nil && teamListed.Err() == nil && (asserted == nil || asserted.Err() == nil) {
-			return execErr
-		}
-		if asserted != nil && asserted.Err() != nil {
-			logger.L().Warn(ctx, "Failed to assert the sandbox's expiration index member", zap.Error(asserted.Err()), logger.WithSandboxID(sbx.SandboxID))
-		}
+	now := time.Now()
+	listTeam := s.shouldListTeam(teamID)
+	if written != 2 || listTeam {
+		err = s.run(faultAddAfterIndex, func() error {
+			pipe := s.redisClient.Pipeline()
+			var asserted *redis.IntCmd
+			if written != 2 {
+				asserted = pipe.ZAddNX(ctx, expKey, redis.Z{Score: float64(now.UnixMilli()), Member: member.Member})
+			}
+			var teamListed *redis.IntCmd
+			if listTeam {
+				teamListed = pipe.ZAdd(ctx, globalTeamsSet, redis.Z{Score: float64(now.Unix()), Member: teamID})
+			}
+			// A pipeline that failed as a whole answered no command: its error
+			// is every command's. One that was answered carries each failure on
+			// its command.
+			if _, execErr := pipe.Exec(ctx); execErr != nil && (teamListed == nil || teamListed.Err() == nil) && (asserted == nil || asserted.Err() == nil) {
+				return execErr
+			}
+			if asserted != nil && asserted.Err() != nil {
+				logger.L().Warn(ctx, "Failed to assert the sandbox's expiration index member", zap.Error(asserted.Err()), logger.WithSandboxID(sbx.SandboxID))
+			}
+			if teamListed != nil {
+				if teamListed.Err() != nil {
+					return teamListed.Err()
+				}
+				s.markTeamListed(teamID)
+			}
 
-		return teamListed.Err()
-	})
+			return nil
+		})
+	}
 	if crashed(err) {
 		return err
 	}
@@ -325,7 +339,7 @@ func (s *Storage) removeUnderLock(ctx context.Context, lock *storageLock, teamID
 	}
 	ref := memberRef{member: expirationMember(team, sandboxID, sbx.ExecutionID), teamID: team, sandboxID: sandboxID, executionID: sbx.ExecutionID}
 	err = s.run(faultRemoveAfterDelete, func() error {
-		return s.redisClient.ZRem(ctx, globalExpirationSet, ref.member).Err()
+		return s.removeExpirationMember(ctx, sandboxID, ref.member)
 	})
 	if crashed(err) {
 		return err
@@ -535,7 +549,7 @@ func (s *Storage) CommitUpdate(ctx context.Context, _ uuid.UUID, sandboxID strin
 	}
 
 	if !updated.EndTime.Equal(t.EndTime) {
-		if err := s.redisClient.ZAdd(ctx, globalExpirationSet, redis.Z{
+		if err := s.redisClient.ZAdd(ctx, s.expirationWriteKey(ctx, updated.SandboxID), redis.Z{
 			Score:  float64(updated.EndTime.UnixMilli()),
 			Member: sandboxExpirationMember(updated),
 		}).Err(); err != nil {
@@ -662,10 +676,15 @@ func (s *Storage) TeamsWithSandboxCount(ctx context.Context) (map[uuid.UUID]int6
 		}
 	}
 
-	// Prune stale entries from the global teams index
-	if len(stale) > 0 {
-		if err := s.redisClient.ZRem(ctx, globalTeamsSet, stale...).Err(); err != nil {
-			logger.L().Warn(ctx, "Failed to prune stale teams from global index", zap.Error(err), zap.Int("count", len(stale)))
+	// Atomic score check preserves teams concurrently refreshed by Add whose subsequent ZADD writes are debounced in ttlcache.
+	const pruneBatchSize = 512
+	for start := 0; start < len(stale); start += pruneBatchSize {
+		chunk := stale[start:min(start+pruneBatchSize, len(stale))]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, cutoff)
+		args = append(args, chunk...)
+		if err := RunScript(ctx, s.redisClient, "prune_stale_teams", pruneStaleTeamsScript, []string{globalTeamsSet}, args...).Err(); err != nil {
+			logger.L().Warn(ctx, "Failed to prune stale teams from global index", zap.Error(err), zap.Int("count", len(chunk)))
 		}
 	}
 

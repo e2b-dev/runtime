@@ -120,6 +120,10 @@ type Config struct {
 
 	PosthogAPIKey string `env:"POSTHOG_API_KEY"`
 
+	SplitExpirationReaders bool   `env:"VALKEY_SPLIT_EXPIRATION_READERS"`
+	PodName                string `env:"POD_NAME"`
+	PodNamespace           string `env:"POD_NAMESPACE"`
+
 	RedisURL         string `env:"REDIS_URL"`
 	RedisClusterURL  string `env:"REDIS_CLUSTER_URL"`
 	RedisTLSCABase64 string `env:"REDIS_TLS_CA_BASE64"`

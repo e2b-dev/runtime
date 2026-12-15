@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -72,6 +73,7 @@ func (s *Storage) startHealer(ctx context.Context) {
 // streamed: the entries whose record is absent or that no key can be built
 // from, and whether every team was walked.
 type teamWalk struct {
+	listed   map[string]bool
 	dangling []recordRef
 	complete bool
 }
@@ -83,8 +85,9 @@ type teamWalk struct {
 // still get healed, and the walk is then incomplete.
 func (s *Storage) healExpirationIndex(ctx context.Context) (int, teamWalk, error) {
 	healed := 0
-	var walk teamWalk
-	skipped, err := s.forEachSandboxBatch(ctx, func(_ string, batch []sandboxtypes.Sandbox, absent []recordRef) error {
+	walk := teamWalk{listed: make(map[string]bool)}
+	skipped, err := s.forEachSandboxBatch(ctx, func(teamID string, batch []sandboxtypes.Sandbox, absent []recordRef) error {
+		walk.listed[teamID] = true
 		walk.dangling = append(walk.dangling, absent...)
 		n, err := s.healSandboxBatch(ctx, batch)
 		if err != nil {
@@ -107,46 +110,81 @@ func (s *Storage) healExpirationIndex(ctx context.Context) (int, teamWalk, error
 // batch of sandbox records. Returns the number of healed members.
 func (s *Storage) healSandboxBatch(ctx context.Context, batch []sandboxtypes.Sandbox) (int, error) {
 	now := time.Now()
-	type candidate struct {
-		member string
-		score  float64
-	}
-	var candidates []candidate
-	for _, sbx := range batch {
-		if now.Sub(sbx.StartTime) < healGracePeriod {
-			continue
+	var candidates []*sandboxtypes.Sandbox
+	var allMembers []string
+	for i := range batch {
+		sbx := &batch[i]
+		if now.Sub(sbx.StartTime) >= healGracePeriod {
+			candidates = append(candidates, sbx)
+			allMembers = append(allMembers, sandboxExpirationMember(*sbx))
 		}
-
-		candidates = append(candidates, candidate{
-			member: sandboxExpirationMember(sbx),
-			score:  float64(sbx.EndTime.UnixMilli()),
-		})
 	}
 	if len(candidates) == 0 {
 		return 0, nil
 	}
 
 	// ZMSCORE returns 0 for absent members; legitimate scores are unix
-	// milliseconds and can never be 0.
-	members := make([]string, 0, len(candidates))
-	for _, c := range candidates {
-		members = append(members, c.member)
-	}
-
-	scores, err := s.redisClient.ZMScore(ctx, globalExpirationSet, members...).Result()
+	// milliseconds and can never be 0. Check both the legacy global key and
+	// each candidate's sharded bucket so sandboxes indexed by either format
+	// are not double-healed.
+	legacyScores, err := s.redisClient.ZMScore(ctx, globalExpirationSet, allMembers...).Result()
 	if err != nil {
 		return 0, fmt.Errorf("ZMSCORE failed: %w", err)
 	}
 
-	var missing []redis.Z
-	for i, c := range candidates {
-		if scores[i] != 0 {
+	if len(legacyScores) != len(candidates) {
+		return 0, fmt.Errorf("legacy ZMSCORE returned %d scores for %d members", len(legacyScores), len(candidates))
+	}
+	byBucket := make(map[string][]int)
+	for i, score := range legacyScores {
+		if score == 0 {
+			key := ExpirationSetKey(candidates[i].SandboxID)
+			byBucket[key] = append(byBucket[key], i)
+		}
+	}
+	if len(byBucket) == 0 {
+		return 0, nil
+	}
+
+	pipe := s.redisClient.Pipeline()
+	probes := make(map[string]*redis.FloatSliceCmd, len(byBucket))
+	for key, idxs := range byBucket {
+		members := make([]string, len(idxs))
+		for j, idx := range idxs {
+			members[j] = allMembers[idx]
+		}
+		probes[key] = pipe.ZMScore(ctx, key, members...)
+	}
+	_, probeErr := pipe.Exec(ctx)
+	failedBuckets := 0
+	missingByKey := make(map[string][]redis.Z)
+	for key, cmd := range probes {
+		idxs := byBucket[key]
+		scores, bucketErr := cmd.Result()
+		if bucketErr == nil && len(scores) != len(idxs) {
+			bucketErr = cmp.Or(probeErr, errors.New("incomplete ZMSCORE reply"))
+			probeErr = bucketErr
+		}
+		if bucketErr != nil {
+			failedBuckets++
+			logger.L().Warn(ctx, "Failed to probe expiration index bucket during heal, skipping bucket", zap.Error(bucketErr), zap.String("key", key))
+			// Do not heal candidates whose bucket probe failed; they may already be indexed there.
 			continue
 		}
-
-		missing = append(missing, redis.Z{Score: c.score, Member: c.member})
+		for j, score := range scores {
+			if score != 0 {
+				continue
+			}
+			idx := idxs[j]
+			sbx := candidates[idx]
+			target := s.expirationWriteKey(ctx, sbx.SandboxID)
+			missingByKey[target] = append(missingByKey[target], redis.Z{Member: allMembers[idx], Score: float64(sbx.EndTime.UnixMilli())})
+		}
 	}
-	if len(missing) == 0 {
+	if probeErr != nil && (failedBuckets == 0 || failedBuckets == len(probes)) {
+		return 0, fmt.Errorf("ZMSCORE failed: %w", probeErr)
+	}
+	if len(missingByKey) == 0 {
 		return 0, nil
 	}
 
@@ -155,13 +193,31 @@ func (s *Storage) healSandboxBatch(ctx context.Context, batch []sandboxtypes.San
 	// which ExpiredItems sweeps once its score passes — garbage, never a
 	// false eviction (eviction re-checks the stored JSON and re-validates
 	// expiry under the lock in BeginRemoving).
-	if err := s.redisClient.ZAddNX(ctx, globalExpirationSet, missing...).Err(); err != nil {
-		return 0, fmt.Errorf("ZADD NX failed: %w", err)
+	writes := make(map[string]*redis.IntCmd, len(missingByKey))
+	for key, missing := range missingByKey {
+		writes[key] = pipe.ZAddNX(ctx, key, missing...)
+	}
+	_, writeErr := pipe.Exec(ctx)
+	var healedCount int64
+	failedWrites := 0
+	for key, cmd := range writes {
+		added, err := cmd.Result()
+		if err != nil {
+			failedWrites++
+			logger.L().Warn(ctx, "Failed to heal expiration index key, skipping", zap.Error(err), zap.String("key", key), zap.Int("count", len(missingByKey[key])))
+
+			continue
+		}
+		healedCount += added
+	}
+	if writeErr != nil && (failedWrites == 0 || failedWrites == len(writes)) {
+		return 0, fmt.Errorf("ZADD NX failed: %w", writeErr)
+	}
+	if healedCount > 0 {
+		s.metrics.indexHealed.Add(ctx, healedCount)
 	}
 
-	s.metrics.indexHealed.Add(ctx, int64(len(missing)))
-
-	return len(missing), nil
+	return int(healedCount), nil
 }
 
 // healKind names a repair the healer made, the index_heal metric's kind.
@@ -242,7 +298,7 @@ func (s *Storage) healIndexConsistency(ctx context.Context, walk teamWalk) (repo
 	now := time.Now()
 	report.Complete = walk.complete
 
-	nominees, err := s.walkExpirationMembers(ctx, &report)
+	nominees, err := s.walkExpirationMembers(ctx, &report, walk.listed)
 	if err != nil {
 		report.Complete = false
 
@@ -293,65 +349,95 @@ func (s *Storage) healIndexConsistency(ctx context.Context, walk teamWalk) (repo
 // not parse, or whose probe the server refused, counts nowhere, the latter
 // leaving the census incomplete; a sandbox is probed once however many
 // executions' members it has.
-func (s *Storage) walkExpirationMembers(ctx context.Context, report *healReport) ([]nominee, error) {
+func (s *Storage) walkExpirationMembers(ctx context.Context, report *healReport, listed map[string]bool) ([]nominee, error) {
+	var missingTeams []redis.Z
+	score := float64(time.Now().Unix())
 	var nominees []nominee
 	seen := make(map[recordRef]struct{})
 	var refused int
 	var firstRefusal error
-	var cursor uint64
-	for {
-		// ZSCAN replies member, score, member, score...
-		fields, next, err := s.redisClient.ZScan(ctx, globalExpirationSet, cursor, "", sandboxScanBatchSize).Result()
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan the expiration index: %w", err)
-		}
-
-		refs := make([]recordRef, 0, len(fields)/2)
-		for i := 0; i < len(fields); i += 2 {
-			teamID, sandboxID, _, ok := parseExpirationMember(fields[i])
-			if !ok {
-				continue
-			}
-			ref := recordRef{TeamID: teamID, SandboxID: sandboxID}
-			if _, dup := seen[ref]; dup {
-				continue
-			}
-			seen[ref] = struct{}{}
-			refs = append(refs, ref)
-		}
-
-		probes, err := s.probeRecords(ctx, refs)
-		if err != nil {
-			return nil, err
-		}
-		for i, p := range probes {
-			if p.err != nil {
-				if refused == 0 {
-					firstRefusal = p.err
+	var firstScanErr error
+	failedKeys := 0
+	for _, expKey := range allExpirationSetKeys {
+		var cursor uint64
+		for {
+			// ZSCAN replies member, score, member, score...
+			fields, next, err := s.redisClient.ZScan(ctx, expKey, cursor, "", sandboxScanBatchSize).Result()
+			if err != nil {
+				failedKeys++
+				if firstScanErr == nil {
+					firstScanErr = err
 				}
-				refused++
+				report.Complete = false
+				logger.L().Warn(ctx, "Failed to scan expiration index bucket, skipping", zap.Error(err), zap.String("key", expKey))
 
-				continue
+				break
 			}
-			// A member without a record is the evictor's.
-			if !p.exists {
-				continue
+
+			refs := make([]recordRef, 0, len(fields)/2)
+			for i := 0; i < len(fields); i += 2 {
+				teamID, sandboxID, _, ok := parseExpirationMember(fields[i])
+				if !ok {
+					continue
+				}
+				ref := recordRef{TeamID: teamID, SandboxID: sandboxID}
+				if _, dup := seen[ref]; dup {
+					continue
+				}
+				seen[ref] = struct{}{}
+				refs = append(refs, ref)
 			}
-			report.Records++
-			if !p.indexed {
-				nominees = append(nominees, nominee{ref: refs[i], state: unindexedRecord})
+
+			probes, err := s.probeRecords(ctx, refs)
+			if err != nil {
+				return nil, err
+			}
+			for i, p := range probes {
+				if p.err != nil {
+					if refused == 0 {
+						firstRefusal = p.err
+					}
+					refused++
+
+					continue
+				}
+				// A member without a record is the evictor's.
+				if !p.exists {
+					continue
+				}
+				report.Records++
+				if !p.indexed {
+					nominees = append(nominees, nominee{ref: refs[i], state: unindexedRecord})
+				} else if team := refs[i].TeamID; listed != nil && !listed[team] {
+					listed[team] = true
+					missingTeams = append(missingTeams, redis.Z{Member: team, Score: score})
+				}
+			}
+
+			cursor = next
+			if cursor == 0 {
+				break
 			}
 		}
-
-		cursor = next
-		if cursor == 0 {
-			break
-		}
+	}
+	if failedKeys == len(allExpirationSetKeys) && firstScanErr != nil {
+		return nil, fmt.Errorf("failed to scan the expiration index: %w", firstScanErr)
 	}
 	if refused > 0 {
 		// Once per sweep: a key of another type refuses the same probe every sweep.
 		logger.L().Warn(ctx, "Skipped sandboxes whose probes the server refused, census incomplete", zap.Error(firstRefusal), zap.Int("count", refused))
 		report.Complete = false
+	}
+
+	// Failover can lose the directory write alone. A concurrent Add owns any newer score.
+	for batch := range slices.Chunk(missingTeams, sandboxScanBatchSize) {
+		added, err := s.redisClient.ZAddNX(ctx, globalTeamsSet, batch...).Result()
+		if err != nil || added > 0 {
+			report.Complete = false
+		}
+		if err != nil {
+			logger.L().Warn(ctx, "Failed to restore missing teams in the global index", zap.Error(err))
+		}
 	}
 
 	return nominees, nil
@@ -514,7 +600,7 @@ func (s *Storage) healUnindexed(ctx context.Context, lock *storageLock, ref reco
 	if !deleted {
 		return "", nil
 	}
-	if err := s.redisClient.ZRem(ctx, globalExpirationSet, sandboxExpirationMember(sbx)).Err(); err != nil {
+	if err := s.removeExpirationMember(ctx, ref.SandboxID, sandboxExpirationMember(sbx)); err != nil {
 		// The record is gone; ExpiredItems sweeps the member once its score passes.
 		logger.L().Warn(ctx, "Failed to remove sandbox from global expiration index", zap.Error(err), logger.WithSandboxID(ref.SandboxID))
 	}

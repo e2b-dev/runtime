@@ -651,6 +651,14 @@ var (
 	// once per connection.
 	EgressProxyBufferedCopyFlag = NewBoolFlag("egress-proxy-buffered-copy", false)
 
+	// ValkeyShardedExpirationIndexFlag switches sandbox expiration index writes
+	// from the single legacy global:expiration sorted set to 64 CRC16-balanced
+	// bucket keys. Readers, the healer, and removals always cover both formats
+	// so deployments can roll out readers first (flag off) and roll back safely.
+	// Reverting the flag changes only new writes. Older binaries miss deadlines
+	// until every sharded bucket drains. See the expiration rollback procedure.
+	ValkeyShardedExpirationIndexFlag = NewBoolFlag("valkey-sharded-expiration-index", false)
+
 	// SandboxIamTokensFlag gates the sandbox IAM workload token configuration
 	// (iam.tokens) per team during beta.
 	SandboxIamTokensFlag = NewBoolFlag("enable-sandbox-iam-tokens", env.IsDevelopment())

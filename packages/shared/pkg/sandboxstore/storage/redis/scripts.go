@@ -178,6 +178,26 @@ var (
 		return {1, data}
 	`)
 
+	// pruneStaleTeamsScript removes candidate members from global:teams only if
+	// their current score is still at or below ARGV[1] (the stale cutoff).
+	// A concurrent Add refreshes the score to now and caches the team in the
+	// pod's debounce cache; re-checking ZSCORE atomically prevents pruning a
+	// newly active team whose subsequent Adds skip ZADD.
+	// KEYS[1] = global:teams sorted set
+	// ARGV[1] = cutoff unix timestamp (seconds)
+	// ARGV[2..N] = candidate team IDs
+	pruneStaleTeamsScript = redis.NewScript(`
+		local cutoff = tonumber(ARGV[1])
+		local removed = 0
+		for i = 2, #ARGV do
+			local score = redis.call('ZSCORE', KEYS[1], ARGV[i])
+			if score and tonumber(score) <= cutoff then
+				removed = removed + redis.call('ZREM', KEYS[1], ARGV[i])
+			end
+		end
+		return removed
+	`)
+
 	// startTransitionScript atomically updates sandbox and sets transition key with UUID.
 	// This is called AFTER Go code has validated the transition and prepared the new sandbox data.
 	//

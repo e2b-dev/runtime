@@ -202,7 +202,14 @@ func New(
 
 	bestOfKAlgorithm := placement.NewBestOfK(getBestOfKConfig(ctx, featureFlags, config.BestOfKHugepageMemory)).(*placement.BestOfK)
 
-	redisStorage, err := redisbackend.NewStorage(redisClient, tel.MeterProvider)
+	readers := expirationReaders(ctx, config)
+	podName := config.PodName
+	redisStorage, err := redisbackend.NewStorage(redisClient, tel.MeterProvider,
+		redisbackend.WithFeatureFlags(featureFlags),
+		redisbackend.WithExpirationReader(func(ctx context.Context) (int, int) {
+			return readerPosition(ctx, readers, podName)
+		}),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create redis sandbox storage: %w", err)
 	}
@@ -274,7 +281,11 @@ func New(
 	o.sandboxEvictor = sandboxEvictor
 	backgroundCtx, stopBackground := context.WithCancel(ctx)
 	o.stopBackground = stopBackground
-	o.background.Go(func() { sandboxEvictor.Start(backgroundCtx) })
+	o.background.Go(func() {
+		readers.Start(backgroundCtx)
+		defer readers.Stop(backgroundCtx)
+		sandboxEvictor.Start(backgroundCtx)
+	})
 
 	teamMetricsObserver, err := metrics.NewTeamObserver(ctx, o.sandboxStore)
 	if err != nil {
