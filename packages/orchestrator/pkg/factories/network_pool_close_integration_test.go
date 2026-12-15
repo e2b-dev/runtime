@@ -151,30 +151,29 @@ func TestNetworkPoolCloserDrainsFullKernelPool(t *testing.T) { //nolint:parallel
 					}
 				})
 
-				// Read-only channel length plus a blocked Populate stack proves the
-				// actual full send, rather than guessing readiness from a delay.
+				// Read-only channel length plus a Populate stack waiting for room
+				// proves the pool is full, rather than guessing readiness from a delay.
 				queue := reflect.ValueOf(pool).Elem().FieldByName("newSlots")
-				require.Equal(t, network.NewSlotsPoolSize-1, queue.Cap())
 				require.Eventually(t, func() bool {
 					a, r, errs := storage.counts()
-					if queue.Len() != queue.Cap() || a != network.NewSlotsPoolSize || r != 0 || len(errs) != 0 {
+					if queue.Len() != network.NewSlotsPoolSize || a != network.NewSlotsPoolSize || r != 0 || len(errs) != 0 {
 						return false
 					}
 					buf := make([]byte, 1<<20)
 					stacks := string(buf[:runtime.Stack(buf, true)])
 					for stack := range strings.SplitSeq(stacks, "\n\n") {
 						lines := strings.Split(stack, "\n")
-						if len(lines) > 1 && strings.Contains(lines[0], "[select]") && strings.Contains(lines[1], populateName) {
+						if len(lines) > 1 && strings.Contains(lines[0], "[select]") && strings.Contains(lines[1], "WaitForNewSlotRoom(") && strings.Contains(stack, populateName) {
 							return true
 						}
 					}
 
 					return false
-				}, 30*time.Second, 5*time.Millisecond, "Populate must block with 31 queued and one fully created slot")
+				}, 30*time.Second, 5*time.Millisecond, "Populate must wait with a full queue")
 				indices, err := network.ListSlotNamespaces(network.NetNamespacesDir)
 				require.NoError(t, err)
 				require.Len(t, indices, network.NewSlotsPoolSize)
-				t.Logf("FULL_KERNEL_POOL version=%d queued=%d namespaces=%d producer=blocked-select", version, queue.Len(), len(indices))
+				t.Logf("FULL_KERNEL_POOL version=%d queued=%d namespaces=%d producer=waiting-for-room", version, queue.Len(), len(indices))
 
 				closeCtx, cancelClose := context.WithCancel(context.WithoutCancel(t.Context()))
 				defer cancelClose()
@@ -184,7 +183,7 @@ func TestNetworkPoolCloserDrainsFullKernelPool(t *testing.T) { //nolint:parallel
 				closed := make(chan error, 1)
 				joined := make(chan error, 1)
 				go func() {
-					closed <- networkPoolCloser(pool, cfg, false).close(closeCtx)
+					closed <- networkPoolCloser(pool, false).close(closeCtx)
 					joined <- services.Wait()
 				}()
 				select {

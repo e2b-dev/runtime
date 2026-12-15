@@ -721,14 +721,18 @@ Key mechanisms (all under `pkg/sandbox/`):
   (with SNI/Host-inspecting TCP firewall for domain allow/deny lists). Slots are pooled and
   reused; slot indexes are allocated locally against the node's netns state (leftover
   namespaces from a previous run are torn down by startup reclaim).
+  The node prepares 32 new slots and keeps up to 100 returned slots by default.
+  `NETWORK_REUSED_SLOTS_POOL_SIZE` sets the reuse fallback. The fill loop checks
+  `network-new-slots-pool-size` (1–1024) and `network-reused-slots-pool-size` (0–1024)
+  at startup and about every 30 seconds. These bounds apply to flag values, not to a
+  larger configured fallback. Lower limits let queued slots drain through use.
   NFS release removes the old lifecycle's route, closes MOUNT admission and invalidates its
   handles before slot reuse. Physical root-descriptor cleanup runs independently and stays
   tracked by `nfs.retirements.gauge` until it finishes; a stuck backing operation does not
   retain the network slot. Pool shutdown removes retained networks while preserving failed
-  release-notification and teardown errors. It also removes the pooled ones and those still
-  being returned, except that, when startup reclaim is enabled, a reuse pool raised above its
-  default (`NETWORK_REUSED_SLOTS_POOL_SIZE`) stops at the shutdown's teardown deadline and
-  leaves the rest for that reclaim.
+  release-notification and teardown errors. If startup reclaim ran and either pool's
+  limit or queue length exceeds its default, shutdown applies an early deadline to
+  pooled and returning slots. The next start reclaims any slots left at that deadline.
   The `/init` caller supplies NFS exports as `/lifecycle_id/volume_name`; the proxy
   checks the request lifecycle against the current IP route before MOUNT admission.
   This prevents a queued or retried old MOUNT from inheriting a reused IP's owner;

@@ -772,6 +772,12 @@ func (f IntFlag) Fallback() int {
 	return f.fallback
 }
 
+// NetworkSlotPoolFlags keeps per-node fallbacks out of the process-wide offline store.
+func NetworkSlotPoolFlags(newSlots, reusedSlots int) (IntFlag, IntFlag) {
+	return IntFlag{name: "network-new-slots-pool-size", fallback: newSlots},
+		IntFlag{name: "network-reused-slots-pool-size", fallback: reusedSlots}
+}
+
 func NewIntFlag(name string, fallback int) IntFlag {
 	flag := IntFlag{name: name, fallback: fallback}
 	builder := launchDarklyOfflineStore.Flag(flag.name).ValueForAll(ldvalue.Int(fallback))
