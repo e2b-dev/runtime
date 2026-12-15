@@ -168,6 +168,43 @@ EOF
   chmod 0600 .env
 fi
 
+if [ -n "${azure_files_nfs_source}" ]; then
+  if ! command -v mount.nfs >/dev/null 2>&1; then
+    apt-get -o DPkg::Lock::Timeout=300 update -qq
+    apt-get -o DPkg::Lock::Timeout=300 install -y -qq nfs-common
+  fi
+  # E2B's orchestrator starts its own portmapper on port 111 for nfsproxy.
+  systemctl stop rpcbind.socket rpcbind.service 2>/dev/null || true
+  install -d -m 0755 /mnt/azurefiles-e2b
+  nfs_opts="vers=4.1,nconnect=4,noatime,actimeo=30,sec=sys,_netdev"
+  if ! grep -qF " /mnt/azurefiles-e2b " /etc/fstab; then
+    printf '%s /mnt/azurefiles-e2b nfs %s 0 0\n' "${azure_files_nfs_source}" "$nfs_opts" >> /etc/fstab
+  fi
+  if ! mountpoint -q /mnt/azurefiles-e2b; then
+    retry 10 mount /mnt/azurefiles-e2b
+  fi
+  if [ ! -f /opt/e2b/compose.override.yaml ]; then
+    umask 077
+    cat > /opt/e2b/compose.override.yaml <<EOF
+services:
+  orchestrator:
+    environment:
+      PERSISTENT_VOLUME_MOUNTS: "azurefiles:/mnt/azurefiles-e2b"
+  api:
+    environment:
+      DEFAULT_PERSISTENT_VOLUME_TYPE: "azurefiles"
+      VOLUME_TOKEN_ENABLED: "true"
+      VOLUME_TOKEN_ISSUER: "e2b-embed"
+      VOLUME_TOKEN_SIGNING_METHOD: "HS256"
+      VOLUME_TOKEN_SIGNING_KEY: "HMAC:${volume_token_signing_key}"
+      VOLUME_TOKEN_SIGNING_KEY_NAME: "k1"
+      DOMAIN_NAME: "${dashboard_host}"
+EOF
+    chmod 0600 /opt/e2b/compose.override.yaml
+    umask 022
+  fi
+fi
+
 systemctl enable e2b-embed.service
 systemctl start e2b-embed.service
 # The ready service's log is deliberately not printed here: it carries the
