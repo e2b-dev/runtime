@@ -34,10 +34,14 @@ func NewSandboxesService(store *APIStore) *SandboxesService {
 	return &SandboxesService{store: store}
 }
 
-// loadTeam returns the team and ctx with the team's feature-flag context, the
-// context a REST request gives the core.
 func (s SandboxesService) loadTeam(ctx context.Context, teamID uuid.UUID) (context.Context, *types.Team, *api.APIError) {
-	team, err := s.store.authService.GetTeamByIDIncludingBanned(ctx, teamID)
+	return s.store.loadServiceTeam(ctx, teamID)
+}
+
+// loadServiceTeam returns the team and ctx with the team's feature-flag
+// context, the context a REST request gives the core.
+func (a *APIStore) loadServiceTeam(ctx context.Context, teamID uuid.UUID) (context.Context, *types.Team, *api.APIError) {
+	team, err := a.authService.GetTeamByIDIncludingBanned(ctx, teamID)
 	if err != nil {
 		if dberrors.IsNotFoundError(err) {
 			return ctx, nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: "Team not found", Err: err}
@@ -49,9 +53,13 @@ func (s SandboxesService) loadTeam(ctx context.Context, teamID uuid.UUID) (conte
 	return featureflags.AddToContext(ctx, middleware.TeamFlagContext(team)), team, nil
 }
 
-// refuseBlockedTeam refuses a banned or blocked team with the status and
-// message the REST API gives it.
 func refuseBlockedTeam(team *types.Team) *api.APIError {
+	return refuseBlockedTeamAs(team, sandboxes.ErrTeamBlocked)
+}
+
+// refuseBlockedTeamAs refuses a banned or blocked team with the status and
+// message the REST API gives it, and an Err that wraps blocked.
+func refuseBlockedTeamAs(team *types.Team, blocked error) *api.APIError {
 	err := auth.CheckTeamBanned(*team.Team)
 	if err == nil {
 		err = auth.CheckTeamBlocked(team)
@@ -60,7 +68,7 @@ func refuseBlockedTeam(team *types.Team) *api.APIError {
 		return nil
 	}
 
-	return &api.APIError{Code: http.StatusForbidden, ClientMsg: err.Error(), Err: fmt.Errorf("%w: %w", sandboxes.ErrTeamBlocked, err)}
+	return &api.APIError{Code: http.StatusForbidden, ClientMsg: err.Error(), Err: fmt.Errorf("%w: %w", blocked, err)}
 }
 
 func (s SandboxesService) Create(ctx context.Context, teamID uuid.UUID, req sandboxes.CreateSandboxRequest) (sandboxes.Sandbox, error) {

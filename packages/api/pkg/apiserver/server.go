@@ -41,6 +41,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	"github.com/e2b-dev/infra/packages/api/pkg/identity"
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
+	"github.com/e2b-dev/infra/packages/api/pkg/templatebuilds"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
@@ -136,6 +137,9 @@ type Runtime struct {
 	// Identity resolves the public API's credentials as the REST API
 	// does.
 	Identity identity.Service
+	// TemplateBuilds runs template builds for a team the caller has
+	// verified.
+	TemplateBuilds templatebuilds.Service
 }
 
 func NewGinServer(ctx context.Context, config cfg.Config, tel *telemetry.Client, l logger.Logger, apiStore *handlers.APIStore, adminJWTVerifier *auth.JWKSVerifier, redisClient redis.UniversalClient, ff *featureflags.Client, swagger *openapi3.T) *http.Server {
@@ -606,6 +610,7 @@ func run(opts Options) int {
 			MTLS:                tlsProcess,
 			Sandboxes:           handlers.NewSandboxesService(apiStore),
 			Identity:            handlers.NewIdentityService(apiStore),
+			TemplateBuilds:      handlers.NewTemplateBuildsService(apiStore),
 		})
 		if err != nil {
 			l.Fatal(ctx, "failed to hand the runtime to the binary", zap.Error(err))
