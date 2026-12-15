@@ -30,6 +30,7 @@ import (
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
+	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
@@ -218,14 +219,14 @@ type startRecorder struct {
 	options  int
 }
 
-func (r *startRecorder) CreateSandbox(_ context.Context, sandboxID, _ string, _ *authtypes.Team, _ orchestrator.SandboxDataFetcher, _, _ time.Time, timeout time.Duration, isResume, demandFilesystemBoot bool, _ sandbox.CreationMetadata, options ...orchestrator.CreateOption) (sandbox.Sandbox, *api.APIError) {
+func (r *startRecorder) CreateSandbox(_ context.Context, sandboxID, _ string, _ *authtypes.Team, _ orchestrator.SandboxDataFetcher, startTime, endTime time.Time, timeout time.Duration, isResume, demandFilesystemBoot bool, _ sandbox.CreationMetadata, options ...orchestrator.CreateOption) (sandbox.Sandbox, *api.APIError) {
 	r.calls++
 	r.isResume = isResume
 	r.coldBoot = demandFilesystemBoot
 	r.timeout = timeout
 	r.options = len(options)
 
-	return sandbox.Sandbox{SandboxID: sandboxID, State: sandbox.StateRunning, VCpu: 2, RamMB: 2048}, nil
+	return sandbox.Sandbox{SandboxID: sandboxID, ClientID: consts.ClientID, State: sandbox.StateRunning, VCpu: 2, RamMB: 2048, StartTime: startTime, EndTime: endTime}, nil
 }
 
 // A connect to a paused sandbox resumes it through the orchestrator's start,

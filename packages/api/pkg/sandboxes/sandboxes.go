@@ -29,7 +29,10 @@ type Service interface {
 	// message, error code and retryability, and an Err that wraps the
 	// refusals above, or the request timeout, that the recorded Err wrapped.
 	Create(ctx context.Context, teamID uuid.UUID, req CreateSandboxRequest) (Sandbox, error)
-	// Get leaves EnvdAccessToken empty.
+	// Get answers what the REST API's GET /sandboxes/{sandboxID} answers a
+	// member who may write; the caller withholds EnvdAccessToken and the
+	// network rules' transforms from a member who may only read. sandboxID
+	// may end in a client ID suffix, as the REST path takes it.
 	Get(ctx context.Context, teamID uuid.UUID, sandboxID string) (Sandbox, error)
 	Kill(ctx context.Context, teamID uuid.UUID, sandboxID string) error
 	Pause(ctx context.Context, teamID uuid.UUID, sandboxID string) error
@@ -131,8 +134,8 @@ type VolumeMount struct {
 	Path string
 }
 
-// Sandbox is a created, read or resumed sandbox. A field the REST API leaves
-// out is empty, except a created sandbox's State and EndTime.
+// Sandbox is a created, read or resumed sandbox, as GET /sandboxes/{sandboxID}
+// answers it. A field the REST API leaves out is empty.
 type Sandbox struct {
 	SandboxID          string
 	TemplateID         string
@@ -141,12 +144,84 @@ type Sandbox struct {
 	TrafficAccessToken string
 	Domain             string
 	State              State
-	EndTime            time.Time
-	Metadata           map[string]string
-	Alias              string
-	CPUCount           int32
-	MemoryMB           int32
+	// EndTime is set while the sandbox runs: when it times out.
+	EndTime  time.Time
+	Metadata map[string]string
+	Alias    string
+	// HasAlias is whether the REST API answers Alias, which may be empty.
+	HasAlias  bool
+	CPUCount  int32
+	MemoryMB  int32
+	ClientID  string
+	StartTime time.Time
+	// Pause is set while the sandbox is paused or pausing.
+	Pause                  *PauseInfo
+	MaxCPUCount            *int32
+	MaxMemoryMB            *int32
+	DiskSizeMB             int32
+	AllowInternetAccess    *bool
+	Network                *NetworkDetail
+	Lifecycle              *Lifecycle
+	PausedRetentionSeconds *int64
+	VolumeMounts           *[]VolumeMount
 }
+
+// Detail is the rest of the REST API's sandbox detail. A nil field is one the
+// REST API leaves out or answers as null. A nil Sandbox.Metadata is one too.
+
+// PauseInfo is the REST API's detail of a paused sandbox.
+type PauseInfo struct {
+	// EndTime is the time the REST API answers as endAt.
+	EndTime time.Time
+	// Mode is empty until the pause has finished.
+	Mode PauseMode
+	// ExpireTime is nil when the paused sandbox is never deleted.
+	ExpireTime *time.Time
+	// EnvdUnresponsive is whether the guest agent did not answer when the
+	// snapshot was taken.
+	EnvdUnresponsive bool
+}
+
+// NetworkDetail is the REST API's network object of a sandbox detail. Its
+// EgressProxy never carries Password or TLS.CACert.
+type NetworkDetail struct {
+	AllowPublicTraffic   *bool
+	AllowOut             *[]string
+	DenyOut              *[]string
+	DNSServers           *[]string
+	EgressProxy          *EgressProxy
+	ExposeLocalhostPorts *bool
+	HTTPSPorts           *[]uint32
+	MaskRequestHost      *string
+	Rules                *map[string][]NetworkRuleDetail
+}
+
+type NetworkRuleDetail struct {
+	Transform *NetworkTransform
+}
+
+type NetworkTransform struct {
+	Headers *map[string]string
+}
+
+type Lifecycle struct {
+	AutoResume bool
+	OnTimeout  OnTimeout
+}
+
+type OnTimeout string
+
+const (
+	OnTimeoutKill  OnTimeout = "kill"
+	OnTimeoutPause OnTimeout = "pause"
+)
+
+type PauseMode string
+
+const (
+	PauseModeFull       PauseMode = "full"
+	PauseModeFilesystem PauseMode = "filesystem"
+)
 
 type State string
 

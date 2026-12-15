@@ -22,6 +22,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
+	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
@@ -35,7 +36,7 @@ type coreCreateStart struct {
 	err     *api.APIError
 }
 
-func (s *coreCreateStart) CreateSandbox(ctx context.Context, sandboxID, _ string, _ *authtypes.Team, getSandboxData orchestrator.SandboxDataFetcher, _, _ time.Time, timeout time.Duration, _, _ bool, creationMeta sandbox.CreationMetadata, _ ...orchestrator.CreateOption) (sandbox.Sandbox, *api.APIError) {
+func (s *coreCreateStart) CreateSandbox(ctx context.Context, sandboxID, _ string, _ *authtypes.Team, getSandboxData orchestrator.SandboxDataFetcher, startTime, endTime time.Time, timeout time.Duration, _, _ bool, creationMeta sandbox.CreationMetadata, _ ...orchestrator.CreateOption) (sandbox.Sandbox, *api.APIError) {
 	s.calls++
 	if s.err != nil {
 		return sandbox.Sandbox{}, s.err
@@ -47,7 +48,10 @@ func (s *coreCreateStart) CreateSandbox(ctx context.Context, sandboxID, _ string
 	}
 	s.timeout, s.data, s.meta = timeout, data, creationMeta
 
-	return sandbox.Sandbox{SandboxID: sandboxID, BaseTemplateID: data.BaseTemplateID, EnvdVersion: *data.Build.EnvdVersion}, nil
+	return sandbox.Sandbox{
+		SandboxID: sandboxID, ClientID: consts.ClientID, BaseTemplateID: data.BaseTemplateID, EnvdVersion: *data.Build.EnvdVersion,
+		StartTime: startTime, EndTime: endTime, Metadata: data.Metadata,
+	}, nil
 }
 
 func newCoreCreateStore(t *testing.T, start *coreCreateStart) (*APIStore, *authtypes.Team, string, string) {

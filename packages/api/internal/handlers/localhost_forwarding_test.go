@@ -52,7 +52,7 @@ func TestDBNetworkConfigToAPILocalhostForwarding(t *testing.T) {
 	t.Parallel()
 
 	off := false
-	result := dbNetworkConfigToAPI(&dbtypes.SandboxNetworkConfig{
+	result := mapDBNetworkToSandboxNetworkConfig(&dbtypes.SandboxNetworkConfig{
 		Ingress: &dbtypes.SandboxNetworkIngressConfig{ExposeLocalhostPorts: &off},
 	})
 
