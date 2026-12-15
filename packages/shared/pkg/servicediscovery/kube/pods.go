@@ -70,6 +70,14 @@ func NewPodsOnPort(client kubernetes.Interface, namespace, labelSelector string,
 	}
 }
 
+// A terminating pod can keep its Ready condition until the process exits.
+func IsReadyPod(p *corev1.Pod) bool {
+	return p.Status.Phase == corev1.PodRunning && p.DeletionTimestamp == nil &&
+		slices.ContainsFunc(p.Status.Conditions, func(c corev1.PodCondition) bool {
+			return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
+		})
+}
+
 func (d *k8sDiscovery) ListInstances(ctx context.Context) ([]servicediscovery.Instance, error) {
 	ctx, span := tracer.Start(ctx, "list-k8s-nodes")
 	defer span.End()
@@ -83,13 +91,11 @@ func (d *k8sDiscovery) ListInstances(ctx context.Context) ([]servicediscovery.In
 
 	out := make([]servicediscovery.Instance, 0, len(pods.Items))
 	for _, p := range pods.Items {
-		if p.Status.Phase != corev1.PodRunning {
-			continue
-		}
-
-		if d.readyOnly && (p.DeletionTimestamp != nil || !slices.ContainsFunc(p.Status.Conditions, func(c corev1.PodCondition) bool {
-			return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
-		})) {
+		if d.readyOnly {
+			if !IsReadyPod(&p) {
+				continue
+			}
+		} else if p.Status.Phase != corev1.PodRunning {
 			continue
 		}
 

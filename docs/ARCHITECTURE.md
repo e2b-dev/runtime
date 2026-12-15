@@ -90,7 +90,7 @@ flowchart TB
 | Template manager | `packages/orchestrator` (role) | build nodes | Builds templates from Docker images |
 | Client proxy | `packages/client-proxy` | API nodes | Edge router: sandbox URL → correct node |
 | Envd | `packages/envd` | inside every VM | In-VM agent: process/filesystem API for SDKs |
-| Scheduling API | `packages/scheduling-api` | not deployed yet | gRPC scheduling service; serves the start reservation and sandbox state services on the API's Redis data; the API calls it behind a flag that is off by default |
+| Scheduling API | `packages/scheduling-api` | optional | gRPC scheduling service; serves the start reservation and sandbox state services on the API's Redis data; the API calls it behind a flag that is off by default |
 
 Supporting packages: `packages/shared` (protos, telemetry, storage clients, feature flags),
 `packages/auth` (authentication library), `packages/api/internal/db` (Postgres migrations + sqlc queries),
@@ -195,6 +195,22 @@ image, which E2B Embed runs on port 3001 against the API alone.
   digits from `000000` through `111111`. Require zero for every key and repeat
   the check before reverting. A missing reply or an error blocks the downgrade.
   An empty due scan cannot rule out future deadlines. Never delete buckets to drain them.
+- **Start reservations**. Before serving starts, the API reads the store's
+  persistent reservation ownership marker. An activated store uses execution IDs
+  immediately on restart. A read error stops startup.
+  With no marker the API sends empty IDs while it checks all writers in the
+  namespace over gRPC health. API-only deployments require no live scheduler pods.
+  The first successful check records activation in Redis. Other topologies can
+  activate the same marker after a verified writer upgrade. Two untagged
+  executions can still race before activation.
+  The scheduling service always honors the supplied ID.
+  A finish or release checks the owner in the script that changes the pending
+  start or result. Removing a previous tagged execution cannot cancel a successor.
+  At 90 seconds the reservation stops using capacity and blocking deletion.
+  After another 30 seconds the score and owner become eligible for lazy cleanup.
+  Until removed or replaced, a matching owner can publish a result.
+  After activation, keep owner-aware binaries during rollback. See the
+  rollout instructions in `packages/shared/pkg/sandboxstore/reservations/redis/README.md`.
 - **Sandbox store keys**: a sandbox's record, lock and transition keys are tagged with its
   own sandbox ID, so one team's sandboxes do not share one Redis Cluster slot and thread; the
   team index and reservations stay under the team tag. Releases before 0.30.0 tagged records
@@ -1752,7 +1768,7 @@ packages/
   orchestrator/         Sandbox runtime + template builder (one binary, per-node)
   client-proxy/         Edge router for sandbox traffic
   envd/                 In-VM agent (pkg/version.go is release-please's; see Envd)
-  scheduling-api/       gRPC start reservation and sandbox state services on the API's Redis data (not deployed yet; the API calls it behind a flag, off by default)
+  scheduling-api/       gRPC start reservation and sandbox state services on the API's Redis data (the API calls it behind a flag, off by default)
   shared/               Protos, telemetry, storage clients, proxy engine, feature flags
   auth/                 AuthN library (API keys, JWT/OIDC) used by api
   db/                   Postgres migrations (goose) + queries (sqlc)

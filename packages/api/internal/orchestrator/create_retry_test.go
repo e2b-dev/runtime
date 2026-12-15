@@ -25,11 +25,11 @@ type createRetryReservations struct {
 	err error
 }
 
-func (r createRetryReservations) Reserve(context.Context, uuid.UUID, string, int) (bool, error) {
+func (r createRetryReservations) Reserve(context.Context, uuid.UUID, string, string, int) (bool, error) {
 	return true, r.err
 }
 
-func (createRetryReservations) FinishStart(context.Context, uuid.UUID, string, []byte) error {
+func (createRetryReservations) FinishStart(context.Context, uuid.UUID, string, string, []byte) error {
 	return nil
 }
 

@@ -19,19 +19,40 @@ const (
 	claimKillResultInFlight = 1
 )
 
+// The score uses the reserving process's clock. An independent Redis TTL
+// can lose the owner before the reservation goes stale. Keep the score and
+// owner together for one result window after that cutoff. This lets the
+// owner publish a late result, but never blocks a new start or a kill.
+// Bound the work per call; neither check counts the expired entries.
+const pendingStarts = `
+	local function isPending(cutoff, resultTTL)
+		local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', cutoff - resultTTL, 'LIMIT', 0, 256)
+		if #expired > 0 then
+			redis.call('ZREM', KEYS[2], unpack(expired))
+			redis.call('HDEL', KEYS[3], unpack(expired))
+		end
+		local score = redis.call('ZSCORE', KEYS[2], ARGV[1])
+		return score and tonumber(score) > tonumber(cutoff)
+	end
+`
+
 var (
 	// reserveScript atomically checks limits and reserves a sandbox for creation.
 	// The pending set is a ZSET where score = Unix timestamp of reservation.
-	// Stale entries (older than StaleTTL) are cleaned up before counting.
+	// Only entries newer than the inclusive stale cutoff count against the limit.
 	//
 	// KEYS[1] = storage index key (sandbox:storage:{teamID}:index)
 	// KEYS[2] = pending zset key (sandbox:storage:{teamID}:reservations:pending)
-	// KEYS[3] = result key (sandbox:storage:{teamID}:reservations:sandboxID:result)
+	// KEYS[3] = pending owners hash
 	// KEYS[4] = kill-claim key (sandbox:storage:{teamID}:reservations:sandboxID:killed)
+	// KEYS[5] = result key
+	// KEYS[6] = result owner key
 	// ARGV[1] = sandboxID
 	// ARGV[2] = limit (-1 means no limit)
-	// ARGV[3] = current Unix timestamp (seconds, float)
+	// ARGV[3] = current Unix timestamp in seconds
 	// ARGV[4] = stale cutoff Unix timestamp (now - StaleTTL)
+	// ARGV[5] = execution ID
+	// ARGV[6] = result TTL in seconds
 	//
 	// Returns:
 	//   0 = RESERVED (sandbox added to pending zset)
@@ -39,9 +60,8 @@ var (
 	//   2 = ALREADY_PENDING (sandbox already in pending zset)
 	//   3 = LIMIT_EXCEEDED (total count >= limit)
 	//   4 = KILLED (a delete claimed this sandbox ID)
-	reserveScript = redis.NewScript(fmt.Sprintf(`
-		-- Clean up stale pending entries (score < cutoff)
-		redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[4])
+	reserveScript = redis.NewScript(fmt.Sprintf(pendingStarts+`
+		local pending = isPending(ARGV[4], ARGV[6])
 
 		if redis.call('EXISTS', KEYS[4]) == 1 then
 			return %d
@@ -52,8 +72,8 @@ var (
 			return %d
 		end
 
-		-- Check if sandbox is already pending (has a score in the zset)
-		if redis.call('ZSCORE', KEYS[2], ARGV[1]) then
+		-- A stale score is not an active reservation.
+		if pending then
 			return %d
 		end
 
@@ -61,15 +81,21 @@ var (
 		local limit = tonumber(ARGV[2])
 		if limit >= 0 then
 			local storageCount = redis.call('SCARD', KEYS[1])
-			local pendingCount = redis.call('ZCARD', KEYS[2])
+			local pendingCount = redis.call('ZCOUNT', KEYS[2], '(' .. ARGV[4], '+inf')
 			if storageCount + pendingCount >= limit then
 				return %d
 			end
 		end
 
 		-- Delete stale result key from a previous failed attempt
-		redis.call('DEL', KEYS[3])
-		-- Reserve: add to pending zset with current timestamp as score
+		redis.call('DEL', KEYS[5], KEYS[6])
+		-- Only the winner owns the start. A joiner must not change the owner.
+		if ARGV[5] == '' then
+			-- A legacy writer may complete this start without clearing a hash.
+			redis.call('HDEL', KEYS[3], ARGV[1])
+		else
+			redis.call('HSET', KEYS[3], ARGV[1], ARGV[5])
+		end
 		redis.call('ZADD', KEYS[2], ARGV[3], ARGV[1])
 		return %d
 	`, reserveResultKilled, reserveResultAlreadyInStorage, reserveResultAlreadyPending, reserveResultLimitExceeded, reserveResultReserved))
@@ -80,53 +106,75 @@ var (
 	// it adds its claim ID to a set that reserveScript refuses while non-empty.
 	// The set lets overlapping deletes each release only their own claim.
 	//
-	// Stale entries are purged first so a crashed API instance cannot leave
-	// the sandbox undeletable.
+	// A successful claim cancels a stale start, including any late result.
 	//
 	// KEYS[1] = storage index key
 	// KEYS[2] = pending zset key
-	// KEYS[3] = kill-claim set key
+	// KEYS[3] = pending owners hash
+	// KEYS[4] = kill-claim set key
 	// ARGV[1] = sandboxID
 	// ARGV[2] = claim TTL in seconds
 	// ARGV[3] = stale cutoff Unix timestamp (now - StaleTTL)
 	// ARGV[4] = claim ID
+	// ARGV[5] = result TTL in seconds
 	//
 	// Returns:
 	//   0 = CLAIMED (safe to delete the snapshot)
 	//   1 = IN_FLIGHT (a resume is pending or the sandbox is running)
-	claimKillScript = redis.NewScript(fmt.Sprintf(`
-		redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[3])
+	claimKillScript = redis.NewScript(fmt.Sprintf(pendingStarts+`
+		local pending = isPending(ARGV[3], ARGV[5])
 
 		if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then
 			return %d
 		end
-		if redis.call('ZSCORE', KEYS[2], ARGV[1]) then
+		if pending then
 			return %d
 		end
-		redis.call('SADD', KEYS[3], ARGV[4])
-		redis.call('EXPIRE', KEYS[3], tonumber(ARGV[2]))
+		redis.call('ZREM', KEYS[2], ARGV[1])
+		redis.call('HDEL', KEYS[3], ARGV[1])
+		redis.call('SADD', KEYS[4], ARGV[4])
+		redis.call('EXPIRE', KEYS[4], tonumber(ARGV[2]))
 		return %d
 	`, claimKillResultInFlight, claimKillResultInFlight, claimKillResultClaimed))
 
-	// finishStartScript removes a sandbox from the pending zset and sets the result key.
-	// KEYS[1] = pending zset key
-	// KEYS[2] = result key
-	// ARGV[1] = sandboxID
-	// ARGV[2] = result JSON
-	// ARGV[3] = TTL in seconds
+	// The team index can lose an execution before its Release runs. A new
+	// start can already own the same sandbox ID, even in the same second.
+	// Compare the owner in the script that changes pending and result.
+	// KEYS: pending zset, pending owners, result, result owner.
+	// ARGV: sandbox ID, result, TTL, execution ID.
 	finishStartScript = redis.NewScript(`
-		redis.call('ZREM', KEYS[1], ARGV[1])
-		redis.call('SET', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[3]))
+		local owner = redis.call('HGET', KEYS[2], ARGV[1])
+		if (owner or '') ~= ARGV[4] then
+			return 0
+		end
+		-- A cancelled or completed start cannot publish again.
+		if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then
+			return 0
+		end
+		redis.call('HDEL', KEYS[2], ARGV[1])
+		redis.call('SET', KEYS[3], ARGV[2], 'EX', ARGV[3])
+		redis.call('SET', KEYS[4], ARGV[4], 'EX', ARGV[3])
 		return 1
 	`)
 
-	// releaseScript removes a sandbox from the pending zset and deletes the result key.
-	// KEYS[1] = pending zset key
-	// KEYS[2] = result key
-	// ARGV[1] = sandboxID
+	// Release also protects the result of an already completed successor.
+	// KEYS: pending zset, pending owners, result, result owner.
+	// ARGV: sandbox ID, execution ID.
 	releaseScript = redis.NewScript(`
+		-- An old Reserve deletes the result but not its owner key. Never
+		-- use that key to authorize a release of a pending start.
+		local owner
+		if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+			owner = redis.call('HGET', KEYS[2], ARGV[1])
+		else
+			owner = redis.call('GET', KEYS[4])
+		end
+		if (owner or '') ~= ARGV[2] then
+			return 0
+		end
 		redis.call('ZREM', KEYS[1], ARGV[1])
-		redis.call('DEL', KEYS[2])
+		redis.call('HDEL', KEYS[2], ARGV[1])
+		redis.call('DEL', KEYS[3], KEYS[4])
 		return 1
 	`)
 )

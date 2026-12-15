@@ -6,11 +6,13 @@ import (
 )
 
 const (
-	reservationsKey = "reservations"
-	pendingKey      = "pending"
-	resultKey       = "result"
-	killedKey       = "killed"
-	notifySuffix    = "notify"
+	reservationsKey  = "reservations"
+	pendingKey       = "pending"
+	pendingOwnersKey = "pending-owners"
+	resultOwnerKey   = "result-owner"
+	resultKey        = "result"
+	killedKey        = "killed"
+	notifySuffix     = "notify"
 )
 
 // getStorageIndexKey returns the existing storage team index key (read-only).
@@ -28,6 +30,14 @@ func getReservationPrefix(teamID string) string {
 // e.g. sandbox:storage:{teamID}:reservations:pending
 func getPendingSetKey(teamID string) string {
 	return redis_utils.CreateKey(getReservationPrefix(teamID), pendingKey)
+}
+
+func getPendingOwnersKey(teamID string) string {
+	return redis_utils.CreateKey(getReservationPrefix(teamID), pendingOwnersKey)
+}
+
+func getResultOwnerKey(teamID, sandboxID string) string {
+	return redis_utils.CreateKey(getReservationPrefix(teamID), sandboxID, resultOwnerKey)
 }
 
 // getResultKey returns the key for a sandbox creation result.

@@ -101,18 +101,18 @@ func TestWaitForStart_WokenByFinishStartPublish(t *testing.T) {
 	teamID := uuid.New()
 	sbxID := "pubsub-finish"
 
-	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, 10)
+	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.True(t, reserved)
 
-	reserved, err = storage.Reserve(t.Context(), teamID, sbxID, 10)
+	reserved, err = storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.False(t, reserved)
 
 	waiter := startWaiter(t.Context(), storage, teamID, sbxID)
 	waitForParkedWaiters(t, counter, 1)
 
-	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testResult))
+	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testExecutionID, testResult))
 
 	outcome := requireOutcome(t, waiter)
 	require.NoError(t, outcome.err)
@@ -126,18 +126,18 @@ func TestWaitForStart_WokenByReleasePublish(t *testing.T) {
 	teamID := uuid.New()
 	sbxID := "pubsub-release"
 
-	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, 10)
+	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.True(t, reserved)
 
-	reserved, err = storage.Reserve(t.Context(), teamID, sbxID, 10)
+	reserved, err = storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.False(t, reserved)
 
 	waiter := startWaiter(t.Context(), storage, teamID, sbxID)
 	waitForParkedWaiters(t, counter, 1)
 
-	require.NoError(t, storage.Release(t.Context(), teamID, sbxID))
+	require.NoError(t, storage.Release(t.Context(), teamID, sbxID, testExecutionID))
 
 	outcome := requireOutcome(t, waiter)
 	require.Error(t, outcome.err)
@@ -151,11 +151,11 @@ func TestWaitForStart_FallbackTickerWhenPubSubMissed(t *testing.T) {
 	teamID := uuid.New()
 	sbxID := "pubsub-fallback"
 
-	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, 10)
+	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.True(t, reserved)
 
-	reserved, err = storage.Reserve(t.Context(), teamID, sbxID, 10)
+	reserved, err = storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.False(t, reserved)
 
@@ -164,8 +164,8 @@ func TestWaitForStart_FallbackTickerWhenPubSubMissed(t *testing.T) {
 	// the fallback ticker.
 	teamIDStr := teamID.String()
 	err = finishStartScript.Run(t.Context(), storage.redisClient,
-		[]string{getPendingSetKey(teamIDStr), getResultKey(teamIDStr, sbxID)},
-		sbxID, testResult, int(resultTTL.Seconds()),
+		[]string{getPendingSetKey(teamIDStr), getPendingOwnersKey(teamIDStr), getResultKey(teamIDStr, sbxID), getResultOwnerKey(teamIDStr, sbxID)},
+		sbxID, testResult, int(resultTTL.Seconds()), testExecutionID,
 	).Err()
 	require.NoError(t, err)
 
@@ -198,14 +198,14 @@ func TestWaitForStart_ResultLandedBeforeSubscribe(t *testing.T) {
 	teamID := uuid.New()
 	sbxID := "pubsub-race"
 
-	_, err := storage.Reserve(t.Context(), teamID, sbxID, 10)
+	_, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 
-	_, err = storage.Reserve(t.Context(), teamID, sbxID, 10)
+	_, err = storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 
 	// Finish BEFORE the waiter ever subscribes.
-	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testResult))
+	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testExecutionID, testResult))
 
 	ctx, cancel := context.WithTimeout(t.Context(), waitTimeout)
 	defer cancel()
@@ -224,10 +224,10 @@ func TestWaitForStart_ContextCancellation(t *testing.T) {
 	teamID := uuid.New()
 	sbxID := "pubsub-cancel"
 
-	_, err := storage.Reserve(t.Context(), teamID, sbxID, 10)
+	_, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 
-	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, 10)
+	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.False(t, reserved)
 
@@ -252,11 +252,11 @@ func TestWaitForStart_MultipleWaitersOnePublish(t *testing.T) {
 	sbxID := "pubsub-multi"
 	const numWaiters = 10
 
-	_, err := storage.Reserve(t.Context(), teamID, sbxID, 50)
+	_, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 50)
 	require.NoError(t, err)
 
 	for range numWaiters {
-		reserved, err := storage.Reserve(t.Context(), teamID, sbxID, 50)
+		reserved, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 50)
 		require.NoError(t, err)
 		require.False(t, reserved)
 	}
@@ -267,7 +267,7 @@ func TestWaitForStart_MultipleWaitersOnePublish(t *testing.T) {
 	}
 
 	waitForParkedWaiters(t, counter, numWaiters)
-	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testResult))
+	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testExecutionID, testResult))
 
 	for i, waiter := range waiters {
 		outcome := requireOutcome(t, waiter)
@@ -293,10 +293,10 @@ func TestWaitForStart_RedisOpsBounded(t *testing.T) {
 	teamID := uuid.New()
 	sbxID := "pubsub-bounded"
 
-	_, err := storage.Reserve(t.Context(), teamID, sbxID, 10)
+	_, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 
-	_, err = storage.Reserve(t.Context(), teamID, sbxID, 10)
+	_, err = storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 
 	waiterDone := make(chan error, 1)
@@ -309,7 +309,7 @@ func TestWaitForStart_RedisOpsBounded(t *testing.T) {
 	counter.Reset() // start counting from after the waiter has subscribed
 
 	time.Sleep(1500 * time.Millisecond)
-	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testResult))
+	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testExecutionID, testResult))
 
 	select {
 	case err := <-waiterDone:

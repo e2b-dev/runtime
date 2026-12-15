@@ -52,7 +52,7 @@ func TestServe(t *testing.T) {
 	// Watches, not Check polling: the result must not depend on the drain's length.
 	healthClient := healthv1.NewHealthClient(conn)
 	watches := map[string]healthv1.Health_WatchClient{}
-	for _, service := range []string{"", reservationServiceName, stateServiceName, nodeServiceName} {
+	for _, service := range []string{"", reservationServiceName, stateServiceName, nodeServiceName, sandboxtypes.ReservationOwnershipHealthService} {
 		watch, err := healthClient.Watch(callCtx, &healthv1.HealthCheckRequest{Service: service}, grpc.WaitForReady(true))
 		require.NoError(t, err)
 		response, err := watch.Recv()

@@ -123,12 +123,13 @@ func (x WaitForStartOutcome) Number() protoreflect.EnumNumber {
 }
 
 type ReserveRequest struct {
-	state                protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_TeamId    string                 `protobuf:"bytes,1,opt,name=team_id,json=teamId"`
-	xxx_hidden_SandboxId string                 `protobuf:"bytes,2,opt,name=sandbox_id,json=sandboxId"`
-	xxx_hidden_Limit     int64                  `protobuf:"varint,3,opt,name=limit"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	state                  protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_TeamId      string                 `protobuf:"bytes,1,opt,name=team_id,json=teamId"`
+	xxx_hidden_SandboxId   string                 `protobuf:"bytes,2,opt,name=sandbox_id,json=sandboxId"`
+	xxx_hidden_Limit       int64                  `protobuf:"varint,3,opt,name=limit"`
+	xxx_hidden_ExecutionId string                 `protobuf:"bytes,4,opt,name=execution_id,json=executionId"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *ReserveRequest) Reset() {
@@ -177,6 +178,13 @@ func (x *ReserveRequest) GetLimit() int64 {
 	return 0
 }
 
+func (x *ReserveRequest) GetExecutionId() string {
+	if x != nil {
+		return x.xxx_hidden_ExecutionId
+	}
+	return ""
+}
+
 func (x *ReserveRequest) SetTeamId(v string) {
 	x.xxx_hidden_TeamId = v
 }
@@ -189,6 +197,10 @@ func (x *ReserveRequest) SetLimit(v int64) {
 	x.xxx_hidden_Limit = v
 }
 
+func (x *ReserveRequest) SetExecutionId(v string) {
+	x.xxx_hidden_ExecutionId = v
+}
+
 type ReserveRequest_builder struct {
 	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
 
@@ -196,6 +208,8 @@ type ReserveRequest_builder struct {
 	SandboxId string
 	// Negative means no limit.
 	Limit int64
+	// The execution that will own the start if the server grants it.
+	ExecutionId string
 }
 
 func (b0 ReserveRequest_builder) Build() *ReserveRequest {
@@ -205,6 +219,7 @@ func (b0 ReserveRequest_builder) Build() *ReserveRequest {
 	x.xxx_hidden_TeamId = b.TeamId
 	x.xxx_hidden_SandboxId = b.SandboxId
 	x.xxx_hidden_Limit = b.Limit
+	x.xxx_hidden_ExecutionId = b.ExecutionId
 	return m0
 }
 
@@ -266,12 +281,13 @@ func (b0 ReserveResponse_builder) Build() *ReserveResponse {
 }
 
 type FinishStartRequest struct {
-	state                protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_TeamId    string                 `protobuf:"bytes,1,opt,name=team_id,json=teamId"`
-	xxx_hidden_SandboxId string                 `protobuf:"bytes,2,opt,name=sandbox_id,json=sandboxId"`
-	xxx_hidden_Result    []byte                 `protobuf:"bytes,3,opt,name=result"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	state                  protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_TeamId      string                 `protobuf:"bytes,1,opt,name=team_id,json=teamId"`
+	xxx_hidden_SandboxId   string                 `protobuf:"bytes,2,opt,name=sandbox_id,json=sandboxId"`
+	xxx_hidden_Result      []byte                 `protobuf:"bytes,3,opt,name=result"`
+	xxx_hidden_ExecutionId string                 `protobuf:"bytes,4,opt,name=execution_id,json=executionId"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *FinishStartRequest) Reset() {
@@ -320,6 +336,13 @@ func (x *FinishStartRequest) GetResult() []byte {
 	return nil
 }
 
+func (x *FinishStartRequest) GetExecutionId() string {
+	if x != nil {
+		return x.xxx_hidden_ExecutionId
+	}
+	return ""
+}
+
 func (x *FinishStartRequest) SetTeamId(v string) {
 	x.xxx_hidden_TeamId = v
 }
@@ -335,6 +358,10 @@ func (x *FinishStartRequest) SetResult(v []byte) {
 	x.xxx_hidden_Result = v
 }
 
+func (x *FinishStartRequest) SetExecutionId(v string) {
+	x.xxx_hidden_ExecutionId = v
+}
+
 type FinishStartRequest_builder struct {
 	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
 
@@ -342,6 +369,8 @@ type FinishStartRequest_builder struct {
 	SandboxId string
 	// Opaque to the service.
 	Result []byte
+	// The execution from Reserve. A late finish for another start does nothing.
+	ExecutionId string
 }
 
 func (b0 FinishStartRequest_builder) Build() *FinishStartRequest {
@@ -351,6 +380,7 @@ func (b0 FinishStartRequest_builder) Build() *FinishStartRequest {
 	x.xxx_hidden_TeamId = b.TeamId
 	x.xxx_hidden_SandboxId = b.SandboxId
 	x.xxx_hidden_Result = b.Result
+	x.xxx_hidden_ExecutionId = b.ExecutionId
 	return m0
 }
 
@@ -543,11 +573,12 @@ func (b0 WaitForStartResponse_builder) Build() *WaitForStartResponse {
 }
 
 type ReleaseRequest struct {
-	state                protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_TeamId    string                 `protobuf:"bytes,1,opt,name=team_id,json=teamId"`
-	xxx_hidden_SandboxId string                 `protobuf:"bytes,2,opt,name=sandbox_id,json=sandboxId"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	state                  protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_TeamId      string                 `protobuf:"bytes,1,opt,name=team_id,json=teamId"`
+	xxx_hidden_SandboxId   string                 `protobuf:"bytes,2,opt,name=sandbox_id,json=sandboxId"`
+	xxx_hidden_ExecutionId string                 `protobuf:"bytes,3,opt,name=execution_id,json=executionId"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *ReleaseRequest) Reset() {
@@ -589,6 +620,13 @@ func (x *ReleaseRequest) GetSandboxId() string {
 	return ""
 }
 
+func (x *ReleaseRequest) GetExecutionId() string {
+	if x != nil {
+		return x.xxx_hidden_ExecutionId
+	}
+	return ""
+}
+
 func (x *ReleaseRequest) SetTeamId(v string) {
 	x.xxx_hidden_TeamId = v
 }
@@ -597,11 +635,17 @@ func (x *ReleaseRequest) SetSandboxId(v string) {
 	x.xxx_hidden_SandboxId = v
 }
 
+func (x *ReleaseRequest) SetExecutionId(v string) {
+	x.xxx_hidden_ExecutionId = v
+}
+
 type ReleaseRequest_builder struct {
 	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
 
 	TeamId    string
 	SandboxId string
+	// Only this execution's pending start or result can be removed.
+	ExecutionId string
 }
 
 func (b0 ReleaseRequest_builder) Build() *ReleaseRequest {
@@ -610,6 +654,7 @@ func (b0 ReleaseRequest_builder) Build() *ReleaseRequest {
 	_, _ = b, x
 	x.xxx_hidden_TeamId = b.TeamId
 	x.xxx_hidden_SandboxId = b.SandboxId
+	x.xxx_hidden_ExecutionId = b.ExecutionId
 	return m0
 }
 
@@ -930,21 +975,23 @@ var File_e2b_scheduling_reservation_v1_reservation_proto protoreflect.FileDescri
 
 const file_e2b_scheduling_reservation_v1_reservation_proto_rawDesc = "" +
 	"\n" +
-	"/e2b/scheduling/reservation/v1/reservation.proto\x12\x1de2b.scheduling.reservation.v1\x1a\x1bbuf/validate/validate.proto\"y\n" +
+	"/e2b/scheduling/reservation/v1/reservation.proto\x12\x1de2b.scheduling.reservation.v1\x1a\x1bbuf/validate/validate.proto\"\x9c\x01\n" +
 	"\x0eReserveRequest\x12!\n" +
 	"\ateam_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x06teamId\x12.\n" +
 	"\n" +
 	"sandbox_id\x18\x02 \x01(\tB\x0f\xbaH\fr\n" +
 	"2\b^[^{}]+$R\tsandboxId\x12\x14\n" +
-	"\x05limit\x18\x03 \x01(\x03R\x05limit\"Z\n" +
+	"\x05limit\x18\x03 \x01(\x03R\x05limit\x12!\n" +
+	"\fexecution_id\x18\x04 \x01(\tR\vexecutionId\"Z\n" +
 	"\x0fReserveResponse\x12G\n" +
-	"\aoutcome\x18\x01 \x01(\x0e2-.e2b.scheduling.reservation.v1.ReserveOutcomeR\aoutcome\"\x7f\n" +
+	"\aoutcome\x18\x01 \x01(\x0e2-.e2b.scheduling.reservation.v1.ReserveOutcomeR\aoutcome\"\xa2\x01\n" +
 	"\x12FinishStartRequest\x12!\n" +
 	"\ateam_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x06teamId\x12.\n" +
 	"\n" +
 	"sandbox_id\x18\x02 \x01(\tB\x0f\xbaH\fr\n" +
 	"2\b^[^{}]+$R\tsandboxId\x12\x16\n" +
-	"\x06result\x18\x03 \x01(\fR\x06result\"\x15\n" +
+	"\x06result\x18\x03 \x01(\fR\x06result\x12!\n" +
+	"\fexecution_id\x18\x04 \x01(\tR\vexecutionId\"\x15\n" +
 	"\x13FinishStartResponse\"h\n" +
 	"\x13WaitForStartRequest\x12!\n" +
 	"\ateam_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x06teamId\x12.\n" +
@@ -953,12 +1000,13 @@ const file_e2b_scheduling_reservation_v1_reservation_proto_rawDesc = "" +
 	"2\b^[^{}]+$R\tsandboxId\"|\n" +
 	"\x14WaitForStartResponse\x12L\n" +
 	"\aoutcome\x18\x01 \x01(\x0e22.e2b.scheduling.reservation.v1.WaitForStartOutcomeR\aoutcome\x12\x16\n" +
-	"\x06result\x18\x02 \x01(\fR\x06result\"c\n" +
+	"\x06result\x18\x02 \x01(\fR\x06result\"\x86\x01\n" +
 	"\x0eReleaseRequest\x12!\n" +
 	"\ateam_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x06teamId\x12.\n" +
 	"\n" +
 	"sandbox_id\x18\x02 \x01(\tB\x0f\xbaH\fr\n" +
-	"2\b^[^{}]+$R\tsandboxId\"\x11\n" +
+	"2\b^[^{}]+$R\tsandboxId\x12!\n" +
+	"\fexecution_id\x18\x03 \x01(\tR\vexecutionId\"\x11\n" +
 	"\x0fReleaseResponse\"e\n" +
 	"\x10ClaimKillRequest\x12!\n" +
 	"\ateam_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x06teamId\x12.\n" +

@@ -242,6 +242,7 @@ func newServer(tel *telemetry.Client, tlsConfig mtls.ServerConfig, reservations 
 	healthServer := health.NewServer()
 	healthv1.RegisterHealthServer(grpcServer, healthServer)
 	healthServer.SetServingStatus(reservationpb.ReservationService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
+	healthServer.SetServingStatus(sandboxtypes.ReservationOwnershipHealthService, healthv1.HealthCheckResponse_SERVING)
 	healthServer.SetServingStatus(statepb.StateService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
 	healthServer.SetServingStatus(nodepb.NodeService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
 

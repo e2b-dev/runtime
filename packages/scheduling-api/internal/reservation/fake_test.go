@@ -44,13 +44,13 @@ func (f *fakeStorage) callCount() int {
 	return f.calls
 }
 
-func (f *fakeStorage) Reserve(context.Context, uuid.UUID, string, int) (bool, error) {
+func (f *fakeStorage) Reserve(context.Context, uuid.UUID, string, string, int) (bool, error) {
 	f.call()
 
 	return f.reserved, f.err
 }
 
-func (f *fakeStorage) FinishStart(context.Context, uuid.UUID, string, []byte) error {
+func (f *fakeStorage) FinishStart(context.Context, uuid.UUID, string, string, []byte) error {
 	f.call()
 
 	return f.err
@@ -65,7 +65,7 @@ func (f *fakeStorage) WaitForStart(ctx context.Context, _ uuid.UUID, _ string) (
 	return nil, f.err
 }
 
-func (f *fakeStorage) Release(context.Context, uuid.UUID, string) error {
+func (f *fakeStorage) Release(context.Context, uuid.UUID, string, string) error {
 	f.call()
 
 	return f.err

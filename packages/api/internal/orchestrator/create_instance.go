@@ -411,7 +411,7 @@ func (o *Orchestrator) CreateSandbox(
 		reservedAt = time.Now()
 		var waitForStart func(context.Context) (sandbox.Sandbox, error)
 		var reserveErr *api.APIError
-		finishStart, waitForStart, reserveErr = o.reserveStart(ctx, team, sandboxID, int(totalConcurrentInstances))
+		finishStart, waitForStart, reserveErr = o.reserveStart(ctx, team, sandboxID, executionID, int(totalConcurrentInstances))
 		if reserveErr != nil {
 			return sandbox.Sandbox{}, reserveErr
 		}

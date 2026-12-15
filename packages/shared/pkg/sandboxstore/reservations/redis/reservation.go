@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 	storage_redis "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/storage/redis"
 )
@@ -21,7 +22,7 @@ const (
 	fallbackPollInterval = 1 * time.Second
 
 	// StaleTTL is the maximum age of a pending entry before it is considered stale
-	// and cleaned up. This handles the case where an API instance crashes mid-creation.
+	// and can be replaced. This handles an API instance crashing mid-creation.
 	// 90 seconds is well beyond any realistic sandbox creation time.
 	StaleTTL = 90 * time.Second
 
@@ -30,10 +31,10 @@ const (
 	KillClaimTTL = 30 * time.Second
 )
 
-// ReapableAt is the earliest instant another reserver can purge a pending
-// entry reserved at reservedAt: the entry's score and the purge cutoff are
-// whole seconds and the purge is inclusive. Work that runs on for a caller
-// that left (a resume create and its bookkeeping) must end before it.
+// ReapableAt is the earliest instant another reserver can replace a pending
+// entry reserved at reservedAt: the score and the inclusive stale cutoff are
+// whole seconds. Work that runs on for a caller that left (a resume create
+// and its bookkeeping) must end before it.
 func ReapableAt(reservedAt time.Time) time.Time {
 	return reservedAt.Truncate(time.Second).Add(StaleTTL)
 }
@@ -63,20 +64,20 @@ func NewReservationStorage(redisClient redis.UniversalClient, notifier Notifier)
 	}
 }
 
-func (s *ReservationStorage) Reserve(ctx context.Context, teamID uuid.UUID, sandboxID string, limit int) (bool, error) {
+func (s *ReservationStorage) Reserve(ctx context.Context, teamID uuid.UUID, sandboxID, executionID string, limit int) (bool, error) {
 	teamIDStr := teamID.String()
 	storageIndexKey := getStorageIndexKey(teamIDStr)
 	pendingSetKey := getPendingSetKey(teamIDStr)
 	resultKeyStr := getResultKey(teamIDStr, sandboxID)
 
-	now := float64(time.Now().Unix())
-	staleCutoff := float64(time.Now().Add(-StaleTTL).Unix())
+	now := time.Now()
+	staleCutoffSec := now.Add(-StaleTTL).Unix()
 
 	killClaimKey := getKillClaimKey(teamIDStr, sandboxID)
 
 	result, err := storage_redis.RunScript(ctx, s.redisClient, "reserve", reserveScript,
-		[]string{storageIndexKey, pendingSetKey, resultKeyStr, killClaimKey},
-		sandboxID, limit, now, staleCutoff,
+		[]string{storageIndexKey, pendingSetKey, getPendingOwnersKey(teamIDStr), killClaimKey, resultKeyStr, getResultOwnerKey(teamIDStr, sandboxID)},
+		sandboxID, limit, now.Unix(), staleCutoffSec, executionID, int(resultTTL.Seconds()),
 	).Int()
 	if err != nil {
 		return false, fmt.Errorf("failed to run reserve script: %w", err)
@@ -111,12 +112,12 @@ func (s *ReservationStorage) ClaimKill(ctx context.Context, teamID uuid.UUID, sa
 	storageIndexKey := getStorageIndexKey(teamIDStr)
 	pendingSetKey := getPendingSetKey(teamIDStr)
 	killClaimKey := getKillClaimKey(teamIDStr, sandboxID)
-	staleCutoff := float64(time.Now().Add(-StaleTTL).Unix())
+	staleCutoffSec := time.Now().Add(-StaleTTL).Unix()
 	claimID = uuid.NewString()
 
 	result, err := storage_redis.RunScript(ctx, s.redisClient, "claim_kill", claimKillScript,
-		[]string{storageIndexKey, pendingSetKey, killClaimKey},
-		sandboxID, int(KillClaimTTL.Seconds()), staleCutoff, claimID,
+		[]string{storageIndexKey, pendingSetKey, getPendingOwnersKey(teamIDStr), killClaimKey},
+		sandboxID, int(KillClaimTTL.Seconds()), staleCutoffSec, claimID, int(resultTTL.Seconds()),
 	).Int()
 	if err != nil {
 		return "", false, fmt.Errorf("failed to run claim-kill script: %w", err)
@@ -142,17 +143,23 @@ func (s *ReservationStorage) ReleaseKillClaim(ctx context.Context, teamID uuid.U
 	return nil
 }
 
-func (s *ReservationStorage) Release(ctx context.Context, teamID uuid.UUID, sandboxID string) error {
+func (s *ReservationStorage) Release(ctx context.Context, teamID uuid.UUID, sandboxID, executionID string) error {
 	teamIDStr := teamID.String()
 	pendingSetKey := getPendingSetKey(teamIDStr)
 	resultKeyStr := getResultKey(teamIDStr, sandboxID)
 
-	err := storage_redis.RunScript(ctx, s.redisClient, "release", releaseScript,
-		[]string{pendingSetKey, resultKeyStr},
-		sandboxID,
-	).Err()
+	released, err := storage_redis.RunScript(ctx, s.redisClient, "release", releaseScript,
+		[]string{pendingSetKey, getPendingOwnersKey(teamIDStr), resultKeyStr, getResultOwnerKey(teamIDStr, sandboxID)},
+		sandboxID, executionID,
+	).Int()
 	if err != nil {
 		return fmt.Errorf("failed to run release script: %w", err)
+	}
+
+	if released == 0 {
+		logger.L().Debug(ctx, "Ignored sandbox reservation release", logger.WithTeamID(teamIDStr), logger.WithSandboxID(sandboxID), logger.WithExecutionID(executionID))
+
+		return nil
 	}
 
 	// Wake any in-process waiter so it checks the pending set immediately.
@@ -161,19 +168,25 @@ func (s *ReservationStorage) Release(ctx context.Context, teamID uuid.UUID, sand
 	return nil
 }
 
-func (s *ReservationStorage) FinishStart(ctx context.Context, teamID uuid.UUID, sandboxID string, result []byte) error {
+func (s *ReservationStorage) FinishStart(ctx context.Context, teamID uuid.UUID, sandboxID, executionID string, result []byte) error {
 	teamIDStr := teamID.String()
 	pendingSetKey := getPendingSetKey(teamIDStr)
 	resultKeyStr := getResultKey(teamIDStr, sandboxID)
 	routingKey := getReservationRoutingKey(teamIDStr, sandboxID)
 
 	ttlSeconds := int(resultTTL.Seconds())
-	err := storage_redis.RunScript(ctx, s.redisClient, "finish_start", finishStartScript,
-		[]string{pendingSetKey, resultKeyStr},
-		sandboxID, result, ttlSeconds,
-	).Err()
+	finished, err := storage_redis.RunScript(ctx, s.redisClient, "finish_start", finishStartScript,
+		[]string{pendingSetKey, getPendingOwnersKey(teamIDStr), resultKeyStr, getResultOwnerKey(teamIDStr, sandboxID)},
+		sandboxID, result, ttlSeconds, executionID,
+	).Int()
 	if err != nil {
 		return fmt.Errorf("failed to run finish-start script: %w", err)
+	}
+
+	if finished == 0 {
+		logger.L().Debug(ctx, "Ignored sandbox reservation completion", logger.WithTeamID(teamIDStr), logger.WithSandboxID(sandboxID), logger.WithExecutionID(executionID))
+
+		return nil
 	}
 
 	// Wake any in-process waiter immediately. Drop-tolerant: the

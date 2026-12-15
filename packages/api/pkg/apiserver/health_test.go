@@ -40,13 +40,14 @@ func healthClient(t *testing.T, addr string) healthv1.HealthClient {
 	return healthv1.NewHealthClient(conn)
 }
 
-func readiness(t *testing.T, health healthv1.HealthClient) healthv1.HealthCheckResponse_ServingStatus {
+func assertReadiness(t *testing.T, health healthv1.HealthClient, want healthv1.HealthCheckResponse_ServingStatus) {
 	t.Helper()
 
-	resp, err := health.Check(t.Context(), &healthv1.HealthCheckRequest{Service: internalReadinessService})
-	require.NoError(t, err)
-
-	return resp.GetStatus()
+	for _, service := range []string{internalReadinessService, "sandbox.reservation-ownership.v1"} {
+		resp, err := health.Check(t.Context(), &healthv1.HealthCheckRequest{Service: service})
+		require.NoError(t, err, service)
+		assert.Equal(t, want, resp.GetStatus(), service)
+	}
 }
 
 func TestInternalHealthReadinessFollowsStartupAndDrain(t *testing.T) {
@@ -55,7 +56,7 @@ func TestInternalHealthReadinessFollowsStartupAndDrain(t *testing.T) {
 	_, internalHealth, addr := startInternalHealth(t)
 	health := healthClient(t, addr)
 
-	assert.Equal(t, healthv1.HealthCheckResponse_NOT_SERVING, readiness(t, health))
+	assertReadiness(t, health, healthv1.HealthCheckResponse_NOT_SERVING)
 
 	balanced, err := e2bgrpc.NewReadinessBalancedClient(addr, insecure.NewCredentials(), internalReadinessService, "api")
 	require.NoError(t, err)
@@ -65,13 +66,13 @@ func TestInternalHealthReadinessFollowsStartupAndDrain(t *testing.T) {
 	require.Equal(t, codes.Unavailable, status.Code(err), "the readiness-balanced client must not route before startup finishes")
 
 	internalHealth.SetReady()
-	assert.Equal(t, healthv1.HealthCheckResponse_SERVING, readiness(t, health))
+	assertReadiness(t, health, healthv1.HealthCheckResponse_SERVING)
 	_, err = balancedHealth.Check(t.Context(), &healthv1.HealthCheckRequest{}, grpc.WaitForReady(true))
 	require.NoError(t, err, "the readiness-balanced client must route to a ready replica")
 
 	internalHealth.Shutdown()
 	internalHealth.SetReady()
-	assert.Equal(t, healthv1.HealthCheckResponse_NOT_SERVING, readiness(t, health), "readiness must not reopen after the drain begins")
+	assertReadiness(t, health, healthv1.HealthCheckResponse_NOT_SERVING)
 	assert.Eventually(t, func() bool {
 		_, err := balancedHealth.Check(t.Context(), &healthv1.HealthCheckRequest{})
 

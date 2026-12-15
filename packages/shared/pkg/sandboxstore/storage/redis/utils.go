@@ -35,6 +35,9 @@ var (
 	// store's keys; Start writes it when absent, and warns, since a release
 	// older than the scheme kills sandbox-form records' sandboxes as orphans.
 	SchemeMarkerKey = redis_utils.CreateKey(sandboxKeyPrefix, "scheme", "min-release")
+
+	// The storage scheme predates execution ownership and cannot certify the writer upgrade.
+	ReservationOwnershipKey = redis_utils.CreateKey(sandboxKeyPrefix, "scheme", "reservation-ownership", "v1")
 )
 
 func buildExpirationBucketKeys() [globalExpirationBuckets]string {

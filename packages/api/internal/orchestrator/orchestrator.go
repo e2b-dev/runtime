@@ -172,6 +172,12 @@ func New(
 	schedulingConn *grpc.ClientConn,
 	enrichEgress EgressEnricher,
 ) (*Orchestrator, error) {
+	// A restarted API must know whether to tag its very first reservation.
+	ownershipEnabled, err := reservationOwnershipEnabled(ctx, redisClient)
+	if err != nil {
+		return nil, fmt.Errorf("read reservation ownership marker: %w", err)
+	}
+
 	analyticsInstance, err := analyticscollector.NewAnalytics(
 		config.AnalyticsCollectorHost,
 		config.AnalyticsCollectorAPIToken,
@@ -250,8 +256,12 @@ func New(
 		localClusterOwnsOrchestrators: skipNomadSync,
 	}
 
-	var storeOpts []sandbox.Option
+	var ownership atomic.Bool
+	ownership.Store(ownershipEnabled)
+	var schedulerTarget string
+	storeOpts := []sandbox.Option{sandbox.WithReservationOwnership(ownership.Load)}
 	if schedulingConn != nil {
+		schedulerTarget = schedulingConn.CanonicalTarget()
 		storeOpts = append(storeOpts, sandbox.WithRemoteBackend(remote.NewStorage(schedulingConn), remote.NewReservationStorage(schedulingConn), featureFlags))
 	}
 	o.sandboxStore = sandbox.NewStore(
@@ -281,6 +291,20 @@ func New(
 	o.sandboxEvictor = sandboxEvictor
 	backgroundCtx, stopBackground := context.WithCancel(ctx)
 	o.stopBackground = stopBackground
+	if !ownershipEnabled {
+		o.background.Go(func() {
+			if err := waitForReservationWriters(backgroundCtx, redisClient, config.PodNamespace, podName, schedulerTarget); err != nil {
+				if backgroundCtx.Err() == nil {
+					logger.L().Warn(backgroundCtx, "Keeping reservation ownership disabled", zap.Error(err))
+				}
+
+				return
+			}
+
+			ownership.Store(true)
+			logger.L().Info(backgroundCtx, "Enabled reservation ownership")
+		})
+	}
 	o.background.Go(func() {
 		readers.Start(backgroundCtx)
 		defer readers.Stop(backgroundCtx)

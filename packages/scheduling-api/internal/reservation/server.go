@@ -39,7 +39,7 @@ func (s *Server) Reserve(ctx context.Context, req *reservationpb.ReserveRequest)
 		return nil, err
 	}
 
-	reserved, err := s.reservations.Reserve(ctx, teamID, req.GetSandboxId(), int(req.GetLimit()))
+	reserved, err := s.reservations.Reserve(ctx, teamID, req.GetSandboxId(), req.GetExecutionId(), int(req.GetLimit()))
 
 	var outcome reservationpb.ReserveOutcome
 	switch {
@@ -67,7 +67,7 @@ func (s *Server) FinishStart(ctx context.Context, req *reservationpb.FinishStart
 		return nil, err
 	}
 
-	if err := s.reservations.FinishStart(ctx, teamID, req.GetSandboxId(), req.GetResult()); err != nil {
+	if err := s.reservations.FinishStart(ctx, teamID, req.GetSandboxId(), req.GetExecutionId(), req.GetResult()); err != nil {
 		return nil, storeError(ctx, err, teamID, req.GetSandboxId())
 	}
 
@@ -113,7 +113,7 @@ func (s *Server) Release(ctx context.Context, req *reservationpb.ReleaseRequest)
 		return nil, err
 	}
 
-	if err := s.reservations.Release(ctx, teamID, req.GetSandboxId()); err != nil {
+	if err := s.reservations.Release(ctx, teamID, req.GetSandboxId(), req.GetExecutionId()); err != nil {
 		return nil, storeError(ctx, err, teamID, req.GetSandboxId())
 	}
 

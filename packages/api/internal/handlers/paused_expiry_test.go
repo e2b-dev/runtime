@@ -117,7 +117,7 @@ func (f expiryFixture) run(t *testing.T, sandboxID string) {
 func (f expiryFixture) resumeBlocked(t *testing.T, sandboxID string) bool {
 	t.Helper()
 
-	_, _, err := f.store.Reserve(t.Context(), f.teamID, sandboxID, -1)
+	_, _, err := f.store.Reserve(t.Context(), f.teamID, sandboxID, uuid.NewString(), -1)
 	if err != nil {
 		require.ErrorIs(t, err, sandbox.ErrSandboxKilled)
 
