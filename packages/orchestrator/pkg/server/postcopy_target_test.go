@@ -21,23 +21,33 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/metrics"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	blockmetrics "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block/metrics"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/cgroup"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
 	sbxtemplate "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	templatemocks "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/mocks"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/peerclient"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	orchestratormocks "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator/mocks"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
+	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 // copyDiff is a payload's diff that records what is sliced from it. It
@@ -231,6 +241,269 @@ func TestFailedInstallIsNotRestored(t *testing.T) {
 		})
 	}
 }
+
+func TestPostCopyRestorePrefetchesAfterHugePageRetry(t *testing.T) {
+	t.Parallel()
+	for source, capMiB := range map[string]int{"init": 0, "both": 250} {
+		t.Run(source, func(t *testing.T) {
+			t.Parallel()
+			checkPostCopyPrefetch(t, source, capMiB)
+		})
+	}
+}
+
+func checkPostCopyPrefetch(t *testing.T, source string, capMiB int) {
+	t.Helper()
+	want := postCopyMeasurements(t, source)
+	short, free := pool(5120, 4000, 100), pool(5120, 0, 0)
+	td := ldtestdata.DataSource()
+	td.Update(td.Flag(featureflags.CreateHugePageAdmissionFlag.Key()).VariationForAll(true))
+	td.Update(td.Flag(featureflags.MigrationCheckpointPrefetchMaxMiBFlag.Key()).ValueForAll(ldvalue.Int(capMiB)))
+	flags, err := featureflags.NewClientWithDatasource(td)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
+	s := duplicateCreateTestServer()
+	s.featureFlags = flags
+	s.hugePages = &hugePageAdmission{}
+	s.buildDisk = &buildDisk{available: func() (int64, error) { return 1 << 40, nil }}
+	parent := uuid.New()
+	persistence, store := localStorage(t)
+	store(storage.Paths{BuildID: parent.String()}.Memfile(), make([]byte, header.PageSize))
+	s.persistence = persistence
+	builder := cfg.BuilderConfig{
+		DefaultCacheDir: t.TempDir(),
+		StorageConfig: storage.Config{
+			SandboxCacheDir: t.TempDir(), TemplateCacheDir: t.TempDir(),
+		},
+	}
+	blockMetrics, err := blockmetrics.NewMetrics(noop.NewMeterProvider())
+	require.NoError(t, err)
+	s.templateCache, err = sbxtemplate.NewCache(cfg.Config{BuilderConfig: builder}, s.featureFlags, persistence, blockMetrics, peerclient.NopResolver())
+	require.NoError(t, err)
+
+	synctest.Test(t, func(t *testing.T) {
+		s.shutdownCtx = t.Context()
+		buildID := uuid.New()
+		peer := prefetchCheckpointPeer(t, buildID, parent, source == "both")
+		s.checkpointPeers = prefetchCheckpointResolver{Resolver: peerclient.NopResolver(), peer: peer}
+		stopBeforeBoot := errors.New("stop before Firecracker")
+		plane := &prefetchRestorePlane{rootfsRequested: make(chan struct{}), finish: make(chan struct{}), err: stopBeforeBoot}
+		s.sandboxFactory = sandbox.NewFactory(t.Context(), builder, prefetchRestoreSlots{}, nil, s.featureFlags, nil,
+			cgroup.NewNoopManager(), nil, nil, s.sandboxFactory.Sandboxes).WithDataPlane(plane)
+
+		stopping := drainTestSandbox(t, "stopping")
+		stopping.Config.HugePages = true
+		sandboxes := s.sandboxFactory.Sandboxes
+		require.NoError(t, sandboxes.MarkRunning(t.Context(), stopping))
+		require.True(t, sandboxes.MarkStopping(t.Context(), stopping.Runtime.SandboxID, stopping.LifecycleID))
+		s.hugePages.read = func(ctx context.Context) (*metrics.MemoryMetrics, error) {
+			if short.reads.Load() == 0 {
+				sandboxes.MarkStopped(ctx, stopping)
+
+				return short.read(ctx)
+			}
+
+			return free.read(ctx)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		restored := make(chan error, 1)
+		go func() {
+			api := &orchestrator.SandboxConfig{SandboxId: "destination", RamMb: 4096, Vcpu: 1}
+			started := time.Now()
+			_, _, err := s.RestorePostCopy(ctx, api, buildID.String(), "migrate", started, started.Add(time.Hour))
+			restored <- err
+		}()
+		select {
+		case <-plane.rootfsRequested:
+		case err := <-restored:
+			require.Failf(t, "restore stopped before requesting rootfs", "%v", err)
+		}
+		synctest.Wait()
+		assert.EqualValues(t, 1, short.reads.Load(), "the first attempt was short of hugepages")
+		assert.EqualValues(t, 1, free.reads.Load(), "the next attempt found free hugepages")
+
+		// With prefetch, the demand joins a 10 ms stream already 7 ms old.
+		// With an empty init map and zero cap, the demand starts that stream.
+		time.Sleep(7 * time.Millisecond)
+		buf := make([]byte, header.PageSize)
+		_, err := plane.memfile.ReadAt(ctx, buf, 0)
+		require.NoError(t, err)
+		_, err = plane.memfile.ReadAt(ctx, buf, 0)
+		require.NoError(t, err) // A cache hit must not add a second wait.
+		close(plane.finish)
+		require.ErrorIs(t, <-restored, stopBeforeBoot)
+		synctest.Wait() // Let the destination report the stopped restore to the source.
+	})
+
+	want.attempts++
+	want.bytes += header.PageSize
+	want.waits++
+	if source == "both" {
+		want.fetched++
+		want.waitMS += 3
+	} else {
+		want.waitMS += 10
+	}
+	assert.Equal(t, want, postCopyMeasurements(t, source))
+}
+
+type postCopyMetrics struct {
+	attempts, bytes, fetched int64
+	waits                    uint64
+	waitMS                   float64
+}
+
+func postCopyMeasurements(t *testing.T, source string) postCopyMetrics {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, testMetricReader.Collect(t.Context(), &rm))
+	var result postCopyMetrics
+	for _, scope := range rm.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			switch data := m.Data.(type) {
+			case metricdata.Histogram[float64]:
+				if m.Name != "orchestrator.migration.checkpoint.demand_wait" {
+					continue
+				}
+				for _, dp := range data.DataPoints {
+					if policy, ok := dp.Attributes.Value("prefetch_source"); ok && policy.AsString() == source {
+						result.waits += dp.Count
+						result.waitMS += dp.Sum
+					}
+				}
+			case metricdata.Sum[int64]:
+				for _, dp := range data.DataPoints {
+					if policy, ok := dp.Attributes.Value("prefetch_source"); !ok || policy.AsString() != source {
+						continue
+					}
+					switch m.Name {
+					case "orchestrator.migration.checkpoint.restore_attempts":
+						result.attempts += dp.Value
+					case "orchestrator.migration.checkpoint.read_bytes":
+						result.bytes += dp.Value
+					case "orchestrator.sandbox.uffd.prefetch.pages":
+						postCopy, _ := dp.Attributes.Value("post_copy")
+						stage, _ := dp.Attributes.Value("stage")
+						if postCopy.AsBool() && stage.AsString() == "fetched" {
+							result.fetched += dp.Value
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return result
+}
+
+// The checkpoint has one dirty memory page and no init prefetch map.
+func prefetchCheckpointPeer(t *testing.T, buildID, parent uuid.UUID, background bool) *orchestratormocks.MockChunkServiceClient {
+	t.Helper()
+	peer := orchestratormocks.NewMockChunkServiceClient(t)
+	memfile, err := header.NewHeader(&header.Metadata{
+		Version: header.MetadataVersionV5, BuildId: buildID, BaseBuildId: parent,
+		Size: 2 * header.PageSize, BlockSize: header.PageSize, Generation: 2,
+	}, []header.BuildMap{
+		{Length: header.PageSize, BuildId: buildID},
+		{Offset: header.PageSize, Length: header.PageSize, BuildId: parent},
+	})
+	require.NoError(t, err)
+	memfile.SetBuild(parent, header.BuildData{Size: header.PageSize})
+	memfileHeader, err := header.SerializeHeader(memfile)
+	require.NoError(t, err)
+	rootfsHeader, err := header.SerializeHeader(parentsHeader(t, uuid.Nil))
+	require.NoError(t, err)
+	for name, data := range map[string][]byte{
+		storage.MemfileName + storage.HeaderSuffix: memfileHeader,
+		storage.RootfsName + storage.HeaderSuffix:  rootfsHeader,
+		storage.SnapfileName:                       []byte("unused snapshot"),
+		storage.MetadataName:                       []byte(`{"version":1}`),
+	} {
+		stream := orchestratormocks.NewMockChunkService_GetBuildBlobClient(t)
+		stream.EXPECT().Recv().Return(&orchestrator.GetBuildBlobResponse{Data: data}, nil).Once()
+		stream.EXPECT().Recv().Return(nil, io.EOF).Once()
+		peer.EXPECT().GetBuildBlob(mock.Anything, &orchestrator.GetBuildBlobRequest{BuildId: buildID.String(), Name: name}).Return(stream, nil).Once()
+	}
+	for name, size := range map[string]int64{storage.MemfileName: header.PageSize, storage.RootfsName: 0} {
+		peer.EXPECT().GetBuildFileSize(mock.Anything, &orchestrator.GetBuildFileSizeRequest{BuildId: buildID.String(), Name: name}).
+			Return(&orchestrator.GetBuildFileSizeResponse{TotalSize: size}, nil)
+	}
+	stream := orchestratormocks.NewMockChunkService_ReadAtBuildSeekableClient(t)
+	stream.EXPECT().Recv().Run(func() { time.Sleep(10 * time.Millisecond) }).
+		Return(&orchestrator.ReadAtBuildSeekableResponse{Data: make([]byte, header.PageSize)}, nil).Once()
+	stream.EXPECT().Recv().Return(nil, io.EOF).Once()
+	peer.EXPECT().ReadAtBuildSeekable(mock.Anything, &orchestrator.ReadAtBuildSeekableRequest{
+		BuildId: buildID.String(), Name: storage.MemfileName, Length: header.PageSize, Background: background,
+	}).Return(stream, nil).Once()
+	peer.EXPECT().ConfirmCheckpointCopied(mock.Anything, &orchestrator.ConfirmCheckpointCopiedRequest{
+		BuildId: buildID.String(), ExecutionStopped: true,
+	}).Return(&orchestrator.ConfirmCheckpointCopiedResponse{}, nil).Once()
+
+	return peer
+}
+
+type prefetchCheckpointResolver struct {
+	peerclient.Resolver
+
+	peer orchestrator.ChunkServiceClient
+}
+
+func (r prefetchCheckpointResolver) Checkpoint(context.Context, string) (orchestrator.ChunkServiceClient, error) {
+	return r.peer, nil
+}
+
+type prefetchRestoreSlots struct{ network.PoolInterface }
+
+func (prefetchRestoreSlots) Get(context.Context, *orchestrator.SandboxNetworkConfig, sandboxtypes.EgressClass) (*network.Slot, error) {
+	return &network.Slot{}, nil
+}
+
+func (prefetchRestoreSlots) ReturnAsync(context.Context, *network.Slot, network.ReleaseNotify, time.Duration) error {
+	return nil
+}
+
+type prefetchRestorePlane struct {
+	memfile         block.ReadonlyDevice
+	rootfsRequested chan struct{}
+	finish          chan struct{}
+	err             error
+}
+
+func (p *prefetchRestorePlane) ForSandbox(context.Context, sandbox.SandboxDataPlaneRequest) (sandbox.SandboxDataPlane, error) {
+	return p, nil
+}
+
+func (p *prefetchRestorePlane) Rootfs(ctx context.Context, _ block.ReadonlyDevice) (rootfs.Provider, bool, error) {
+	close(p.rootfsRequested)
+	select {
+	case <-p.finish:
+		return nil, false, p.err
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+}
+
+func (p *prefetchRestorePlane) Memory(_ context.Context, memfile block.ReadonlyDevice) (uffd.Handler, error) {
+	p.memfile = memfile
+	exit := utils.NewErrorOnce()
+	_ = exit.SetSuccess()
+
+	return prefetchRestoreMemory{exit: exit}, nil
+}
+
+func (*prefetchRestorePlane) Close(context.Context) error { return nil }
+
+type prefetchRestoreMemory struct {
+	uffd.Handler
+
+	exit *utils.ErrorOnce
+}
+
+func (prefetchRestoreMemory) SetMemfdUnusedTail(int64)    {}
+func (prefetchRestoreMemory) Start(context.Context) error { return nil }
+func (prefetchRestoreMemory) Stop() error                 { return nil }
+func (m prefetchRestoreMemory) Exit() *utils.ErrorOnce    { return m.exit }
 
 func TestReceiptDeliveryEndsWithTheWorker(t *testing.T) {
 	t.Parallel()

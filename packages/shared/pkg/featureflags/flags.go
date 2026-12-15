@@ -995,7 +995,7 @@ var (
 	MemoryPrefetchCoalesceMaxMB = NewIntFlag("memory-prefetch-coalesce-max-mb", 0)
 
 	// ResumePrefetchSourceFlag selects which trace the resume prefetcher
-	// replays:
+	// replays outside post-copy migration restores:
 	//   "init"     — only the build-time / harvested read-hot init trace
 	//                (meta.Prefetch.Memory), prefaulted. Preserves today's
 	//                behavior, so this is the default and a no-op-equivalent.
@@ -1005,17 +1005,22 @@ var (
 	//   "both"     — init first (prefaulted), then last-cycle (fetch-only) behind
 	//                a barrier, so the large last-cycle fetch stays off the
 	//                resume-critical path.
-	//   "off"      — kill switch, no resume prefetch.
+	//   "off"      — no prefetch on these restores.
 	// Unknown values fall back to "init".
 	ResumePrefetchSourceFlag = NewStringFlag("resume-prefetch-source", "init")
 
 	// ResumeLastCyclePrefetchMaxMiBFlag caps how much of the last-cycle diff a single
-	// resume prefetches, in MiB. -1 (the default, negative = no limit per the
-	// codebase convention) is uncapped; the recorded diff is small by
-	// construction, so this exists to throttle the heavy-churn tail against the
-	// shared object-store pool without a redeploy. A non-negative N keeps the
-	// first N MiB of blocks in offset order and leaves the rest to demand-fault.
+	// ordinary resume prefetches, in MiB. Negative values (default -1) are
+	// uncapped. A non-negative N keeps the first N MiB of blocks in offset order
+	// and leaves the rest to demand-fault, limiting speculative reads from the
+	// shared object-store pool.
 	ResumeLastCyclePrefetchMaxMiBFlag = NewIntFlag("resume-last-cycle-prefetch-max-mib", -1)
+
+	// MigrationCheckpointPrefetchMaxMiBFlag caps fetch-only prefetch of changed
+	// checkpoint pages per post-copy migration restore. Positive values keep the
+	// first N MiB of blocks in offset order. Zero and negative values select init
+	// prefetch alone. The fallback is 250 MiB.
+	MigrationCheckpointPrefetchMaxMiBFlag = NewIntFlag("migration-checkpoint-prefetch-max-mib", 250)
 
 	// PauseResumePrefetchHarvestFlag makes the orchestrator, after a pause
 	// snapshot or an in-place checkpoint is durable, run a throwaway warm resume

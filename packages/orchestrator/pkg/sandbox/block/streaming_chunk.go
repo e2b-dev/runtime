@@ -210,12 +210,17 @@ func (c *Chunker) getOrCreateSession(ctx context.Context, off, length int64, ups
 	return s, false
 }
 
+type demandWaitRecorder interface {
+	RecordDemandWait(ctx context.Context, wait time.Duration)
+}
+
 // fetch ensures the chunk for [off, off+length) is fetched and waits
 // for every block the range spans (a span can cross block boundaries
 // after dedup; waiting only on the start block leaves the tail unfetched).
 func (c *Chunker) fetch(ctx context.Context, off, length int64, upstream storage.RangeOpener, ft *storage.FrameTable) (storage.Source, error) {
 	start := time.Now()
 	src, speculativeFailed, err := c.fetchOnce(ctx, off, length, upstream, ft, false)
+	waited := src != storage.SourceMmap
 	if speculativeFailed && ctx.Err() == nil {
 		// Another reader may have started this fetch long before a demand
 		// arrived. If that fetch fails, retry with the demand's remaining
@@ -223,6 +228,14 @@ func (c *Chunker) fetch(ctx context.Context, off, length int64, upstream storage
 		retryCtx, cancel := context.WithDeadline(ctx, start.Add(c.fetchTimeout))
 		defer cancel()
 		src, _, err = c.fetchOnce(retryCtx, off, length, upstream, ft, true)
+	}
+
+	// Time the caller, including a demand that joins a background fetch.
+	// A range already in the mmap when the caller joined needed no wait.
+	if c.nodeLocal && waited && c.objType == storage.MemfileObjectType && !storage.IsBackgroundRead(ctx) {
+		if recorder, ok := upstream.(demandWaitRecorder); ok {
+			recorder.RecordDemandWait(ctx, time.Since(start))
+		}
 	}
 
 	return src, err

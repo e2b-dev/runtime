@@ -38,6 +38,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/peerclient"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/prefetch"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/userfaultfd"
@@ -567,6 +568,8 @@ type Sandbox struct {
 	// prefetchDone is closed once the resume's prefaulting prefetcher has finished, or never
 	// started; nil for a start with no prefetcher.
 	prefetchDone <-chan struct{}
+	// stopPostCopyPrefetch joins the prefetch before a reboot passes on the template pin.
+	stopPostCopyPrefetch func()
 	// memoryReclaim replaces envd's memory reclaim call in tests; nil means envd.
 	memoryReclaim func(ctx context.Context, bytes int64, timeout time.Duration) (envd.MemoryReclaimResult, error)
 	// memoryResize is this start's change to the plugged memory, which the start completes once
@@ -1857,7 +1860,8 @@ type resumeOptions struct {
 	// the sandbox IS meant to go live — just later.
 	deferMarkRunning bool
 	// vmPaused returns the sandbox with its VM paused. See WithVMPaused.
-	vmPaused bool
+	vmPaused   bool
+	checkpoint *peerclient.CheckpointProvider
 	// rebootOnReset boots the sandbox again on its disk when its guest resets
 	// before envd first answers. Nil fails the resume.
 	rebootOnReset StartRebootReport
@@ -1935,6 +1939,12 @@ func WithDeferredLiveRegistration() ResumeOption {
 // closes it.
 func WithVMPaused() ResumeOption {
 	return func(o *resumeOptions) { o.vmPaused = true }
+}
+
+// WithPostCopyRestore selects the migration checkpoint prefetch policy.
+// Retained restores also start paused, so vmPaused alone cannot distinguish the two.
+func WithPostCopyRestore(checkpoint *peerclient.CheckpointProvider) ResumeOption {
+	return func(o *resumeOptions) { o.checkpoint = checkpoint }
 }
 
 // WithRebootOnGuestReset boots the sandbox again on its own disk when its
@@ -2153,6 +2163,21 @@ func (f *Factory) ResumeSandbox(
 		}
 		cancelConstruct(nil)
 	}()
+
+	// Choose once before the devices can read the checkpoint. A restore with
+	// no prefetch mapping still belongs to the selected group.
+	postCopy := ropts.checkpoint != nil
+	var postCopySource string
+	var postCopyMaxMiB int
+	if postCopy {
+		postCopyMaxMiB = f.featureFlags.IntFlag(ctx, featureflags.MigrationCheckpointPrefetchMaxMiBFlag, sandboxLDContext(runtime, config))
+		postCopySource = resumePrefetchInit
+		if postCopyMaxMiB > 0 {
+			postCopySource = resumePrefetchBoth
+		}
+		ropts.checkpoint.BeginRestore(ctx, postCopySource)
+	}
+
 	uffdPromise := utils.NewPromise(func() (uffd.Handler, error) {
 		memfile, err := t.Memfile(constructCtx)
 		if err != nil {
@@ -2179,23 +2204,28 @@ func (f *Factory) ResumeSandbox(
 		return u, nil
 	})
 
-	// Prefetching. Derive the prefetch context and register its cancel with the
-	// cleanup manager *synchronously*, before the goroutine below. execCtx is
-	// non-cancelable (context.WithoutCancel) and the fetch-only last-cycle path
-	// has no copy worker to observe uffd close, so without an explicit cancel a
-	// torn-down sandbox would keep draining a (potentially multi-GiB) diff from
-	// object storage. Registering here rather than inside the goroutine makes
-	// cancellation ownership and priority ordering explicit before any prefetch
-	// work starts.
-	//
-	// Register as PRIORITY so teardown cancels the fetch before normal cleanup.
 	prefetchCtx, cancelPrefetch := context.WithCancel(execCtx)
 	if ropts.vmPaused {
 		// Keep prefetch in the paused restore trace while the sandbox owns cancellation.
 		prefetchCtx = trace.ContextWithSpanContext(prefetchCtx, trace.SpanContextFromContext(ctx))
 	}
-	cleanup.AddPriority(ctx, func(context.Context) error {
+
+	prefetchSetupCtx := ctx
+	var prefetchRunDone chan struct{}
+	if postCopy {
+		// Teardown must also unblock prefetch if it is still setting up.
+		prefetchSetupCtx = prefetchCtx
+		prefetchRunDone = make(chan struct{})
+	}
+	stopPrefetch := func() {
 		cancelPrefetch()
+		if prefetchRunDone != nil {
+			// The template owner can unmap the checkpoint cache as soon as cleanup returns.
+			<-prefetchRunDone
+		}
+	}
+	cleanup.AddPriority(ctx, func(context.Context) error {
+		stopPrefetch()
 
 		return nil
 	})
@@ -2204,22 +2234,26 @@ func (f *Factory) ResumeSandbox(
 	// unplugged slots waits for it, so no prefetched page lands in a slot after its release.
 	prefetchDone := make(chan struct{})
 	go func() {
-		handedOff := false
+		if prefetchRunDone != nil {
+			defer close(prefetchRunDone)
+		}
+		prefaultFinished := false
 		defer func() {
-			if !handedOff {
+			if !prefaultFinished {
 				close(prefetchDone)
 			}
 		}()
-		memfile, err := t.Memfile(ctx)
-		if err != nil {
+		memfile, err := t.Memfile(prefetchSetupCtx)
+		if err != nil || (postCopy && prefetchSetupCtx.Err() != nil) {
 			return
 		}
 
 		// Start background prefetchers as early as possible. Fetching from
 		// source starts immediately; copying (when prefaulting) waits for uffd.
 		//
-		// Up to two independent mappings are replayed on a resume, chosen by the
-		// resume-prefetch-source flag (see selectResumePrefetch):
+		// Up to two independent mappings are replayed on a resume. Ordinary
+		// resumes use the resume-prefetch-source flag. Post-copy restores use
+		// the init trace and fetch the last-cycle diff when the migration cap is positive.
 		//  - The init trace (meta.Prefetch.Memory): the build-time
 		//    create-from-template / checkpoint read-hot startup working set.
 		//    Prefaulted, exactly as today.
@@ -2230,15 +2264,20 @@ func (f *Factory) ResumeSandbox(
 		//    and lets the guest fault, because prefaulting a multi-GiB diff
 		//    would load UFFDIO_COPY onto the resume-critical path for no
 		//    workload gain and would regress warm resumes.
-		// The default source "init" selects only the init trace, preserving
-		// today's behavior. Pause/resume normally has no init trace
+		// The default ordinary source "init" selects only the init trace.
+		// Pause/resume normally has no init trace
 		// (SameVersionTemplate drops it), so with source=last-cycle/both the
 		// last-cycle diff usually runs alone. When both exist, the small init
 		// trace runs first and last-cycle follows it (a barrier), keeping the
 		// large last-cycle fetch off the resume-critical path. A memfile still
 		// copied from a migration source is prefetched the same way, as
 		// background reads (see resumePrefetchContext).
-		source := f.featureFlags.StringFlag(ctx, featureflags.ResumePrefetchSourceFlag, sandboxLDContext(runtime, config))
+		source, maxMiB := postCopySource, postCopyMaxMiB
+		var ldCtx ldcontext.Context
+		if !postCopy {
+			ldCtx = sandboxLDContext(runtime, config)
+			source = f.featureFlags.StringFlag(ctx, featureflags.ResumePrefetchSourceFlag, ldCtx)
+		}
 		useInit, useLastCycle := selectResumePrefetch(source)
 
 		var initMapping *metadata.MemoryPrefetchMapping
@@ -2250,9 +2289,9 @@ func (f *Factory) ResumeSandbox(
 		var lastCycleMapping *metadata.MemoryPrefetchMapping
 		if useLastCycle {
 			lastCycleMapping = buildDiffMemoryPrefetchMapping(memfile.Header())
-			// Bound the last-cycle volume against the shared object-store pool;
-			// resume-last-cycle-prefetch-max-mib=-1 (default) is uncapped.
-			maxMiB := f.featureFlags.IntFlag(ctx, featureflags.ResumeLastCyclePrefetchMaxMiBFlag, sandboxLDContext(runtime, config))
+			if !postCopy {
+				maxMiB = f.featureFlags.IntFlag(ctx, featureflags.ResumeLastCyclePrefetchMaxMiBFlag, ldCtx)
+			}
 			lastCycleMapping = capResumePrefetch(lastCycleMapping, maxMiB)
 		}
 
@@ -2269,8 +2308,8 @@ func (f *Factory) ResumeSandbox(
 		}
 		if prefetchSpan.IsRecording() || execSpan.IsRecording() {
 			prefetchAttrs = append(prefetchAttrs,
-				attribute.Float64("resume.prefetch.init_cached_pct", cachedPercent(ctx, memfile, initMapping)),
-				attribute.Float64("resume.prefetch.last_cycle_cached_pct", cachedPercent(ctx, memfile, lastCycleMapping)),
+				attribute.Float64("resume.prefetch.init_cached_pct", cachedPercent(prefetchSetupCtx, memfile, initMapping)),
+				attribute.Float64("resume.prefetch.last_cycle_cached_pct", cachedPercent(prefetchSetupCtx, memfile, lastCycleMapping)),
 			)
 		}
 		execSpan.SetAttributes(prefetchAttrs...)
@@ -2283,7 +2322,7 @@ func (f *Factory) ResumeSandbox(
 			return
 		}
 
-		fcUffd, err := uffdPromise.Wait(ctx)
+		fcUffd, err := uffdPromise.Wait(prefetchSetupCtx)
 		if err != nil {
 			return
 		}
@@ -2291,31 +2330,30 @@ func (f *Factory) ResumeSandbox(
 		telemetry.ReportEvent(ctx, "starting prefetcher")
 
 		readCtx := resumePrefetchContext(prefetchCtx, memfile)
-		handedOff = true
-		go func() {
-			// Init trace first, prefaulted (prod behavior). Start blocks until
-			// its fetch+copy complete, so it acts as a barrier before the
-			// last-cycle fetch begins.
-			if initMapping != nil {
-				p := prefetch.New(sbxLogger, memfile, fcUffd, initMapping, f.featureFlags)
-				p.RestorePaused = ropts.vmPaused
-				if err := p.Start(readCtx); err != nil {
-					sbxLogger.Error(ctx, "failed to start init prefetcher", zap.Error(err))
-				}
+		// Init trace first, prefaulted. Start waits for fetch and copy before
+		// the last-cycle fetch begins.
+		if initMapping != nil {
+			p := prefetch.New(sbxLogger, memfile, fcUffd, initMapping, f.featureFlags)
+			p.RestorePaused = ropts.vmPaused
+			p.PostCopySource = postCopySource
+			if err := p.Start(readCtx); err != nil {
+				sbxLogger.Error(ctx, "failed to start init prefetcher", zap.Error(err))
 			}
-			// The last-cycle prefetch below only fetches; nothing after this point writes guest memory.
-			close(prefetchDone)
+		}
+		// The last-cycle prefetch below only fetches; nothing after this point writes guest memory.
+		close(prefetchDone)
+		prefaultFinished = true
 
-			// Last-cycle diff, fetch-only.
-			if lastCycleMapping != nil {
-				p := prefetch.New(sbxLogger, memfile, fcUffd, lastCycleMapping, f.featureFlags)
-				p.RestorePaused = ropts.vmPaused
-				p.Prefault = false
-				if err := p.Start(readCtx); err != nil {
-					sbxLogger.Error(ctx, "failed to start last-cycle prefetcher", zap.Error(err))
-				}
+		// Last-cycle diff, fetch-only.
+		if lastCycleMapping != nil {
+			p := prefetch.New(sbxLogger, memfile, fcUffd, lastCycleMapping, f.featureFlags)
+			p.RestorePaused = ropts.vmPaused
+			p.PostCopySource = postCopySource
+			p.Prefault = false
+			if err := p.Start(readCtx); err != nil {
+				sbxLogger.Error(ctx, "failed to start last-cycle prefetcher", zap.Error(err))
 			}
-		}()
+		}
 	}()
 
 	// Slot initialization
@@ -2595,6 +2633,9 @@ func (f *Factory) ResumeSandbox(
 
 		skipThaw:             ropts.skipThaw,
 		inheritedEnvdVersion: resumeGateEnvdVersion(ropts.inheritedEnvdVersion, meta.RunningEnvdVersion),
+	}
+	if postCopy {
+		sbx.stopPostCopyPrefetch = stopPrefetch
 	}
 	sbx.memoryHotplugRequestedMB.Store(memoryRequestMB)
 	if sh := newMemoryShrink(config, memoryRequestMB); sh != nil {

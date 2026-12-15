@@ -129,11 +129,12 @@ const (
 // and the copy that fetches the rest from the source. The sandbox's
 // lifecycle releases it once its process ended (close).
 type postCopyRestore struct {
-	server   *Server
-	buildID  uuid.UUID
-	source   orchestrator.ChunkServiceClient
-	template sbxtemplate.Template
-	payloads []checkpointPayload
+	server     *Server
+	buildID    uuid.UUID
+	source     orchestrator.ChunkServiceClient
+	checkpoint *peerclient.CheckpointProvider
+	template   sbxtemplate.Template
+	payloads   []checkpointPayload
 
 	// runCopy runs the copy under its own context, which only cancelCopy
 	// ends: no request, attempt or migration deadline bounds it. complete
@@ -203,7 +204,7 @@ func (s *Server) RestorePostCopy(ctx context.Context, api *orchestrator.SandboxC
 		return r.template, meta, profile, release, nil
 	}
 	sbx, err := waitForCapacity(ctx, isRetryableHugePageRefusal, func() (*sandbox.Sandbox, error) {
-		return s.restorePaused(ctx, api, buildID, lifecycleID, startedAt, endAt, pin)
+		return s.restorePaused(ctx, api, buildID, lifecycleID, startedAt, endAt, pin, sandbox.WithPostCopyRestore(r.checkpoint))
 	})
 	if err != nil {
 		// restorePaused released the template, or never pinned it.
@@ -297,7 +298,7 @@ func (s *Server) installCheckpoint(ctx context.Context, buildID uuid.UUID) (_ *p
 		return nil, err
 	}
 	r := &postCopyRestore{
-		server: s, buildID: buildID, source: source, template: template,
+		server: s, buildID: buildID, source: source, template: template, checkpoint: checkpoint,
 		cancelCopy: cancelCopy, copyDone: make(chan struct{}),
 	}
 	r.runCopy = func() { r.copy(copyCtx) }
