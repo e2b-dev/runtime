@@ -264,13 +264,16 @@ func dialEnvdWith(ctx context.Context, target vsockTarget, dialTCP func(context.
 		return conn, nil
 	}
 	if !errors.Is(err, errVsockRefused) {
-		target.fellBack(ctx, err)
+		conn, tcpErr := dialTCP(ctx)
+		if tcpErr == nil {
+			target.fellBack(ctx, err)
+		}
 
-		return dialTCP(ctx)
+		return conn, tcpErr
 	}
 
 	conn, vsockErr, tcpErr := dialTCPRetryingVsock(ctx, target, err, dialTCP)
-	if vsockErr != nil {
+	if vsockErr != nil && tcpErr == nil {
 		target.fellBack(ctx, vsockErr)
 	}
 
@@ -362,7 +365,8 @@ func (t vsockTarget) dial(ctx context.Context) (net.Conn, error) {
 	return conn, err
 }
 
-// fellBack counts and reports a request that went to TCP after its vsock dial failed with err.
+// fellBack counts and reports a request that connected over TCP after its vsock dial
+// failed with err. A dial that fails on both, as while a guest boots, is not a fallback.
 func (t vsockTarget) fellBack(ctx context.Context, err error) {
 	reason := vsockFallbackReason(err)
 	envdVsockFallbackCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", reason)))

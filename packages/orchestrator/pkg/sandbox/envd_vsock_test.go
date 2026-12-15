@@ -335,9 +335,10 @@ func TestDialEnvdRetriesVsockAfterRefusal(t *testing.T) {
 		}
 	})
 
-	t.Run("a TCP error after a refusal is returned", func(t *testing.T) {
+	t.Run("a TCP error after a refusal is returned and is no fallback", func(t *testing.T) {
 		t.Parallel()
 
+		// A booting guest refuses both transports; nothing went over TCP.
 		path, _ := fakeBootingVsock(t, 1<<30, false)
 		errTCP := errors.New("connection refused")
 		var reasons []string
@@ -345,7 +346,7 @@ func TestDialEnvdRetriesVsockAfterRefusal(t *testing.T) {
 		_, err := dialEnvdWith(bounded(t), vsockTarget{path: path, onFallback: collect(&reasons)},
 			func(context.Context) (net.Conn, error) { return nil, errTCP })
 		require.ErrorIs(t, err, errTCP)
-		assert.Equal(t, []string{"refused"}, reasons)
+		assert.Empty(t, reasons)
 	})
 
 	t.Run("vsock retries stop at the request deadline", func(t *testing.T) {
@@ -385,6 +386,25 @@ func TestDialEnvdRetriesVsockAfterRefusal(t *testing.T) {
 		defer conn.Close()
 		assert.Equal(t, "pipe", conn.RemoteAddr().Network())
 		assert.Equal(t, int64(1), seen.Load())
+	})
+
+	t.Run("a vsock failure other than a refusal is counted only when TCP connects", func(t *testing.T) {
+		t.Parallel()
+
+		path, _ := fakeBootingVsock(t, 0, false)
+		reaped := func() bool { return true }
+		errTCP := errors.New("connection refused")
+		var reasons []string
+
+		_, err := dialEnvdWith(bounded(t), vsockTarget{path: path, reaped: reaped, onFallback: collect(&reasons)},
+			func(context.Context) (net.Conn, error) { return nil, errTCP })
+		require.ErrorIs(t, err, errTCP)
+		assert.Empty(t, reasons)
+
+		conn, err := dialEnvdWith(bounded(t), vsockTarget{path: path, reaped: reaped, onFallback: collect(&reasons)}, pipeAfter(30*time.Millisecond, nil))
+		require.NoError(t, err)
+		defer conn.Close()
+		assert.Len(t, reasons, 1)
 	})
 }
 
