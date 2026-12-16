@@ -192,7 +192,7 @@ func (s *ReservationStorage) Reserve(ctx context.Context, teamID uuid.UUID, sand
 		checkLegacy := shardedSince.IsZero() || time.Since(shardedSince) < shardedTransitionWindow
 		if !checkLegacy {
 			var legacyErr error
-			checkLegacy, legacyErr = s.hasLegacyEntries(ctx, teamIDStr, limit)
+			checkLegacy, legacyErr = s.hasLegacyPending(ctx, teamIDStr, limit)
 			if legacyErr != nil {
 				return false, legacyErr
 			}

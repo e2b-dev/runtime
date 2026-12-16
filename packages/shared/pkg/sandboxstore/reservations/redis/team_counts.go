@@ -55,9 +55,10 @@ type teamCountEntry struct {
 }
 
 type teamCountsSnapshot struct {
-	total   int64
-	sharded int64
-	running int64
+	total         int64
+	sharded       int64
+	running       int64
+	legacyPending bool
 }
 
 func (s *ReservationStorage) getTeamCountEntry(teamID string) *teamCountEntry {
@@ -105,14 +106,14 @@ func (s *ReservationStorage) ensureTeamShardedUsed(ctx context.Context, teamID s
 	return since, nil
 }
 
-func (s *ReservationStorage) hasLegacyEntries(ctx context.Context, teamID string, limit int) (bool, error) {
+func (s *ReservationStorage) hasLegacyPending(ctx context.Context, teamID string, limit int) (bool, error) {
 	entry, err := s.ensureTeamCountsFresh(ctx, teamID, limit, false)
 	if err != nil {
 		return false, err
 	}
 
 	entry.mu.Lock()
-	hasLegacy := entry.counts.total > entry.counts.sharded
+	hasLegacy := entry.counts.legacyPending
 	entry.mu.Unlock()
 
 	return hasLegacy, nil
@@ -254,7 +255,7 @@ func (s *ReservationStorage) fetchTeamCounts(ctx context.Context, teamID string)
 		return teamCountsSnapshot{}, fmt.Errorf("failed to fetch team sandbox total: %w", err)
 	}
 
-	var counts teamCountsSnapshot
+	counts := teamCountsSnapshot{legacyPending: cmds[0].pending.Val() > 0}
 	for i, cmd := range cmds {
 		counts.running += cmd.running.Val()
 		n := cmd.running.Val() + cmd.pending.Val()

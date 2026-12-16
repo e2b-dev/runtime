@@ -168,6 +168,46 @@ func TestTeamSharding_LifecycleCountScanHealAndRollback(t *testing.T) {
 	assert.Equal(t, int64(24), counts[teamID])
 }
 
+func TestTeamSharding_HealDuplicateIndexMembership(t *testing.T) {
+	t.Parallel()
+
+	for _, pin := range []teamindex.Layout{teamindex.LayoutSharded, teamindex.LayoutLegacy, "", "unknown"} {
+		t.Run("pin="+string(pin), func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			client := redis_utils.SetupInstance(t)
+			storage, _ := newMeteredTestStorage(t, client)
+			team := uuid.New()
+			registerTeam(t, client, team)
+			require.NoError(t, client.Set(ctx, teamindex.ShardedUsedKey(team.String()), time.Now().Add(-time.Hour).UnixMilli(), 0).Err())
+
+			// An ID can be reused in the other layout before a dangling entry ages out.
+			sbx := newRecord(team, "sbx-reused")
+			legacy := teamindex.LegacyPrefix(team.String()).IndexKey()
+			bucket := teamindex.PrefixForLayout(team.String(), sbx.SandboxID, teamindex.LayoutSharded).IndexKey()
+			writeRecordWithMember(t, client, sbx)
+			if pin != "" {
+				require.NoError(t, client.Set(ctx, teamindex.LayoutKey(sbx.SandboxID), string(pin), 0).Err())
+			}
+			require.NoError(t, client.SAdd(ctx, legacy, sbx.SandboxID).Err())
+			require.NoError(t, client.SAdd(ctx, bucket, sbx.SandboxID).Err())
+
+			_, report := runSweep(t, storage)
+			requireIndexed(t, client, legacy, sbx.SandboxID, pin != teamindex.LayoutSharded)
+			requireIndexed(t, client, bucket, sbx.SandboxID, pin != teamindex.LayoutLegacy)
+			if pin == teamindex.LayoutLegacy || pin == teamindex.LayoutSharded {
+				require.Equal(t, 1, report.Removed)
+				counts, err := storage.TeamsWithSandboxCount(ctx)
+				require.NoError(t, err)
+				require.Equal(t, int64(1), counts[team])
+			} else {
+				require.Zero(t, report.Removed)
+			}
+		})
+	}
+}
+
 func TestTeamSharding_NonShardedTeamTouchesOnlyLegacySlot(t *testing.T) {
 	t.Parallel()
 

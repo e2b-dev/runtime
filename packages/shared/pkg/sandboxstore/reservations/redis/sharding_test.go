@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -48,6 +49,50 @@ func seedShardedIndex(t *testing.T, client redis.UniversalClient, teamID uuid.UU
 	}
 	_, err := pipe.Exec(ctx)
 	require.NoError(t, err)
+}
+
+func TestShardedReservations_OnlyOwnerWakesParkedWaiter(t *testing.T) {
+	t.Parallel()
+
+	for _, action := range []string{"FinishStart", "Release"} {
+		t.Run(action, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			reader, counter := setupParkingReservationStorage(t)
+			client := reader.redisClient
+			owner := NewReservationStorage(client, reader.notifier, WithTeamSlotSharding(func(context.Context, uuid.UUID) bool { return true }))
+			team := uuid.New()
+			id := "sharded-waiter"
+			reserved, err := owner.Reserve(ctx, team, id, testExecutionID, defaultMinShardedTeamLimit)
+			require.NoError(t, err)
+			require.True(t, reserved)
+
+			counter.Reset()
+			waiter := startWaiter(ctx, reader, team, id)
+			waitForParkedWaiters(t, counter, 1)
+			key := teamindex.PrefixForLayout(team.String(), id, teamindex.LayoutSharded).WaitersKey(id)
+			require.Equal(t, int64(1), client.Exists(ctx, key).Val())
+
+			notifications := &countingNotifier{}
+			stale := NewReservationStorage(client, notifications)
+			require.NoError(t, stale.FinishStart(ctx, team, id, "previous", []byte("stale")))
+			require.NoError(t, stale.Release(ctx, team, id, "previous"))
+			require.Zero(t, notifications.published)
+			require.Equal(t, int64(1), client.Exists(ctx, key).Val())
+
+			if action == "FinishStart" {
+				require.NoError(t, owner.FinishStart(ctx, team, id, testExecutionID, testResult))
+				got := requireOutcome(t, waiter)
+				require.NoError(t, got.err)
+				require.Equal(t, testResult, got.result)
+			} else {
+				require.NoError(t, owner.Release(ctx, team, id, testExecutionID))
+				require.ErrorAs(t, requireOutcome(t, waiter).err, new(*sandboxtypes.StartResultMissingError))
+			}
+			require.Zero(t, client.Exists(ctx, key).Val())
+		})
+	}
 }
 
 func TestShardedReservations_SameSlotAndPrimarySpread(t *testing.T) {
@@ -227,46 +272,55 @@ func TestShardedReservations_AdmissionAtCapacity(t *testing.T) {
 	})
 }
 
-func TestShardedReservations_OnlyOwnerWakesParkedWaiter(t *testing.T) {
-	t.Parallel()
+type readerSCardHook struct {
+	teamID       string
+	armed        atomic.Bool
+	scards       atomic.Int64
+	buckets      atomic.Int64
+	legacyChecks atomic.Int64
+}
 
-	for _, action := range []string{"FinishStart", "Release"} {
-		t.Run(action, func(t *testing.T) {
-			t.Parallel()
+func (h *readerSCardHook) inspect(cmd redis.Cmder) {
+	if !h.armed.Load() {
+		return
+	}
+	if cmd.Name() == "evalsha" && cmd.Args()[1] == hasLegacySandboxScript.Hash() {
+		h.legacyChecks.Add(1)
+	}
+	if cmd.Name() == "scard" {
+		h.scards.Add(1)
+	}
+	for _, arg := range cmd.Args()[1:] {
+		key, ok := arg.(string)
+		if !ok {
+			continue
+		}
+		for b := range teamindex.BucketCount {
+			if strings.Contains(key, teamindex.BucketPrefix(h.teamID, b).String()) {
+				h.buckets.Add(1)
 
-			ctx := t.Context()
-			reader, counter := setupParkingReservationStorage(t)
-			client := reader.redisClient
-			owner := NewReservationStorage(client, reader.notifier, WithTeamSlotSharding(func(context.Context, uuid.UUID) bool { return true }))
-			team := uuid.New()
-			id := "sharded-waiter"
-			reserved, err := owner.Reserve(ctx, team, id, testExecutionID, defaultMinShardedTeamLimit)
-			require.NoError(t, err)
-			require.True(t, reserved)
-
-			counter.Reset()
-			waiter := startWaiter(ctx, reader, team, id)
-			waitForParkedWaiters(t, counter, 1)
-			key := teamindex.PrefixForLayout(team.String(), id, teamindex.LayoutSharded).WaitersKey(id)
-			require.Equal(t, int64(1), client.Exists(ctx, key).Val())
-
-			notifications := &countingNotifier{}
-			stale := NewReservationStorage(client, notifications)
-			require.NoError(t, stale.FinishStart(ctx, team, id, "previous", []byte("stale")))
-			require.NoError(t, stale.Release(ctx, team, id, "previous"))
-			require.Zero(t, notifications.published)
-			require.Equal(t, int64(1), client.Exists(ctx, key).Val())
-
-			if action == "FinishStart" {
-				require.NoError(t, owner.FinishStart(ctx, team, id, testExecutionID, testResult))
-				got := requireOutcome(t, waiter)
-				require.NoError(t, got.err)
-				require.Equal(t, testResult, got.result)
-			} else {
-				require.NoError(t, owner.Release(ctx, team, id, testExecutionID))
-				require.ErrorAs(t, requireOutcome(t, waiter).err, new(*sandboxtypes.StartResultMissingError))
+				return
 			}
-			require.Zero(t, client.Exists(ctx, key).Val())
-		})
+		}
+	}
+}
+
+func (h *readerSCardHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *readerSCardHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		h.inspect(cmd)
+
+		return next(ctx, cmd)
+	}
+}
+
+func (h *readerSCardHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		for _, cmd := range cmds {
+			h.inspect(cmd)
+		}
+
+		return next(ctx, cmds)
 	}
 }

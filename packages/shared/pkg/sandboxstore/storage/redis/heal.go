@@ -229,7 +229,7 @@ const (
 	recordsFormAttr   = "form"
 
 	healReadded      healKind = "readded"       // index entry of a Running record added back
-	healRemoved      healKind = "removed"       // index entry without a record removed
+	healRemoved      healKind = "removed"       // dangling or duplicate index entry removed
 	healDeletedStale healKind = "deleted_stale" // stale non-Running record without an entry deleted
 )
 
@@ -272,9 +272,9 @@ type healHistory struct {
 type healState uint8
 
 const (
-	unindexedRecord healState = iota + 1 // a record without its index entry
-	danglingEntry                        // an index entry without a record
-	unusableEntry                        // an index entry no key can be built from
+	misindexedRecord healState = iota + 1 // a record in neither or both indexes
+	danglingEntry                         // an index entry without a record
+	unusableEntry                         // an index entry no key can be built from
 )
 
 // nominee is a sandbox the walks found in a state to repair.
@@ -346,7 +346,7 @@ func (s *Storage) healIndexConsistency(ctx context.Context, walk teamWalk) (repo
 
 // walkExpirationMembers probes, for every sandbox with an expiration member,
 // the record and the index entry, counts the records into report, and
-// returns the sandboxes whose record has no index entry. A member that does
+// returns records in neither or both indexes. A member that does
 // not parse, or whose probe the server refused, counts nowhere, the latter
 // leaving the census incomplete; a sandbox is probed once however many
 // executions' members it has.
@@ -420,9 +420,10 @@ func (s *Storage) walkExpirationMembers(ctx context.Context, report *healReport,
 						logger.L().Warn(ctx, "Failed to restore team sharding marker", zap.Error(err), logger.WithTeamID(team))
 					}
 				}
-				if !p.indexed {
-					nominees = append(nominees, nominee{ref: refs[i], state: unindexedRecord})
-				} else if listed != nil && !listed[team] {
+				if p.legacy == p.sharded {
+					nominees = append(nominees, nominee{ref: refs[i], state: misindexedRecord})
+				}
+				if (p.legacy || p.sharded) && listed != nil && !listed[team] {
 					listed[team] = true
 					missingTeams = append(missingTeams, redis.Z{Member: team, Score: score})
 				}
@@ -466,8 +467,8 @@ func (s *Storage) restoreShardedMarker(ctx context.Context, team string) (bool, 
 // recordProbe is what the walk saw of one sandbox: its record and its index
 // entry; or the reply that refused one of its probes.
 type recordProbe struct {
-	exists, indexed, sharded bool
-	err                      error
+	exists, legacy, sharded bool
+	err                     error
 }
 
 // probeRecords probes the refs' records and their index entries through one
@@ -514,7 +515,7 @@ func (s *Storage) probeRecords(ctx context.Context, refs []recordRef) ([]recordP
 		}
 		probes[i] = recordProbe{
 			exists:  c.exists.Val() > 0,
-			indexed: c.legacyIndexed.Val() || c.shardedIndexed.Val(),
+			legacy:  c.legacyIndexed.Val(),
 			sharded: c.shardedIndexed.Val(),
 		}
 	}
@@ -565,7 +566,7 @@ func (s *Storage) healNominee(ctx context.Context, n nominee, now time.Time) (ki
 	}
 
 	if n.state != danglingEntry {
-		return s.healUnindexed(ctx, lock, n.ref, now)
+		return s.healRecordIndex(ctx, lock, n.ref, now)
 	}
 	// The entry goes while the key still holds no record; a record there,
 	// whoever's, is a writer's to judge, as the guard under the lock finds
@@ -581,11 +582,10 @@ func (s *Storage) healNominee(ctx context.Context, n nominee, now time.Time) (ki
 	return s.removeEntry(ctx, n.ref)
 }
 
-// healUnindexed indexes a Running record again once it is older than the
-// grace period, and deletes a non-Running one, with its expiration member,
-// once it is stale: its VM is gone, and indexed again it would be listed,
-// counted, and returned by a resume as live.
-func (s *Storage) healUnindexed(ctx context.Context, lock *storageLock, ref recordRef, now time.Time) (healKind, error) {
+// healRecordIndex drops a duplicate from the unpinned layout and reindexes a
+// Running record after the grace period. A stale, unindexed non-Running
+// record is deleted with its expiration member because its VM is gone.
+func (s *Storage) healRecordIndex(ctx context.Context, lock *storageLock, ref recordRef, now time.Time) (healKind, error) {
 	key := recordKey(ref.SandboxID)
 	sbx, ok, err := s.readRecordOf(ctx, key, ref)
 	if err != nil || !ok {
@@ -597,14 +597,14 @@ func (s *Storage) healUnindexed(ctx context.Context, lock *storageLock, ref reco
 	if err != nil {
 		return "", fmt.Errorf("SISMEMBER: %w", err)
 	}
-	if legacyIndexed {
-		return "", nil
-	}
 	shardedIndexed, err := s.redisClient.SIsMember(ctx, shardedTeamKey, ref.SandboxID).Result()
 	if err != nil {
 		return "", fmt.Errorf("SISMEMBER: %w", err)
 	}
-	if shardedIndexed {
+	if legacyIndexed && shardedIndexed {
+		return s.removeDuplicate(ctx, ref, legacyTeamKey, shardedTeamKey)
+	}
+	if legacyIndexed || shardedIndexed {
 		return "", nil
 	}
 
@@ -649,6 +649,36 @@ func (s *Storage) healUnindexed(ctx context.Context, lock *storageLock, ref reco
 	}
 
 	return healDeletedStale, nil
+}
+
+func (s *Storage) removeDuplicate(ctx context.Context, ref recordRef, legacyTeamKey, shardedTeamKey string) (healKind, error) {
+	// An ID can be reused before the previous layout's dangling entry
+	// ages out. Only a known pin tells us which membership to keep.
+	raw, err := s.redisClient.Get(ctx, teamindex.LayoutKey(ref.SandboxID)).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("GET layout: %w", err)
+	}
+	var staleKey string
+	switch teamindex.Layout(raw) {
+	case teamindex.LayoutSharded:
+		staleKey = legacyTeamKey
+	case teamindex.LayoutLegacy:
+		staleKey = shardedTeamKey
+	default:
+		return "", nil
+	}
+	removed, err := s.redisClient.SRem(ctx, staleKey, ref.SandboxID).Result()
+	if err != nil {
+		return "", fmt.Errorf("SREM: %w", err)
+	}
+	if removed == 0 {
+		return "", nil
+	}
+
+	return healRemoved, nil
 }
 
 // removeEntry removes the sandbox's index entry and reports the repair when

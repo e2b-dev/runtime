@@ -51,7 +51,7 @@ A failed count read blocks admission on that refresh. The API returns a retryabl
 
 For an unmarked team, `Reserve` takes two round trips with warm scripts. First it atomically chooses or renews the layout on the sandbox slot. For a legacy pin it then checks the marker and reserves on the team slot in one script. A sharded pin or a marker redirects admission to the aggregate count check.
 
-When first opting in, `Reserve` stamps `sharded_used` before checking the legacy slot. It probes that slot for at least 120 seconds and while the cached count still includes legacy entries.
+When first opting in, `Reserve` stamps `sharded_used` before checking the legacy slot. It keeps probing that slot for 120 seconds and while the cached count shows non-stale legacy pending starts. Running records already force the legacy layout in `PinLayout`. They do not require an extra probe for every new start.
 
 After pinning, `Reserve` checks the aggregate quota. Only the winning reservation clears the previous result and writes a new pending score. A compatibility writer uses an empty ID and clears any previous owner when it wins.
 
