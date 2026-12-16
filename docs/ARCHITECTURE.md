@@ -231,7 +231,8 @@ image, which E2B Embed runs on port 3001 against the API alone.
 - **Team quota and availability**. Marked teams use a 50 ms count cache per
   replica plus local reservations and in-flight calls. Concurrent replicas can
   exceed the limit. A remote release or a start counted as both running and
-  pending can also cause an early refusal.
+  pending can also cause an early refusal. Monitor positive excess at refresh
+  with `api.redis.reservations.quota_excess` by `basis` (`running` or `charged`).
   A failed bucket read can block admission and listing for every marked team,
   even after rollback. The quota contract is in
   `packages/shared/pkg/sandboxstore/reservations/redis/README.md`.

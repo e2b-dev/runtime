@@ -9,6 +9,8 @@ import (
 
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/internal/teamindex"
 	storage_redis "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/storage/redis"
@@ -55,6 +57,7 @@ type teamCountEntry struct {
 type teamCountsSnapshot struct {
 	total   int64
 	sharded int64
+	running int64
 }
 
 func (s *ReservationStorage) getTeamCountEntry(teamID string) *teamCountEntry {
@@ -102,8 +105,8 @@ func (s *ReservationStorage) ensureTeamShardedUsed(ctx context.Context, teamID s
 	return since, nil
 }
 
-func (s *ReservationStorage) hasLegacyEntries(ctx context.Context, teamID string) (bool, error) {
-	entry, err := s.ensureTeamCountsFresh(ctx, teamID, false)
+func (s *ReservationStorage) hasLegacyEntries(ctx context.Context, teamID string, limit int) (bool, error) {
+	entry, err := s.ensureTeamCountsFresh(ctx, teamID, limit, false)
 	if err != nil {
 		return false, err
 	}
@@ -128,7 +131,7 @@ func (s *ReservationStorage) markTeamCountsDirty(teamID string) {
 	entry.mu.Unlock()
 }
 
-func (s *ReservationStorage) ensureTeamCountsFresh(ctx context.Context, teamID string, force bool) (*teamCountEntry, error) {
+func (s *ReservationStorage) ensureTeamCountsFresh(ctx context.Context, teamID string, limit int, force bool) (*teamCountEntry, error) {
 	entry := s.getTeamCountEntry(teamID)
 
 	if !force {
@@ -203,6 +206,14 @@ func (s *ReservationStorage) ensureTeamCountsFresh(ctx context.Context, teamID s
 		entry.dirty = entry.releaseSeq != startReleaseSeq
 		entry.mu.Unlock()
 
+		// A start can be in both the index and pending set until FinishStart.
+		if limit >= 0 && fetched.total > int64(limit) {
+			s.quotaExcess.Record(fetchCtx, fetched.total-int64(limit), metric.WithAttributes(attribute.String("basis", "charged")))
+			if fetched.running > int64(limit) {
+				s.quotaExcess.Record(fetchCtx, fetched.running-int64(limit), metric.WithAttributes(attribute.String("basis", "running")))
+			}
+		}
+
 		return nil, nil
 	})
 	select {
@@ -218,10 +229,11 @@ func (s *ReservationStorage) ensureTeamCountsFresh(ctx context.Context, teamID s
 }
 
 func (e *teamCountEntry) totals() teamCountsSnapshot {
-	return teamCountsSnapshot{
-		total:   e.counts.total + e.inFlight,
-		sharded: e.counts.sharded + e.shardedInFlight,
-	}
+	counts := e.counts
+	counts.total += e.inFlight
+	counts.sharded += e.shardedInFlight
+
+	return counts
 }
 
 func (s *ReservationStorage) fetchTeamCounts(ctx context.Context, teamID string) (teamCountsSnapshot, error) {
@@ -244,6 +256,7 @@ func (s *ReservationStorage) fetchTeamCounts(ctx context.Context, teamID string)
 
 	var counts teamCountsSnapshot
 	for i, cmd := range cmds {
+		counts.running += cmd.running.Val()
 		n := cmd.running.Val() + cmd.pending.Val()
 		counts.total += n
 		if i > 0 {
@@ -271,7 +284,7 @@ func (s *ReservationStorage) beginAdmission(
 
 	isSharded := layout == teamindex.LayoutSharded
 
-	entry, err := s.ensureTeamCountsFresh(ctx, teamID, false)
+	entry, err := s.ensureTeamCountsFresh(ctx, teamID, limit, false)
 	if err != nil {
 		return 0, noopFinish, err
 	}
@@ -304,7 +317,7 @@ func (s *ReservationStorage) beginAdmission(
 			}
 			entry.mu.Unlock()
 
-			entry, err = s.ensureTeamCountsFresh(ctx, teamID, true)
+			entry, err = s.ensureTeamCountsFresh(ctx, teamID, limit, true)
 			if err != nil {
 				return 0, noopFinish, err
 			}

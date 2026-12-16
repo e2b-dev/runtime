@@ -9,12 +9,16 @@ import (
 	"github.com/google/uuid"
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/internal/teamindex"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 	storage_redis "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/storage/redis"
+	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 const (
@@ -83,10 +87,13 @@ type ReservationStorage struct {
 	teamCounts           *ttlcache.Cache[string, *teamCountEntry]
 	teamShardedMarked    *ttlcache.Cache[string, teamShardedMarker]
 	teamCountGroup       singleflight.Group
+	quotaExcess          metric.Int64Histogram
 }
 
 func NewReservationStorage(redisClient redis.UniversalClient, notifier Notifier, opts ...ReservationOption) *ReservationStorage {
+	meter := otel.Meter("github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/reservations/redis")
 	s := &ReservationStorage{
+		quotaExcess:          utils.Must(telemetry.GetHistogram(meter, telemetry.ApiRedisReservationQuotaExcess)),
 		redisClient:          redisClient,
 		notifier:             notifier,
 		pollInterval:         fallbackPollInterval,
@@ -185,7 +192,7 @@ func (s *ReservationStorage) Reserve(ctx context.Context, teamID uuid.UUID, sand
 		checkLegacy := shardedSince.IsZero() || time.Since(shardedSince) < shardedTransitionWindow
 		if !checkLegacy {
 			var legacyErr error
-			checkLegacy, legacyErr = s.hasLegacyEntries(ctx, teamIDStr)
+			checkLegacy, legacyErr = s.hasLegacyEntries(ctx, teamIDStr, limit)
 			if legacyErr != nil {
 				return false, legacyErr
 			}

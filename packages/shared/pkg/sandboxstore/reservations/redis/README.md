@@ -37,6 +37,12 @@ Each replica caches counts for 50 ms. A refresh pipelines `SCARD` and `ZCOUNT` f
 
 If local grants fill the quota, the next admission rechecks the count. A release on another replica can remain invisible until the next refresh. A sandbox can occupy the running index and the pending set between `Add` and `FinishStart`. Both cases can cause a refusal below the distinct sandbox limit.
 
+### Observing excess
+
+With R replicas observing the same F free slots and no departures, a single burst can spend those slots R times. For example, two replicas with 200 free slots can admit up to 400 starts in that snapshot. At 10,000 starts/s, 50 ms represents 500 arrivals before accounting for refresh latency. Neither figure guarantees a fixed percentage. Extra sandboxes can run for their full lifetime.
+
+`api.redis.reservations.quota_excess` samples positive differences above the limit at count refresh. The `running` series counts index entries. The `charged` series includes non-stale pending starts. The snapshots span several slots and can overlap across replicas. Use the distribution to monitor excess. Summing observations would count the same sandboxes repeatedly. A burst that ends between refreshes can go unseen.
+
 ### Availability
 
 A failed count read blocks admission on that refresh. The API returns a retryable 500 for a storage error and 429 for a quota refusal. One unavailable primary can affect every marked team, including one that has switched back to legacy writes. Listing and counting also depend on all relevant buckets. Disabling the policy leaves the marker in place.
