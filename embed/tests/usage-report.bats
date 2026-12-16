@@ -307,6 +307,23 @@ recorded() {   # recorded <suffix> <document>
   E2B_USAGE_CLOUD='My Cloud' ur_machine; [ "$UR_CLOUD" = unknown ]
   mkdir -p "$UR_DMI"; echo 'Some Vendor Inc.' > "$UR_DMI/sys_vendor"; ur_machine; [ "$UR_CLOUD" = other ]
 }
+@test "a known firmware string names the cloud, and the start-time value still wins" {
+  mkdir -p "$UR_DMI"
+  echo 'Amazon EC2' > "$UR_DMI/sys_vendor"; echo 'c6g.metal' > "$UR_DMI/product_name"; ur_machine; [ "$UR_CLOUD" = aws ]
+  echo 'Google' > "$UR_DMI/sys_vendor"; echo 'Google Compute Engine' > "$UR_DMI/product_name"; ur_machine; [ "$UR_CLOUD" = gcp ]
+  E2B_USAGE_CLOUD=azure ur_machine; [ "$UR_CLOUD" = azure ]
+  echo 'Google Compute Engine, almost' > "$UR_DMI/product_name"; ur_machine; [ "$UR_CLOUD" = other ]
+  rm "$UR_DMI/product_name"; ur_machine; [ "$UR_CLOUD" = other ]
+  echo ' Amazon EC2' > "$UR_DMI/sys_vendor"; ur_machine; [ "$UR_CLOUD" = other ]
+}
+@test "a firmware entry that is no readable file gives unknown or other, and prints nothing" {
+  mkdir -p "$UR_DMI/sys_vendor"
+  run ur_machine; [ "$status" -eq 0 ]; [ -z "$output" ]
+  ur_machine; [ "$UR_CLOUD" = unknown ]
+  rmdir "$UR_DMI/sys_vendor"; echo 'Some Vendor Inc.' > "$UR_DMI/sys_vendor"; mkdir "$UR_DMI/product_name"
+  run ur_machine; [ "$status" -eq 0 ]; [ -z "$output" ]
+  ur_machine; [ "$UR_CLOUD" = other ]
+}
 first_report() { ur_init >/dev/null; ur_due || true; UP=$((UP + 3600)); }
 @test "one POST, with exactly these flags" {
   first_report; ur_run >/dev/null

@@ -316,11 +316,14 @@ ur_band() {
 # the memory rounded up to a whole GiB first. The hugepage pool is the page
 # count times the page size, in GiB, rounded down.
 # The cloud is E2B_USAGE_CLOUD when that is `aws`, `gcp` or `azure`, and no
-# other value of it is ever sent. Otherwise it is `other` when the machine's
-# vendor string in the DMI directory can be read and `unknown` when it cannot:
-# no firmware string is mapped to a cloud.
+# other value of it is ever sent. Otherwise it comes from the machine's
+# firmware strings in the DMI directory, as read on real instances: a
+# sys_vendor of `Amazon EC2` is `aws`, on metal and on virtual instances, and
+# a product_name of `Google Compute Engine` is `gcp`. A string must match
+# whole. Any other machine is `other`, and `unknown` when the vendor string
+# cannot be read. The strings themselves are never sent.
 ur_machine() {
-  local key value memory=0 pages=0 size=0
+  local key value memory=0 pages=0 size=0 vendor=''
   while read -r key value _; do
     # Bash would evaluate any other text as an expression.
     [[ "$value" =~ ^[0-9]+$ ]] || continue
@@ -340,7 +343,17 @@ ur_machine() {
   UR_HUGEPAGES_GIB="$((pages * size / 1048576))"
   case "${E2B_USAGE_CLOUD:-}" in
     aws | gcp | azure) UR_CLOUD="$E2B_USAGE_CLOUD" ;;
-    *) if [ -r "$UR_DMI/sys_vendor" ]; then UR_CLOUD=other; else UR_CLOUD=unknown; fi ;;
+    *)
+      if ! vendor="$(cat "$UR_DMI/sys_vendor" 2>/dev/null)"; then
+        UR_CLOUD=unknown
+      elif [ "$vendor" = 'Amazon EC2' ]; then
+        UR_CLOUD=aws
+      elif [ "$(cat "$UR_DMI/product_name" 2>/dev/null)" = 'Google Compute Engine' ]; then
+        UR_CLOUD=gcp
+      else
+        UR_CLOUD=other
+      fi
+      ;;
   esac
 }
 
