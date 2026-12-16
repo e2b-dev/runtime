@@ -116,7 +116,8 @@ image, which E2B Embed runs on port 3001 against the API alone.
 - **Auth** (via `packages/auth`): team API keys (`X-API-Key`, `e2b_` prefix), auth-provider JWTs
   (OIDC), and either an admin token or a service JWT verified from the configured admin JWKS.
   Routes accepting API keys also accept STS project bearer tokens when `PROJECT_TOKEN_BUNDLE_URL`
-  is configured. The API verifies the JWT-SVID against that bundle and `PROJECT_TOKEN_AUDIENCE`
+  is configured. This requires `PROJECT_TOKEN_AUDIENCE` and `PROJECT_HOST_DOMAIN`.
+  The API verifies the JWT-SVID against that bundle, audience and project domain
   and resolves the project from the verified `/wif/{binding}` identity, without `X-Team-ID`.
   The SPIFFE watcher loads the bundle in the background and follows its refresh hint.
   Until the first bundle arrives, project tokens cannot authenticate.

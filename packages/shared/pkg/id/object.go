@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/sumup/typeid"
+	"golang.org/x/net/idna"
 )
 
 const (
@@ -26,7 +27,6 @@ const (
 	prefixSeparator = "_"
 
 	projectIDPrefix   = projectPrefix + prefixSeparator
-	projectHostSuffix = ".prj.e2b.dev"
 	workspaceIDPrefix = workspacePrefix + prefixSeparator
 
 	// SecretIDPrefix is reserved for public secret identifiers.
@@ -79,8 +79,8 @@ func (id ProjectID) Label() string {
 }
 
 // Host returns the canonical project hostname used as the SPIFFE trust domain.
-func (id ProjectID) Host() string {
-	return id.Label() + projectHostSuffix
+func (id ProjectID) Host(domain string) string {
+	return id.Label() + "." + domain
 }
 
 // String returns the lowercase public workspace ID.
@@ -119,11 +119,22 @@ func ParseProjectLabel(label string) (ProjectID, error) {
 	return ParseProjectID(projectIDPrefix + label)
 }
 
-// ParseProjectHost accepts a project HTTP host with an optional root dot and port.
-func ParseProjectHost(host string) (ProjectID, error) {
+// ValidateProjectHostDomain requires a canonical DNS suffix with room for a project label.
+func ValidateProjectHostDomain(domain string) error {
+	host := ProjectID{}.Host(domain)
+	canonical, err := idna.Registration.ToASCII(host)
+	if err != nil || canonical != host || strings.HasSuffix(host, ".") {
+		return errors.New("PROJECT_HOST_DOMAIN must be a lowercase DNS name without a trailing dot")
+	}
+
+	return nil
+}
+
+// ParseProjectHost accepts a project HTTP host under domain with an optional root dot and port.
+func ParseProjectHost(host, domain string) (ProjectID, error) {
 	hostname := (&url.URL{Host: host}).Hostname()
 	hostname = strings.TrimSuffix(strings.ToLower(hostname), ".")
-	label, ok := strings.CutSuffix(hostname, projectHostSuffix)
+	label, ok := strings.CutSuffix(hostname, "."+domain)
 	if !ok {
 		return ProjectID{}, errors.New("invalid project host")
 	}

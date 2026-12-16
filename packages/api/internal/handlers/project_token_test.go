@@ -40,7 +40,7 @@ func TestProjectBundleRejectsUnsafeURLs(t *testing.T) {
 		"https://sts.internal/bundle?key=value",
 		"https://sts.internal/bundle#fragment",
 	} {
-		_, err := newProjectTokenVerifier(t.Context(), endpoint, "https://api.e2b.dev")
+		_, err := newProjectTokenVerifier(t.Context(), endpoint, "https://api.e2b.dev", "prj.e2b.dev")
 		assert.Error(t, err, endpoint)
 	}
 }
@@ -66,7 +66,7 @@ func TestProjectBundleRefresh(t *testing.T) {
 	}))
 	t.Cleanup(sts.Close)
 
-	v, err := newProjectTokenVerifier(t.Context(), sts.URL, "https://api.e2b.dev")
+	v, err := newProjectTokenVerifier(t.Context(), sts.URL, "https://api.e2b.dev", "prj.e2b.dev")
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return v.keys.HasJWTAuthority("initial") }, 5*time.Second, 10*time.Millisecond)
 	require.False(t, v.keys.HasJWTAuthority("ordinary"))
@@ -81,7 +81,9 @@ func TestProjectBearer(t *testing.T) {
 
 	const audience = "https://api.e2b-staging.dev"
 	teamID := uuid.New()
-	host := id.ProjectID(teamID).Label() + ".prj.e2b.dev"
+	const domain = "control.example.org"
+	host := id.ProjectID(teamID).Host(domain)
+	productionHost := id.ProjectID(teamID).Host("prj.e2b.dev")
 	lookups := &identityLookups{team: &types.Team{Team: &teamdata.Team{ID: teamID}}}
 	store := &APIStore{authService: lookups}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -91,9 +93,11 @@ func TestProjectBearer(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{public}})
 	}))
 	t.Cleanup(sts.Close)
-	_, err = newProjectTokenVerifier(t.Context(), sts.URL, "")
-	require.Error(t, err)
-	store.projectTokens, err = newProjectTokenVerifier(t.Context(), sts.URL, audience)
+	_, err = newProjectTokenVerifier(t.Context(), sts.URL, "", domain)
+	require.ErrorContains(t, err, "PROJECT_TOKEN_AUDIENCE")
+	_, err = newProjectTokenVerifier(t.Context(), sts.URL, audience, "")
+	require.ErrorContains(t, err, "PROJECT_HOST_DOMAIN")
+	store.projectTokens, err = newProjectTokenVerifier(t.Context(), sts.URL, audience, domain)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return store.projectTokens.keys.HasJWTAuthority(public.KeyID) }, 5*time.Second, 10*time.Millisecond)
 	project := auth.NewProjectTokenAuthenticator(store.GetTeamFromProjectToken)
@@ -146,7 +150,8 @@ func TestProjectBearer(t *testing.T) {
 		{key, issuer, subject, issuer},
 		{key, audience, "spiffe://" + host + "/sandbox/binding", issuer},
 		{key, audience, subject + "/extra", issuer},
-		{key, audience, subject, "https://other.prj.e2b.dev"},
+		{key, audience, subject, "https://other.control.example.org"},
+		{key, audience, "spiffe://" + productionHost + "/wif/binding", "https://" + productionHost},
 		{key, audience, "spiffe://" + host + "./wif/binding", issuer + "."},
 	} {
 		rec := request(tc.key, tc.aud, tc.subject, tc.iss)

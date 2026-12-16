@@ -345,7 +345,7 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 	if err != nil {
 		logger.L().Fatal(ctx, "Initializing auth service", zap.Error(err))
 	}
-	projectTokens, err := newProjectTokenVerifier(ctx, config.ProjectTokenBundleURL, config.ProjectTokenAudience)
+	projectTokens, err := newProjectTokenVerifier(ctx, config.ProjectTokenBundleURL, config.ProjectTokenAudience, config.ProjectHostDomain)
 	if err != nil {
 		logger.L().Fatal(ctx, "Initializing project token verifier", zap.Error(err))
 	}

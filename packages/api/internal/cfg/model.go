@@ -173,6 +173,7 @@ type Config struct {
 
 	ProjectTokenBundleURL string `env:"PROJECT_TOKEN_BUNDLE_URL"`
 	ProjectTokenAudience  string `env:"PROJECT_TOKEN_AUDIENCE"`
+	ProjectHostDomain     string `env:"PROJECT_HOST_DOMAIN"`
 
 	DefaultPersistentVolumeType     string `env:"DEFAULT_PERSISTENT_VOLUME_TYPE"`
 	PlaceholderPersistentVolumeType string `env:"PLACEHOLDER_PERSISTENT_VOLUME_TYPE" envDefault:"__DEFAULT_VOLUME_TYPE__"`

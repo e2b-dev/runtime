@@ -25,22 +25,30 @@ import (
 )
 
 type projectTokenVerifier struct {
-	keys     *jwtbundle.Bundle
-	audience string
+	keys              *jwtbundle.Bundle
+	audience          string
+	projectHostDomain string
 }
 
-func newProjectTokenVerifier(ctx context.Context, bundleURL, audience string) (*projectTokenVerifier, error) {
+func newProjectTokenVerifier(ctx context.Context, bundleURL, audience, projectHostDomain string) (*projectTokenVerifier, error) {
 	if bundleURL == "" {
 		return nil, nil
 	}
 	if audience == "" {
 		return nil, errors.New("PROJECT_TOKEN_AUDIENCE is required when PROJECT_TOKEN_BUNDLE_URL is set")
 	}
+	if err := id.ValidateProjectHostDomain(projectHostDomain); err != nil {
+		return nil, err
+	}
 	if err := auth.ValidateKeySetURL(bundleURL, "PROJECT_TOKEN_BUNDLE_URL"); err != nil {
 		return nil, err
 	}
 
-	p := &projectTokenVerifier{keys: jwtbundle.New(spiffeid.TrustDomain{}), audience: audience}
+	p := &projectTokenVerifier{
+		keys:              jwtbundle.New(spiffeid.TrustDomain{}),
+		audience:          audience,
+		projectHostDomain: projectHostDomain,
+	}
 	go federation.WatchBundle(ctx, p.keys.TrustDomain(), bundleURL, p)
 
 	return p, nil
@@ -93,8 +101,8 @@ func (p *projectTokenVerifier) verify(raw string) (id.ProjectID, error) {
 		return id.ProjectID{}, errors.New("invalid project token")
 	}
 	host := svid.ID.TrustDomain().String()
-	project, err := id.ParseProjectHost(host)
-	if err != nil || host != project.Host() || svid.Claims["iss"] != "https://"+host {
+	project, err := id.ParseProjectHost(host, p.projectHostDomain)
+	if err != nil || host != project.Host(p.projectHostDomain) || svid.Claims["iss"] != "https://"+host {
 		return id.ProjectID{}, errors.New("invalid project issuer")
 	}
 	binding, ok := strings.CutPrefix(svid.ID.Path(), "/wif/")
