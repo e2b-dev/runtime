@@ -2330,19 +2330,35 @@ func (f *Factory) ResumeSandbox(
 		telemetry.ReportEvent(ctx, "starting prefetcher")
 
 		readCtx := resumePrefetchContext(prefetchCtx, memfile)
+		// A backend that installs the mapping itself takes the list once
+		// and keeps its own guard against released ranges, so nothing
+		// here writes guest memory and the init pass below, when the
+		// backend wants it at all, only fetches, to warm the cache the
+		// backend reads from.
+		var handedOver, warmCache bool
+		if initMapping != nil {
+			handedOver, warmCache = handOverInitPrefault(prefetchCtx, sbxLogger, fcUffd, initMapping)
+		}
+		if handedOver {
+			close(prefetchDone)
+			prefaultFinished = true
+		}
 		// Init trace first, prefaulted. Start waits for fetch and copy before
 		// the last-cycle fetch begins.
-		if initMapping != nil {
+		if initMapping != nil && initPrefetchPassWanted(handedOver, warmCache) {
 			p := prefetch.New(sbxLogger, memfile, fcUffd, initMapping, f.featureFlags)
 			p.RestorePaused = ropts.vmPaused
 			p.PostCopySource = postCopySource
+			p.Prefault = !handedOver
 			if err := p.Start(readCtx); err != nil {
 				sbxLogger.Error(ctx, "failed to start init prefetcher", zap.Error(err))
 			}
 		}
 		// The last-cycle prefetch below only fetches; nothing after this point writes guest memory.
-		close(prefetchDone)
-		prefaultFinished = true
+		if !handedOver {
+			close(prefetchDone)
+			prefaultFinished = true
+		}
 
 		// Last-cycle diff, fetch-only.
 		if lastCycleMapping != nil {
@@ -2724,7 +2740,7 @@ func (f *Factory) ResumeSandbox(
 	// Collect a final stats sample on cleanup while the cgroup is still alive.
 	cleanup.Add(ctx, func(ctx context.Context) error {
 		if sbx.hostStatsCollector != nil {
-			stopHostStatsAfterMemory(ctx, sbx.hostStatsCollector, fcUffd.Exit().WaitWithContext)
+			stopHostStatsAfterMemory(ctx, sbx.hostStatsCollector, memoryFrozenWait(fcUffd))
 		}
 
 		return nil
@@ -2767,7 +2783,7 @@ func (f *Factory) ResumeSandbox(
 				regionMB = meta.MemoryHotplugMB
 			}
 
-			return fcUffd.ExtendMemfd(memoryHotplugUnusedBytes(regionMB, status.SlotMB, status.RequestedMB))
+			return resizeMemfdWindow(ctx, fcUffd, memoryHotplugUnusedBytes(regionMB, status.SlotMB, status.RequestedMB))
 		})
 	}
 	var fcStartErr error
@@ -2785,8 +2801,9 @@ func (f *Factory) ResumeSandbox(
 	}
 	// The handshake mapped the guest memory file, if Firecracker passed one,
 	// before the restore returned, and the restore extended it to the guest's
-	// hotplug size; nothing may replace the mapping from here on.
-	fcUffd.SealMemfd()
+	// hotplug size; nothing may replace the mapping from here on. A backend
+	// that follows the guest's size keeps its own window open.
+	sealMemfdAfterRestore(ctx, fcUffd)
 	ropts.reportGuestMemoryReserved(ctx, fcUffd)
 	if memfd := fcUffd.PeekMemfd(ctx); memfd != nil {
 		telemetry.SetAttributes(ctx,
@@ -3681,7 +3698,24 @@ func (s *Sandbox) Pause(
 		if err != nil {
 			return nil, err
 		}
-		memExportDeferred = startMemSeal != nil
+		// On every exit from here: a failed rootfs step aborts the export,
+		// which settles its diff before cleanup closes it; success sends
+		// it. The export holds a lease on the handler that only its end
+		// ends.
+		if mem.startExport != nil {
+			defer func() {
+				if e != nil && mem.abortExport != nil {
+					mem.abortExport(e)
+
+					return
+				}
+				mem.startExport()
+			}()
+		}
+		// Deferred means promise-backed: the CoW window and the direct export
+		// both can still fail after Pause has returned, and both set
+		// waitSealed; the synchronous copy sets neither.
+		memExportDeferred = mem.waitSealed != nil
 	}
 	var (
 		rootfsDiff   build.Diff
@@ -3881,6 +3915,16 @@ type MemorySnapshot struct {
 	// the artifact bytes are known to exist in the local cache. Consumed via
 	// Snapshot.WaitMemorySealed.
 	waitSealed func(ctx context.Context) error
+
+	// startExport, when non-nil, sends the direct memory export to the handler.
+	// Pause calls it once the rootfs export has been queued, so the smaller
+	// rootfs copy goes first on the one control channel; the export's lease
+	// on the process is already held, so the stop waits for it either way.
+	startExport func()
+	// abortExport, when non-nil, settles the export as failed without sending
+	// it: a pause that fails after the export was set up must not pay for an
+	// export it discards, nor wait on it in cleanup.
+	abortExport func(error)
 }
 
 // processMemorySnapshot copies the dirty guest memory to a local diff. When
@@ -4012,6 +4056,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 				attribute.Bool("in_place", true),
 				attribute.Bool("deferred", false),
 				attribute.Bool("frozen", true),
+				attribute.String("writer", memoryDiffWriterOrchestrator),
 				attribute.String("balloon_mode", s.BalloonMode()),
 				attribute.Bool("success", err == nil),
 				s.teamAttr(),
@@ -4044,6 +4089,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 						attribute.Bool("in_place", true),
 						attribute.Bool("deferred", startMemSeal != nil),
 						attribute.Bool("frozen", false),
+						attribute.String("writer", memoryDiffWriterOrchestrator),
 						attribute.String("balloon_mode", s.BalloonMode()),
 						attribute.Bool("success", true),
 						s.teamAttr(),
@@ -4067,6 +4113,22 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	dedup, dedupOn := s.memfileDedup(ctx, useCase)
 	if dedupOn {
 		dedupBase = originalMemfile
+	}
+
+	// A backend that holds the memfd writes the diff itself, so this process
+	// never copies the memfd and has no provisional diff to serve. Free-page
+	// reporting is not paused for it, unlike for the deferred export above:
+	// this is the destroy path, the guest never runs again, so a report the
+	// balloon still acts on after the dirty readout can only remove a page
+	// the guest had already freed when it was paused. Its content is not
+	// owed, and the page reads as zeros, as it would have in the guest.
+	if de, ok := s.memory.(uffd.DirectMemoryExporter); ok && !keepMemfdOpen && de.DirectExportEnabled() {
+		snap, err := s.directMemoryExport(ctx, de, buildID, memfileHeader, memfileDiffMetadata, dedupBase != nil, cleanup)
+		if err != nil {
+			return MemorySnapshot{}, nil, fmt.Errorf("error while post processing: %w", err)
+		}
+
+		return snap, nil, nil
 	}
 
 	// In-place snapshot borrows the memfd via PeekMemfd (the running VM keeps
@@ -4130,6 +4192,210 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 		newBytes:              memfileDiffMetadata.Dirty.GetCardinality() * uint64(memfileDiffMetadata.BlockSize),
 	}, nil, nil
 }
+
+// directMemoryExport has the memory backend write the memfile diff into a fresh diff file
+// and builds the snapshot around that file. Only the file is created here:
+// the pages are written after the pause returns, by the backend process that
+// holds the memfd, so the pause pays for the dirty readout and nothing else,
+// as with the orchestrator's own background copy. The header and the diff
+// resolve when the backend replies; the upload and a resume on this node wait on
+// them, and the snapshot's waitSealed is that same wait, so an async
+// checkpoint is not answered with success while the backend can still fail
+// the write (Snapshot.WaitMemorySealed).
+func (s *Sandbox) directMemoryExport(
+	ctx context.Context,
+	ext uffd.DirectMemoryExporter,
+	buildID uuid.UUID,
+	memfileHeader *header.Header,
+	diffMetadata *header.DiffMetadata,
+	dedup bool,
+	cleanup *Cleanup,
+) (MemorySnapshot, error) {
+	ctx, span := tracer.Start(ctx, "process-memory-direct")
+	defer span.End()
+	start := time.Now()
+
+	diffFile, err := build.NewLocalDiffFile(s.config.DefaultCacheDir, buildID.String(), build.Memfile)
+	if err != nil {
+		return MemorySnapshot{}, fmt.Errorf("create memfile diff: %w", err)
+	}
+	// This side's handle on the memfd goes now; the backend reads through its own.
+	if memfd := s.memory.Memfd(ctx); memfd != nil {
+		if closeErr := memfd.Close(); closeErr != nil {
+			sbxlogger.I(s).Warn(ctx, "close memfd before direct export", zap.Error(closeErr))
+		}
+	}
+
+	headerOut := utils.NewSetOnce[*header.Header]()
+	diffPromise := utils.NewSetOnce[build.Diff]()
+	var finish func(context.Context, uffd.MemoryExportResult, error)
+	cacheKey := build.GetDiffStoreKey(buildID.String(), build.Memfile)
+	diff := build.NewDeferredDiff(cacheKey, uffd.ExportPageSize, diffPromise)
+	cleanup.AddNoContext(ctx, diff.Close)
+
+	// The request context ends with the pause RPC; the export must not. Its
+	// bound is armed when the request goes out, not here: Pause still has
+	// the rootfs step to queue, and that time is not the backend's.
+	parentCtx := context.WithoutCancel(ctx)
+	teamID := s.Runtime.TeamID
+	balloonMode := s.BalloonMode()
+	logger := sbxlogger.I(s)
+	// The lease is taken now, before the sandbox closes; the request itself
+	// goes out when Pause says so (after the rootfs export is queued).
+	endLease := ext.BeginExport()
+	var startOnce sync.Once
+	startExport := func() {
+		startOnce.Do(func() {
+			go func() {
+				defer endLease()
+				exportCtx, cancelExport := context.WithTimeout(parentCtx, directMemoryExportTimeout)
+				defer cancelExport()
+				result, err := ext.ExportMemory(exportCtx, diffFile.Name(), diffMetadata, dedup)
+				finish(exportCtx, result, err)
+			}()
+		})
+	}
+	// abortExport takes the start's place: the lease ends and the diff and
+	// header settle as failed at once, so the cleanup's close of the diff
+	// does not wait on an export that was never sent.
+	abortExport := func(cause error) {
+		startOnce.Do(func() {
+			endLease()
+			finish(parentCtx, uffd.MemoryExportResult{}, fmt.Errorf("pause failed before the export was sent: %w", cause))
+		})
+	}
+	finish = func(ctx context.Context, result uffd.MemoryExportResult, err error) {
+		replied := time.Now()
+		fail := func(err error) {
+			logger.Error(ctx, "direct memfile diff failed", zap.Error(err))
+			// ErrDeferredSealFailed tells the upload retry loop this is
+			// permanent: the export never re-runs, so the diff can never
+			// materialize.
+			sealErr := fmt.Errorf("%w: %w", build.ErrDeferredSealFailed, err)
+			_ = diffPromise.SetError(sealErr)
+			_ = headerOut.SetError(sealErr)
+		}
+		if err == nil {
+			err = checkMemoryExportResult(result)
+		}
+		if err == nil {
+			err = checkMemoryExportFile(diffFile, result)
+		}
+		if err != nil {
+			fail(errors.Join(err, diffFile.Close()))
+
+			return
+		}
+		materialized, err := diffFile.CloseToDiff(result.Meta.BlockSize)
+		if err != nil {
+			fail(fmt.Errorf("memfile diff file to diff: %w", err))
+
+			return
+		}
+		closed := time.Now()
+		h, err := result.Meta.ToDiffHeader(ctx, memfileHeader, buildID)
+		if err != nil {
+			fail(errors.Join(fmt.Errorf("memfile diff header: %w", err), materialized.Close()))
+
+			return
+		}
+		headerBuilt := time.Now()
+		_ = diffPromise.SetValue(materialized)
+		_ = headerOut.SetValue(h)
+		post := result.Meta
+		if !dedup {
+			post = nil
+		}
+		recordSnapshotDedup(ctx, teamID, "memfile", memoryDiffWriterBackend, diffMetadata, post, true)
+		logger.Info(ctx, "memfile diff written by the data plane",
+			zap.Duration("wire", result.Wire),
+			zap.Duration("decode", result.Decode),
+			zap.Duration("close", closed.Sub(replied)),
+			zap.Duration("header", headerBuilt.Sub(closed)),
+			zap.Duration("record", time.Since(headerBuilt)),
+			zap.Int("mappings", h.Mapping.Len()),
+			zap.Uint64("pages_stored", result.Meta.Dirty.GetCardinality()),
+			zap.Uint64("pages_empty", result.Meta.Empty.GetCardinality()),
+			zap.Uint64("pages_deduped", result.Deduped),
+			zap.Int64("bytes", result.Bytes),
+			zap.Duration("export", replied.Sub(start)),
+			zap.Duration("took", time.Since(start)))
+	}
+
+	processMemoryDurationHistogram.Record(ctx, time.Since(start).Milliseconds(),
+		metric.WithAttributes(
+			attribute.Bool("in_place", false),
+			attribute.Bool("deferred", true),
+			// The copy-on-write window records deferred too; this says the
+			// backend wrote the diff, not this process.
+			attribute.String("writer", memoryDiffWriterBackend),
+			attribute.String("balloon_mode", balloonMode),
+			attribute.Bool("success", true),
+			s.teamAttr(),
+		))
+
+	return MemorySnapshot{
+		Diff:        diff,
+		DiffHeader:  headerOut,
+		BlockSize:   memfileHeader.Metadata.BlockSize,
+		header:      memfileHeader,
+		newBytes:    diffMetadata.Dirty.GetCardinality() * uint64(diffMetadata.BlockSize),
+		startExport: startExport,
+		abortExport: abortExport,
+		waitSealed: func(ctx context.Context) error {
+			_, waitErr := diffPromise.WaitWithContext(ctx)
+
+			return waitErr
+		},
+	}, nil
+}
+
+// checkMemoryExportResult refuses a result the diff cannot be built from.
+// The result is the backend's word, and what follows divides by its block
+// size and walks its page sets: a backend that answers without them, or at
+// another granularity than the one the export is defined at, fails the
+// seal instead of the process.
+func checkMemoryExportResult(result uffd.MemoryExportResult) error {
+	switch {
+	case result.Meta == nil, result.Meta.Dirty == nil, result.Meta.Empty == nil:
+		return errors.New("the memory export answered without its page sets")
+	case result.Meta.BlockSize != uffd.ExportPageSize:
+		return fmt.Errorf("the memory export answered at a block size of %d, not %d", result.Meta.BlockSize, uffd.ExportPageSize)
+	}
+
+	return nil
+}
+
+// checkMemoryExportFile refuses a diff file whose size is not what the
+// result says was written: one 4 KiB page for each page in its dirty set.
+// The header is built from the result and the diff from the file, and
+// nothing else compares the two. A file that is short would upload as a
+// snapshot that looks complete and fail at its next resume, where the
+// header maps pages past its end; here it fails the seal, at the pause.
+func checkMemoryExportFile(f *build.LocalDiffFile, result uffd.MemoryExportResult) error {
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat the memory export's diff file: %w", err)
+	}
+	want := int64(result.Meta.Dirty.GetCardinality()) * uffd.ExportPageSize
+	if info.Size() != want {
+		return fmt.Errorf("the memory export wrote %d bytes for %d pages, not %d", info.Size(), result.Meta.Dirty.GetCardinality(), want)
+	}
+
+	return nil
+}
+
+// The writer of a memfile diff, as the process-memory and dedup samples
+// label it: this process, copying the memfd, or the memory backend, writing
+// the file itself (the direct export).
+const (
+	memoryDiffWriterOrchestrator = "orchestrator"
+	memoryDiffWriterBackend      = "backend"
+)
+
+// directMemoryExportTimeout bounds the background write of a memfile diff by
+// the backend. The export reads at most the guest's memory once and writes less.
+const directMemoryExportTimeout = 5 * time.Minute
 
 // applyInPlaceExportUnion folds the cumulative in-place export baseline into a
 // pause-time dirty readout (see the comment at the call site for why the union
@@ -4209,10 +4475,11 @@ func (s *Sandbox) setupDeferredMemoryExport(
 
 	// No dirty pages: nothing to capture — same NoDiff shape as the sync
 	// path, and no window to arm (so nothing will resume FPR later; undo the
-	// pause here). startMemSeal is NIL, not a noop: nothing about this
-	// export is deferred, so it must not flip Snapshot.MemoryExportDeferred
-	// (which would mislabel the guest_freeze/process_memory cohorts and send
-	// a plain NoDiff through the upload's seal gate).
+	// pause here). startMemSeal is NIL and waitSealed stays unset, not a
+	// noop: nothing about this export is deferred, so it must not flip
+	// Snapshot.MemoryExportDeferred (which would mislabel the
+	// guest_freeze/process_memory cohorts and send a plain NoDiff through
+	// the upload's seal gate).
 	if diffMetadata.Dirty.IsEmpty() {
 		if fprPaused {
 			s.resumeFreePageReportingBestEffort(ctx)
@@ -4248,7 +4515,12 @@ func (s *Sandbox) setupDeferredMemoryExport(
 	}
 
 	diffPromise := utils.NewSetOnce[build.Diff]()
-	mem.Diff = build.NewDeferredDiff(build.GetDiffStoreKey(buildID.String(), build.Memfile), diffMetadata.BlockSize, diffPromise)
+	// The cache file and its packed size are known now, so an external page
+	// server resuming from this snapshot can be handed the file while the
+	// seal runs. It is not told which chunks have landed: it asks for each
+	// one, and that waits on the seal, because a seal that fails may have
+	// written some of them wrong.
+	mem.Diff = build.NewDeferredDiffAt(build.GetDiffStoreKey(buildID.String(), build.Memfile), diffMetadata.BlockSize, cachePath, packedBytes, diffPromise)
 	mem.waitSealed = func(ctx context.Context) error {
 		_, waitErr := diffPromise.WaitWithContext(ctx)
 
@@ -4629,6 +4901,7 @@ func pauseProcessMemory(
 				attribute.Bool("in_place", keepMemfdOpen),
 				attribute.Bool("deferred", false),
 				attribute.Bool("frozen", false),
+				attribute.String("writer", memoryDiffWriterOrchestrator),
 				attribute.String("balloon_mode", balloonMode),
 				attribute.Bool("success", e == nil),
 				telemetry.WithTeamID(teamID),
@@ -4691,7 +4964,7 @@ func pauseProcessMemory(
 		if originalMemfile == nil {
 			post = nil
 		}
-		recordSnapshotDedup(ctx, teamID, "memfile", diffMetadata, post, dedup.BestEffort)
+		recordSnapshotDedup(ctx, teamID, "memfile", memoryDiffWriterOrchestrator, diffMetadata, post, dedup.BestEffort)
 		setHeader(meta.ToDiffHeader(ctx, originalHeader, buildID))
 	}()
 
@@ -5680,6 +5953,11 @@ func serveMemory(
 		// borrowed template data owned until its receive/serve work has joined.
 		// The handler's operational error is already published through Exit and
 		// MemoryHandlerErr; it is not a cleanup failure after the owner joined.
+		// An external handler left to finish the snapshot exports exits on its
+		// own time; joining it here would put the exports back on the pause.
+		if d, ok := fcUffd.(interface{ ExitDetached() bool }); ok && d.ExitDetached() {
+			return nil
+		}
 		_ = fcUffd.Exit().Wait()
 
 		return nil

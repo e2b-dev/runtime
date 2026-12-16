@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"strings"
@@ -934,4 +935,252 @@ func TestDedupedMemfdCache_CloseWaitsForReleaseOwner(t *testing.T) {
 		assert.Nil(t, d.memfd)
 		assert.Nil(t, d.index)
 	})
+}
+
+// The packed size a layout gets is the packed file's size: one 4 KiB page
+// for each page that differs from the base, whatever the block size the
+// dirty set came in. With a block of several pages, as a hugepage sandbox
+// has, a size counted in blocks would name bytes past the end of the file.
+func TestDedupedMemfdCache_PackedSizeCountsPagesNotBlocks(t *testing.T) {
+	t.Parallel()
+
+	ps := int64(header.PageSize)
+	blockSize := 4 * ps
+	memfd, src := newTestMemfd(t, 2*blockSize)
+	// Block 0 differs from the base in every page, block 1 in one.
+	base := bytes.Clone(src)
+	for i := range blockSize {
+		base[i] ^= 0xFF
+	}
+	for i := 5 * ps; i < 6*ps; i++ {
+		base[i] ^= 0xFF
+	}
+
+	metaOut := utils.NewSetOnce[*header.DiffMetadata]()
+	d, err := NewCacheFromMemfdDeduped(
+		t.Context(), &fakeOriginalDevice{data: base}, blockSize, t.TempDir()+"/packed-size", memfd,
+		fullDirty(2*blockSize, blockSize), false, false, DedupBudget{}, nil, metaOut, false, false,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = d.Close() })
+
+	meta, err := metaOut.WaitWithContext(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 5, meta.Dirty.GetCardinality())
+	size, err := d.ServeSize(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, 5*ps, size, "five pages differ")
+
+	c, err := d.Wait(t.Context())
+	require.NoError(t, err)
+	fileSize, err := c.Size()
+	require.NoError(t, err)
+	require.Equal(t, fileSize, size, "the size handed out is the drained file's")
+}
+
+// The layout seams of a dedup cache answer while the drain is still running:
+// the serve path is the packed file the drain writes, nothing is reported
+// resident or published until the drain is done, and a descriptor taken
+// before the drain reaches the file sees the drained bytes (NewCache keeps
+// the inode). EnsureResident waits for the drain instead of serving from the
+// memfd like Slice does, so a reader of the file never gets a chunk the
+// drain has not written.
+func TestDedupedMemfdCache_LayoutSeamsAnswerWhileDraining(t *testing.T) {
+	t.Parallel()
+	EnablePresenceFiles()
+
+	ps := int64(header.PageSize)
+	memfd, _ := newTestMemfd(t, ps*4)
+	outPath := t.TempDir() + "/draining"
+	d := &DedupedMemfdCache{done: utils.NewSetOnce[*Cache](), packed: utils.NewSetOnce[int64](), memfd: memfd, outPath: outPath}
+
+	path, err := d.ServePath(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, outPath, path)
+	require.Empty(t, d.PresenceFile(), "no bitmap before the drain is done")
+	require.False(t, d.IsCached(t.Context(), 0, ps), "nothing resident before the drain is done")
+
+	// The size follows the compare, not the drain: once the packed size is
+	// known a layout gets it while the file is still being written.
+	sizeCtx, cancelSize := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	_, err = d.ServeSize(sizeCtx)
+	cancelSize()
+	require.ErrorIs(t, err, context.DeadlineExceeded, "no size before the compare")
+	require.NoError(t, d.packed.SetValue(ps*4))
+	size, err := d.ServeSize(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, ps*4, size, "the packed size answers before the drain is done")
+
+	early, err := d.ServeFile(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = early.Close() })
+
+	ensured := make(chan error, 1)
+	go func() { ensured <- d.EnsureResident(t.Context(), 0, ps) }()
+	select {
+	case err := <-ensured:
+		require.Failf(t, "EnsureResident returned before the drain", "%v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// The drain: a cache at the same path, one block written (not a dirty
+	// file, so only written blocks count as present).
+	c, err := NewCache(ps*4, ps, outPath, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	blockData := bytes.Repeat([]byte{0x5D}, int(ps))
+	_, err = c.WriteAt(blockData, 0)
+	require.NoError(t, err)
+	require.NoError(t, d.done.SetValue(c))
+
+	require.NoError(t, <-ensured)
+	require.Equal(t, c.PresenceFile(), d.PresenceFile())
+	require.True(t, d.IsCached(t.Context(), 0, ps))
+	require.False(t, d.IsCached(t.Context(), ps, ps), "the drain wrote one block")
+
+	got := make([]byte, ps)
+	_, err = early.ReadAt(got, 0)
+	require.NoError(t, err)
+	require.Equal(t, blockData, got, "the early descriptor is the drained file")
+}
+
+// A ServeFile after Close refuses instead of recreating the packed file
+// Close removed: a layout taken before an eviction can arrive after it.
+func TestDedupedMemfdCache_ServeFileRefusesAfterClose(t *testing.T) {
+	t.Parallel()
+
+	ps := int64(header.PageSize)
+	outPath := t.TempDir() + "/drained"
+	c, err := NewCache(ps, ps, outPath, false)
+	require.NoError(t, err)
+	finished := make(chan struct{})
+	close(finished)
+	d := &DedupedMemfdCache{done: utils.NewSetOnce[*Cache](), finished: finished, cancel: func() {}, outPath: outPath}
+	require.NoError(t, d.done.SetValue(c))
+
+	f, err := d.ServeFile(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	require.NoError(t, d.Close())
+	_, err = d.ServeFile(t.Context())
+	require.ErrorIs(t, err, errDedupCacheClosed)
+	_, err = os.Stat(outPath)
+	require.ErrorIs(t, err, os.ErrNotExist, "the removed packed file is not recreated")
+}
+
+// The provisional source makes a range resident by saying so: the memfd holds
+// every byte while it is mapped, so nothing is copied out for a layout's
+// EnsureRange, whatever the length. A range outside the memory is refused,
+// and so is any range once the memfd is released.
+func TestMemfdIdentitySource_EnsureResidentCopiesNothing(t *testing.T) {
+	t.Parallel()
+
+	ps := int64(header.PageSize)
+	memfd, _ := newTestMemfd(t, ps*2)
+	d := &DedupedMemfdCache{done: utils.NewSetOnce[*Cache](), memfd: memfd}
+	// The source's size is the guest's memory, far above the test's memfd:
+	// a copy of the range asked for would need that much.
+	const guest = int64(1) << 40
+	src := NewMemfdIdentitySource(d, guest)
+	var _ ResidencyEnsurer = src
+
+	require.NoError(t, src.EnsureResident(t.Context(), 0, guest))
+	require.NoError(t, src.EnsureResident(t.Context(), guest-ps, ps))
+	for name, r := range map[string][2]int64{
+		"past the end":    {guest, ps},
+		"runs past":       {guest - ps, 2 * ps},
+		"negative offset": {-ps, ps},
+		"zero length":     {0, 0},
+		"length wraps":    {ps, math.MaxInt64},
+	} {
+		require.ErrorIs(t, src.EnsureResident(t.Context(), r[0], r[1]), BytesNotAvailableError{}, name)
+	}
+
+	require.NoError(t, d.releaseMemfd(t.Context()))
+	require.ErrorIs(t, src.EnsureResident(t.Context(), 0, ps), errMemfdReleased)
+}
+
+// ServeFile hands out a descriptor of the memfd opened under the lock, so a
+// release racing it never lets a caller open a recycled number: every file
+// returned while the race runs is the memfd (same device and inode) and
+// still reads after the release; after the release the call refuses.
+func TestMemfdIdentitySource_ServeFileSurvivesARacingRelease(t *testing.T) {
+	t.Parallel()
+
+	ps := int64(header.PageSize)
+	memfd, data := newTestMemfd(t, ps*2)
+	d := &DedupedMemfdCache{done: utils.NewSetOnce[*Cache](), memfd: memfd}
+	src := NewMemfdIdentitySource(d, ps*2)
+
+	var want unix.Stat_t
+	require.NoError(t, unix.Fstat(memfd.fd, &want))
+
+	// The mapped memfd has no path to hand out: its /proc link would name
+	// whatever file gets the number after a release.
+	path, err := src.ServePath(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, path)
+
+	// One descriptor before the race, so the identity check below has a
+	// subject however the scheduler orders the workers and the release.
+	first, err := src.ServeFile(t.Context())
+	require.NoError(t, err)
+
+	// The descriptor itself cannot write: the memfd is the pause's memory,
+	// which becomes the uploaded build, and the descriptor goes to a process
+	// that must not change it. (A receiver that can open paths could still
+	// reopen it read-write; keeping it from opening anything is not this
+	// function's job.)
+	flags, err := unix.FcntlInt(first.Fd(), unix.F_GETFL, 0)
+	require.NoError(t, err)
+	require.Equal(t, unix.O_RDONLY, flags&unix.O_ACCMODE)
+	_, err = unix.Pwrite(int(first.Fd()), []byte{0xAA}, 0)
+	require.ErrorIs(t, err, unix.EBADF, "a write through the served descriptor")
+	_, err = unix.Mmap(int(first.Fd()), 0, int(ps), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	require.ErrorIs(t, err, unix.EACCES, "a writable shared mapping of the served descriptor")
+	require.ErrorIs(t, unix.Ftruncate(int(first.Fd()), 0), unix.EINVAL, "a truncate through the served descriptor")
+	ro, err := unix.Mmap(int(first.Fd()), 0, int(ps), unix.PROT_READ, unix.MAP_SHARED)
+	require.NoError(t, err, "the read-only mapping a page server makes")
+	require.Equal(t, data[:ps], ro)
+	require.NoError(t, unix.Munmap(ro))
+
+	var wg sync.WaitGroup
+	files := make(chan *os.File, 65)
+	files <- first
+	for range 8 {
+		wg.Go(func() {
+			for range 8 {
+				f, err := src.ServeFile(t.Context())
+				if err != nil {
+					require.ErrorIs(t, err, errMemfdReleased)
+
+					return
+				}
+				files <- f
+			}
+		})
+	}
+	require.NoError(t, d.releaseMemfd(t.Context()))
+	wg.Wait()
+	close(files)
+
+	n := 0
+	for f := range files {
+		n++
+		var st unix.Stat_t
+		require.NoError(t, unix.Fstat(int(f.Fd()), &st))
+		require.Equal(t, want.Dev, st.Dev)
+		require.Equal(t, want.Ino, st.Ino, "a served descriptor is the memfd, never a recycled number")
+		got := make([]byte, ps)
+		_, err := f.ReadAt(got, ps)
+		require.NoError(t, err, "the descriptor outlives the release")
+		require.Equal(t, data[ps:2*ps], got)
+		require.NoError(t, f.Close())
+	}
+	require.Positive(t, n, "the race handed out at least one descriptor before the release")
+	_, err = src.ServeFile(t.Context())
+	require.ErrorIs(t, err, errMemfdReleased)
+	_, err = src.ServePath(t.Context())
+	require.ErrorIs(t, err, errMemfdReleased)
 }

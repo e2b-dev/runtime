@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -109,10 +110,18 @@ func TestPostCopyCaptureMemoryUsesFinalDirtyUnion(t *testing.T) {
 
 			files, err := os.ReadDir(dir)
 			require.NoError(t, err)
+			// A cache file carries its presence bitmap next to it; the
+			// packed copy is the one file counted here.
+			var names []string
+			for _, f := range files {
+				if !strings.HasSuffix(f.Name(), block.PresenceFileSuffix) {
+					names = append(names, f.Name())
+				}
+			}
 			if tc.frozen {
-				require.Empty(t, files)
+				require.Empty(t, names)
 			} else {
-				require.Len(t, files, 1)
+				require.Len(t, names, 1)
 			}
 			h, err := mem.DiffHeader.WaitWithContext(t.Context())
 			require.NoError(t, err)

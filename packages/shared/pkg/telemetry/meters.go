@@ -1765,6 +1765,15 @@ func (f *FloatTimerFactory) Record(ctx context.Context, dur time.Duration, total
 	f.count.Add(ctx, 1, attrs)
 }
 
+// Record records one operation that was timed elsewhere: its duration in
+// whole milliseconds, the bytes it moved and one count, under precomputed
+// attributes. For replaying samples another process measured.
+func (f *TimerFactory) Record(ctx context.Context, dur time.Duration, total int64, attrs metric.MeasurementOption) {
+	f.duration.Record(ctx, dur.Milliseconds(), attrs)
+	f.bytes.Add(ctx, total, attrs)
+	f.count.Add(ctx, 1, attrs)
+}
+
 func (f *TimerFactory) Begin(kv ...attribute.KeyValue) *Stopwatch {
 	return &Stopwatch{
 		histogram: f.duration,

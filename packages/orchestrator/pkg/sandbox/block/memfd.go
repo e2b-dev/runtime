@@ -500,6 +500,12 @@ type DedupedMemfdCache struct {
 	cancel   context.CancelFunc
 	done     *utils.SetOnce[*Cache]
 	finished chan struct{}
+	// packed is the packed diff's size, known once the compare is done and
+	// before the drain writes it; ServeSize answers from it.
+	packed *utils.SetOnce[int64]
+	// closed is set by Close under mu; ServeFile refuses after it, so a late
+	// call never recreates the removed packed file.
+	closed bool
 
 	inflight bool
 	// freeIndex frees the packed index with the memfd when it is released.
@@ -605,6 +611,7 @@ func NewCacheFromMemfdDeduped(
 		cancel:    cancel,
 		done:      utils.NewSetOnce[*Cache](),
 		finished:  make(chan struct{}),
+		packed:    utils.NewSetOnce[int64](),
 		swapped:   utils.NewSetOnce[struct{}](),
 		inflight:  inflightServe,
 		freeIndex: freeIndex,
@@ -707,6 +714,7 @@ func (d *DedupedMemfdCache) runDedup(
 	compareDur := time.Since(compareStart)
 	if err != nil {
 		logSetOnceErr(ctx, "dedup metaOut", metaOut.SetError(err))
+		logSetOnceErr(ctx, "dedup packed size", d.packed.SetError(err))
 		logSetOnceErr(ctx, "dedup done", d.done.SetError(errors.Join(err, d.releaseMemfd(ctx))))
 
 		return
@@ -740,6 +748,11 @@ func (d *DedupedMemfdCache) runDedup(
 		d.mu.Unlock()
 	}
 
+	// The packed size goes out before metaOut: a layout taken after the
+	// header swap metaOut unblocks must not wait for the drain to learn it.
+	// pageDirty counts 4 KiB pages whatever the block size the dirty set
+	// came in, and the drain writes one page for each.
+	logSetOnceErr(ctx, "dedup packed size", d.packed.SetValue(int64(plan.pageDirty.GetCardinality())*header.PageSize))
 	logSetOnceErr(ctx, "dedup metaOut", metaOut.SetValue(meta))
 
 	writeStart := time.Now()
@@ -919,6 +932,9 @@ func (d *DedupedMemfdCache) ServeMemfd(b []byte, off int64) (int, error) {
 }
 
 func (d *DedupedMemfdCache) Close() error {
+	d.mu.Lock()
+	d.closed = true
+	d.mu.Unlock()
 	d.cancel()
 	c, _ := d.done.Wait()
 	<-d.finished
@@ -955,6 +971,24 @@ func (s *MemfdIdentitySource) Slice(off, length int64) ([]byte, error) {
 	return b, nil
 }
 
+// EnsureResident has nothing to fetch: while the memfd is mapped it holds
+// every byte, and a page server reads it through the descriptor ServeFile
+// hands out. Without this the layout's EnsureRange would fall back to Slice,
+// which copies the range out of the memfd into a buffer of the caller's
+// length: up to the guest's whole memory for one request.
+func (s *MemfdIdentitySource) EnsureResident(_ context.Context, off, length int64) error {
+	s.d.mu.RLock()
+	defer s.d.mu.RUnlock()
+	if s.d.memfd == nil {
+		return errMemfdReleased
+	}
+	if off < 0 || length <= 0 || off >= s.size || length > s.size-off {
+		return BytesNotAvailableError{}
+	}
+
+	return nil
+}
+
 // IsCached reports the range as resident while the memfd is mapped. It satisfies
 // the CachePeeker contract for callers that hold a *MemfdIdentitySource directly
 // (e.g. the block-level tests). Note the wrapping *build.localDiff does not
@@ -980,6 +1014,140 @@ func (s *MemfdIdentitySource) FileSize(context.Context) (int64, error) { return 
 // uploaded, so the upload path (which needs a file path) must never reach it.
 func (s *MemfdIdentitySource) Path(context.Context) (string, error) {
 	return "", errors.New("provisional memfd source has no path")
+}
+
+// ServePath is empty while the memfd is mapped: the memfd has no path
+// another process may open. The only name it has is the /proc link of this
+// process's descriptor, and that is sound only for as long as the number is
+// held: a release after the link was handed out lets the kernel reuse the
+// number, and whoever opens the link then reads another file, possibly
+// another sandbox's memory. So a layout names this source without a path,
+// and a consumer takes ServeFile, which owns a descriptor opened under the
+// lock.
+func (s *MemfdIdentitySource) ServePath(context.Context) (string, error) {
+	s.d.mu.RLock()
+	defer s.d.mu.RUnlock()
+	if s.d.memfd == nil {
+		return "", errMemfdReleased
+	}
+
+	return "", nil
+}
+
+// ServeFile is the still-mapped memfd as a read-only descriptor the caller
+// owns, opened under the lock that proves the memfd is live, so a release
+// that follows cannot recycle the number under the caller.
+func (s *MemfdIdentitySource) ServeFile(context.Context) (*os.File, error) {
+	return s.d.memfdServeFile()
+}
+
+var (
+	errMemfdReleased    = errors.New("provisional memfd source already released")
+	errDedupCacheClosed = errors.New("dedup cache already closed")
+)
+
+// memfdServeFile opens the memfd again, read-only, under the read lock; the
+// caller owns the result and it stays valid after releaseMemfd.
+//
+// Not a duplicate of the descriptor: a duplicate shares the open file
+// description, and this one is read-write (it is the VMM's), so whoever was
+// handed the duplicate could write the pause's memory, which is what gets
+// uploaded as the build. Opening the descriptor's /proc link gives a new
+// description on the same memory with its own access mode. The lock proves
+// the number still names the memfd while the link is opened; the link is
+// never handed out.
+//
+// What this does not do: the memfd carries no write seal, so a receiver that
+// can open paths can open its own /proc link of the descriptor read-write.
+// The access mode holds only against a receiver that cannot open anything,
+// which is what a page server's system call filter has to enforce.
+func (d *DedupedMemfdCache) memfdServeFile() (*os.File, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.memfd == nil {
+		return nil, errMemfdReleased
+	}
+	fd, err := unix.Open(fmt.Sprintf("/proc/self/fd/%d", d.memfd.fd), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open the memfd read-only: %w", err)
+	}
+
+	return os.NewFile(uintptr(fd), "memfd"), nil
+}
+
+// doneCache is the drained cache once the drain has finished well, and false
+// before that or after a failed drain; it never waits.
+func (d *DedupedMemfdCache) doneCache() (*Cache, bool) {
+	select {
+	case <-d.done.Done:
+		c, err := d.done.Wait()
+
+		return c, err == nil && c != nil
+	default:
+		return nil, false
+	}
+}
+
+// ServePath answers at once with the packed diff file the drain writes, so a
+// layout taken after the header swap does not wait for the drain. NewCache
+// keeps the file's inode when it finds the file, so a descriptor opened on
+// the path before the drain reaches it sees the drained bytes. Which bytes
+// are there is EnsureResident's business; the file is never read ahead of
+// it.
+func (d *DedupedMemfdCache) ServePath(context.Context) (string, error) {
+	return d.outPath, nil
+}
+
+// ServeFile opens, creating it if the drain has not yet, the packed diff file;
+// see ServePath. After Close it refuses: Close removes the file, and a
+// create here would hand out an empty one nothing owns.
+func (d *DedupedMemfdCache) ServeFile(context.Context) (*os.File, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed {
+		return nil, errDedupCacheClosed
+	}
+
+	return os.OpenFile(d.outPath, os.O_RDONLY|os.O_CREATE, 0o644)
+}
+
+// ServeSize is the packed diff's size as soon as the compare knows it, where
+// Size waits for the drain.
+func (d *DedupedMemfdCache) ServeSize(ctx context.Context) (int64, error) {
+	return d.packed.WaitWithContext(ctx)
+}
+
+// PresenceFile is the drained cache's bitmap once the drain is done, and
+// nothing before: a reader then asks EnsureResident for every chunk, which
+// waits for the drain.
+func (d *DedupedMemfdCache) PresenceFile() string {
+	if c, ok := d.doneCache(); ok {
+		return c.PresenceFile()
+	}
+
+	return ""
+}
+
+// IsCached reports nothing resident until the drain is done, then what the
+// drained cache reports. The in-flight memfd serves reads, not the file.
+func (d *DedupedMemfdCache) IsCached(ctx context.Context, off, length int64) bool {
+	c, ok := d.doneCache()
+
+	return ok && c.IsCached(ctx, off, length)
+}
+
+// EnsureResident waits for the drain, after which the packed file holds every
+// block of the diff, then makes the range resident the way the cache does.
+func (d *DedupedMemfdCache) EnsureResident(ctx context.Context, off, length int64) error {
+	c, err := d.Wait(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := c.Slice(off, length); err != nil {
+		return err
+	}
+
+	return nil
 }
 
 func (d *DedupedMemfdCache) Path(ctx context.Context) (string, error) {

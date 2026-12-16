@@ -70,6 +70,21 @@ func NodeLocalDiffPending(device ReadonlyDevice) bool {
 	return ok && nodeLocal.NodeLocalDiffPending()
 }
 
+// ResidencyEnsurer is a source that can make a range of its cache file
+// readable without handing the bytes out: a drained dedup cache waits for its
+// drain, a plain cache fetches. A layout's EnsureRange prefers it to Slice,
+// which for a source serving in flight from memory would return bytes the
+// file does not hold yet.
+type ResidencyEnsurer interface {
+	EnsureResident(ctx context.Context, off, length int64) error
+}
+
+// PresenceFiler is a device that publishes which of its blocks are readable
+// in a bitmap file another process maps; "" when it has none.
+type PresenceFiler interface {
+	PresenceFile() string
+}
+
 // DiffSource is what the diff/upload layer reads from. *Cache satisfies it
 // directly; *MemfdCache wraps *Cache, waits for the background copy to complete
 // and then delegates to *Cache.

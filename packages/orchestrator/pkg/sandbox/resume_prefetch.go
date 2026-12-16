@@ -7,9 +7,12 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/units"
@@ -38,6 +41,36 @@ func selectResumePrefetch(source string) (useInit, useLastCycle bool) {
 	default: // resumePrefetchInit and any unrecognized value
 		return true, false
 	}
+}
+
+// handOverInitPrefault gives the init mapping to a backend that installs it
+// itself (uffd.MappingPrefaulter) and reports whether it took the list and,
+// if so, whether it wants the caller's prefetcher to warm the cache with
+// the same list. A backend without that, or one that refused, leaves the
+// prefault to the caller; a refusal is logged, not fatal, since the guest
+// faults its pages itself.
+func handOverInitPrefault(ctx context.Context, log logger.Logger, backend uffd.MemoryBackend, mapping *metadata.MemoryPrefetchMapping) (handedOver, warmCache bool) {
+	mp, ok := backend.(uffd.MappingPrefaulter)
+	if !ok {
+		return false, false
+	}
+	warmCache, err := mp.PrefaultMapping(ctx, mapping)
+	if err != nil {
+		log.Error(ctx, "failed to hand the prefetch mapping to the memory backend", zap.Error(err))
+
+		return false, false
+	}
+	log.Info(ctx, "the memory backend took the prefault list", zap.Bool("warm_cache", warmCache))
+
+	return true, warmCache
+}
+
+// initPrefetchPassWanted says whether the sandbox runs its own prefetcher
+// over the init mapping: always when no backend took the list (the pass
+// then prefaults, as it always has), and after a hand-over only when the
+// backend asked for the cache to be warmed alongside its walk.
+func initPrefetchPassWanted(handedOver, warmCache bool) bool {
+	return !handedOver || warmCache
 }
 
 // resumePrefetchContext marks the resume prefetch of a memfile whose

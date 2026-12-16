@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/clickhouse/pkg/hoststats"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 )
@@ -58,6 +59,16 @@ func initializeHostStatsCollector(
 }
 
 const hostStatsMemoryExitTimeout = 3 * time.Second
+
+// memoryFrozenWait is what the final host-stats sample waits for: the
+// backend's own frozen signal when it has one, its exit otherwise.
+func memoryFrozenWait(backend uffd.MemoryBackend) func(context.Context) error {
+	if frozen, ok := backend.(uffd.MemoryFrozenWaiter); ok {
+		return frozen.WaitMemoryFrozen
+	}
+
+	return backend.Exit().WaitWithContext
+}
 
 // Give the final sample a bounded chance to observe the handler's frozen total.
 // Sampling stops first, so the wait is not recorded as sandbox run time.

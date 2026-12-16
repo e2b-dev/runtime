@@ -3,11 +3,15 @@
 package build
 
 import (
+	"context"
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -104,4 +108,59 @@ func TestDeferredDiff_PropagatesError(t *testing.T) {
 	require.ErrorIs(t, err, sealErr)
 
 	require.NoError(t, d.Close(), "Close is a no-op when the seal failed")
+}
+
+// TestDeferredDiff_HintedPathServesButCachePathWaits verifies a hinted
+// deferred diff answers ServePath and Size at once, for the layout of an
+// external page server, while CachePath, the upload's seal gate, waits for
+// the seal like an unhinted one.
+func TestDeferredDiff_HintedPathServesButCachePathWaits(t *testing.T) {
+	t.Parallel()
+
+	inner := utils.NewSetOnce[Diff]()
+	d := NewDeferredDiffAt(GetDiffStoreKey("build-id", Memfile), 4096, "/cache/build-id-memfile", 8192, inner)
+
+	path, err := d.(ServePather).ServePath(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "/cache/build-id-memfile", path)
+	assert.Empty(t, d.(block.PresenceFiler).PresenceFile(), "no bitmap before the seal: a block written is not yet a block that is good")
+	size, err := d.Size(t.Context())
+	require.NoError(t, err)
+	assert.EqualValues(t, 8192, size)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, err = d.CachePath(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "CachePath must wait for the seal")
+
+	require.NoError(t, inner.SetError(errors.New("seal failed")))
+	_, err = d.CachePath(t.Context())
+	require.ErrorContains(t, err, "seal failed")
+}
+
+// A hinted deferred diff names its bitmap only once it is sealed: before
+// that the blocks its producer wrote are not yet known to be good, and a
+// page server that was told about them would read them without waiting.
+// After the seal the bitmap is the sealed diff's own.
+func TestDeferredDiff_BitmapOnlyOnceSealed(t *testing.T) {
+	t.Parallel()
+	block.EnablePresenceFiles()
+
+	cache, err := block.NewCache(testBlockSize, testBlockSize, t.TempDir()+"/sealed", true)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cache.Close() })
+	require.NotEmpty(t, cache.PresenceFile())
+	sealed, err := NewLocalDiffFromCache(GetDiffStoreKey("build-id", Memfile), cache)
+	require.NoError(t, err)
+
+	inner := utils.NewSetOnce[Diff]()
+	d := NewDeferredDiffAt(GetDiffStoreKey("build-id", Memfile), testBlockSize, "/cache/build-id-memfile", testBlockSize, inner)
+	require.Empty(t, d.(block.PresenceFiler).PresenceFile())
+	require.NoError(t, inner.SetValue(sealed))
+	require.Equal(t, cache.PresenceFile(), d.(block.PresenceFiler).PresenceFile())
+
+	failed := utils.NewSetOnce[Diff]()
+	f := NewDeferredDiffAt(GetDiffStoreKey("build-id", Memfile), testBlockSize, "/cache/build-id-memfile", testBlockSize, failed)
+	require.NoError(t, failed.SetError(errors.New("seal failed")))
+	require.Empty(t, f.(block.PresenceFiler).PresenceFile(), "a failed seal has no bitmap")
 }

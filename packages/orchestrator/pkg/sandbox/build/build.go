@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -72,6 +73,16 @@ type File struct {
 	metrics          blockmetrics.Metrics
 
 	okAttrs metric.MeasurementOption
+
+	// changed is closed and replaced on every header swap; HeaderChanged
+	// hands out the current one so a watcher learns of the next swap.
+	changedMu sync.Mutex
+	changed   chan struct{}
+
+	// layoutBuilds are the builds a Layout of this file has named, each with
+	// the header that named it; see chainBuild.
+	layoutMu     sync.Mutex
+	layoutBuilds map[uuid.UUID]*header.Header
 }
 
 func NewFile(
@@ -102,6 +113,28 @@ func (b *File) Header() *header.Header {
 
 func (b *File) SwapHeader(h *header.Header) {
 	b.header.Store(h)
+	b.notifyHeaderChanged()
+}
+
+// HeaderChanged returns a channel that closes at the next header swap. Take
+// it before reading Header() to never miss a swap in between.
+func (b *File) HeaderChanged() <-chan struct{} {
+	b.changedMu.Lock()
+	defer b.changedMu.Unlock()
+	if b.changed == nil {
+		b.changed = make(chan struct{})
+	}
+
+	return b.changed
+}
+
+func (b *File) notifyHeaderChanged() {
+	b.changedMu.Lock()
+	defer b.changedMu.Unlock()
+	if b.changed != nil {
+		close(b.changed)
+	}
+	b.changed = make(chan struct{})
 }
 
 // SwapHeaderIfCurrent atomically replaces the header with next only if it is
@@ -110,7 +143,12 @@ func (b *File) SwapHeader(h *header.Header) {
 // another writer (e.g. Upload.publish finalizing the build, which swaps
 // unconditionally) with the older, still-incomplete deduped header.
 func (b *File) SwapHeaderIfCurrent(old, next *header.Header) bool {
-	return b.header.CompareAndSwap(old, next)
+	swapped := b.header.CompareAndSwap(old, next)
+	if swapped {
+		b.notifyHeaderChanged()
+	}
+
+	return swapped
 }
 
 // SetDurableHeader records the future for the durable header this file will

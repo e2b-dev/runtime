@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -38,6 +39,24 @@ func (s *Sandbox) memoryHotplug() memoryHotplugOps {
 	}
 
 	return s.process
+}
+
+// growMemfdWindow tells a memory backend that keeps its own window on the guest memfd
+// (uffd.MemfdResizer) that the guest may use requestedMB of hotplug memory, before Firecracker is
+// asked to plug it. Any other backend's window was set by the restore.
+func (s *Sandbox) growMemfdWindow(ctx context.Context, requestedMB, slotMB int64) error {
+	if s.Resources == nil || s.memory == nil {
+		return nil
+	}
+	resizer, ok := s.memory.(uffd.MemfdResizer)
+	if !ok {
+		return nil
+	}
+	if slotMB <= 0 {
+		slotMB = fc.MemoryHotplugSlotMiB
+	}
+
+	return resizer.ResizeMemfd(ctx, memoryHotplugUnusedBytes(s.memoryHotplugMB, slotMB, requestedMB))
 }
 
 // How far confirming a start's change to the plugged memory got. The first five settle it: nothing
@@ -66,6 +85,9 @@ const (
 	memoryResizeDeviceInactive = "device_inactive"
 	// memoryResizeFirecrackerUnavailable: a request or status read failed in a way that may pass.
 	memoryResizeFirecrackerUnavailable = "firecracker_unavailable"
+	// memoryResizeBackendError: the memory backend could not open its window to the size asked
+	// for, so the request was never sent; the guest keeps its size.
+	memoryResizeBackendError = "backend_error"
 	// memoryResizeEnvdUnconfirmed: no /init of the confirmation answered with a reading yet.
 	memoryResizeEnvdUnconfirmed = "envd_unconfirmed"
 	// memoryResizeEnvdMismatch: envd answered, but its limit is pending or its memory is short.
@@ -364,6 +386,8 @@ func (s *Sandbox) logSettledMemoryResize(ctx context.Context, r *memoryResize, s
 			zap.Bool("init_skipped", r.initSkipped))
 	case memoryResizeFirecrackerError:
 		s.log().Warn(ctx, "Firecracker refused the start's memory resize for good", s.memoryResizeFields(r, startType, outcome)...)
+	case memoryResizeBackendError:
+		s.log().Warn(ctx, "the memory backend could not follow the start's memory resize", s.memoryResizeFields(r, startType, outcome)...)
 	}
 }
 
@@ -566,6 +590,15 @@ func (s *Sandbox) memoryResizeStep(ctx context.Context, r *memoryResize, startTy
 		return r.failed(err)
 	}
 	if r.coldBoot && !r.sent {
+		// The one size request this orchestrator issues to a running VM: a resume's size is applied
+		// by the restore, and the handler's window follows it there. A backend that keeps its own
+		// window must cover the new range before the guest can write it; a cold boot has no such
+		// backend today, so this is the hook for a live grow and nothing more.
+		if err := s.growMemfdWindow(fcCtx, r.requestedMB, r.lastStatus.SlotMB); err != nil {
+			r.lastErr = err
+
+			return memoryResizeBackendError, true
+		}
 		err := ops.RequestMemoryHotplug(fcCtx, r.requestedMB)
 		if err != nil {
 			return failed(err)

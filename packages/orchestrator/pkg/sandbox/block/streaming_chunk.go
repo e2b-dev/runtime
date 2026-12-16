@@ -541,10 +541,15 @@ func (c *Chunker) Close() error {
 	return c.cache.Close()
 }
 
+// PresenceFile is the cache's bitmap of readable blocks.
+func (c *Chunker) PresenceFile() string { return c.cache.PresenceFile() }
+
 // IsCached reports whether [off, off+length) is fully present in the local
-// mmap cache (no remote fetch needed). Used by best-effort dedup.
-func (c *Chunker) IsCached(_ context.Context, off, length int64) bool {
-	return c.cache.isCached(off, length)
+// mmap cache (no remote fetch needed). Used by best-effort dedup and by the
+// layout's presence probe; the cache's own answer, so a cache opened over a
+// finished file is present throughout.
+func (c *Chunker) IsCached(ctx context.Context, off, length int64) bool {
+	return c.cache.IsCached(ctx, off, length)
 }
 
 func (c *Chunker) Size() int64 {

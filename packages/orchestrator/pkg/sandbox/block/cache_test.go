@@ -224,6 +224,62 @@ func TestSliceDirectOutOfBoundsReturnsBytesNotAvailable(t *testing.T) {
 	require.ErrorIs(t, err, BytesNotAvailableError{})
 }
 
+// A Slice outside the file is an error, never a panic: the tracker answers
+// an empty block range as present and a finished diff skips the tracker,
+// so without the range check an offset past the end sliced the mapping
+// out of bounds. The offset may come from an external page server.
+func TestSliceOutsideTheFileIsNotAvailable(t *testing.T) {
+	t.Parallel()
+
+	const size, blockSize = 8 << 20, 2 << 20
+	for _, dirty := range []bool{true, false} {
+		cache, err := NewCache(size, blockSize, t.TempDir()+"/cache", dirty)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = cache.Close() })
+
+		for _, tc := range []struct {
+			name   string
+			off    int64
+			length int64
+		}{
+			{"at the end", size, 4096},
+			{"inside the last block's ceiling", size + 4096, 4096},
+			{"a block past the end", size + blockSize, 4096},
+			{"negative", -4096, 4096},
+			{"max offset", math.MaxInt64, 4096},
+			{"zero length", 0, 0},
+		} {
+			_, err := cache.Slice(tc.off, tc.length)
+			require.ErrorIs(t, err, BytesNotAvailableError{}, "dirtyFile=%v %s", dirty, tc.name)
+		}
+	}
+}
+
+// A length that runs past the file is cut at its end, also when off+length
+// would wrap around int64: the slice is the rest of the file, never a
+// range with a negative end.
+func TestSliceCutsALengthPastTheFileAtItsEnd(t *testing.T) {
+	t.Parallel()
+
+	const size, blockSize = 8 << 20, 2 << 20
+	for _, length := range []int64{8192, size, math.MaxInt64 - 4096, math.MaxInt64} {
+		dirty, err := NewCache(size, blockSize, t.TempDir()+"/dirty", true)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = dirty.Close() })
+		b, err := dirty.Slice(size-4096, length)
+		require.NoError(t, err, "length %d", length)
+		require.Len(t, b, 4096, "length %d", length)
+
+		// Nothing is written to this one, so the range is not available;
+		// the point is that asking does not panic.
+		empty, err := NewCache(size, blockSize, t.TempDir()+"/empty", false)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = empty.Close() })
+		_, err = empty.Slice(size-4096, length)
+		require.ErrorIs(t, err, BytesNotAvailableError{}, "length %d", length)
+	}
+}
+
 func TestEmptyRanges(t *testing.T) {
 	t.Parallel()
 
@@ -1271,11 +1327,19 @@ func TestCacheExportToDiffWithMetadata_ProceedsUnderReadLock(t *testing.T) {
 // lock across the unmap, so the shared lock excludes it structurally).
 func TestCacheWriteAtShared(t *testing.T) {
 	t.Parallel()
+	EnablePresenceFiles()
 
 	const blockSize = int64(header.PageSize)
 	const nBlocks = int64(8)
 	cache, err := NewCache(blockSize*nBlocks, blockSize, t.TempDir()+"/cache", false)
 	require.NoError(t, err)
+	bits := func() byte {
+		b, readErr := os.ReadFile(cache.PresenceFile())
+		require.NoError(t, readErr)
+
+		return b[0]
+	}
+	require.Zero(t, bits(), "nothing is readable before the first write")
 
 	content := make([]byte, blockSize*nBlocks)
 	_, err = rand.Read(content)
@@ -1299,9 +1363,31 @@ func TestCacheWriteAtShared(t *testing.T) {
 	_, err = cache.ReadAt(got, 0)
 	require.NoError(t, err)
 	require.True(t, bytes.Equal(content, got), "shared-lock writes must land like WriteAt")
+	// The bitmap another process maps says so too, for the written blocks
+	// and for the all-zero one the write punched instead.
+	require.Equal(t, byte(0xff), bits(), "every block written under the shared lock is published")
 
 	require.NoError(t, cache.Close())
 	_, err = cache.WriteAtShared(content[:blockSize], 0)
 	var closedErr *CacheClosedError
 	require.ErrorAs(t, err, &closedErr, "a straggler write after Close must fail closed")
+}
+
+// A range zeroed through WriteZeroesAt is readable, as zeros, and the bitmap
+// another process maps says so: those blocks need no fetch.
+func TestCacheWriteZeroesAtPublishesTheBlocks(t *testing.T) {
+	t.Parallel()
+	EnablePresenceFiles()
+
+	const blockSize = int64(header.PageSize)
+	cache, err := NewCache(8*blockSize, blockSize, t.TempDir()+"/cache", false)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cache.Close() })
+
+	n, err := cache.WriteZeroesAt(2*blockSize, 3*blockSize)
+	require.NoError(t, err)
+	require.Equal(t, int(3*blockSize), n)
+	b, err := os.ReadFile(cache.PresenceFile())
+	require.NoError(t, err)
+	require.Equal(t, byte(0b00011100), b[0], "blocks 2 to 4 are published, the others are not")
 }

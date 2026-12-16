@@ -545,3 +545,82 @@ func TestPostCopyRestoreFailureWaitsForPrefetch(t *testing.T) {
 		require.ErrorIs(t, <-done, errStopBeforeFirecracker)
 	})
 }
+
+// mappingPrefaulter is a backend that takes the init mapping itself.
+type mappingPrefaulter struct {
+	*uffd.NoopMemory
+
+	err       error
+	warmCache bool
+	mappings  []*metadata.MemoryPrefetchMapping
+}
+
+func (m *mappingPrefaulter) PrefaultMapping(_ context.Context, mapping *metadata.MemoryPrefetchMapping) (bool, error) {
+	m.mappings = append(m.mappings, mapping)
+
+	return m.warmCache, m.err
+}
+
+func TestHandOverInitPrefault(t *testing.T) {
+	t.Parallel()
+
+	mapping := &metadata.MemoryPrefetchMapping{Indices: []uint64{3, 1}, BlockSize: testBlockSize}
+	log := logger.NewNopLogger()
+
+	t.Run("backend without the interface keeps the per-page prefault", func(t *testing.T) {
+		t.Parallel()
+
+		handedOver, warmCache := handOverInitPrefault(t.Context(), log, uffd.NewNoopMemory(0, testBlockSize), mapping)
+		assert.False(t, handedOver)
+		assert.False(t, warmCache)
+	})
+
+	t.Run("backend that takes the list gets it once and says whether to warm the cache", func(t *testing.T) {
+		t.Parallel()
+
+		b := &mappingPrefaulter{NoopMemory: uffd.NewNoopMemory(0, testBlockSize), warmCache: true}
+		handedOver, warmCache := handOverInitPrefault(t.Context(), log, b, mapping)
+		assert.True(t, handedOver)
+		assert.True(t, warmCache)
+		require.Len(t, b.mappings, 1)
+		assert.Same(t, mapping, b.mappings[0])
+
+		b = &mappingPrefaulter{NoopMemory: uffd.NewNoopMemory(0, testBlockSize)}
+		handedOver, warmCache = handOverInitPrefault(t.Context(), log, b, mapping)
+		assert.True(t, handedOver)
+		assert.False(t, warmCache, "a backend that fetches for itself")
+	})
+
+	t.Run("a refusal leaves the prefault to the caller", func(t *testing.T) {
+		t.Parallel()
+
+		b := &mappingPrefaulter{NoopMemory: uffd.NewNoopMemory(0, testBlockSize), err: assert.AnError, warmCache: true}
+		handedOver, warmCache := handOverInitPrefault(t.Context(), log, b, mapping)
+		assert.False(t, handedOver)
+		assert.False(t, warmCache, "a refused list warms nothing: the caller prefaults")
+		assert.Len(t, b.mappings, 1)
+	})
+}
+
+// The sandbox's own pass over the init mapping runs when nobody took the
+// list, runs fetch-only after a hand-over when the backend asked for the
+// cache to be warmed, and is skipped after a hand-over when it did not.
+func TestInitPrefetchPassWanted(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]struct {
+		handedOver, warmCache bool
+		want                  bool
+	}{
+		"no hand-over: the pass prefaults":              {handedOver: false, warmCache: false, want: true},
+		"handed over, cache warmed alongside":           {handedOver: true, warmCache: true, want: true},
+		"handed over, the backend fetches for itself":   {handedOver: true, warmCache: false, want: false},
+		"no hand-over, whatever a refused backend said": {handedOver: false, warmCache: true, want: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, initPrefetchPassWanted(tc.handedOver, tc.warmCache))
+		})
+	}
+}
