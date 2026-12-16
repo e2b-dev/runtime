@@ -2,20 +2,24 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric/noop"
 	"golang.org/x/sync/errgroup"
 
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/internal/teamindex"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
+	storage_redis "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/storage/redis"
 )
 
 type noopNotifier struct{}
@@ -272,6 +276,214 @@ func TestShardedReservations_AdmissionAtCapacity(t *testing.T) {
 	})
 }
 
+func TestShardedReservations_PrecedenceAtCap(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	client := redis_utils.SetupInstance(t)
+	notifier := noopNotifier{}
+	rs := NewReservationStorage(client, notifier, WithTeamSlotSharding(func(context.Context, uuid.UUID) bool {
+		return true
+	}))
+	rs.minShardedLimit = 0
+
+	teamID := uuid.New()
+	const limit = 2
+
+	reserved, err := rs.Reserve(ctx, teamID, "sbx-pending", testExecutionID, limit)
+	require.NoError(t, err)
+	require.True(t, reserved)
+
+	runningID := "sbx-running"
+	_, err = teamindex.PinLayout(ctx, client, storage_redis.RunScript, runningID, true, 0)
+	require.NoError(t, err)
+	require.NoError(t, client.SAdd(ctx, teamindex.PrefixForLayout(teamID.String(), runningID, teamindex.LayoutSharded).IndexKey(), runningID).Err())
+
+	killedID := "sbx-killed"
+	claimID, claimed, err := rs.ClaimKill(ctx, teamID, killedID)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.NotEmpty(t, claimID)
+
+	rs.teamCountCacheTTL = 0
+
+	reserved, err = rs.Reserve(ctx, teamID, runningID, testExecutionID, limit)
+	require.ErrorIs(t, err, sandboxtypes.ErrAlreadyExists)
+	assert.False(t, reserved)
+
+	reserved, err = rs.Reserve(ctx, teamID, "sbx-pending", "joiner", limit)
+	require.NoError(t, err)
+	assert.False(t, reserved)
+
+	reserved, err = rs.Reserve(ctx, teamID, killedID, testExecutionID, limit)
+	require.ErrorIs(t, err, sandboxtypes.ErrSandboxKilled)
+	assert.False(t, reserved)
+
+	reserved, err = rs.Reserve(ctx, teamID, "sbx-brand-new", testExecutionID, limit)
+	var limitErr *sandboxtypes.LimitExceededError
+	require.ErrorAs(t, err, &limitErr)
+	assert.False(t, reserved)
+}
+
+func TestShardedReservations_SingleBucketSkewNeverBlocksBelowLimit(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	client := redis_utils.SetupInstance(t)
+	rs := NewReservationStorage(client, noopNotifier{}, WithTeamSlotSharding(func(context.Context, uuid.UUID) bool {
+		return true
+	}))
+	rs.minShardedLimit = 0
+
+	teamID := uuid.New()
+	const limit = 100
+	const skewedCount = 25
+
+	bucketZeroIDs := make([]string, 0, skewedCount)
+	for i := 0; len(bucketZeroIDs) < skewedCount; i++ {
+		id := fmt.Sprintf("sbx-skew-%05d", i)
+		if teamindex.BucketForSandbox(id) == 0 {
+			bucketZeroIDs = append(bucketZeroIDs, id)
+		}
+	}
+
+	for _, id := range bucketZeroIDs {
+		reserved, err := rs.Reserve(ctx, teamID, id, testExecutionID, limit)
+		require.NoError(t, err, "skewed sandbox %s must not be rejected below limit", id)
+		require.True(t, reserved)
+	}
+}
+
+func TestShardedReservations_SmallLimitStaysOnLegacyExactCapAcrossReplicas(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	client := redis_utils.SetupInstance(t)
+	alwaysSharded := WithTeamSlotSharding(func(context.Context, uuid.UUID) bool { return true })
+	podA := NewReservationStorage(client, noopNotifier{}, alwaysSharded)
+	podB := NewReservationStorage(client, noopNotifier{}, alwaysSharded)
+
+	teamID := uuid.New()
+	const limit = 20
+	const attempts = 50
+
+	var admitted atomic.Int64
+	var rejected atomic.Int64
+	admittedIDs := make(chan string, attempts)
+	start := make(chan struct{})
+	var eg errgroup.Group
+	for i := range attempts {
+		pod := podA
+		if i%2 == 1 {
+			pod = podB
+		}
+		id := fmt.Sprintf("sbx-small-cap-%03d", i)
+		eg.Go(func() error {
+			<-start
+			reserved, err := pod.Reserve(ctx, teamID, id, testExecutionID, limit)
+			if err != nil {
+				if _, ok := errors.AsType[*sandboxtypes.LimitExceededError](err); ok {
+					rejected.Add(1)
+
+					return nil
+				}
+
+				return err
+			}
+			if reserved {
+				admitted.Add(1)
+				admittedIDs <- id
+			}
+
+			return nil
+		})
+	}
+	close(start)
+	require.NoError(t, eg.Wait())
+	close(admittedIDs)
+
+	assert.Equal(t, int64(limit), admitted.Load())
+	assert.Equal(t, int64(attempts-limit), rejected.Load())
+
+	for id := range admittedIDs {
+		layout, ok, err := teamindex.ReadLayout(ctx, client, id)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, teamindex.LayoutLegacy, layout)
+		require.Positive(t, client.TTL(ctx, teamindex.LayoutKey(id)).Val())
+		scoreErr := client.ZScore(ctx, teamindex.LegacyPrefix(teamID.String()).PendingKey(), id).Err()
+		require.NoError(t, scoreErr)
+	}
+}
+
+type bucketTouchHook struct {
+	teamID  string
+	touched atomic.Int64
+}
+
+func (h *bucketTouchHook) matches(cmd redis.Cmder) bool {
+	for _, arg := range cmd.Args()[1:] {
+		key, ok := arg.(string)
+		if !ok {
+			continue
+		}
+		for b := range teamindex.BucketCount {
+			prefix := teamindex.BucketPrefix(h.teamID, b).String()
+			if strings.Contains(key, prefix) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func (h *bucketTouchHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *bucketTouchHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if h.matches(cmd) {
+			h.touched.Add(1)
+		}
+
+		return next(ctx, cmd)
+	}
+}
+
+func (h *bucketTouchHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		for _, cmd := range cmds {
+			if h.matches(cmd) {
+				h.touched.Add(1)
+			}
+		}
+
+		return next(ctx, cmds)
+	}
+}
+
+func TestShardedReservations_UnmarkedTeamSkipsBuckets(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	client := redis_utils.SetupInstance(t)
+	teamID := uuid.New()
+	hook := &bucketTouchHook{teamID: teamID.String()}
+	client.AddHook(hook)
+
+	rs := NewReservationStorage(client, noopNotifier{}, WithTeamSlotSharding(func(context.Context, uuid.UUID) bool {
+		return false
+	}))
+
+	for i := range 5 {
+		reserved, err := rs.Reserve(ctx, teamID, fmt.Sprintf("sbx-legacy-iso-%d", i), testExecutionID, 10)
+		require.NoError(t, err)
+		require.True(t, reserved)
+	}
+
+	assert.Zero(t, hook.touched.Load())
+}
+
 type readerSCardHook struct {
 	teamID       string
 	armed        atomic.Bool
@@ -323,4 +535,65 @@ func (h *readerSCardHook) ProcessPipelineHook(next redis.ProcessPipelineHook) re
 
 		return next(ctx, cmds)
 	}
+}
+
+func TestShardedReservations_SmallLimitFlagOnReadersStayOnLegacySlot(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	client := redis_utils.SetupInstance(t)
+	teamID := uuid.New()
+	hook := &readerSCardHook{teamID: teamID.String()}
+	client.AddHook(hook)
+
+	storage, err := storage_redis.NewStorage(client, noop.NewMeterProvider())
+	require.NoError(t, err)
+	t.Cleanup(func() { storage.Close(context.WithoutCancel(ctx)) })
+
+	rs := NewReservationStorage(client, noopNotifier{}, WithTeamSlotSharding(func(context.Context, uuid.UUID) bool {
+		return true
+	}))
+
+	const limit = 20
+	sandboxID := "sbx-small-flag-on"
+	reserved, err := rs.Reserve(ctx, teamID, sandboxID, testExecutionID, limit)
+	require.NoError(t, err)
+	require.True(t, reserved)
+
+	now := time.Now()
+	require.NoError(t, storage.Add(ctx, sandboxtypes.Sandbox{
+		SandboxID:   sandboxID,
+		TeamID:      teamID,
+		ExecutionID: testExecutionID,
+		State:       sandboxtypes.StateRunning,
+		StartTime:   now,
+		EndTime:     now.Add(time.Hour),
+	}))
+	require.NoError(t, rs.FinishStart(ctx, teamID, sandboxID, testExecutionID, []byte(`{"status":"ok"}`)))
+
+	layout, ok, err := teamindex.ReadLayout(ctx, client, sandboxID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, teamindex.LayoutLegacy, layout)
+
+	hasSharded, err := teamindex.HasShardedData(ctx, client, teamID.String())
+	require.NoError(t, err)
+	assert.False(t, hasSharded)
+
+	hook.armed.Store(true)
+	hook.scards.Store(0)
+	hook.buckets.Store(0)
+	items, err := storage.TeamItems(ctx, teamID, nil)
+	require.NoError(t, err)
+	assert.Len(t, items, 1)
+	assert.Equal(t, int64(1), hook.scards.Load())
+	assert.Zero(t, hook.buckets.Load())
+
+	hook.scards.Store(0)
+	hook.buckets.Store(0)
+	counts, err := storage.TeamsWithSandboxCount(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), counts[teamID])
+	assert.Equal(t, int64(1), hook.scards.Load())
+	assert.Zero(t, hook.buckets.Load())
 }

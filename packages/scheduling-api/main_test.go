@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -17,6 +18,7 @@ import (
 	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/e2b-dev/infra/packages/scheduling-api/internal/config"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	nodepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/node"
 	reservationpb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/reservation"
 	statepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/state"
@@ -34,14 +36,42 @@ var (
 	nodeServiceName        = nodepb.NodeService_ServiceDesc.ServiceName
 )
 
+func newTestFeatureFlags(t *testing.T, sharded bool) *featureflags.Client {
+	t.Helper()
+	td := ldtestdata.DataSource()
+	td.Update(td.Flag(featureflags.ValkeyShardedTeamSlotsFlag.Key()).VariationForAll(sharded))
+	flags, err := featureflags.NewClientWithDatasource(td)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, flags.Close(context.WithoutCancel(t.Context()))) })
+
+	return flags
+}
+
 func TestServe(t *testing.T) {
 	t.Parallel()
+	for _, tc := range []struct {
+		layout  string
+		sharded bool
+	}{
+		{"legacy", false},
+		{"sharded", true},
+	} {
+		t.Run(tc.layout, func(t *testing.T) {
+			t.Parallel()
+			testServe(t, tc.sharded, tc.layout)
+		})
+	}
+}
+
+func testServe(t *testing.T, sharded bool, wantLayout string) {
+	t.Helper()
 	redisClient := redis_utils.SetupInstance(t)
+	flags := newTestFeatureFlags(t, sharded)
 	cfg := config.Config{TLS: mtls.ListenerSettings{Mode: "off"}, GRPCAddress: freeAddress(t)}
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	served := make(chan error, 1)
-	go func() { served <- serve(ctx, cfg, telemetry.NewNoopClient(), nil, 2*time.Second, redisClient) }()
+	go func() { served <- serve(ctx, cfg, telemetry.NewNoopClient(), flags, 2*time.Second, redisClient) }()
 
 	conn, err := grpc.NewClient(cfg.GRPCAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
@@ -62,24 +92,25 @@ func TestServe(t *testing.T) {
 	}
 
 	client := reservationpb.NewReservationServiceClient(conn)
-	team, sandbox := uuid.NewString(), "sbx-"+uuid.NewString()
-	reserved, err := client.Reserve(callCtx, reservationpb.ReserveRequest_builder{TeamId: team, SandboxId: sandbox, Limit: 10}.Build())
+	teamID, sandbox, execution := uuid.New(), "sbx-"+uuid.NewString(), uuid.NewString()
+	reserved, err := client.Reserve(callCtx, reservationpb.ReserveRequest_builder{TeamId: teamID.String(), SandboxId: sandbox, ExecutionId: execution, Limit: 1000}.Build())
 	require.NoError(t, err)
 	require.Equal(t, reservationpb.ReserveOutcome_RESERVE_OUTCOME_RESERVED, reserved.GetOutcome())
-	_, err = client.FinishStart(callCtx, reservationpb.FinishStartRequest_builder{TeamId: team, SandboxId: sandbox, Result: []byte("result")}.Build())
+	_, err = client.FinishStart(callCtx, reservationpb.FinishStartRequest_builder{TeamId: teamID.String(), SandboxId: sandbox, ExecutionId: uuid.NewString(), Result: []byte("stale")}.Build())
 	require.NoError(t, err)
-	waited, err := client.WaitForStart(callCtx, reservationpb.WaitForStartRequest_builder{TeamId: team, SandboxId: sandbox}.Build())
+	_, err = client.FinishStart(callCtx, reservationpb.FinishStartRequest_builder{TeamId: teamID.String(), SandboxId: sandbox, ExecutionId: execution, Result: []byte("result")}.Build())
+	require.NoError(t, err)
+	waited, err := client.WaitForStart(callCtx, reservationpb.WaitForStartRequest_builder{TeamId: teamID.String(), SandboxId: sandbox}.Build())
 	require.NoError(t, err)
 	require.Equal(t, reservationpb.WaitForStartOutcome_WAIT_FOR_START_OUTCOME_FINISHED, waited.GetOutcome())
 	require.Equal(t, []byte("result"), waited.GetResult())
 
 	state := statepb.NewStateServiceClient(conn)
-	teamID := uuid.New()
 	start := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
 	record, err := json.Marshal(sandboxtypes.Sandbox{
 		SandboxID:   sandbox,
 		TeamID:      teamID,
-		ExecutionID: uuid.NewString(),
+		ExecutionID: execution,
 		StartTime:   start,
 		EndTime:     start.Add(time.Hour),
 		State:       sandboxtypes.StateRunning,
@@ -88,6 +119,9 @@ func TestServe(t *testing.T) {
 	added, err := state.Add(callCtx, statepb.AddRequest_builder{Record: record}.Build())
 	require.NoError(t, err)
 	require.Equal(t, statepb.StateOutcome_STATE_OUTCOME_OK, added.GetOutcome())
+	layout, err := redisClient.Get(callCtx, "sandbox:storage:{"+sandbox+"}:slot_mode").Result()
+	require.NoError(t, err)
+	require.Equal(t, wantLayout, layout)
 	got, err := state.Get(callCtx, statepb.GetRequest_builder{TeamId: teamID.String(), SandboxId: sandbox}.Build())
 	require.NoError(t, err)
 	require.Equal(t, statepb.StateOutcome_STATE_OUTCOME_OK, got.GetOutcome())
@@ -106,6 +140,10 @@ func TestServe(t *testing.T) {
 	}
 	require.Len(t, streamed, 1, "TeamItems streams the added record")
 	require.JSONEq(t, string(record), string(streamed[0]))
+
+	counts, err := state.TeamsWithSandboxCount(callCtx, statepb.TeamsWithSandboxCountRequest_builder{}.Build())
+	require.NoError(t, err)
+	require.Equal(t, int64(1), counts.GetCounts()[teamID.String()])
 
 	begun, err := state.BeginRemoving(callCtx, statepb.BeginRemovingRequest_builder{
 		TeamId:    teamID.String(),
@@ -151,7 +189,7 @@ func TestServeListenerInUse(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, listener.Close()) })
 
-	err = serve(t.Context(), config.Config{TLS: mtls.ListenerSettings{Mode: "off"}, GRPCAddress: listener.Addr().String()}, telemetry.NewNoopClient(), nil, 0, nil)
+	err = serve(t.Context(), config.Config{TLS: mtls.ListenerSettings{Mode: "off"}, GRPCAddress: listener.Addr().String()}, telemetry.NewNoopClient(), newTestFeatureFlags(t, false), 0, nil)
 	require.ErrorContains(t, err, "gRPC listener initialization failed")
 }
 

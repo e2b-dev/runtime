@@ -31,7 +31,7 @@ Preserve the team marker across failover. If it disappears, a retry that finds a
 
 ## Quota contract
 
-Unmarked teams use the atomic single-slot limit. The optional sharding policy defaults off in both services. It only permits new sharded pins for unlimited teams or teams with a limit of at least 1,000. A policy change or a lower limit cannot change an existing pin. Drain all sharded state before promising exact enforcement after a downgrade.
+Unmarked teams use the atomic single-slot limit. The flag `valkey-sharded-team-slots` only permits new sharded pins for unlimited teams or teams with a limit of at least 1,000. The flag and a lower limit cannot change an existing pin. Drain all sharded state before promising exact enforcement after a downgrade.
 
 Each replica caches counts for 50 ms. A refresh pipelines `SCARD` and `ZCOUNT` for the legacy keys and 32 buckets. The replica adds local grants and in-flight reservations. If a local reservation completes during a refresh, it can briefly pause local admissions to take a second count after in-flight calls finish. A caller can cancel while waiting.
 
@@ -45,7 +45,17 @@ With R replicas observing the same F free slots and no departures, a single burs
 
 ### Availability
 
-A failed count read blocks admission on that refresh. The API returns a retryable 500 for a storage error and 429 for a quota refusal. One unavailable primary can affect every marked team, including one that has switched back to legacy writes. Listing and counting also depend on all relevant buckets. Disabling the policy leaves the marker in place.
+A failed count read blocks admission on that refresh. The API returns a retryable 500 for a storage error and 429 for a quota refusal. One unavailable primary can affect every marked team, including one that has switched back to legacy writes. Listing and counting also depend on all relevant buckets. Disabling the flag leaves the marker in place.
+
+## Rollout and rollback
+
+1. Deploy compatible API and scheduling services everywhere before enabling the flag for any team. Old readers cannot see sharded members. Old removals can leave permanent layout pins.
+2. To roll back, turn the flag off everywhere. Keep both services on versions that understand both layouts. A reusable sharded pin still routes to its bucket, including after a failed start.
+3. Stop operations that can create or renew pins for the team. Drain running and pending work, claims, results and waiters. Check the primary for each of the 32 bucket prefixes from `teamindex.BucketPrefix`. Require zero for both `SCARD <prefix>:index` and `ZCARD <prefix>:reservations:pending`. An error blocks the downgrade. Stale pending entries can remain until cleanup runs.
+4. Verify that no reusable sharded pins remain. Transient pins expire 120 seconds after the last renewal. Even a flag-off `ClaimKill` can renew a pin. Running pins have no expiry. Waiting alone cannot prove a drain. Never delete live pins.
+5. Downgrade binaries only after every marked team passes these checks. Keep any other schema compatibility requirements in force.
+
+The marker has no automatic retirement. To restore the unmarked fast path, first quiesce every writer and reader for the store, including background workers. Verify the drain again. Remove only the drained team's `sharded_used` marker while all writers are stopped. Restart all replicas with the flag off so no process retains cached marker state. If the drain cannot be proved, keep the marker and compatible binaries.
 
 ## Flow
 

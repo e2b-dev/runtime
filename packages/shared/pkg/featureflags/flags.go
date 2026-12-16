@@ -659,6 +659,12 @@ var (
 	// until every sharded bucket drains. See the expiration rollback procedure.
 	ValkeyShardedExpirationIndexFlag = NewBoolFlag("valkey-sharded-expiration-index", false)
 
+	// ValkeyShardedTeamSlotsFlag spreads a team's sandbox index and reservation
+	// keys across 32 CRC16-balanced cluster buckets instead of one {teamID} slot.
+	// Target per team with TeamContext; live flips are coordinated per sandbox
+	// via its {sandboxID}:slot_mode pin.
+	ValkeyShardedTeamSlotsFlag = NewBoolFlag("valkey-sharded-team-slots", false)
+
 	// SandboxIamTokensFlag gates the sandbox IAM workload token configuration
 	// (iam.tokens) per team during beta.
 	SandboxIamTokensFlag = NewBoolFlag("enable-sandbox-iam-tokens", env.IsDevelopment())

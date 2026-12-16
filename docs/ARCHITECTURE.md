@@ -218,13 +218,11 @@ image, which E2B Embed runs on port 3001 against the API alone.
   rollout instructions in `packages/shared/pkg/sandboxstore/reservations/redis/README.md`.
 - **Sandbox store keys**: a sandbox's record, lock and transition keys are tagged with its
   own sandbox ID, so one team's sandboxes do not share one Redis Cluster slot and thread; the
-  team index and reservations use the team tag by default. Listing and counting
-  use 32 extra indexes only for teams with a persistent `sharded_used` marker.
-  Removal gives an existing `slot_mode` pin a 120-second expiry so callbacks
-  can still reach their original slot. Deploy these removers everywhere before
-  writers start persisting pins.
-  Storage keeps the layout pin with the record. Reservations default to the
-  legacy layout. Neither service enables new sharded reservations yet.
+  team index and reservations stay under the team tag by default. For high-concurrency teams
+  (`limit >= 1000` or unlimited) opted into LaunchDarkly's `valkey-sharded-team-slots` flag,
+  `Reserve` writes a persistent `sandbox:storage:{teamID}:sharded_used` marker and pins new
+  sandboxes to `"sharded"` in `sandbox:storage:{sandboxID}:slot_mode`, spreading that team's
+  index and reservation keys across 32 CRC16-balanced bucket tags (`teamIndexBucketTagsV1`).
   Unmarked teams use the exact single-slot limit. Their team list and count
   queries stay on that slot. Storage writes and repairs may touch other slots.
   Each sandbox ID must keep the same team throughout its lifecycle.
@@ -234,8 +232,15 @@ image, which E2B Embed runs on port 3001 against the API alone.
   pending can also cause an early refusal. Monitor positive excess at refresh
   with `api.redis.reservations.quota_excess` by `basis` (`running` or `charged`).
   A failed bucket read can block admission and listing for every marked team,
-  even after rollback. The quota contract is in
+  even after rollback. The quota contract and drain checks are in
   `packages/shared/pkg/sandboxstore/reservations/redis/README.md`.
+- **Team rollback**. Turn the flag off everywhere and keep compatible binaries.
+  New pins use the legacy slot. An existing sharded pin retains its layout even
+  after the team limit drops below 1,000. Before downgrading either service,
+  drain every marked team's sharded index and pending entries across all 32 buckets.
+  Verify no reusable pins remain. A claim can renew a transient pin for 120 seconds,
+  and a running pin has no expiry. The marker persists after drain. Removing it
+  safely requires quiescing the store and restarting replicas with empty caches.
 - **Record compatibility**. Releases
   before 0.30.0 tagged records with the team ID and read that form only; 0.30.0 and later tag
   them with the sandbox ID and read that form only, so neither side sees the other's records. A

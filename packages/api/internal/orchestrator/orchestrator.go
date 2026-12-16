@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
@@ -264,9 +265,12 @@ func New(
 		schedulerTarget = schedulingConn.CanonicalTarget()
 		storeOpts = append(storeOpts, sandbox.WithRemoteBackend(remote.NewStorage(schedulingConn), remote.NewReservationStorage(schedulingConn), featureFlags))
 	}
+	teamSlotSharding := func(ctx context.Context, teamID uuid.UUID) bool {
+		return featureFlags.BoolFlag(ctx, featureflags.ValkeyShardedTeamSlotsFlag, featureflags.TeamContext(teamID.String()))
+	}
 	o.sandboxStore = sandbox.NewStore(
 		redisStorage,
-		redisreservations.NewReservationStorage(redisClient, redisStorage.Notifier()),
+		redisreservations.NewReservationStorage(redisClient, redisStorage.Notifier(), redisreservations.WithTeamSlotSharding(teamSlotSharding)),
 		sandbox.Callbacks{
 			AsyncNewlyCreatedSandbox: o.handleNewlyCreatedSandbox,
 			KillOrphanSandbox:        o.killOrphanSandbox,
