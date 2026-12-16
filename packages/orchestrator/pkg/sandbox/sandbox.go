@@ -1510,7 +1510,7 @@ func (f *Factory) CreateSandbox(
 		// release joined the cleanup chain above.
 		rootfsProvider = h.rootfs
 	} else {
-		rootfsProvider, rootfsRelease, planeRelease, err = f.startRootfs(ctx, execCtx, template, rootfsCachePath, sandboxFiles, cleanup, runtime.SandboxID, sbxLogger)
+		rootfsProvider, rootfsRelease, planeRelease, err = f.startRootfs(ctx, execCtx, template, rootfsCachePath, sandboxFiles, cleanup, runtime, config, sbxLogger)
 		if err != nil {
 			return nil, err
 		}
@@ -1759,17 +1759,19 @@ func (f *Factory) startRootfs(
 	rootfsCachePath string,
 	sandboxFiles *storage.SandboxFiles,
 	cleanup *Cleanup,
-	sandboxID string,
+	runtime sandboxtypes.RuntimeMetadata,
+	config *Config,
 	sbxLogger logger.Logger,
 ) (rootfs.Provider, *handover, *handover, error) {
 	sandboxPlane, err := f.dataPlane.ForSandbox(ctx, SandboxDataPlaneRequest{
-		SandboxID:          sandboxID,
+		SandboxID:          runtime.SandboxID,
 		UffdSocketPath:     sandboxFiles.SandboxUffdSocketPath(),
 		RootfsCachePath:    sandboxFiles.SandboxCacheRootfsPath(f.config.StorageConfig),
 		PreparedRootfsPath: rootfsCachePath,
 		CacheDir:           f.config.DefaultCacheDir,
 		Logger:             sbxLogger,
 		Files:              sandboxFiles,
+		FlagContext:        sandboxLDContext(runtime, config),
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("data plane for sandbox: %w", err)
@@ -2138,6 +2140,7 @@ func (f *Factory) ResumeSandbox(
 		CacheDir:        f.config.DefaultCacheDir,
 		Logger:          sbxLogger,
 		Files:           sandboxFiles,
+		FlagContext:     sandboxLDContext(runtime, config),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("data plane for sandbox: %w", err)
