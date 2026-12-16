@@ -7,15 +7,15 @@ import (
 	"github.com/google/uuid"
 
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/internal/teamindex"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 )
 
 const (
-	sandboxKeyPrefix        = "sandbox:storage"
+	sandboxKeyPrefix        = teamindex.SandboxKeyPrefix
 	transitionKeyPrefix     = "transition"
 	lockKeyPrefix           = "lock"
 	notifySuffix            = "notify"
-	indexKey                = "index"
 	recordSuffix            = "record"
 	globalExpirationBuckets = 64
 )
@@ -103,7 +103,7 @@ func parseExpirationMember(member string) (teamID, sandboxID, executionID string
 
 // GetTeamPrefix returns the storage team prefix for external packages (e.g. reservations).
 func GetTeamPrefix(teamID string) string {
-	return redis_utils.CreateKey(sandboxKeyPrefix, redis_utils.SameSlot(teamID))
+	return teamindex.LegacyPrefix(teamID).String()
 }
 
 // goneKeyFor names the gone set beside a record key, in the record's slot.
@@ -113,7 +113,7 @@ func goneKeyFor(recordKey string) string {
 
 // GetSandboxStorageTeamIndexKey returns the storage team index key for external packages (e.g. reservations).
 func GetSandboxStorageTeamIndexKey(teamID string) string {
-	return redis_utils.CreateKey(GetTeamPrefix(teamID), indexKey)
+	return teamindex.LegacyPrefix(teamID).IndexKey()
 }
 
 // validID reports whether id can be a hash tag: an empty tag makes Redis

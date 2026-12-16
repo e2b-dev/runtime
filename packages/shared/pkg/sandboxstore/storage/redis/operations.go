@@ -14,6 +14,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/internal/teamindex"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 )
 
@@ -25,6 +26,10 @@ const addIndexRetries = 3
 // sandbox ID stays refused: longer than any retry or delayed segment of its
 // create's write can take to land.
 const goneExecutionsTTL = 10 * time.Minute
+
+// slotModeTransientTTLSeconds bounds a transient layout pin written before a
+// record commits so an aborted Add never leaves an immortal slot_mode key.
+const slotModeTransientTTLSeconds = 120
 
 // releaseLock, deferred with a pointer to the operation's named error
 // result, releases the lock once it returns, unless it returned a simulated
@@ -59,13 +64,19 @@ func (s *Storage) Add(ctx context.Context, sbx sandboxtypes.Sandbox) (err error)
 
 	teamID := sbx.TeamID.String()
 	key := recordKey(sbx.SandboxID)
-	teamKey := GetSandboxStorageTeamIndexKey(teamID)
 
 	lock, err := s.locker.Obtain(ctx, redis_utils.GetLockKey(key), lockTimeout)
 	if err != nil {
 		return fmt.Errorf("failed to obtain lock: %w", err)
 	}
 	defer releaseLock(ctx, lock.Release, &err)
+
+	// Honor an existing pin without creating pins while older removers run.
+	layout, _, err := teamindex.ReadLayout(ctx, s.redisClient, sbx.SandboxID)
+	if err != nil {
+		return err
+	}
+	teamKey := teamindex.PrefixForLayout(teamID, sbx.SandboxID, layout).IndexKey()
 
 	// Index by EndTime first, so an interrupted Add leaks nothing: ExpiredItems
 	// sweeps a member whose record never appears. The member is scoped to
@@ -209,8 +220,7 @@ func (s *Storage) indexSandbox(ctx context.Context, teamKey, sandboxID string) (
 // as every caller sets it: with an empty one the delete would adopt whatever
 // execution it finds.
 func (s *Storage) cleanupAdd(ctx context.Context, sbx sandboxtypes.Sandbox) error {
-	teamID := sbx.TeamID.String()
-	_, err := s.removeSandboxRecord(ctx, recordKey(sbx.SandboxID), GetSandboxStorageTeamIndexKey(teamID), nil, sbx.TeamID, sbx.SandboxID, sbx.ExecutionID, "")
+	_, err := s.removeSandboxRecord(ctx, recordKey(sbx.SandboxID), nil, sbx.TeamID, sbx.SandboxID, sbx.ExecutionID, "")
 	if err != nil && !errors.Is(err, sandboxtypes.ErrExecutionMismatch) {
 		return err
 	}
@@ -318,9 +328,8 @@ func (s *Storage) Remove(ctx context.Context, teamID uuid.UUID, sandboxID, expec
 func (s *Storage) removeUnderLock(ctx context.Context, lock *storageLock, teamID uuid.UUID, sandboxID, expectedExecutionID, holdID string) (err error) {
 	team := teamID.String()
 	key := recordKey(sandboxID)
-	teamKey := GetSandboxStorageTeamIndexKey(team)
 
-	deleted, err := s.removeSandboxRecord(ctx, key, teamKey, lock, teamID, sandboxID, expectedExecutionID, holdID)
+	deleted, err := s.removeSandboxRecord(ctx, key, lock, teamID, sandboxID, expectedExecutionID, holdID)
 	if err != nil {
 		return err
 	}
@@ -391,7 +400,7 @@ func refusedRemoval(raw, sandboxID, expectedExecutionID, holdID string) error {
 // times; when it keeps failing the record is left stranded for the healer,
 // the anomaly counted and the error returned. It runs under lock, nil for
 // Add's cleanup, which holds none.
-func (s *Storage) removeSandboxRecord(ctx context.Context, key, teamKey string, lock *storageLock, teamID uuid.UUID, sandboxID, expectedExecutionID, holdID string) (string, error) {
+func (s *Storage) removeSandboxRecord(ctx context.Context, key string, lock *storageLock, teamID uuid.UUID, sandboxID, expectedExecutionID, holdID string) (string, error) {
 	data, err := s.redisClient.Get(ctx, key).Bytes()
 	if errors.Is(err, redis.Nil) {
 		return "", nil
@@ -421,15 +430,24 @@ func (s *Storage) removeSandboxRecord(ctx context.Context, key, teamKey string, 
 		return "", sandboxtypes.ErrLifecycleHeld
 	}
 
-	if err := s.redisClient.SRem(ctx, teamKey, sandboxID).Err(); err != nil {
-		return "", fmt.Errorf("SREM: %w", err)
+	layout, pinned, err := teamindex.ReadLayout(ctx, s.redisClient, sandboxID)
+	if err != nil {
+		return "", err
+	}
+	if pinned {
+		teamKey := teamindex.PrefixForLayout(teamID.String(), sandboxID, layout).IndexKey()
+		if err := s.redisClient.SRem(ctx, teamKey, sandboxID).Err(); err != nil {
+			return "", fmt.Errorf("SREM: %w", err)
+		}
+	} else if _, err := s.removeEntry(ctx, recordRef{TeamID: teamID.String(), SandboxID: sandboxID}); err != nil {
+		return "", err
 	}
 
 	var deleted, absent bool
 	var raw string
 	for range removeRecordRetries + 1 {
 		err = s.run(faultRemoveAfterSREM, func() (runErr error) {
-			deleted, raw, absent, runErr = parseRemoveReply(RunScript(ctx, s.redisClient, "remove_record", removeSandboxScript, []string{key, goneKeyFor(key), redis_utils.GetLockKey(key)}, sandboxID, expectedExecutionID, int(goneExecutionsTTL.Seconds()), holdID, lockValueOf(lock)))
+			deleted, raw, absent, runErr = parseRemoveReply(RunScript(ctx, s.redisClient, "remove_record", removeSandboxScript, []string{key, goneKeyFor(key), redis_utils.GetLockKey(key), teamindex.LayoutKey(sandboxID)}, sandboxID, expectedExecutionID, int(goneExecutionsTTL.Seconds()), holdID, lockValueOf(lock), slotModeTransientTTLSeconds))
 
 			return runErr
 		})
@@ -619,15 +637,14 @@ func (s *Storage) TeamsWithSandboxCount(ctx context.Context) (map[uuid.UUID]int6
 		return nil, fmt.Errorf("failed to get teams from global index: %w", err)
 	}
 
-	// Pipeline SCARD per team index key to get counts and filter stale entries
 	type teamEntry struct {
 		id    uuid.UUID
+		raw   string
 		score float64
-		cmd   *redis.IntCmd
 	}
 
-	pipe := s.redisClient.Pipeline()
 	entries := make([]teamEntry, 0, len(members))
+	teamIDs := make([]string, 0, len(members))
 	for _, m := range members {
 		raw, ok := m.Member.(string)
 		if !ok {
@@ -639,17 +656,17 @@ func (s *Storage) TeamsWithSandboxCount(ctx context.Context) (map[uuid.UUID]int6
 
 			continue
 		}
-		cmd := pipe.SCard(ctx, GetSandboxStorageTeamIndexKey(raw))
-		entries = append(entries, teamEntry{id: id, score: m.Score, cmd: cmd})
+		entries = append(entries, teamEntry{id: id, raw: raw, score: m.Score})
+		teamIDs = append(teamIDs, raw)
 	}
 
 	if len(entries) == 0 {
 		return map[uuid.UUID]int64{}, nil
 	}
 
-	_, err = pipe.Exec(ctx)
+	counts, err := teamindex.CountTeams(ctx, s.redisClient, teamIDs)
 	if err != nil {
-		return nil, fmt.Errorf("SCARD pipeline failed: %w", err)
+		return nil, err
 	}
 
 	nowSec := time.Now().Unix()
@@ -658,7 +675,7 @@ func (s *Storage) TeamsWithSandboxCount(ctx context.Context) (map[uuid.UUID]int6
 	teams := make(map[uuid.UUID]int64, len(entries))
 	var stale []any
 	for _, e := range entries {
-		if count := e.cmd.Val(); count > 0 {
+		if count := counts[e.raw]; count > 0 {
 			teams[e.id] = count
 		} else if int64(e.score) < cutoff {
 			// Only prune if the entry is old enough — a fresh score means

@@ -149,11 +149,14 @@ var (
 	// removes nothing.
 	// KEYS[1] = sandbox key, KEYS[2] = gone set, both in the record's slot
 	// KEYS[3] = the record's lock key, in the record's slot
+	// KEYS[4] = optional slot_mode key, in the record's slot
 	// ARGV[1] = sandbox ID
 	// ARGV[2] = expected execution ID, or "" to remove any execution
 	// ARGV[3] = gone set TTL in seconds
 	// ARGV[4] = the hold the record must be under, or "" for none
 	// ARGV[5] = lock value (token and metadata), or "" for a caller without one
+	// ARGV[6] = optional transient TTL in seconds for KEYS[4] so in-flight
+	//           Release/FinishStart/WaitForStart keep routing to the original slot
 	// Replies, read by parseRemoveReply: nil, {0, JSON} refused, {1, JSON}
 	// removed, {2, JSON} the lock no longer holds the caller's value.
 	removeSandboxScript = redis.NewScript(isHeldLua + `
@@ -179,6 +182,14 @@ var (
 			return {0, data}
 		end
 		redis.call('DEL', KEYS[1])
+		if KEYS[4] then
+			local mode_ttl = tonumber(ARGV[6])
+			if mode_ttl and mode_ttl > 0 then
+				redis.call('EXPIRE', KEYS[4], mode_ttl)
+			else
+				redis.call('DEL', KEYS[4])
+			end
+		end
 		if ok and decoded['executionID'] then
 			redis.call('SADD', KEYS[2], decoded['executionID'])
 			redis.call('EXPIRE', KEYS[2], ARGV[3])

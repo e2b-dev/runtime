@@ -16,6 +16,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/internal/teamindex"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 )
 
@@ -463,14 +464,16 @@ func (s *Storage) probeRecords(ctx context.Context, refs []recordRef) ([]recordP
 
 	pipe := s.redisClient.Pipeline()
 	type cmds struct {
-		exists  *redis.IntCmd
-		indexed *redis.BoolCmd
+		exists         *redis.IntCmd
+		legacyIndexed  *redis.BoolCmd
+		shardedIndexed *redis.BoolCmd
 	}
 	all := make([]cmds, len(refs))
 	for i, ref := range refs {
 		all[i] = cmds{
-			exists:  pipe.Exists(ctx, recordKey(ref.SandboxID)),
-			indexed: pipe.SIsMember(ctx, GetSandboxStorageTeamIndexKey(ref.TeamID), ref.SandboxID),
+			exists:         pipe.Exists(ctx, recordKey(ref.SandboxID)),
+			legacyIndexed:  pipe.SIsMember(ctx, teamindex.LegacyPrefix(ref.TeamID).IndexKey(), ref.SandboxID),
+			shardedIndexed: pipe.SIsMember(ctx, teamindex.PrefixForLayout(ref.TeamID, ref.SandboxID, teamindex.LayoutSharded).IndexKey(), ref.SandboxID),
 		}
 	}
 	if _, err := pipe.Exec(ctx); err != nil && !refusedProbe(err) {
@@ -481,7 +484,7 @@ func (s *Storage) probeRecords(ctx context.Context, refs []recordRef) ([]recordP
 
 	probes := make([]recordProbe, len(refs))
 	for i, c := range all {
-		if err := cmp.Or(c.exists.Err(), c.indexed.Err()); err != nil {
+		if err := cmp.Or(c.exists.Err(), c.legacyIndexed.Err(), c.shardedIndexed.Err()); err != nil {
 			recordRedisError(ctx, err)
 			if !refusedProbe(err) {
 				return nil, fmt.Errorf("failed to probe sandbox records: %w", err)
@@ -490,7 +493,10 @@ func (s *Storage) probeRecords(ctx context.Context, refs []recordRef) ([]recordP
 
 			continue
 		}
-		probes[i] = recordProbe{exists: c.exists.Val() > 0, indexed: c.indexed.Val()}
+		probes[i] = recordProbe{
+			exists:  c.exists.Val() > 0,
+			indexed: c.legacyIndexed.Val() || c.shardedIndexed.Val(),
+		}
 	}
 
 	return probes, nil
@@ -565,12 +571,20 @@ func (s *Storage) healUnindexed(ctx context.Context, lock *storageLock, ref reco
 	if err != nil || !ok {
 		return "", err
 	}
-	teamKey := GetSandboxStorageTeamIndexKey(ref.TeamID)
-	indexed, err := s.redisClient.SIsMember(ctx, teamKey, ref.SandboxID).Result()
+	legacyTeamKey := teamindex.LegacyPrefix(ref.TeamID).IndexKey()
+	shardedTeamKey := teamindex.PrefixForLayout(ref.TeamID, ref.SandboxID, teamindex.LayoutSharded).IndexKey()
+	legacyIndexed, err := s.redisClient.SIsMember(ctx, legacyTeamKey, ref.SandboxID).Result()
 	if err != nil {
 		return "", fmt.Errorf("SISMEMBER: %w", err)
 	}
-	if indexed {
+	if legacyIndexed {
+		return "", nil
+	}
+	shardedIndexed, err := s.redisClient.SIsMember(ctx, shardedTeamKey, ref.SandboxID).Result()
+	if err != nil {
+		return "", fmt.Errorf("SISMEMBER: %w", err)
+	}
+	if shardedIndexed {
 		return "", nil
 	}
 
@@ -578,7 +592,11 @@ func (s *Storage) healUnindexed(ctx context.Context, lock *storageLock, ref reco
 		if now.Sub(sbx.StartTime) <= healGracePeriod {
 			return "", nil
 		}
-		if err := s.redisClient.SAdd(ctx, teamKey, ref.SandboxID).Err(); err != nil {
+		layout, _, err := teamindex.ReadLayout(ctx, s.redisClient, ref.SandboxID)
+		if err != nil {
+			return "", err
+		}
+		if err := s.redisClient.SAdd(ctx, teamindex.PrefixForLayout(ref.TeamID, ref.SandboxID, layout).IndexKey(), ref.SandboxID).Err(); err != nil {
 			return "", fmt.Errorf("SADD: %w", err)
 		}
 		// Add lists the team after indexing; the team gauges and the team
@@ -593,7 +611,7 @@ func (s *Storage) healUnindexed(ctx context.Context, lock *storageLock, ref reco
 	if now.Sub(sbx.EndTime) <= sandboxtypes.StaleCutoff {
 		return "", nil
 	}
-	deleted, _, _, err := parseRemoveReply(RunScript(ctx, s.redisClient, "remove_record", removeSandboxScript, []string{key, goneKeyFor(key), lock.Key()}, ref.SandboxID, sbx.ExecutionID, int(goneExecutionsTTL.Seconds()), "", lockValueOf(lock)))
+	deleted, _, _, err := parseRemoveReply(RunScript(ctx, s.redisClient, "remove_record", removeSandboxScript, []string{key, goneKeyFor(key), lock.Key(), teamindex.LayoutKey(ref.SandboxID)}, ref.SandboxID, sbx.ExecutionID, int(goneExecutionsTTL.Seconds()), "", lockValueOf(lock), slotModeTransientTTLSeconds))
 	if err != nil {
 		return "", fmt.Errorf("remove_record: %w", err)
 	}
@@ -611,9 +629,21 @@ func (s *Storage) healUnindexed(ctx context.Context, lock *storageLock, ref reco
 // removeEntry removes the sandbox's index entry and reports the repair when
 // there was one.
 func (s *Storage) removeEntry(ctx context.Context, ref recordRef) (healKind, error) {
-	removed, err := s.redisClient.SRem(ctx, GetSandboxStorageTeamIndexKey(ref.TeamID), ref.SandboxID).Result()
+	marked, err := teamindex.HasShardedData(ctx, s.redisClient, ref.TeamID)
+	if err != nil {
+		return "", err
+	}
+	removed, err := s.redisClient.SRem(ctx, teamindex.LegacyPrefix(ref.TeamID).IndexKey(), ref.SandboxID).Result()
 	if err != nil {
 		return "", fmt.Errorf("SREM: %w", err)
+	}
+	if marked {
+		key := teamindex.PrefixForLayout(ref.TeamID, ref.SandboxID, teamindex.LayoutSharded).IndexKey()
+		n, err := s.redisClient.SRem(ctx, key, ref.SandboxID).Result()
+		if err != nil {
+			return "", fmt.Errorf("SREM: %w", err)
+		}
+		removed += n
 	}
 	if removed == 0 {
 		return "", nil
