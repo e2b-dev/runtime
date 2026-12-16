@@ -47,12 +47,14 @@ const (
 	// disconnectTimeout should not be necessary if the disconnect is reliable
 	disconnectTimeout = 30 * time.Second
 
-	// deviceCloseWarnThreshold flags a stalled descriptor release: through a
-	// live data path the flush and close finish well under a second.
+	// Report slow descriptor release or handler joins without cutting either short.
 	deviceCloseWarnThreshold = 5 * time.Second
 )
 
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/nbd")
+
+// ErrFlushFailed identifies writeback failures that make a disk export unsafe.
+var ErrFlushFailed = errors.New("NBD flush failed")
 
 var (
 	nbdFlushCounter = utils.Must(meter.Int64Counter("orchestrator.nbd.device.flush",
@@ -70,7 +72,7 @@ var (
 	))
 
 	nbdSlowCloseCounter = utils.Must(meter.Int64Counter("orchestrator.nbd.device.close.slow",
-		metric.WithDescription("NBD device descriptor releases slower than the watchdog threshold, tagged with the teardown step in progress when the watchdog fired. Close flushes writeback through the descriptor before releasing it, so a slow release is a teardown blocked behind commands the backend is not answering."),
+		metric.WithDescription("NBD close stalls by stage. Descriptor and handler stalls report at the warning threshold; handler_join_timeout reports when an export must stop waiting."),
 		metric.WithUnit("{close}"),
 	))
 
@@ -83,6 +85,14 @@ var (
 	nbdFlushOpenFailure       = metric.WithAttributeSet(attribute.NewSet(attribute.String("result", "failure"), attribute.String("stage", "open")))
 	nbdFlushSyncFailure       = metric.WithAttributeSet(attribute.NewSet(attribute.String("result", "failure"), attribute.String("stage", "sync")))
 	nbdFlushInvalidateFailure = metric.WithAttributeSet(attribute.NewSet(attribute.String("result", "failure"), attribute.String("stage", "invalidate")))
+)
+
+type CloseStage uint32
+
+const (
+	closeStageIdle CloseStage = iota
+	CloseStageFlushing
+	CloseStageJoining
 )
 
 type DirectPathMount struct {
@@ -112,11 +122,13 @@ type DirectPathMount struct {
 	ioctlSession *ioctlSession
 	ops          *deviceOps
 
-	dispatchers []*Dispatch
 	socksClient []*os.File
 	socksServer []io.Closer
 
-	handlersWg sync.WaitGroup
+	handlersWg          sync.WaitGroup
+	closeStage          atomic.Uint32
+	handlerJoinTimedOut chan struct{}
+	joinTimeoutOnce     sync.Once
 }
 
 // MountOption configures a DirectPathMount.
@@ -134,18 +146,19 @@ func WithDeadconnTimeout(d time.Duration) MountOption {
 
 func NewDirectPathMount(b block.Device, devicePool *DevicePool, featureFlags *featureflags.Client, lg logger.Logger, opts ...MountOption) *DirectPathMount {
 	m := &DirectPathMount{
-		Backend:           b,
-		blockSize:         4096,
-		devicePool:        devicePool,
-		featureFlags:      featureFlags,
-		logger:            lg,
-		socksClient:       make([]*os.File, 0),
-		socksServer:       make([]io.Closer, 0),
-		deviceIndex:       math.MaxUint32,
-		ioTimeout:         ioTimeout,
-		deadconnTimeout:   deadconnTimeout,
-		disconnectTimeout: disconnectTimeout,
-		ops:               linuxDeviceOps(),
+		Backend:             b,
+		blockSize:           4096,
+		devicePool:          devicePool,
+		featureFlags:        featureFlags,
+		logger:              lg,
+		socksClient:         make([]*os.File, 0),
+		socksServer:         make([]io.Closer, 0),
+		deviceIndex:         math.MaxUint32,
+		ioTimeout:           ioTimeout,
+		deadconnTimeout:     deadconnTimeout,
+		disconnectTimeout:   disconnectTimeout,
+		ops:                 linuxDeviceOps(),
+		handlerJoinTimedOut: make(chan struct{}),
 	}
 
 	for _, o := range opts {
@@ -204,7 +217,6 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 		attachStart := time.Now()
 		d.socksClient = make([]*os.File, 0)
 		d.socksServer = make([]io.Closer, 0)
-		d.dispatchers = make([]*Dispatch, 0)
 
 		connections := d.featureFlags.IntFlag(ctx, featureflags.NBDConnectionsPerDevice)
 		asyncWriteZeroes := d.featureFlags.BoolFlag(ctx, featureflags.NBDAsyncWriteZeroesFlag)
@@ -244,6 +256,8 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 			dispatch := NewDispatch(serverc, d.Backend, asyncWriteZeroes, connLogger)
 			// Start reading commands on the socket and dispatching them to our provider
 			d.handlersWg.Go(func() {
+				defer dispatch.Drain()
+
 				handleErr := dispatch.Handle(handlerCtx)
 				// The error is expected to happen if the nbd (socket connection) is closed
 				connLogger.Info(handlerCtx, "closing handler for NBD commands", zap.Error(handleErr))
@@ -251,7 +265,6 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 
 			d.socksServer = append(d.socksServer, serverc)
 			d.socksClient = append(d.socksClient, client)
-			d.dispatchers = append(d.dispatchers, dispatch)
 		}
 
 		var opts []nbdnl.ConnectOption
@@ -310,7 +323,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 			d.logger.Error(ctx, "error closing socket pairs on error opening NBD", zap.Error(err))
 		}
 		// A Close after a failed Open must not close them again.
-		d.socksClient, d.socksServer, d.dispatchers = nil, nil, nil
+		d.socksClient, d.socksServer = nil, nil
 
 		// A device another owner holds, which both interfaces report with
 		// EBUSY and the ioctl one also as a typed lost race, was never this
@@ -514,11 +527,11 @@ func (d *DirectPathMount) Flush(ctx context.Context) error {
 
 	var errs []error
 	if syncErr != nil {
-		errs = append(errs, fmt.Errorf("sync NBD device: %w", syncErr))
+		errs = append(errs, fmt.Errorf("%w: sync NBD device: %w", ErrFlushFailed, syncErr))
 	}
 
 	if invalidateErr != nil {
-		errs = append(errs, fmt.Errorf("flush NBD device buffers: %w", invalidateErr))
+		errs = append(errs, fmt.Errorf("%w: flush NBD device buffers: %w", ErrFlushFailed, invalidateErr))
 	}
 
 	return errors.Join(errs...)
@@ -531,6 +544,20 @@ func (d *DirectPathMount) Flush(ctx context.Context) error {
 func invalidateDevice(file *os.File) error {
 	return unix.IoctlSetInt(int(file.Fd()), unix.BLKFLSBUF, 0)
 }
+
+// HandlerJoinTimedOut closes when an export must abandon its wait. It does not signal
+// that the slot or the backing device is free; only the return from Close does that.
+func (d *DirectPathMount) HandlerJoinTimedOut() <-chan struct{} { return d.handlerJoinTimedOut }
+
+// CloseStage reports whether Close is waiting on the descriptor or the handlers.
+func (d *DirectPathMount) CloseStage() CloseStage { return CloseStage(d.closeStage.Load()) }
+
+// DetachError reports cleanup that failed after writeback succeeded and every
+// backing handler joined. A caller can still export the backing disk in this case.
+type DetachError struct{ Err error }
+
+func (e *DetachError) Error() string { return e.Err.Error() }
+func (e *DetachError) Unwrap() error { return e.Err }
 
 func (d *DirectPathMount) Close(ctx context.Context) error {
 	ctx, span := tracer.Start(ctx, "direct-path-mount-close")
@@ -577,6 +604,7 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 		})
 
 		telemetry.ReportEvent(ctx, "flushing NBD device writeback")
+		d.closeStage.Store(uint32(CloseStageFlushing))
 		if syncErr := d.deviceFile.Sync(); syncErr != nil {
 			// Mark the span the way Flush does: the backend is missing writes
 			// the guest was told had landed. The error also returns below.
@@ -584,12 +612,12 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 			span.RecordError(syncErr)
 			span.SetStatus(codes.Error, "NBD device writeback failed, backend is missing acknowledged writes")
 
-			errs = append(errs, fmt.Errorf("sync NBD device: %w", syncErr))
+			errs = append(errs, fmt.Errorf("%w: sync NBD device: %w", ErrFlushFailed, syncErr))
 		}
 
 		stage.Store("invalidate")
 		if invalidateErr := invalidateDevice(d.deviceFile); invalidateErr != nil {
-			errs = append(errs, fmt.Errorf("flush NBD device buffers: %w", invalidateErr))
+			errs = append(errs, fmt.Errorf("%w: flush NBD device buffers: %w", ErrFlushFailed, invalidateErr))
 		}
 
 		stage.Store("descriptor_close")
@@ -597,6 +625,7 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 		if err := d.deviceFile.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("error closing NBD device: %w", err))
 		}
+		d.closeStage.Store(uint32(closeStageIdle))
 
 		if !watchdog.Stop() {
 			d.logger.Warn(ctx, "NBD device descriptor close finished after stalling",
@@ -635,15 +664,32 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 
 	d.socksServer = nil
 
-	// Now wait until the handlers return
+	// Each handler drains its replies and backing calls before returning,
+	// including handlers from an earlier failed attach attempt.
 	telemetry.ReportEvent(ctx, "await handlers return")
-	d.handlersWg.Wait()
-
-	// Now wait for any pending responses to be sent
 	telemetry.ReportEvent(ctx, "waiting for pending responses")
-	for _, d := range d.dispatchers {
-		d.Drain()
+	joinWatchdog := time.AfterFunc(deviceCloseWarnThreshold, func() {
+		nbdSlowCloseCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("stage", "handler_join")))
+		d.logger.Warn(ctx, "NBD close waiting for handlers", zap.Uint32("device_index", idx))
+	})
+	d.closeStage.Store(uint32(CloseStageJoining))
+	// Give canceled handlers one full request budget after closing the server sockets.
+	// The exporter may leave on expiry; this goroutine still owns the physical teardown.
+	joinDeadline := time.AfterFunc(d.ioTimeout, func() {
+		d.joinTimeoutOnce.Do(func() {
+			close(d.handlerJoinTimedOut)
+			nbdSlowCloseCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("stage", "handler_join_timeout")))
+			d.logger.Warn(ctx, "NBD handler join timed out; retaining device until handlers return", zap.Uint32("device_index", idx))
+		})
+	})
+	d.handlersWg.Wait()
+	d.closeStage.Store(uint32(closeStageIdle))
+	if !joinDeadline.Stop() {
+		// Publish the timeout before signaling that the attachment has closed.
+		<-d.handlerJoinTimedOut
 	}
+	joinWatchdog.Stop()
+	backingOK := len(errs) == 0
 
 	// Disconnect NBD
 	var disconnectErr error
@@ -679,7 +725,12 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 		}
 	}
 
-	return errors.Join(errs...)
+	err := errors.Join(errs...)
+	if backingOK && err != nil {
+		return &DetachError{Err: err}
+	}
+
+	return err
 }
 
 func (d *DirectPathMount) disconnectDevice(ctx context.Context, deviceIndex uint32) error {

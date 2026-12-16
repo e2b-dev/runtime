@@ -84,12 +84,12 @@ func TestDispatchTracksBackendCallsUntilTheyReturn(t *testing.T) {
 
 			// The dispatcher answers and moves on, but the backend call has not returned.
 			cancel()
-			d.Drain()
+			d.pendingResponses.Wait()
 			assert.Contains(t, d.inflight.oldest(time.Now()), tc.op, "an abandoned call still waiting stays in flight")
 
 			close(prov.release)
-			assert.Eventually(t, func() bool { return len(d.inflight.oldest(time.Now())) == 0 },
-				time.Second, time.Millisecond, "a returned call leaves the in-flight set")
+			d.Drain()
+			assert.Empty(t, d.inflight.oldest(time.Now()), "a returned call leaves the in-flight set")
 		})
 	}
 }

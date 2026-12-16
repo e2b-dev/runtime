@@ -170,6 +170,7 @@ type Dispatch struct {
 	// reflection stays out of the per-request path.
 	logger           logger.Logger
 	pendingResponses sync.WaitGroup
+	backendCalls     sync.WaitGroup
 	shuttingDown     bool
 	shuttingDownLock sync.Mutex
 	fatal            chan error
@@ -241,8 +242,10 @@ func (d *Dispatch) Drain() {
 	d.shuttingDown = true
 	defer d.shuttingDownLock.Unlock()
 
-	// Wait for any pending responses
+	// A cancellation reply can precede the backing call's return. Join both
+	// before the mount releases the backing device.
 	d.pendingResponses.Wait()
+	d.backendCalls.Wait()
 }
 
 /**
@@ -399,7 +402,7 @@ func (d *Dispatch) cmdRead(ctx context.Context, cmd command) error {
 
 		nbdReadConncurent.Add(ctx, 1)
 
-		go func() {
+		d.backendCalls.Go(func() {
 			id := d.inflight.begin(opRead)
 			start := time.Now()
 			err := block.RunFaultSafe(ctx, func() error {
@@ -420,7 +423,7 @@ func (d *Dispatch) cmdRead(ctx context.Context, cmd command) error {
 
 			nbdReadDuration.Record(ctx, time.Since(start).Milliseconds(), attrs)
 			errchan <- err
-		}()
+		})
 
 		// Wait until either the ReadAt completed, or our context is cancelled...
 		var readErr error
@@ -459,7 +462,7 @@ func (d *Dispatch) cmdWrite(ctx context.Context, cmd command, cmdData []byte) er
 	performWrite := func() error {
 		// buffered to avoid goroutine leak
 		errchan := make(chan error, 1)
-		go func() {
+		d.backendCalls.Go(func() {
 			// Even a write can fault: a store to a non-resident page pages
 			// it in first.
 			errchan <- d.track(cmd.op, func() error {
@@ -469,7 +472,7 @@ func (d *Dispatch) cmdWrite(ctx context.Context, cmd command, cmdData []byte) er
 					return writeErr
 				})
 			})
-		}()
+		})
 
 		// Wait until either the WriteAt completed, or our context is cancelled...
 		var writeErr error
@@ -506,13 +509,15 @@ func (d *Dispatch) cmdWrite(ctx context.Context, cmd command, cmdData []byte) er
 // times out the connection (EIO). When asyncWriteZeroes is true the work runs
 // in a goroutine like cmdRead/cmdWrite, so the read loop is never blocked.
 func (d *Dispatch) cmdWriteZeroes(ctx context.Context, cmd command) error {
+	if err := d.admit(); err != nil {
+		return err
+	}
+
 	performWriteZeroes := func() error {
-		// Run the backend call in a goroutine and select on ctx, mirroring
-		// cmdRead/cmdWrite, so a WriteZeroesAt that blocks cannot hang this
-		// goroutine (and the pendingResponses drain) during shutdown. The
-		// channel is buffered so the goroutine never leaks on the ctx.Done path.
+		// Cancellation can answer the request before the backing call returns;
+		// Drain still joins that call before its device can be released.
 		errchan := make(chan error, 1)
-		go func() {
+		d.backendCalls.Go(func() {
 			// The punch-hole fallback clears the mmap in-process, so this
 			// can fault like a write.
 			errchan <- d.track(cmd.op, func() error {
@@ -522,7 +527,7 @@ func (d *Dispatch) cmdWriteZeroes(ctx context.Context, cmd command) error {
 					return zeroErr
 				})
 			})
-		}()
+		})
 
 		var zeroErr error
 		select {
@@ -542,11 +547,9 @@ func (d *Dispatch) cmdWriteZeroes(ctx context.Context, cmd command) error {
 	}
 
 	if !d.asyncWriteZeroes {
-		return performWriteZeroes()
-	}
+		defer d.pendingResponses.Done()
 
-	if err := d.admit(); err != nil {
-		return err
+		return performWriteZeroes()
 	}
 
 	d.completeAsync(ctx, cmd, performWriteZeroes)
