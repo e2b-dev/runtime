@@ -68,12 +68,16 @@ type FileUpload struct {
 	Headers map[string]string
 }
 
+// StartBuildRequest names exactly one of FromImage and FromTemplate.
 type StartBuildRequest struct {
 	FromImage string
-	Steps     []Step
-	StartCmd  string
-	ReadyCmd  string
-	Force     bool
+	// FromTemplate is a template reference, as the REST fromTemplate field
+	// takes it.
+	FromTemplate string
+	Steps        []Step
+	StartCmd     string
+	ReadyCmd     string
+	Force        bool
 }
 
 type Step struct {

@@ -251,6 +251,9 @@ func startBuildBody(req templatebuilds.StartBuildRequest) api.TemplateBuildStart
 	if req.FromImage != "" {
 		body.FromImage = new(req.FromImage)
 	}
+	if req.FromTemplate != "" {
+		body.FromTemplate = new(req.FromTemplate)
+	}
 	if req.StartCmd != "" {
 		body.StartCmd = new(req.StartCmd)
 	}

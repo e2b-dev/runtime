@@ -378,6 +378,34 @@ func TestTemplateBuildsStartBuild(t *testing.T) {
 		assert.Equal(t, buildFilesHash, tmpl.GetSteps()[0].GetFilesHash())
 	})
 
+	t.Run("a build from a template is sent with the resolved base build", func(t *testing.T) {
+		t.Parallel()
+
+		f := newBuildServiceFixture(t)
+		ctx := t.Context()
+		teamSlug := testutils.GetTeamSlug(t, ctx, f.db, f.teamID)
+		baseID := testutils.CreateTestTemplate(t, f.db, f.teamID)
+		testutils.CreateTestTemplateAliasWithName(t, f.db, baseID, "base-template", &teamSlug)
+		baseBuildID := testutils.CreateTestBuild(t, ctx, f.db, baseID, dbtypes.BuildStatusGroupReady)
+		testutils.CreateTestBuildAssignment(t, ctx, f.db, baseID, baseBuildID, "v1")
+		fromTemplate := id.WithTag(id.WithNamespace(teamSlug, "base-template"), "v1")
+		build := f.requestBuild(t, f.teamID, "")
+
+		err := f.service.StartBuild(ctx, f.teamID, build.TemplateID, build.BuildID, templatebuilds.StartBuildRequest{
+			FromTemplate: fromTemplate,
+			Steps:        []templatebuilds.Step{{Type: "RUN", Args: []string{"true"}}},
+		})
+		require.NoError(t, err)
+
+		creates := f.client.createRequests()
+		require.Len(t, creates, 1)
+		tmpl := creates[0].GetTemplate()
+		assert.Empty(t, tmpl.GetFromImage())
+		require.NotNil(t, tmpl.GetFromTemplate())
+		assert.Equal(t, fromTemplate, tmpl.GetFromTemplate().GetAlias())
+		assert.Equal(t, baseBuildID.String(), tmpl.GetFromTemplate().GetBuildID())
+	})
+
 	t.Run("refusals reach no builder", func(t *testing.T) {
 		t.Parallel()
 
@@ -387,6 +415,8 @@ func TestTemplateBuildsStartBuild(t *testing.T) {
 		start := templatebuilds.StartBuildRequest{FromImage: "alpine"}
 
 		err := f.service.StartBuild(t.Context(), f.teamID, build.TemplateID, build.BuildID, templatebuilds.StartBuildRequest{})
+		requireServiceRefusal(t, err, http.StatusBadRequest, nil)
+		err = f.service.StartBuild(t.Context(), f.teamID, build.TemplateID, build.BuildID, templatebuilds.StartBuildRequest{FromImage: "alpine", FromTemplate: "base-template"})
 		requireServiceRefusal(t, err, http.StatusBadRequest, nil)
 		err = f.service.StartBuild(t.Context(), f.teamID, "missing-"+id.Generate(), build.BuildID, start)
 		requireServiceRefusal(t, err, http.StatusNotFound, templatebuilds.ErrTemplateNotFound)
