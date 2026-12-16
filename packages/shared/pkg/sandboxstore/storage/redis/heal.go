@@ -355,6 +355,7 @@ func (s *Storage) walkExpirationMembers(ctx context.Context, report *healReport,
 	score := float64(time.Now().Unix())
 	var nominees []nominee
 	seen := make(map[recordRef]struct{})
+	checkedMarkers := make(map[string]bool)
 	var refused int
 	var firstRefusal error
 	var firstScanErr error
@@ -407,9 +408,21 @@ func (s *Storage) walkExpirationMembers(ctx context.Context, report *healReport,
 					continue
 				}
 				report.Records++
+				team := refs[i].TeamID
+				if p.sharded && !checkedMarkers[team] {
+					checkedMarkers[team] = true
+					restored, err := s.restoreShardedMarker(ctx, team)
+					if err != nil || restored {
+						// The earlier team walk could have missed the buckets.
+						report.Complete = false
+					}
+					if err != nil {
+						logger.L().Warn(ctx, "Failed to restore team sharding marker", zap.Error(err), logger.WithTeamID(team))
+					}
+				}
 				if !p.indexed {
 					nominees = append(nominees, nominee{ref: refs[i], state: unindexedRecord})
-				} else if team := refs[i].TeamID; listed != nil && !listed[team] {
+				} else if listed != nil && !listed[team] {
 					listed[team] = true
 					missingTeams = append(missingTeams, redis.Z{Member: team, Score: score})
 				}
@@ -444,11 +457,17 @@ func (s *Storage) walkExpirationMembers(ctx context.Context, report *healReport,
 	return nominees, nil
 }
 
+// A failover of the team slot can lose just the marker. Keep an existing
+// timestamp so a sweep never restarts the legacy transition window.
+func (s *Storage) restoreShardedMarker(ctx context.Context, team string) (bool, error) {
+	return s.redisClient.SetNX(ctx, teamindex.ShardedUsedKey(team), time.Now().UnixMilli(), 0).Result()
+}
+
 // recordProbe is what the walk saw of one sandbox: its record and its index
 // entry; or the reply that refused one of its probes.
 type recordProbe struct {
-	exists, indexed bool
-	err             error
+	exists, indexed, sharded bool
+	err                      error
 }
 
 // probeRecords probes the refs' records and their index entries through one
@@ -496,6 +515,7 @@ func (s *Storage) probeRecords(ctx context.Context, refs []recordRef) ([]recordP
 		probes[i] = recordProbe{
 			exists:  c.exists.Val() > 0,
 			indexed: c.legacyIndexed.Val() || c.shardedIndexed.Val(),
+			sharded: c.shardedIndexed.Val(),
 		}
 	}
 
@@ -592,9 +612,14 @@ func (s *Storage) healUnindexed(ctx context.Context, lock *storageLock, ref reco
 		if now.Sub(sbx.StartTime) <= healGracePeriod {
 			return "", nil
 		}
-		layout, _, err := teamindex.ReadLayout(ctx, s.redisClient, ref.SandboxID)
+		layout, err := teamindex.PinLayout(ctx, s.redisClient, RunScript, ref.SandboxID, false, 0)
 		if err != nil {
 			return "", err
+		}
+		if layout == teamindex.LayoutSharded {
+			if _, err := s.restoreShardedMarker(ctx, ref.TeamID); err != nil {
+				return "", fmt.Errorf("restore team sharding marker: %w", err)
+			}
 		}
 		if err := s.redisClient.SAdd(ctx, teamindex.PrefixForLayout(ref.TeamID, ref.SandboxID, layout).IndexKey(), ref.SandboxID).Err(); err != nil {
 			return "", fmt.Errorf("SADD: %w", err)

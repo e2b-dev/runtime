@@ -71,8 +71,10 @@ func (s *Storage) Add(ctx context.Context, sbx sandboxtypes.Sandbox) (err error)
 	}
 	defer releaseLock(ctx, lock.Release, &err)
 
-	// Honor an existing pin without creating pins while older removers run.
-	layout, _, err := teamindex.ReadLayout(ctx, s.redisClient, sbx.SandboxID)
+	// Only Reserve knows the team's concurrency limit and may create a new
+	// sharded layout pin; Add preserves an existing sharded pin and defaults
+	// unpinned records to legacy.
+	layout, err := teamindex.PinLayout(ctx, s.redisClient, RunScript, sbx.SandboxID, false, slotModeTransientTTLSeconds)
 	if err != nil {
 		return err
 	}
@@ -91,12 +93,12 @@ func (s *Storage) Add(ctx context.Context, sbx sandboxtypes.Sandbox) (err error)
 		return fmt.Errorf("failed to add sandbox to global expiration index: %w", err)
 	}
 
-	// The commit point, the gone set beside the record in its slot; the
-	// index entry lives in another slot and follows.
-	keys := []string{key, goneKeyFor(key)}
+	// The commit point, the gone set and layout pin beside the record in its slot;
+	// the index entry lives in another slot and follows.
+	keys := []string{key, goneKeyFor(key), teamindex.LayoutKey(sbx.SandboxID)}
 	var written int64
 	err = s.run(faultAddBeforeRecordWrite, func() (runErr error) {
-		written, runErr = RunScript(ctx, s.redisClient, "add_sandbox", addSandboxScript, keys, data, sbx.SandboxID, sbx.ExecutionID, int(goneExecutionsTTL.Seconds())).Int64()
+		written, runErr = RunScript(ctx, s.redisClient, "add_sandbox", addSandboxScript, keys, data, sbx.SandboxID, sbx.ExecutionID, int(goneExecutionsTTL.Seconds()), string(layout)).Int64()
 
 		return runErr
 	})

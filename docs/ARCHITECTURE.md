@@ -223,6 +223,18 @@ image, which E2B Embed runs on port 3001 against the API alone.
   Removal gives an existing `slot_mode` pin a 120-second expiry so callbacks
   can still reach their original slot. Deploy these removers everywhere before
   writers start persisting pins.
+  Storage keeps the layout pin with the record. Reservations default to the
+  legacy layout. Neither service enables new sharded reservations yet.
+  Unmarked teams use the exact single-slot limit. Their team list and count
+  queries stay on that slot. Storage writes and repairs may touch other slots.
+  Each sandbox ID must keep the same team throughout its lifecycle.
+- **Team quota and availability**. Marked teams use a 50 ms count cache per
+  replica plus local reservations and in-flight calls. Concurrent replicas can
+  exceed the limit. A remote release or a start counted as both running and
+  pending can also cause an early refusal.
+  A failed bucket read can block admission and listing for every marked team,
+  even after rollback. The quota contract is in
+  `packages/shared/pkg/sandboxstore/reservations/redis/README.md`.
 - **Record compatibility**. Releases
   before 0.30.0 tagged records with the team ID and read that form only; 0.30.0 and later tag
   them with the sandbox ID and read that form only, so neither side sees the other's records. A

@@ -4,24 +4,62 @@ This package coordinates sandbox creation reservations across API instances.
 
 ## Keys
 
-- Storage index: `sandbox:storage:{teamID}:index`
-- Pending zset: `sandbox:storage:{teamID}:reservations:pending`
-- Pending owners hash: `sandbox:storage:{teamID}:reservations:pending-owners`
-- Result owner key: `sandbox:storage:{teamID}:reservations:{sandboxID}:result-owner`
-- Result key: `sandbox:storage:{teamID}:reservations:{sandboxID}:result`
-- PubSub routing key: `sandbox:storage:{teamID}:reservations:{sandboxID}:notify`
+A sandbox ID belongs to one team. Use that team for every call, including retries. The layout pin is keyed by sandbox ID, while discovery uses the team marker. If a caller reserves for one team and adds the same ID to another, the second team can miss that sandbox when listing and counting.
+
+Each sandbox uses one layout, `legacy` or `sharded`. An unmarked team starts on the legacy layout unless it opts in. `Reserve` pins the layout before admission, even when the team marker is absent. A rejected attempt can leave a transient pin. Reusing an ID follows the pin until it expires. Each layout determines the prefix for all reservation keys.
+
+- **Legacy layout** (prefix `sandbox:storage:{<teamID>}`):
+  - Storage index: `sandbox:storage:{<teamID>}:index`
+  - Pending zset: `sandbox:storage:{<teamID>}:reservations:pending`
+  - Result key: `sandbox:storage:{<teamID>}:reservations:<sandboxID>:result`
+  - Kill claim key: `sandbox:storage:{<teamID>}:reservations:<sandboxID>:killed`
+- **Sharded layout** (32 CRC16-balanced buckets, prefix `sandbox:storage:<teamID>:{<tag>}`):
+  - Storage index: `sandbox:storage:<teamID>:{<tag>}:index`
+  - Pending zset: `sandbox:storage:<teamID>:{<tag>}:reservations:pending`
+  - Result key: `sandbox:storage:<teamID>:{<tag>}:reservations:<sandboxID>:result`
+  - Kill claim key: `sandbox:storage:<teamID>:{<tag>}:reservations:<sandboxID>:killed`
+- **Shared metadata**:
+  - Layout pin: `sandbox:storage:{<sandboxID>}:slot_mode` (transient 120 s TTL during reservation/removal, persisted alongside the running record)
+  - Persistent team marker: `sandbox:storage:{<teamID>}:sharded_used` (no TTL). Set it before the first sharded pin so listings and counts include the buckets.
+  - PubSub routing key: `sandbox:storage:{<teamID>}:reservations:<sandboxID>:notify`
+
+Braces denote a literal Redis hash tag. Replace each angle-bracketed value with its ID or tag. For example, bucket 0 for team `11111111-1111-1111-1111-111111111111` uses `sandbox:storage:11111111-1111-1111-1111-111111111111:{6u}:index`.
+
+Each prefix carries an execution ID for every tagged owner in the `<prefix>:reservations:pending-owners` hash. A completed result uses `<prefix>:reservations:<sandboxID>:result-owner` in the same slot.
+
+Preserve the team marker across failover. If it disappears, a retry that finds a sharded pin restores the marker on a cold replica. A replica that remembers the team rechecks Redis on the first reservation after one second, even after rollback. The healer restores the marker when it finds or rebuilds a live bucket entry. Until recovery, a cold replica can miss other IDs in lists and counts. A pending start with no surviving pin or marker cannot be discovered this way.
+
+## Quota contract
+
+Unmarked teams use the atomic single-slot limit. The optional sharding policy defaults off in both services. It only permits new sharded pins for unlimited teams or teams with a limit of at least 1,000. A policy change or a lower limit cannot change an existing pin. Drain all sharded state before promising exact enforcement after a downgrade.
+
+Each replica caches counts for 50 ms. A refresh pipelines `SCARD` and `ZCOUNT` for the legacy keys and 32 buckets. The replica adds local grants and in-flight reservations. If a local reservation completes during a refresh, it can briefly pause local admissions to take a second count after in-flight calls finish. A caller can cancel while waiting.
+
+If local grants fill the quota, the next admission rechecks the count. A release on another replica can remain invisible until the next refresh. A sandbox can occupy the running index and the pending set between `Add` and `FinishStart`. Both cases can cause a refusal below the distinct sandbox limit.
+
+### Availability
+
+A failed count read blocks admission on that refresh. The API returns a retryable 500 for a storage error and 429 for a quota refusal. One unavailable primary can affect every marked team, including one that has switched back to legacy writes. Listing and counting also depend on all relevant buckets. Disabling the policy leaves the marker in place.
 
 ## Flow
 
-`Reserve` checks the kill claim, storage index, pending score and team limit in one script. The limit counts the storage index and the pending scores newer than the stale cutoff. Only the winner clears any previous result and sets the pending score and its owner. The hash maps each tagged sandbox ID to its execution ID. A compatibility writer sends an empty ID and clears any prior owner when it wins.
+For an unmarked team, `Reserve` takes two round trips with warm scripts. First it atomically chooses or renews the layout on the sandbox slot. For a legacy pin it then checks the marker and reserves on the team slot in one script. A sharded pin or a marker redirects admission to the aggregate count check.
 
-At 90 seconds a start stops using capacity. It cannot block a new start or a kill. At 120 seconds the pair becomes eligible for cleanup. On an idle team, a matching owner can still finish until another operation collects or replaces the pair. A new reservation replaces both. A successful `ClaimKill` removes both. Neither lets the old execution publish. Each reserve or claim cleans up to 256 older entries. Uncollected entries do not count against the limit.
+When first opting in, `Reserve` stamps `sharded_used` before checking the legacy slot. It probes that slot for at least 120 seconds and while the cached count still includes legacy entries.
 
-`FinishStart` checks the execution ID and removes the pending start in one script. Only the owner can store the opaque result and notify waiters. Redis expires the result and its owner together after 30 seconds.
+After pinning, `Reserve` checks the aggregate quota. Only the winning reservation clears the previous result and writes a new pending score. A compatibility writer uses an empty ID and clears any previous owner when it wins.
 
-A waiter (`WaitForStart`) subscribes to the routing key, probes the result key immediately, then waits for PubSub notifications or the 1 second fallback ticker. PubSub is best-effort; the fallback ticker is required for correctness.
+`FinishStart`, `Release`, `WaitForStart`, and `ReleaseKillClaim` resolve the sandbox's layout from `slot_mode` (defaulting an absent pin to `"legacy"`) so cross-pod re-reservations never read a stale local layout.
+
+At 90 seconds a start stops using capacity. It cannot block a new start or a kill. At 120 seconds the pair becomes eligible for cleanup. On an idle team the owner may still finish while the pair and its routing information survive. Once a transient sharded pin expires, callbacks fall back to the legacy layout. They cannot recover an abandoned sharded result. A new reservation replaces both. A successful `ClaimKill` removes both. Neither lets the old execution publish. Each reserve or claim cleans up to 256 older entries. Uncollected entries do not count against the limit.
+
+`FinishStart` checks the execution ID and removes the pending start in one script. It renews an existing transient pin before publishing so the pin covers the result lifetime. Only the owner can store the opaque result and notify waiters. Redis expires the result and its owner together after 30 seconds.
+
+A waiter (`WaitForStart`) subscribes to the routing key and probes the result immediately. If the start is pending, it sets `<prefix>:reservations:<sandboxID>:waiters` in the same slot and probes again. It checks the layout on each notification or one-second fallback tick. The ticker covers missed notifications.
 
 `Release` removes the pending start or result only for the specified execution ID. The sandbox ID can be reserved again before a previous execution finishes its removal. A delayed release or finish must leave that reservation visible to `ClaimKill`. Older callers without an execution ID can only change untagged starts.
+
+Successful finishes and releases mark the replica’s cached count dirty. They publish only when they consume a waiter marker. Rejected callbacks do neither.
 
 ## Rolling upgrade
 

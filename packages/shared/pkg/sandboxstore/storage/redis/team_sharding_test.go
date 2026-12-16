@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -66,7 +67,7 @@ func TestTeamSharding_BucketSlotSpread(t *testing.T) {
 	}
 }
 
-func TestTeamSharding_RemoveExpiresPersistedLayout(t *testing.T) {
+func TestTeamSharding_LifecycleCountScanHealAndRollback(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
@@ -90,17 +91,81 @@ func TestTeamSharding_RemoveExpiresPersistedLayout(t *testing.T) {
 	assert.Equal(t, teamindex.LayoutLegacy, layout)
 	assert.Equal(t, time.Duration(-1), client.TTL(ctx, teamindex.LayoutKey(preRollout.SandboxID)).Val())
 
+	require.NoError(t, client.Set(ctx, teamindex.ShardedUsedKey(teamID.String()), "1", 0).Err())
+	var shardedIDs []string
+	for i := range 24 {
+		sbx := makeIndexedSandbox(teamID, fmt.Sprintf("sbx-sharded-%02d", i), uuid.NewString(), now.Add(-2*healGracePeriod), now.Add(time.Hour))
+		pinLayout, pinErr := teamindex.PinLayout(ctx, client, RunScript, sbx.SandboxID, true, slotModeTransientTTLSeconds)
+		require.NoError(t, pinErr)
+		require.Equal(t, teamindex.LayoutSharded, pinLayout)
+		require.NoError(t, storage.Add(ctx, sbx))
+		shardedIDs = append(shardedIDs, sbx.SandboxID)
+
+		pinned, ok, readErr := teamindex.ReadLayout(ctx, client, sbx.SandboxID)
+		require.NoError(t, readErr)
+		assert.True(t, ok)
+		assert.Equal(t, teamindex.LayoutSharded, pinned)
+		assert.Equal(t, time.Duration(-1), client.TTL(ctx, teamindex.LayoutKey(sbx.SandboxID)).Val())
+
+		layoutAgain, resErr := teamindex.PinLayout(ctx, client, RunScript, sbx.SandboxID, false, 120)
+		require.NoError(t, resErr)
+		assert.Equal(t, teamindex.LayoutSharded, layoutAgain)
+		assert.Equal(t, time.Duration(-1), client.TTL(ctx, teamindex.LayoutKey(sbx.SandboxID)).Val())
+
+		inSharded, sErr := client.SIsMember(ctx, teamindex.PrefixForLayout(teamID.String(), sbx.SandboxID, teamindex.LayoutSharded).IndexKey(), sbx.SandboxID).Result()
+		require.NoError(t, sErr)
+		assert.True(t, inSharded)
+		inLegacy, lErr := client.SIsMember(ctx, GetSandboxStorageTeamIndexKey(teamID.String()), sbx.SandboxID).Result()
+		require.NoError(t, lErr)
+		assert.False(t, inLegacy)
+	}
+
+	rollbackNew := makeIndexedSandbox(teamID, "sbx-rollback-new", uuid.NewString(), now.Add(-2*healGracePeriod), now.Add(time.Hour))
+	require.NoError(t, storage.Add(ctx, rollbackNew))
+
+	items, err := storage.TeamItems(ctx, teamID, nil)
+	require.NoError(t, err)
+	assert.Len(t, items, 26)
+
+	counts, err := storage.TeamsWithSandboxCount(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(26), counts[teamID])
+
+	_, walk, err := storage.healExpirationIndex(ctx)
+	require.NoError(t, err)
+	report, err := storage.healIndexConsistency(ctx, walk)
+	require.NoError(t, err)
+	assert.Zero(t, report.repairs())
+	assert.True(t, report.Complete)
+
+	target := shardedIDs[0]
+	require.NoError(t, storage.Remove(ctx, teamID, target, ""))
+	inSharded, err := client.SIsMember(ctx, teamindex.PrefixForLayout(teamID.String(), target, teamindex.LayoutSharded).IndexKey(), target).Result()
+	require.NoError(t, err)
+	assert.False(t, inSharded)
+	pinned, ok, err := teamindex.ReadLayout(ctx, client, target)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, teamindex.LayoutSharded, pinned)
+	ttl := client.TTL(ctx, teamindex.LayoutKey(target)).Val()
+	assert.Greater(t, ttl, time.Duration(0))
+	assert.LessOrEqual(t, ttl, time.Duration(slotModeTransientTTLSeconds)*time.Second)
+
 	require.NoError(t, storage.Remove(ctx, teamID, preRollout.SandboxID, ""))
 	inLegacy, err := client.SIsMember(ctx, GetSandboxStorageTeamIndexKey(teamID.String()), preRollout.SandboxID).Result()
 	require.NoError(t, err)
 	assert.False(t, inLegacy)
-	pinned, ok, err := teamindex.ReadLayout(ctx, client, preRollout.SandboxID)
+	pinned, ok, err = teamindex.ReadLayout(ctx, client, preRollout.SandboxID)
 	require.NoError(t, err)
 	assert.True(t, ok)
 	assert.Equal(t, teamindex.LayoutLegacy, pinned)
-	ttl := client.TTL(ctx, teamindex.LayoutKey(preRollout.SandboxID)).Val()
+	ttl = client.TTL(ctx, teamindex.LayoutKey(preRollout.SandboxID)).Val()
 	assert.Greater(t, ttl, time.Duration(0))
 	assert.LessOrEqual(t, ttl, time.Duration(slotModeTransientTTLSeconds)*time.Second)
+
+	counts, err = storage.TeamsWithSandboxCount(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(24), counts[teamID])
 }
 
 func TestTeamSharding_NonShardedTeamTouchesOnlyLegacySlot(t *testing.T) {
@@ -187,8 +252,6 @@ func TestTeamSharding_NonShardedTeamTouchesOnlyLegacySlot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, teamindex.LayoutSharded, pinLayout)
 	require.NoError(t, storage.Add(ctx, rbSbx))
-	require.NoError(t, client.SRem(ctx, teamindex.LegacyPrefix(rolledBackTeam.String()).IndexKey(), rbSbx.SandboxID).Err())
-	require.NoError(t, client.SAdd(ctx, teamindex.PrefixForLayout(rolledBackTeam.String(), rbSbx.SandboxID, pinLayout).IndexKey(), rbSbx.SandboxID).Err())
 
 	rbItems, err := storage.TeamItems(ctx, rolledBackTeam, nil)
 	require.NoError(t, err)
@@ -197,6 +260,13 @@ func TestTeamSharding_NonShardedTeamTouchesOnlyLegacySlot(t *testing.T) {
 	counts, err = storage.TeamsWithSandboxCount(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), counts[rolledBackTeam])
+
+	unpinnedSbx := makeIndexedSandbox(rolledBackTeam, "sbx-unpinned-add", uuid.NewString(), now, now.Add(time.Hour))
+	require.NoError(t, storage.Add(ctx, unpinnedSbx))
+	unpinnedLayout, ok, err := teamindex.ReadLayout(ctx, client, unpinnedSbx.SandboxID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, teamindex.LayoutLegacy, unpinnedLayout)
 }
 
 func TestTeamSharding_HealAndRemoveBucketEntries(t *testing.T) {
@@ -231,4 +301,49 @@ func TestTeamSharding_HealAndRemoveBucketEntries(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, counts[team])
 	requireIndexed(t, client, bucket, sbx.SandboxID, false)
+}
+
+func TestTeamSharding_HealLostMarker(t *testing.T) {
+	t.Parallel()
+
+	for _, loseIndex := range []bool{false, true} {
+		t.Run(fmt.Sprintf("loseIndex=%t", loseIndex), func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			client := redis_utils.SetupInstance(t)
+			storage, _ := newMeteredTestStorage(t, client)
+			team := uuid.New()
+			now := time.Now()
+			sbx := makeIndexedSandbox(team, "sbx-lost-marker", uuid.NewString(), now.Add(-2*healGracePeriod), now.Add(time.Hour))
+			marker := teamindex.ShardedUsedKey(team.String())
+			require.NoError(t, client.Set(ctx, marker, now.UnixMilli(), 0).Err())
+			_, err := teamindex.PinLayout(ctx, client, RunScript, sbx.SandboxID, true, slotModeTransientTTLSeconds)
+			require.NoError(t, err)
+			require.NoError(t, storage.Add(ctx, sbx))
+
+			require.NoError(t, client.Del(ctx, marker).Err())
+			if loseIndex {
+				key := teamindex.PrefixForLayout(team.String(), sbx.SandboxID, teamindex.LayoutSharded).IndexKey()
+				require.NoError(t, client.Del(ctx, key).Err())
+			}
+			_, _ = runSweep(t, storage)
+			items, err := storage.TeamItems(ctx, team, nil)
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			assert.Equal(t, sbx.SandboxID, items[0].SandboxID)
+			counts, err := storage.TeamsWithSandboxCount(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), counts[team])
+			assert.Equal(t, time.Duration(-1), client.TTL(ctx, marker).Val())
+
+			// An intact marker must retain the start of its transition window.
+			originalMs := now.Add(-time.Hour).UnixMilli()
+			require.NoError(t, client.Set(ctx, marker, originalMs, 0).Err())
+			_, _ = runSweep(t, storage)
+			since, err := client.Get(ctx, marker).Int64()
+			require.NoError(t, err)
+			assert.Equal(t, originalMs, since)
+		})
+	}
 }

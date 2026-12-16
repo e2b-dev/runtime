@@ -99,9 +99,10 @@ var (
 	// record's slot), which holds the executions removed or replaced under
 	// this sandbox ID for ARGV[4] seconds. A write that replaces another
 	// execution's record puts that execution in the gone set.
-	// KEYS[1] = sandbox key, KEYS[2] = gone set
+	// KEYS[1] = sandbox key, KEYS[2] = gone set, KEYS[3] = optional slot_mode key
 	// ARGV[1] = serialized sandbox data, ARGV[2] = sandbox ID,
-	// ARGV[3] = execution ID, ARGV[4] = gone set TTL in seconds
+	// ARGV[3] = execution ID, ARGV[4] = gone set TTL in seconds,
+	// ARGV[5] = optional slot_mode value to persist alongside the record
 	// Replies: 1 written, 0 already stored for this execution, 2 refused as
 	// gone, 3 refused as held.
 	addSandboxScript = redis.NewScript(isHeldLua + `
@@ -129,6 +130,9 @@ var (
 			redis.call('EXPIRE', KEYS[2], ARGV[4])
 		end
 		redis.call('SET', KEYS[1], ARGV[1])
+		if KEYS[3] and ARGV[5] and ARGV[5] ~= '' then
+			redis.call('SET', KEYS[3], ARGV[5])
+		end
 		return 1
 	`)
 

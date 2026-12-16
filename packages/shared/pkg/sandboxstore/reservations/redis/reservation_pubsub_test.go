@@ -54,16 +54,14 @@ func setupParkingReservationStorage(t *testing.T) (*ReservationStorage, *cmdCoun
 	return storage, counter
 }
 
-// waitForParkedWaiters blocks until count waiters on a store built by
-// setupParkingReservationStorage have each finished the probe that found the
-// reservation pending, whose last read is the ZSCORE. From then on a waiter
-// sees a later write only when something wakes it.
+// Each waiter probes pending once before registering its marker and once
+// after. Wait for both ZSCOREs so a later write needs a wakeup.
 func waitForParkedWaiters(t *testing.T, counter *cmdCounter, count int) {
 	t.Helper()
 
 	require.Eventually(t, func() bool {
-		return counter.ZScores() >= count
-	}, waitTimeout, time.Millisecond, "waiters did not finish their first probe")
+		return counter.ZScores() >= 2*count
+	}, waitTimeout, time.Millisecond, "waiters did not finish registering")
 }
 
 type waitOutcome struct {
@@ -155,7 +153,7 @@ func TestWaitForStart_WakesAfterSandboxIDReuse(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, reserved)
 	waiter := startWaiter(ctx, storage, team, id)
-	waitForParkedWaiters(t, counter, 2)
+	waitForParkedWaiters(t, counter, 1)
 
 	// A delayed release notification can arrive after the next owner has reserved the same ID.
 	delayed := NewReservationStorage(storage.redisClient, &countingNotifier{})
@@ -314,44 +312,26 @@ func TestWaitForStart_RedisOpsBounded(t *testing.T) {
 	counter := &cmdCounter{}
 	client.AddHook(counter)
 
-	storageInstance := newTestSandboxStorage(t, client)
-	go storageInstance.Start(t.Context())
-	t.Cleanup(func() { storageInstance.Close(context.WithoutCancel(t.Context())) })
-
-	storage := NewReservationStorage(client, storageInstance.Notifier())
-
+	storage := startTestReservationStorage(t, client)
+	ctx := t.Context()
 	teamID := uuid.New()
 	sbxID := "pubsub-bounded"
-
-	_, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
+	reserved, err := storage.Reserve(ctx, teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
+	require.True(t, reserved)
 
-	_, err = storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
-	require.NoError(t, err)
+	waiter := startWaiter(ctx, storage, teamID, sbxID)
+	waitForParkedWaiters(t, counter, 1)
+	counter.Reset()
 
-	waiterDone := make(chan error, 1)
-	go func() {
-		_, err := storage.WaitForStart(t.Context(), teamID, sbxID)
-		waiterDone <- err
-	}()
-
-	time.Sleep(50 * time.Millisecond)
-	counter.Reset() // start counting from after the waiter has subscribed
-
+	// Observe the default polling rate for one and a half fallback intervals.
 	time.Sleep(1500 * time.Millisecond)
-	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testExecutionID, testResult))
+	require.NoError(t, storage.FinishStart(ctx, teamID, sbxID, testExecutionID, testResult))
+	outcome := requireOutcome(t, waiter)
+	require.NoError(t, outcome.err)
+	require.Equal(t, testResult, outcome.result)
 
-	select {
-	case err := <-waiterDone:
-		require.NoError(t, err)
-	case <-time.After(3 * time.Second):
-		require.Fail(t, "waiter did not return")
-	}
-
-	// Allow at most a handful of read ops: initial GET (+ ZSCORE legacy
-	// safety net), maybe one fallback tick if it fired just before the
-	// publish landed, and the post-wakeup GET. 10 is a generous ceiling
-	// for the new design; the old design would blow past 50.
+	// Allow for fallback and wakeup reads. The old polling loop exceeded 50.
 	got := counter.Reads()
 	assert.LessOrEqual(t, got, 10,
 		"expected bounded reads; got %d (regression: polling is back)", got)

@@ -1,66 +1,40 @@
 package redis
 
 import (
-	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
-	storage_redis "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/storage/redis"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/internal/teamindex"
 )
 
-const (
-	reservationsKey  = "reservations"
-	pendingKey       = "pending"
-	pendingOwnersKey = "pending-owners"
-	resultOwnerKey   = "result-owner"
-	resultKey        = "result"
-	killedKey        = "killed"
-	waitersKey       = "waiters"
-	notifySuffix     = "notify"
-)
-
-// getStorageIndexKey returns the existing storage team index key (read-only).
 func getStorageIndexKey(teamID string) string {
-	return storage_redis.GetSandboxStorageTeamIndexKey(teamID)
+	return teamindex.LegacyPrefix(teamID).IndexKey()
 }
 
-// getReservationPrefix returns the reservation prefix under the storage team key.
-// e.g. sandbox:storage:{teamID}:reservations
-func getReservationPrefix(teamID string) string {
-	return redis_utils.CreateKey(storage_redis.GetTeamPrefix(teamID), reservationsKey)
-}
-
-// getPendingSetKey returns the key for the pending set of sandbox IDs being created.
-// e.g. sandbox:storage:{teamID}:reservations:pending
-func getPendingSetKey(teamID string) string {
-	return redis_utils.CreateKey(getReservationPrefix(teamID), pendingKey)
+func getKillClaimKey(teamID, sandboxID string) string {
+	return teamindex.LegacyPrefix(teamID).KillClaimKey(sandboxID)
 }
 
 func getPendingOwnersKey(teamID string) string {
-	return redis_utils.CreateKey(getReservationPrefix(teamID), pendingOwnersKey)
+	return teamindex.LegacyPrefix(teamID).PendingOwnersKey()
 }
 
 func getResultOwnerKey(teamID, sandboxID string) string {
-	return redis_utils.CreateKey(getReservationPrefix(teamID), sandboxID, resultOwnerKey)
+	return teamindex.LegacyPrefix(teamID).ResultOwnerKey(sandboxID)
 }
 
-// getResultKey returns the key for a sandbox creation result.
-// e.g. sandbox:storage:{teamID}:reservations:sandboxID:result
+// getPendingSetKey returns the legacy pending set key for teamID.
+func getPendingSetKey(teamID string) string {
+	return teamindex.LegacyPrefix(teamID).PendingKey()
+}
+
+// getResultKey returns the legacy reservation result key for (teamID, sandboxID).
 func getResultKey(teamID, sandboxID string) string {
-	return redis_utils.CreateKey(getReservationPrefix(teamID), sandboxID, resultKey)
+	return teamindex.LegacyPrefix(teamID).ResultKey(sandboxID)
 }
 
-// getReservationRoutingKey is PubSub routing key for reservation completion notifications.
-// e.g. sandbox:storage:{teamID}:reservations:sandboxID:notify
+// getReservationRoutingKey returns the PubSub routing key for reservation completion notifications.
 func getReservationRoutingKey(teamID, sandboxID string) string {
-	return redis_utils.CreateKey(getReservationPrefix(teamID), sandboxID, notifySuffix)
+	return teamindex.ReservationRoutingKey(teamID, sandboxID)
 }
 
-// getKillClaimKey returns the key for a delete's claim on a sandbox ID.
-// e.g. sandbox:storage:{teamID}:reservations:sandboxID:killed
-func getKillClaimKey(teamID, sandboxID string) string {
-	return redis_utils.CreateKey(getReservationPrefix(teamID), sandboxID, killedKey)
-}
-
-// getWaiterKey returns the same-slot waiter marker key for WaitForStart.
-// e.g. sandbox:storage:{teamID}:reservations:sandboxID:waiters
 func getWaiterKey(teamID, sandboxID string) string {
-	return redis_utils.CreateKey(getReservationPrefix(teamID), sandboxID, waitersKey)
+	return teamindex.LegacyPrefix(teamID).WaitersKey(sandboxID)
 }

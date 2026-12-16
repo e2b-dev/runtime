@@ -13,6 +13,7 @@ const (
 	reserveResultAlreadyPending   = 2
 	reserveResultLimitExceeded    = 3
 	reserveResultKilled           = 4
+	reserveResultShardedUsed      = 5
 
 	// ClaimKill result codes
 	claimKillResultClaimed  = 0
@@ -47,6 +48,9 @@ var (
 	// KEYS[4] = kill-claim key (sandbox:storage:{teamID}:reservations:sandboxID:killed)
 	// KEYS[5] = result key
 	// KEYS[6] = result owner key
+	// KEYS[7] = optional sharded_used marker ({teamID} slot); when present and set
+	//           in Redis, the script aborts with reserveResultShardedUsed without
+	//           modifying pending so the caller checks aggregate counts.
 	// ARGV[1] = sandboxID
 	// ARGV[2] = limit (-1 means no limit)
 	// ARGV[3] = current Unix timestamp in seconds
@@ -60,7 +64,12 @@ var (
 	//   2 = ALREADY_PENDING (sandbox already in pending zset)
 	//   3 = LIMIT_EXCEEDED (total count >= limit)
 	//   4 = KILLED (a delete claimed this sandbox ID)
+	//   5 = SHARDED_USED (team has been marked sharded_used; check aggregate counts)
 	reserveScript = redis.NewScript(fmt.Sprintf(pendingStarts+`
+		if KEYS[7] and redis.call('EXISTS', KEYS[7]) == 1 then
+			return %d
+		end
+
 		local pending = isPending(ARGV[4], ARGV[6])
 
 		if redis.call('EXISTS', KEYS[4]) == 1 then
@@ -98,7 +107,43 @@ var (
 		end
 		redis.call('ZADD', KEYS[2], ARGV[3], ARGV[1])
 		return %d
-	`, reserveResultKilled, reserveResultAlreadyInStorage, reserveResultAlreadyPending, reserveResultLimitExceeded, reserveResultReserved))
+	`, reserveResultShardedUsed, reserveResultKilled, reserveResultAlreadyInStorage, reserveResultAlreadyPending, reserveResultLimitExceeded, reserveResultReserved))
+
+	// ensureShardedUsedScript atomically records the first sharded flip timestamp
+	// on the team's {teamID}-slot marker and returns the stored value.
+	// KEYS[1] = sharded_used marker key
+	// ARGV[1] = current Unix timestamp in milliseconds
+	ensureShardedUsedScript = redis.NewScript(`
+		local cur = redis.call('GET', KEYS[1])
+		local curNum = cur and tonumber(cur)
+		if curNum and curNum >= 1000000000000 then
+			return cur
+		end
+		redis.call('SET', KEYS[1], ARGV[1])
+		return ARGV[1]
+	`)
+
+	// Stay on the legacy slot while it holds a start, kill claim or result.
+	// Pinning a retry elsewhere would hide the result even if admission fails.
+	// KEYS[1] = legacy storage index key
+	// KEYS[2] = legacy pending zset key
+	// KEYS[3] = legacy kill-claim key
+	// KEYS[4] = legacy result key
+	// ARGV[1] = sandboxID
+	// ARGV[2] = stale cutoff Unix timestamp
+	hasLegacySandboxScript = redis.NewScript(`
+		if redis.call('EXISTS', KEYS[3], KEYS[4]) > 0 then
+			return 1
+		end
+		if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then
+			return 1
+		end
+		local score = redis.call('ZSCORE', KEYS[2], ARGV[1])
+		if score and tonumber(score) > tonumber(ARGV[2]) then
+			return 1
+		end
+		return 0
+	`)
 
 	// claimKillScript lets a delete of a paused sandbox win against resumes.
 	// A resume holds its reservation until it has published the sandbox, so a
