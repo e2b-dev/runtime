@@ -64,7 +64,7 @@ func (g *AzureRemoteRepository) GetImage(ctx context.Context, tag string, platfo
 
 	remoteOpts := []remote.Option{
 		remote.WithContext(ctx),
-		remote.WithAuth(g.authToken),
+		remote.WithAuth(withPlatformAuth(g.authToken)),
 		remote.WithPlatform(platform),
 	}
 	if g.transport != nil {
