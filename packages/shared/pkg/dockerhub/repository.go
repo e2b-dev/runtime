@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	containerregistry "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
@@ -85,6 +87,17 @@ func GetRemoteRepository(ctx context.Context, opts ...Option) (RemoteRepository,
 	}
 
 	return nil, fmt.Errorf("unknown dockerhub remote repository provider: %s", provider)
+}
+
+// wrapPullError marks a response with one of the deniedStatuses from the
+// configured repository as a failure of the platform's credentials, not of the
+// user's image reference.
+func wrapPullError(err error, deniedStatuses ...int) error {
+	if registryErr, ok := errors.AsType[*transport.Error](err); ok && slices.Contains(deniedStatuses, registryErr.StatusCode) {
+		return fmt.Errorf("%w: %w", ErrRepositoryAccessDenied, err)
+	}
+
+	return fmt.Errorf("error pulling image: %w", err)
 }
 
 // platformAuthenticator marks a failed token request as a failure of the
