@@ -193,6 +193,46 @@ instance's `.env`; the [GCP](../terraform/gcp/README.md#variables),
 [AWS](../terraform/aws/README.md#variables) and
 [Azure](../terraform/azure/README.md#variables) guides list them.
 
+### Usage report
+
+From the release that adds the usage report, a new install sends E2B one small report a day: usage counts, the machine's size and the versions it runs. It names no person, team or sandbox, and carries none of your code, data or logs.
+
+**Who sends.** A new install. An install that existed before that release sends nothing until it is turned on. Neither does one packaged under another distribution name, nor one whose choice could not be recorded before it was first ready. Wiping the install's data forgets the choice, and so does replacing a Terraform instance, which starts from an empty disk.
+
+**When.** The first report leaves no sooner than one hour after the install first starts, then one leaves a day. Each is one `POST` to `https://telemetry.e2b.dev/v1/events`: one attempt, 10 seconds at most, never retried. A host that cannot reach it works as before. The log of the `ready` container (`docker compose logs ready`, or `kubectl -n e2b logs e2b-0 -c ready`) shows a notice at every start and each report as sent.
+
+**What is sent.** One JSON document. Four fields say what kind of message it is: `specversion`, `type`, `source` and `id`, a random ID made for each report. The rest is under `data`, and every field of it is listed here:
+
+| Field | Example | Meaning |
+|-------|---------|---------|
+| `schema` | `1` | revision of this list |
+| `install_id` | `9f1c…e604` | random, made once per install, replaced by a data wipe (on Terraform it is kept in state and survives a new machine) |
+| `embed.build` | `v0.30.202611111922-12a3f24bd8a` | the Embed build, from the tools image pin |
+| `embed.api` | `v0.30.202611111044-03a184d424b` | the API build, from its pin |
+| `embed.shape` | `compose` | `compose`, `kubernetes` or `terraform` |
+| `embed.distribution` | `e2b` | who packaged the install |
+| `embed.org_domain` | `example.com` | only when you set it |
+| `machine.arch` | `amd64` | `amd64`, `arm64` or `other` |
+| `machine.cores` | `33-64` | a size band, never the count |
+| `machine.memory_gib` | `257-512` | a size band, never the amount |
+| `machine.hugepages_gib` | `400` | size of the hugepage pool |
+| `machine.cloud` | `aws` | `aws`, `gcp`, `azure`, `other` or `unknown` |
+| `limits.max_sandboxes` | `200` | the node's sandbox limit, only when set |
+| `days[].day` | `2026-12-02` | the UTC day the numbers are for |
+| `days[].partial` | `false` | `true` while the day is not over |
+| `days[].creates` | `412` | sandboxes created |
+| `days[].resumes` | `37` | sandboxes resumed, each resume counted |
+| `days[].peak_running` | `96` | most sandboxes running at once |
+| `days[].teams` | `3` | teams with a sandbox running, a count |
+| `days[].vcpu_hours` | `1830.5` | vCPU-hours allocated to running sandboxes, not used |
+| `days[].memory_gib_hours` | `3661` | memory GiB-hours allocated, not used |
+
+The numbers are what the machine's own ClickHouse holds for the day. A day on which ClickHouse was down or its disk full reads low or as zeros. Creates and resumes come from sandbox events, kept 7 days by default, so a day sent later than a shortened retention counts fewer.
+
+The request also carries the script's version in its `User-Agent` header, and in its `Authorization` header a random secret that the install made together with its ID.
+
+E2B also sees the public IP address a report comes from, as with any request. It stores that address with the install ID for 90 days, apart from the usage numbers.
+
 ## Secrets
 
 The team API key is per install. The seed generates it on the first start and
