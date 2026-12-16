@@ -101,11 +101,6 @@ func parseExpirationMember(member string) (teamID, sandboxID, executionID string
 	return parts[0], parts[1], parts[2], true
 }
 
-// GetTeamPrefix returns the storage team prefix for external packages (e.g. reservations).
-func GetTeamPrefix(teamID string) string {
-	return teamindex.LegacyPrefix(teamID).String()
-}
-
 // goneKeyFor names the gone set beside a record key, in the record's slot.
 func goneKeyFor(recordKey string) string {
 	return redis_utils.CreateKey(recordKey, "gone")
