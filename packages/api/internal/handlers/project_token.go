@@ -93,8 +93,8 @@ func (p *projectTokenVerifier) verify(raw string) (id.ProjectID, error) {
 		return id.ProjectID{}, errors.New("invalid project token")
 	}
 	host := svid.ID.TrustDomain().String()
-	label, ok := strings.CutSuffix(host, ".prj.e2b.dev")
-	if !ok || svid.Claims["iss"] != "https://"+host {
+	project, err := id.ParseProjectHost(host)
+	if err != nil || host != project.Host() || svid.Claims["iss"] != "https://"+host {
 		return id.ProjectID{}, errors.New("invalid project issuer")
 	}
 	binding, ok := strings.CutPrefix(svid.ID.Path(), "/wif/")
@@ -102,5 +102,5 @@ func (p *projectTokenVerifier) verify(raw string) (id.ProjectID, error) {
 		return id.ProjectID{}, errors.New("invalid workload identity")
 	}
 
-	return id.ParseProjectLabel(label)
+	return project, nil
 }

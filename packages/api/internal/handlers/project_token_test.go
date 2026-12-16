@@ -108,14 +108,14 @@ func TestProjectBearer(t *testing.T) {
 	r.GET("/sandboxes", func(c *gin.Context) {
 		c.String(http.StatusOK, auth.MustGetTeamID(c).String())
 	})
-	request := func(signingKey *ecdsa.PrivateKey, aud, path, issuer string) *httptest.ResponseRecorder {
+	request := func(signingKey *ecdsa.PrivateKey, aud, subject, issuer string) *httptest.ResponseRecorder {
 		t.Helper()
 		lookups.gotTeamID = ""
 		signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: signingKey}, (&jose.SignerOptions{}).WithHeader("kid", public.KeyID))
 		require.NoError(t, err)
 		token, err := jwt.Signed(signer).Claims(jwt.Claims{
 			Issuer:   issuer,
-			Subject:  "spiffe://" + host + path,
+			Subject:  subject,
 			Audience: jwt.Audience{aud},
 			Expiry:   jwt.NewNumericDate(time.Now().Add(time.Minute)),
 		}).Serialize()
@@ -130,24 +130,26 @@ func TestProjectBearer(t *testing.T) {
 	}
 
 	issuer := "https://" + host
-	rec := request(key, audience, "/wif/binding", issuer)
+	subject := "spiffe://" + host + "/wif/binding"
+	rec := request(key, audience, subject, issuer)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Equal(t, teamID.String(), lookups.gotTeamID)
 	require.Equal(t, teamID.String(), rec.Body.String())
 	otherPlane, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	for _, tc := range []struct {
-		key            *ecdsa.PrivateKey
-		aud, path, iss string
+		key               *ecdsa.PrivateKey
+		aud, subject, iss string
 	}{
-		{otherPlane, audience, "/wif/binding", issuer},
-		{key, "https://api.e2b.dev", "/wif/binding", issuer},
-		{key, issuer, "/wif/binding", issuer},
-		{key, audience, "/sandbox/binding", issuer},
-		{key, audience, "/wif/binding/extra", issuer},
-		{key, audience, "/wif/binding", "https://other.prj.e2b.dev"},
+		{otherPlane, audience, subject, issuer},
+		{key, "https://api.e2b.dev", subject, issuer},
+		{key, issuer, subject, issuer},
+		{key, audience, "spiffe://" + host + "/sandbox/binding", issuer},
+		{key, audience, subject + "/extra", issuer},
+		{key, audience, subject, "https://other.prj.e2b.dev"},
+		{key, audience, "spiffe://" + host + "./wif/binding", issuer + "."},
 	} {
-		rec := request(tc.key, tc.aud, tc.path, tc.iss)
+		rec := request(tc.key, tc.aud, tc.subject, tc.iss)
 		require.GreaterOrEqual(t, rec.Code, 400)
 		require.Empty(t, lookups.gotTeamID)
 	}
