@@ -52,9 +52,11 @@ stamped AS (
 )
 SELECT id FROM deleted;
 
--- name: DeleteProjectMembers :exec
+-- Returns the deleted members' user IDs so their cached session entries can be evicted.
+-- name: DeleteProjectMembers :many
 DELETE FROM public.users_teams
-WHERE team_id = sqlc.arg(project_id)::uuid;
+WHERE team_id = sqlc.arg(project_id)::uuid
+RETURNING user_id;
 
 -- Returns the deleted keys' hashes so their cached auth entries can be evicted.
 -- name: DeleteProjectAPIKeys :many

@@ -338,6 +338,35 @@ func (s *AuthService) InvalidateTeamCache(ctx context.Context, teamID uuid.UUID)
 	return nil
 }
 
+// TryInvalidateProjectAuthCache evicts the cached team entry and the specified
+// deleted member and API key cache entries within ctx, returning any error so
+// callers can log or retry with the exact deleted keys.
+func (s *AuthService) TryInvalidateProjectAuthCache(ctx context.Context, teamID uuid.UUID, memberIDs []uuid.UUID, keyHashes []string) error {
+	keys := make([]string, 0, 1+len(memberIDs)+len(keyHashes))
+	keys = append(keys, teamCacheKey(teamID))
+	teamIDStr := teamID.String()
+	for _, userID := range memberIDs {
+		keys = append(keys, teamMemberCacheKey(userID, teamIDStr))
+	}
+	keys = append(keys, keyHashes...)
+
+	evictions := make([]error, 0, len(keys))
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			evictions = append(evictions, err)
+
+			break
+		}
+		evictions = append(evictions, s.teamCache.TryInvalidate(ctx, key))
+	}
+
+	if err := errors.Join(evictions...); err != nil {
+		return fmt.Errorf("failed to evict deleted project auth cache entries: %w", err)
+	}
+
+	return nil
+}
+
 // InvalidateAPIKeyCache removes the cached auth entry for a specific hashed API key.
 // This should be called when the key is deleted so revocation takes effect immediately
 // instead of after the cache TTL expires.

@@ -38,14 +38,31 @@ func (q *Queries) DeleteProjectAPIKeys(ctx context.Context, projectID uuid.UUID)
 	return items, nil
 }
 
-const deleteProjectMembers = `-- name: DeleteProjectMembers :exec
+const deleteProjectMembers = `-- name: DeleteProjectMembers :many
 DELETE FROM public.users_teams
 WHERE team_id = $1::uuid
+RETURNING user_id
 `
 
-func (q *Queries) DeleteProjectMembers(ctx context.Context, projectID uuid.UUID) error {
-	_, err := q.db.Exec(ctx, deleteProjectMembers, projectID)
-	return err
+// Returns the deleted members' user IDs so their cached session entries can be evicted.
+func (q *Queries) DeleteProjectMembers(ctx context.Context, projectID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, deleteProjectMembers, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var user_id uuid.UUID
+		if err := rows.Scan(&user_id); err != nil {
+			return nil, err
+		}
+		items = append(items, user_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lockProjectForDeletion = `-- name: LockProjectForDeletion :one
