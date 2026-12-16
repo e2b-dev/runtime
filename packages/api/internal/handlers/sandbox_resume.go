@@ -276,6 +276,7 @@ func convertDatabaseMountsToOrchestratorMounts(volumes []*types.SandboxVolumeMou
 			Type: item.Type,
 			Name: item.Name,
 			Path: item.Path,
+			Deny: item.Deny,
 		})
 	}
 

@@ -116,6 +116,7 @@ func ConvertOrchestratorMountsToDatabaseMounts(mounts []*orchestrator.SandboxVol
 			Type: item.GetType(),
 			Name: item.GetName(),
 			Path: item.GetPath(),
+			Deny: item.GetDeny(),
 		})
 	}
 
