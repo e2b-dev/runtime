@@ -53,6 +53,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
+	"github.com/e2b-dev/infra/packages/shared/pkg/volumefilter"
 )
 
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/server")
@@ -712,6 +713,7 @@ func createVolumeMountModelsFromAPI(volumeMounts []*orchestrator.SandboxVolumeMo
 	var errs []error
 
 	results := make([]sandbox.VolumeMountConfig, 0, len(volumeMounts))
+	denyByName := make(map[string][]string, len(volumeMounts))
 
 	for _, v := range volumeMounts {
 		volumeID, err := uuid.Parse(v.GetId())
@@ -721,11 +723,27 @@ func createVolumeMountModelsFromAPI(volumeMounts []*orchestrator.SandboxVolumeMo
 			continue
 		}
 
+		// The API validates deny lists; checking again here keeps a bad list
+		// from ever reaching the NFS proxy, which serves a volume by name with
+		// the list of its first mount.
+		if err := volumefilter.Validate(v.GetDeny()); err != nil {
+			errs = append(errs, fmt.Errorf("volume %q: %w", v.GetName(), err))
+
+			continue
+		}
+		if prev, ok := denyByName[v.GetName()]; ok && !slices.Equal(prev, v.GetDeny()) {
+			errs = append(errs, fmt.Errorf("volume %q is mounted more than once with different deny lists", v.GetName()))
+
+			continue
+		}
+		denyByName[v.GetName()] = v.GetDeny()
+
 		results = append(results, sandbox.VolumeMountConfig{
 			ID:   volumeID,
 			Name: v.GetName(),
 			Path: v.GetPath(),
 			Type: v.GetType(),
+			Deny: v.GetDeny(),
 		})
 	}
 

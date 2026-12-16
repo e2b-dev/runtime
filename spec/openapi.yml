@@ -1108,6 +1108,19 @@ components:
         path:
           type: string
           description: Path of the volume
+        deny:
+          type: array
+          items:
+            type: string
+          description: |
+            Paths relative to the volume root that this mount does not expose. Each entry is
+            '/'-separated, without a leading '/' and without empty, '.' or '..' segments; a trailing
+            '/' is ignored. An entry hides that file or directory and everything below it: reading
+            it fails as if it did not exist, listings leave it out, and creating, renaming or
+            removing it is refused. Symlinks cannot be created on a mount with a non-empty list.
+            At most 20000 entries per mount and 2 MiB of entries per sandbox; every mount of the
+            same volume must use the same list. Omitted or empty exposes the whole volume.
+            Not returned when reading or listing sandboxes.
       required:
         - name
         - path

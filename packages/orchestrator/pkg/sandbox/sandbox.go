@@ -263,6 +263,9 @@ type VolumeMountConfig struct {
 	Name string
 	Path string
 	Type string
+	// Deny lists paths relative to the volume root the NFS proxy does not
+	// expose through this mount. Empty exposes the whole volume.
+	Deny []string
 }
 
 type EnvdMetadata struct {

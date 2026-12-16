@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 	sandbox_network "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-network"
+	"github.com/e2b-dev/infra/packages/shared/pkg/volumefilter"
 )
 
 func TestBuildAutoResumeConfig(t *testing.T) {
@@ -600,6 +602,69 @@ func TestOrchestrator_convertVolumeMounts(t *testing.T) {
 			volumeTypes: []string{"local"},
 			err:         InvalidVolumeMountsError{[]InvalidMount{{1, "path '/path' is already used"}}},
 		},
+		"invalid deny entry reports error": {
+			expectFeatureFlag: true,
+			expectResources:   true,
+			volumesEnabled:    true,
+			input: []api.SandboxVolumeMount{
+				{Name: "vol1", Path: "/vol1", Deny: &[]string{"ok", "../escape"}},
+			},
+			database: []queries.CreateVolumeParams{
+				{Name: "vol1", VolumeType: "local"},
+			},
+			volumeTypes: []string{"local"},
+			err: InvalidVolumeMountsError{[]InvalidMount{
+				{0, `invalid deny list: entry #1: invalid deny entry "../escape": '.' and '..' segments are not allowed`},
+			}},
+		},
+		"too many deny entries report error": {
+			expectFeatureFlag: true,
+			expectResources:   true,
+			volumesEnabled:    true,
+			input: []api.SandboxVolumeMount{
+				{Name: "vol1", Path: "/vol1", Deny: new(slices.Repeat([]string{"a"}, volumefilter.MaxEntriesPerMount+1))},
+			},
+			database: []queries.CreateVolumeParams{
+				{Name: "vol1", VolumeType: "local"},
+			},
+			volumeTypes: []string{"local"},
+			err: InvalidVolumeMountsError{[]InvalidMount{
+				{0, fmt.Sprintf("invalid deny list: invalid deny entry: %d entries exceed the limit of %d per mount", volumefilter.MaxEntriesPerMount+1, volumefilter.MaxEntriesPerMount)},
+			}},
+		},
+		"deny lists over the per-sandbox byte limit report error": {
+			expectFeatureFlag: true,
+			expectResources:   true,
+			volumesEnabled:    true,
+			input: []api.SandboxVolumeMount{
+				{Name: "vol1", Path: "/vol1", Deny: &[]string{strings.Repeat("a", volumefilter.MaxBytesPerSandbox/2)}},
+				{Name: "vol2", Path: "/vol2", Deny: &[]string{strings.Repeat("b", volumefilter.MaxBytesPerSandbox/2+1)}},
+			},
+			database: []queries.CreateVolumeParams{
+				{Name: "vol1", VolumeType: "local"},
+				{Name: "vol2", VolumeType: "local"},
+			},
+			volumeTypes: []string{"local"},
+			err: InvalidVolumeMountsError{[]InvalidMount{
+				{1, fmt.Sprintf("deny lists of all mounts exceed %d bytes", volumefilter.MaxBytesPerSandbox)},
+			}},
+		},
+		"same volume with different deny lists reports error": {
+			expectFeatureFlag: true,
+			expectResources:   true,
+			volumesEnabled:    true,
+			input: []api.SandboxVolumeMount{
+				{Name: "vol1", Path: "/a", Deny: &[]string{"secret"}},
+				{Name: "vol1", Path: "/b"},
+			},
+			database: []queries.CreateVolumeParams{
+				{Name: "vol1", VolumeType: "local"},
+			},
+			volumeTypes: []string{"local"},
+			err: InvalidVolumeMountsError{[]InvalidMount{
+				{1, "volume 'vol1' is mounted more than once with different deny lists"},
+			}},
+		},
 		"multiple invalid mounts report all errors": {
 			expectFeatureFlag: true,
 			expectResources:   true,
@@ -687,6 +752,41 @@ func TestOrchestrator_convertVolumeMounts(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []*orchestrator.SandboxVolumeMount{
 			{Id: dbVolume.ID.String(), Name: "vol1", Path: "/vol1", Type: "local"},
+		}, actual)
+	})
+
+	t.Run("deny lists are passed to the orchestrator", func(t *testing.T) {
+		t.Parallel()
+
+		teamID := testutils.CreateTestTeam(t, db)
+
+		dbVolume, err := db.SqlcClient.CreateVolume(t.Context(),
+			queries.CreateVolumeParams{
+				ID:         uuid.New(),
+				Name:       "vol1",
+				TeamID:     teamID,
+				VolumeType: "local",
+			},
+		)
+		require.NoError(t, err)
+
+		ffClient := handlersmocks.NewMockFeatureFlagsClient(t)
+		ffClient.EXPECT().
+			BoolFlag(mock.Anything, mock.Anything).
+			Return(true)
+
+		deny := []string{"finance/", "hr/salaries.md"}
+		actual, err := convertAPIVolumesToOrchestratorVolumes(
+			t.Context(), db.SqlcClient, ffClient,
+			teamID, []api.SandboxVolumeMount{
+				{Name: "vol1", Path: "/a", Deny: &deny},
+				{Name: "vol1", Path: "/b", Deny: &deny},
+			}, &queries.EnvBuild{EnvdVersion: new(minEnvdVersionForVolumes)},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, []*orchestrator.SandboxVolumeMount{
+			{Id: dbVolume.ID.String(), Name: "vol1", Path: "/a", Type: "local", Deny: deny},
+			{Id: dbVolume.ID.String(), Name: "vol1", Path: "/b", Type: "local", Deny: deny},
 		}, actual)
 	})
 }
