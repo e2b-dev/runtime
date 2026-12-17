@@ -129,25 +129,51 @@ func TestReadFromClickhouseNeedsReaderAndFlag(t *testing.T) {
 	}
 }
 
-// Without LOKI_URL the api has no Loki client. A read that still routes to
-// Loki must fail with a server error naming the cause, not dereference nil.
-func TestLogReadsWithoutAnyStoreFail(t *testing.T) {
+// Two misconfigurations with no Loki client: ClickHouse is configured but reads
+// are not routed to it, or reads are routed to ClickHouse but it is not
+// configured. The read must fail with a server error naming the cause, not
+// dereference nil or look like an empty log.
+func TestLogReadsWithAMisconfiguredStoreFail(t *testing.T) {
 	t.Parallel()
 
-	provider := &LocalClusterResourceProvider{featureFlags: flagClient(t, false)}
-	start, end := time.Now().Add(-time.Minute), time.Now()
+	for name, provider := range map[string]*LocalClusterResourceProvider{
+		"ClickHouse reader without the read flag": {sandboxLogsReader: &stubClickhouseLogsReader{}, featureFlags: flagClient(t, false)},
+		"read flag without a ClickHouse reader":   {featureFlags: flagClient(t, true)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			start, end := time.Now().Add(-time.Minute), time.Now()
 
-	_, apiErr := provider.logsFromLocalLoki(t.Context(), "template-id", "build-id", start, end, 10, 0, nil, 0)()
-	require.NotNil(t, apiErr)
-	require.ErrorIs(t, apiErr.Err, errNoLogStore)
-	assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
-	assert.Contains(t, apiErr.Err.Error(), "LOKI_URL is unset")
-	assert.Contains(t, apiErr.Err.Error(), "CLICKHOUSE_CONNECTION_STRING", "the message names both ways a read can end up with no store")
+			_, apiErr := provider.logsFromLocalLoki(t.Context(), "template-id", "build-id", start, end, 10, 0, nil, 0)()
+			require.NotNil(t, apiErr)
+			require.ErrorIs(t, apiErr.Err, errNoLogStore)
+			assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
+			assert.Contains(t, apiErr.Err.Error(), "LOKI_URL is unset")
+			assert.Contains(t, apiErr.Err.Error(), "CLICKHOUSE_CONNECTION_STRING", "the message names both ways a read can end up with no store")
 
-	_, apiErr = provider.GetSandboxLogs(t.Context(), uuid.NewString(), "sandbox-id", nil, nil, nil, nil, nil, nil)
-	require.NotNil(t, apiErr)
-	require.ErrorIs(t, apiErr.Err, errNoLogStore)
-	assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
+			_, apiErr = provider.GetSandboxLogs(t.Context(), uuid.NewString(), "sandbox-id", nil, nil, nil, nil, nil, nil)
+			require.NotNil(t, apiErr)
+			require.ErrorIs(t, apiErr.Err, errNoLogStore)
+			assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
+		})
+	}
+}
+
+// A deployment with neither Loki nor ClickHouse keeps no logs. Template build
+// status polls the build logs, so an error here would fail every build.
+func TestLogReadsWithoutAnyStoreAreEmpty(t *testing.T) {
+	t.Parallel()
+
+	provider := &LocalClusterResourceProvider{featureFlags: flagClient(t, false), instances: newTestInstanceSet(uuid.Nil)}
+
+	sandboxLogs, apiErr := provider.GetSandboxLogs(t.Context(), uuid.NewString(), "sandbox-id", nil, nil, nil, nil, nil, nil)
+	require.Nil(t, apiErr)
+	assert.Empty(t, sandboxLogs.Logs)
+	assert.Empty(t, sandboxLogs.LogEntries)
+
+	buildLogs, apiErr := provider.GetBuildLogs(t.Context(), nil, uuid.New(), "template-id", "build-id", 0, 100, nil, nil, api.LogsDirectionForward, nil)
+	require.Nil(t, apiErr)
+	assert.Empty(t, buildLogs)
 }
 
 // The path this change exists for: flag on, ClickHouse reader present, no Loki

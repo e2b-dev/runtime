@@ -472,7 +472,10 @@ image, which E2B Embed runs on port 3001 against the API alone.
 - Reads ClickHouse for sandbox/team metrics endpoints. Sandbox and template-build logs default to
   Loki, with a LaunchDarkly-gated ClickHouse read path (`logs-read-config`) for local-cluster logs
   during the log storage migration. `LOKI_URL` is optional: without it the api has no Loki client
-  and those reads fail until the flag routes them to ClickHouse. `LOGS_READ_CONFIG=true|false` sets
+  and those reads fail until the flag routes them to ClickHouse. With neither `LOKI_URL` nor
+  `CLICKHOUSE_CONNECTION_STRING` the api keeps no logs and those reads return no entries, for a
+  deployment whose operator collects logs with their own tooling; with `logs-read-config` on they
+  fail instead, because that operator expects ClickHouse. `LOGS_READ_CONFIG=true|false` sets
   the value the flag falls back to when LaunchDarkly has none (no LaunchDarkly, or the flag not
   defined there); a LaunchDarkly value wins. LaunchDarkly feature flags also gate placement
   parameters, rate limits, and rollouts.
