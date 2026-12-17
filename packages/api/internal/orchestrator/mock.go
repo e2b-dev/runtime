@@ -4,6 +4,7 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
+	sqlcdb "github.com/e2b-dev/infra/packages/api/internal/db/client"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/placement"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
@@ -39,6 +40,16 @@ func NewTestOrchestratorForLists(store *sandbox.Store, flags *featureflags.Clien
 	o.featureFlagsClient = flags
 	o.listReadsCounter = noop.Int64Counter{}
 	o.listAgeHistogram = noop.Int64Histogram{}
+
+	return o
+}
+
+// NewTestOrchestratorWithDB is NewTestOrchestratorWithStore that also writes
+// snapshots, for handler tests that change a paused sandbox.
+func NewTestOrchestratorWithDB(store *sandbox.Store, db *sqlcdb.Client, snapshots SnapshotCacheInvalidator) *Orchestrator {
+	o := NewTestOrchestratorWithStore(store)
+	o.sqlcDB = db
+	o.snapshotCache = snapshots
 
 	return o
 }

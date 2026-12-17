@@ -1,11 +1,13 @@
 package handlers
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
@@ -33,8 +35,6 @@ func (a *APIStore) PostSandboxesSandboxIDRefreshes(
 
 	teamID := auth.MustGetTeamID(c)
 
-	var duration time.Duration
-
 	body, err := ginutils.ParseBody[api.SandboxRefreshRequest](ctx, c)
 	if err != nil {
 		a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("Error when parsing request: %s", err))
@@ -44,23 +44,36 @@ func (a *APIStore) PostSandboxesSandboxIDRefreshes(
 		return
 	}
 
-	if body.Duration == nil {
-		duration = sandbox.SandboxTimeoutDefault
-	} else {
-		duration = time.Duration(*body.Duration) * time.Second
+	var duration *time.Duration
+	if body.Duration != nil {
+		duration = new(time.Duration(*body.Duration) * time.Second)
 	}
 
-	if duration < sandbox.SandboxTimeoutDefault {
-		duration = sandbox.SandboxTimeoutDefault
-	}
-
-	_, apiErr := a.orchestrator.KeepAliveFor(ctx, teamID, sandboxID, duration, false)
-	if apiErr != nil {
-		telemetry.ReportError(ctx, "error when refreshing sandbox", apiErr.Err)
+	if _, apiErr := a.refreshSandbox(ctx, teamID, sandboxID, duration); apiErr != nil {
 		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
 
 		return
 	}
 
 	c.Status(http.StatusNoContent)
+}
+
+// refreshSandbox extends the team's running sandbox to end duration from now
+// and returns its end time, answering as POST /sandboxes/{sandboxID}/refreshes
+// does: nil or a duration under the default takes the default, and the end
+// time never moves earlier.
+func (a *APIStore) refreshSandbox(ctx context.Context, teamID uuid.UUID, sandboxID string, duration *time.Duration) (time.Time, *api.APIError) {
+	keepAlive := sandbox.SandboxTimeoutDefault
+	if duration != nil && *duration > keepAlive {
+		keepAlive = *duration
+	}
+
+	sbx, apiErr := a.orchestrator.KeepAliveFor(ctx, teamID, sandboxID, keepAlive, false)
+	if apiErr != nil {
+		telemetry.ReportError(ctx, "error when refreshing sandbox", apiErr.Err)
+
+		return time.Time{}, apiErr
+	}
+
+	return sbx.EndTime, nil
 }

@@ -2,8 +2,8 @@
 // for a team the caller names, with the semantics of the REST API. The caller
 // has verified that it may act for the team: the lifecycle checks no team
 // permissions, except that, as the REST API does, it refuses a banned or
-// blocked team for create, its template check, resume, extend and pause, and
-// serves it for kill, get and list.
+// blocked team for create, its template check, resume, extend, pause and every
+// update, and serves it for kill, get and list.
 package sandboxes
 
 import (
@@ -24,6 +24,8 @@ import (
 // those refusals, and its ErrorCode names placement failures and idempotency
 // conflicts as REST does. An error whose Err implements
 // RetryAfter() time.Duration is retryable after that delay.
+//
+//nolint:interfacebloat // one method per REST sandbox route, served by one implementation
 type Service interface {
 	// Create answers a keyed retry's recorded error with its status, client
 	// message, error code and retryability, and an Err that wraps the
@@ -40,9 +42,24 @@ type Service interface {
 	Pause(ctx context.Context, teamID uuid.UUID, sandboxID string) error
 	// Resume resumes a paused sandbox; a zero timeout is the REST default.
 	Resume(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (Sandbox, error)
+	// SetTimeout, Refresh, UpdateNetwork and SetPausedRetention take a
+	// sandboxID that may end in a client ID suffix, as their REST paths do.
+	//
 	// SetTimeout makes a running sandbox end timeout from now, capped at its
-	// maximum lifetime, and returns the end time it set.
+	// maximum lifetime, and returns the end time it set, as POST
+	// /sandboxes/{sandboxID}/timeout does. A zero timeout ends it now.
 	SetTimeout(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (time.Time, error)
+	// Refresh extends a running sandbox to end duration from now, as POST
+	// /sandboxes/{sandboxID}/refreshes does: nil or a duration under the REST
+	// default takes the default, the end time never moves earlier, and it is
+	// capped at the maximum lifetime. It returns the sandbox's end time.
+	Refresh(ctx context.Context, teamID uuid.UUID, sandboxID string, duration *time.Duration) (time.Time, error)
+	// UpdateNetwork replaces a running sandbox's egress configuration, as PUT
+	// /sandboxes/{sandboxID}/network does.
+	UpdateNetwork(ctx context.Context, teamID uuid.UUID, sandboxID string, update NetworkUpdate) error
+	// SetPausedRetention replaces the sandbox's paused retention, as PUT
+	// /sandboxes/{sandboxID}/paused-retention does; nil removes it.
+	SetPausedRetention(ctx context.Context, teamID uuid.UUID, sandboxID string, retention *time.Duration) error
 	// CheckTemplate applies a create's template rules to templateRef, as the
 	// create request's templateID, and starts nothing.
 	CheckTemplate(ctx context.Context, teamID uuid.UUID, templateRef string) (Template, error)
@@ -60,8 +77,8 @@ var ErrMaxLifetimeExceeded = errors.New("sandbox max lifetime exceeded")
 // ErrAlreadyRunning marks a resume refused because the sandbox is running.
 var ErrAlreadyRunning = errors.New("sandbox already running")
 
-// ErrTeamBlocked marks a create, template check, resume, extend or pause
-// refused because the team is banned or blocked.
+// ErrTeamBlocked marks a create, template check, resume, extend, pause or
+// update refused because the team is banned or blocked.
 var ErrTeamBlocked = errors.New("team blocked")
 
 type CreateSandboxRequest struct {
@@ -124,6 +141,18 @@ type EgressProxyTLS struct {
 	Enabled    bool
 	ServerName *string
 	CACert     *string
+}
+
+// NetworkUpdate is the REST API's network update body. A nil field is one the
+// body leaves out, which clears it; an empty one is sent empty.
+type NetworkUpdate struct {
+	AllowOut *[]string
+	DenyOut  *[]string
+	// DNSServers is nil to allow the default nameserver; empty allows none.
+	DNSServers          *[]string
+	EgressProxy         *EgressProxy
+	Rules               *map[string][]NetworkRuleDetail
+	AllowInternetAccess *bool
 }
 
 type IAMToken struct {

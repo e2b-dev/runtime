@@ -17,12 +17,14 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/middleware"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	sharedmiddleware "github.com/e2b-dev/infra/packages/shared/pkg/middleware"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
+	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
 // SandboxesService serves sandboxes.Service with the REST handlers' cores.
@@ -258,6 +260,63 @@ func (s SandboxesService) SetTimeout(ctx context.Context, teamID uuid.UUID, sand
 	}
 
 	return endTime, nil
+}
+
+func (s SandboxesService) Refresh(ctx context.Context, teamID uuid.UUID, sandboxID string, duration *time.Duration) (time.Time, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, sandboxID, apiErr := s.loadUnblockedTeamSandbox(ctx, teamID, sandboxID)
+	if apiErr != nil {
+		return time.Time{}, asError(ctx, apiErr)
+	}
+	endTime, apiErr := s.store.refreshSandbox(ctx, teamID, sandboxID, duration)
+	if apiErr != nil {
+		return time.Time{}, asError(ctx, apiErr)
+	}
+
+	return endTime, nil
+}
+
+func (s SandboxesService) UpdateNetwork(ctx context.Context, teamID uuid.UUID, sandboxID string, update sandboxes.NetworkUpdate) error {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, sandboxID, apiErr := s.loadUnblockedTeamSandbox(ctx, teamID, sandboxID)
+	if apiErr != nil {
+		return asError(ctx, apiErr)
+	}
+
+	return asError(ctx, s.store.updateSandboxNetwork(ctx, teamID, sandboxID, mapNetworkUpdate(update), nil))
+}
+
+func (s SandboxesService) SetPausedRetention(ctx context.Context, teamID uuid.UUID, sandboxID string, retention *time.Duration) error {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, sandboxID, apiErr := s.loadUnblockedTeamSandbox(ctx, teamID, sandboxID)
+	if apiErr != nil {
+		return asError(ctx, apiErr)
+	}
+
+	return asError(ctx, s.store.setSandboxPausedRetention(ctx, teamID, sandboxID, retention))
+}
+
+// loadUnblockedTeamSandbox loads the team, refuses it when it is banned or
+// blocked, and returns sandboxID without its client ID suffix, as the REST
+// API's sandbox update routes do.
+func (s SandboxesService) loadUnblockedTeamSandbox(ctx context.Context, teamID uuid.UUID, sandboxID string) (context.Context, string, *api.APIError) {
+	ctx, team, apiErr := s.loadTeam(ctx, teamID)
+	if apiErr != nil {
+		return ctx, "", apiErr
+	}
+	if apiErr = refuseBlockedTeam(team); apiErr != nil {
+		return ctx, "", apiErr
+	}
+	shortID, err := utils.ShortID(sandboxID)
+	if err != nil {
+		return ctx, "", &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Invalid sandbox ID", Err: err}
+	}
+	telemetry.SetAttributes(ctx, telemetry.WithSandboxID(shortID))
+
+	return ctx, shortID, nil
 }
 
 func (s SandboxesService) CheckTemplate(ctx context.Context, teamID uuid.UUID, templateRef string) (sandboxes.Template, error) {

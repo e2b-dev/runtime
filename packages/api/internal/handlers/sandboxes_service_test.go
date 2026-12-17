@@ -1075,7 +1075,7 @@ func TestSandboxesTeam(t *testing.T) {
 		"banned":  {"UPDATE public.teams SET is_banned = true WHERE id = $1", "team is banned"},
 		"blocked": {"UPDATE public.teams SET is_blocked = true, blocked_reason = 'unpaid' WHERE id = $1", "team is blocked: unpaid"},
 	} {
-		t.Run("a "+name+" team is refused to start, extend or pause a sandbox as REST refuses it", func(t *testing.T) {
+		t.Run("a "+name+" team is refused to start, extend, pause or update a sandbox as REST refuses it", func(t *testing.T) {
 			t.Parallel()
 
 			f := newKillFixture(t)
@@ -1091,39 +1091,51 @@ func TestSandboxesTeam(t *testing.T) {
 			service := NewSandboxesService(f.api)
 
 			for _, call := range []struct {
+				method      string
 				route, path string
 				call        func() error
 			}{
-				{"/sandboxes", "/sandboxes", func() error {
+				{http.MethodPost, "/sandboxes", "/sandboxes", func() error {
 					_, err := service.Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: f.base})
 
 					return err
 				}},
-				{"/sandboxes", "/sandboxes", func() error {
+				{http.MethodPost, "/sandboxes", "/sandboxes", func() error {
 					_, err := service.Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{Key: "start-1", TemplateID: f.base})
 
 					return err
 				}},
-				{"/sandboxes", "/sandboxes", func() error {
+				{http.MethodPost, "/sandboxes", "/sandboxes", func() error {
 					_, err := service.CheckTemplate(t.Context(), f.teamID, f.base)
 
 					return err
 				}},
-				{"/sandboxes/:sandboxID/resume", "/sandboxes/" + paused + "/resume", func() error {
+				{http.MethodPost, "/sandboxes/:sandboxID/resume", "/sandboxes/" + paused + "/resume", func() error {
 					_, err := service.Resume(t.Context(), f.teamID, paused, 0)
 
 					return err
 				}},
-				{"/sandboxes/:sandboxID/timeout", "/sandboxes/" + running + "/timeout", func() error {
+				{http.MethodPost, "/sandboxes/:sandboxID/timeout", "/sandboxes/" + running + "/timeout", func() error {
 					_, err := service.SetTimeout(t.Context(), f.teamID, running, 2*time.Hour)
 
 					return err
 				}},
-				{"/sandboxes/:sandboxID/pause", "/sandboxes/" + running + "/pause", func() error {
+				{http.MethodPost, "/sandboxes/:sandboxID/pause", "/sandboxes/" + running + "/pause", func() error {
 					return service.Pause(t.Context(), f.teamID, running)
 				}},
+				{http.MethodPost, "/sandboxes/:sandboxID/refreshes", "/sandboxes/" + running + "/refreshes", func() error {
+					_, err := service.Refresh(t.Context(), f.teamID, running, new(time.Hour))
+
+					return err
+				}},
+				{http.MethodPut, "/sandboxes/:sandboxID/network", "/sandboxes/" + running + "/network", func() error {
+					return service.UpdateNetwork(t.Context(), f.teamID, running, sandboxes.NetworkUpdate{})
+				}},
+				{http.MethodPut, "/sandboxes/:sandboxID/paused-retention", "/sandboxes/" + paused + "/paused-retention", func() error {
+					return service.SetPausedRetention(t.Context(), f.teamID, paused, nil)
+				}},
 			} {
-				recorder := restTeamRequest(t, f, http.MethodPost, call.route, call.path)
+				recorder := restTeamRequest(t, f, call.method, call.route, call.path)
 				require.Equal(t, http.StatusForbidden, recorder.Code, call.route)
 				err := call.call()
 				requireAPIError(t, err, recorder.Code, errorMessage(t, recorder))
@@ -1134,6 +1146,7 @@ func TestSandboxesTeam(t *testing.T) {
 			assert.Zero(t, starts.calls)
 			assert.Zero(t, f.api.redisClient.Exists(t.Context(), idempotency.RecordKey(f.teamID.String(), "start-1")).Val())
 			assert.Zero(t, pauseOpts)
+			assert.True(t, f.snapshotExpiry(t, paused).Valid)
 			after, err := f.store.Get(t.Context(), f.teamID, running)
 			require.NoError(t, err)
 			assert.Equal(t, sandbox.StateRunning, after.State)
