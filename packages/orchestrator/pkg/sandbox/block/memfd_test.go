@@ -998,6 +998,7 @@ func TestDedupedMemfdCache_LayoutSeamsAnswerWhileDraining(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, outPath, path)
 	require.Empty(t, d.PresenceFile(), "no bitmap before the drain is done")
+	require.Zero(t, d.TryBorrow(), "the in-flight memfd cannot back a lease")
 	require.False(t, d.IsCached(t.Context(), 0, ps), "nothing resident before the drain is done")
 
 	// The size follows the compare, not the drain: once the packed size is
@@ -1034,6 +1035,9 @@ func TestDedupedMemfdCache_LayoutSeamsAnswerWhileDraining(t *testing.T) {
 	require.NoError(t, d.done.SetValue(c))
 
 	require.NoError(t, <-ensured)
+	lease := d.TryBorrow()
+	require.NotZero(t, lease, "the finished mapping can back a lease")
+	lease.Release()
 	require.Equal(t, c.PresenceFile(), d.PresenceFile())
 	require.True(t, d.IsCached(t.Context(), 0, ps))
 	require.False(t, d.IsCached(t.Context(), ps, ps), "the drain wrote one block")

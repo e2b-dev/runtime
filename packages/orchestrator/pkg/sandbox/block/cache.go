@@ -33,6 +33,8 @@ import (
 const (
 	oomMinBackoff = 100 * time.Millisecond
 	oomMaxJitter  = 100 * time.Millisecond
+
+	leaseWaitWarnAfter = time.Second
 )
 
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block")
@@ -52,6 +54,9 @@ func NewErrCacheClosed(filePath string) *CacheClosedError {
 }
 
 type Cache struct {
+	// A borrower can wait for a fetch that needs mu.RLock. Close must
+	// wait for borrowers before asking for mu, or it can block that fetch.
+	lifetime  sync.RWMutex
 	filePath  string
 	size      int64
 	blockSize int64
@@ -558,9 +563,49 @@ func (c *Cache) WriteAt(b []byte, off int64) (int, error) {
 	return c.writeAt(b, off, punchZeroRun)
 }
 
+// A MappingLease keeps a cache mapped, not the build in the store.
+// Copies share one unlock so releasing an alias cannot unlock another reader.
+type MappingLease struct{ owner *atomic.Pointer[Cache] }
+
+func (c *Cache) TryBorrow() MappingLease {
+	// Never wait for Close while holding leases on other mappings.
+	if !c.lifetime.TryRLock() {
+		return MappingLease{}
+	}
+	if c.isClosed() || c.mmap == nil {
+		c.lifetime.RUnlock()
+
+		return MappingLease{}
+	}
+
+	owner := new(atomic.Pointer[Cache])
+	owner.Store(c)
+
+	return MappingLease{owner: owner}
+}
+
+func (l MappingLease) Release() {
+	if l.owner == nil {
+		return
+	}
+	if c := l.owner.Swap(nil); c != nil {
+		c.lifetime.RUnlock()
+	}
+}
+
 // Close records each step it takes: unmap only when there is a mapping, and
 // the file removal on every path, size-zero caches included.
 func (c *Cache) Close() (e error) {
+	if !c.lifetime.TryLock() {
+		start := time.Now()
+		// A stalled fetch can delay reclamation indefinitely. Warn while
+		// the wait is still in progress, before the histogram can record it.
+		warn := warnOnLeaseWait(c.filePath, start)
+		c.lifetime.Lock()
+		warn.Stop()
+		recordClose(start, closeLeaseWait, nil)
+	}
+	defer c.lifetime.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -691,9 +736,10 @@ var (
 	punchExport        = newPunchSource("export")
 	punchGrow          = newPunchSource("grow")
 
-	closeDuration = utils.Must(telemetry.GetFloatHistogram(meter, telemetry.OrchestratorBlockCacheCloseDuration))
-	closeUnmap    = newCloseOp("unmap")
-	closeRemove   = newCloseOp("remove")
+	closeDuration  = utils.Must(telemetry.GetFloatHistogram(meter, telemetry.OrchestratorBlockCacheCloseDuration))
+	closeLeaseWait = newCloseOp("lease_wait")
+	closeUnmap     = newCloseOp("unmap")
+	closeRemove    = newCloseOp("remove")
 
 	punchesInFlight atomic.Int64
 	_               = utils.Must(telemetry.GetObservableUpDownCounter(meter, telemetry.OrchestratorBlockCachePunchInflight, observePunchesInFlight))
@@ -753,6 +799,14 @@ func (c *Cache) punchHole(off, length int64, source punchSource) {
 		opts = source.zeroed
 	}
 	recordPunch(punchOps.now().Sub(start), length, opts)
+}
+
+//nolint:contextcheck // Close has no caller context to pass to the warning timer.
+func warnOnLeaseWait(path string, start time.Time) *time.Timer {
+	return time.AfterFunc(leaseWaitWarnAfter, func() {
+		logger.L().Warn(context.Background(), "cache close waiting for mapping leases",
+			zap.String("cache_path", path), zap.Duration("wait", time.Since(start)))
+	})
 }
 
 //nolint:contextcheck // metric recording only; Close has no caller context to pass

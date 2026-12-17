@@ -151,6 +151,12 @@ func (d *Storage) IsCached(ctx context.Context, off, length int64) bool {
 	return d.source.IsCached(ctx, off, length)
 }
 
+var _ block.SliceSessionProvider = (*Storage)(nil)
+
+func (d *Storage) BeginSliceSession(stats *block.SliceSessionStats) block.SliceSession {
+	return d.source.BeginSliceSession(stats)
+}
+
 func (d *Storage) PageResident(ctx context.Context, off int64) (resident, known bool) {
 	return d.source.PageResident(ctx, off)
 }

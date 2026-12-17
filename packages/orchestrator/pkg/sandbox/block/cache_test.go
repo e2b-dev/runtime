@@ -39,6 +39,19 @@ func allocateTestMemory(t *testing.T, size uint64, pageSize uint64) (addr uint64
 	return uint64(memoryStart), mem
 }
 
+func TestMappingLeaseCopiesReleaseOnce(t *testing.T) {
+	t.Parallel()
+
+	cache, err := NewCache(header.PageSize, header.PageSize, t.TempDir()+"/cache", true)
+	require.NoError(t, err)
+	lease := cache.TryBorrow()
+	require.NotEqual(t, MappingLease{}, lease)
+	alias := lease
+	lease.Release()
+	alias.Release()
+	require.NoError(t, cache.Close())
+}
+
 func TestCopyFromProcess_FullRange(t *testing.T) {
 	t.Parallel()
 

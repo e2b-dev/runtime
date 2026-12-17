@@ -4850,6 +4850,7 @@ func (s *Sandbox) memfileDedup(ctx context.Context, useCase SnapshotUseCase) (bl
 
 	dedup := memfileDedupOptions(cfg)
 	dedup.KeepRawOnError = layer
+	dedup.Budget.ReuseBuildHandles = s.featureFlags.BoolFlag(ctx, featureflags.MemfileDedupReuseBuildHandlesFlag, ld)
 
 	return dedup, true
 }

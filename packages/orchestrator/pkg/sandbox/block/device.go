@@ -53,6 +53,27 @@ type CachePeeker interface {
 	IsCached(ctx context.Context, off, length int64) bool
 }
 
+// SliceSessionStats accumulates across sequential blocks of one comparison.
+// StoreLookups includes fallback retries, but not best-effort residency checks.
+type SliceSessionStats struct {
+	StoreLookups   int64
+	ReusedReads    int64
+	UnleasedCopies int64
+	ReadRetries    int64
+}
+
+type SliceSessionProvider interface {
+	BeginSliceSession(stats *SliceSessionStats) SliceSession
+}
+
+// A SliceSession shares state across reads of one block. The next call to
+// Slice or Release may invalidate the returned bytes. Copy any bytes you
+// need to keep before then. Call Release even if a read fails.
+type SliceSession interface {
+	Slicer
+	Release()
+}
+
 // NodeLocalDevice is a device that can read a node-local diff: the diff of a
 // build no storage holds, whose ranges are fetched from the one peer that has
 // them until all are on this node.

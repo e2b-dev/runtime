@@ -75,6 +75,7 @@ func TestDeferredDiff_DelegatesAfterResolve(t *testing.T) {
 
 	inner := utils.NewSetOnce[Diff]()
 	d := NewDeferredDiff(materialized.CacheKey(), blockSize, inner)
+	require.Zero(t, borrowDiff(d), "a pending seal has no stable mapping")
 
 	// Resolve on a goroutine; the reads below block until it lands.
 	go func() { _ = inner.SetValue(materialized) }()
@@ -82,6 +83,9 @@ func TestDeferredDiff_DelegatesAfterResolve(t *testing.T) {
 	path, err := d.CachePath(t.Context())
 	require.NoError(t, err)
 	require.NotEmpty(t, path)
+	lease := borrowDiff(d)
+	require.NotZero(t, lease, "borrow the sealed diff's mapping")
+	lease.Release()
 
 	sz, err := d.Size(t.Context())
 	require.NoError(t, err)

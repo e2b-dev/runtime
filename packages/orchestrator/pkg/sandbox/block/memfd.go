@@ -1215,3 +1215,13 @@ func pwritevAll(fd int, off int64, iovs [][]byte) error {
 
 	return nil
 }
+
+func (m *MemfdCache) TryBorrow() MappingLease { return m.cache.TryBorrow() }
+
+func (d *DedupedMemfdCache) TryBorrow() MappingLease {
+	if c, ok := d.doneCache(); ok {
+		return c.TryBorrow()
+	}
+
+	return MappingLease{}
+}

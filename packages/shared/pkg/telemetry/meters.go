@@ -1444,7 +1444,7 @@ var histogramDesc = map[HistogramType]string{
 	FPHRunFaultsName:                                  "Demand faults the serve loop resolved for one sandbox across a periodic hinting attempt (window=run) and over the interval that followed a tick (window=interval), labeled by kind (served pages, deferred installs, wp faults, deferred wp resolves) and outcome: the attempt's run outcome, or for a tick that attempted nothing the skip reason or observe-only, which is the baseline an attempt is read against",
 	NetworkSlotReturnDurationName:                     "Network slot return attempt duration, by network_version, phase (total including reuse delay or cleanup after it), and result (success, shutdown, retained, error)",
 	OrchestratorBlockCachePunchDuration:               "Time inside one block cache hole punch, by source (zero_run|zeroes_request|fold|export|grow) and result (removed: MADV_REMOVE; zeroed: refused, the time includes zero-filling the range)",
-	OrchestratorBlockCacheCloseDuration:               "Time of each step of closing a block cache, by op (unmap: munmap of the cache mapping; remove: deleting its file) and result (ok|error)",
+	OrchestratorBlockCacheCloseDuration:               "Time of each step of closing a block cache, by op (lease_wait: waiting for a busy mapping; unmap: munmap of the cache mapping; remove: deleting its file) and result (ok|error)",
 	NetworkEgressRetirementDurationName:               "Time waiting for execution-owned egress flows to close before other network release subscribers, by result (success, timeout, error)",
 	BuildDurationHistogramName:                        "Time taken to build a template",
 	BuildPhaseDurationHistogramName:                   "Time taken to build each phase of a template",

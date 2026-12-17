@@ -440,6 +440,13 @@ var (
 		"fetchRunWindowPages":            0,
 	}))
 
+	// MemfileDedupReuseBuildHandlesFlag lets the memfile dedup ask the build
+	// store for a build's handle once per block instead of once per 4 KiB
+	// page. Off leaves the per-page path as it is. Its fallback reads
+	// MEMFILE_DEDUP_REUSE_BUILD_HANDLES so a cluster without LaunchDarkly can
+	// turn it on.
+	MemfileDedupReuseBuildHandlesFlag = NewBoolFlag("memfile-dedup-reuse-build-handles", envBoolOr("MEMFILE_DEDUP_REUSE_BUILD_HANDLES", false))
+
 	// MemfdDedupInflightServeFlag lets a resume that overlaps an in-flight
 	// memfile dedup serve dirty pages straight from the still-mapped memfd
 	// instead of blocking until dedup finishes. It gates both windows: serving

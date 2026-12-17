@@ -559,3 +559,5 @@ func (c *Chunker) Size() int64 {
 func (c *Chunker) FileSize(ctx context.Context) (int64, error) {
 	return c.cache.FileSize(ctx)
 }
+
+func (c *Chunker) TryBorrow() MappingLease { return c.cache.TryBorrow() }
