@@ -97,8 +97,8 @@ func seedPausedSnapshotOfBuild(t *testing.T, redisClient redis.UniversalClient, 
 	require.NoError(t, redisClient.Set(t.Context(), "snapshot:last:v2:"+snapshot.SandboxID, data, 5*time.Minute).Err())
 }
 
-// getSandboxBody returns the get response's fields and its raw body.
-func getSandboxBody(t *testing.T, store *APIStore, teamID uuid.UUID, role, sandboxID string) (map[string]json.RawMessage, string) {
+// getSandbox runs the get handler and returns its response.
+func getSandbox(t *testing.T, store *APIStore, teamID uuid.UUID, role, sandboxID string) *httptest.ResponseRecorder {
 	t.Helper()
 
 	recorder := httptest.NewRecorder()
@@ -107,6 +107,14 @@ func getSandboxBody(t *testing.T, store *APIStore, teamID uuid.UUID, role, sandb
 	auth.SetTeamInfoForTest(t, ginCtx, &authtypes.Team{Team: &dbtypes.Team{ID: teamID}, Role: role})
 	store.GetSandboxesSandboxID(ginCtx, sandboxID)
 
+	return recorder
+}
+
+// getSandboxBody returns the get response's fields and its raw body.
+func getSandboxBody(t *testing.T, store *APIStore, teamID uuid.UUID, role, sandboxID string) (map[string]json.RawMessage, string) {
+	t.Helper()
+
+	recorder := getSandbox(t, store, teamID, role, sandboxID)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	var body map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
@@ -172,6 +180,49 @@ func TestGetSandboxesSandboxID_PausedMetadata(t *testing.T) {
 				wantAlias = `"first"`
 			}
 			assert.JSONEq(t, wantAlias, string(body["alias"]))
+		})
+	}
+}
+
+// A sandbox record the store cannot read is an error, not a missing sandbox:
+// falling through to the snapshot would answer 404 for a running sandbox that
+// never paused, and paused for one that resumed since.
+func TestGetSandboxesSandboxID_UnreadableRecord(t *testing.T) {
+	t.Parallel()
+
+	store, redisClient := newSandboxGetTestStore(t)
+	teamID := uuid.New()
+
+	for _, tt := range []struct {
+		name       string
+		sandboxID  string
+		unreadable bool
+		paused     bool
+		wantCode   int
+	}{
+		{name: "unreadable record without a snapshot", sandboxID: "unreadablenone", unreadable: true, wantCode: http.StatusInternalServerError},
+		{name: "unreadable record with an older snapshot", sandboxID: "unreadablepaused", unreadable: true, paused: true, wantCode: http.StatusInternalServerError},
+		{name: "no record and no snapshot", sandboxID: "missingnone", wantCode: http.StatusNotFound},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if tt.unreadable {
+				// The Redis store's record key, holding what no record decodes from.
+				require.NoError(t, redisClient.Set(t.Context(), "sandbox:storage:{"+tt.sandboxID+"}:record", "not json", time.Minute).Err())
+			}
+			if tt.paused {
+				seedPausedSnapshot(t, redisClient, nil, queries.Snapshot{SandboxID: tt.sandboxID, TeamID: teamID, BaseEnvID: "template"})
+			} else {
+				// The snapshot cache's cached miss, so the lookup never reaches the nil DB.
+				data, err := json.Marshal(snapshotcache.SnapshotInfo{NotFound: true, Format: snapshotcache.SnapshotInfoFormat}) //nolint:musttag // Snapshot rows use their Go field names in the shared cache format.
+				require.NoError(t, err)
+				require.NoError(t, redisClient.Set(t.Context(), "snapshot:last:v2:"+tt.sandboxID, data, 5*time.Minute).Err())
+			}
+
+			recorder := getSandbox(t, store, teamID, "", tt.sandboxID)
+
+			assert.Equal(t, tt.wantCode, recorder.Code, recorder.Body.String())
 		})
 	}
 }
