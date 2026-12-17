@@ -100,6 +100,14 @@ func (a *APIStore) PostSandboxesSandboxIDFork(c *gin.Context, sandboxID api.Sand
 			return &apierrors.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Count cannot be greater than %d", maxForkCount), Retryable: apierrors.NoRetry}
 		}
 
+		if teamInfo.Limits.SandboxConcurrency == 0 {
+			return &apierrors.APIError{
+				Code:      http.StatusTooManyRequests,
+				ClientMsg: orchestrator.ParkedProjectConcurrencyMessage,
+				Retryable: apierrors.NoRetry,
+			}
+		}
+
 		// The original sandbox keeps running and holds one slot, so more forks
 		// than the concurrency limit can never succeed.
 		if int64(forkCount) >= teamInfo.Limits.SandboxConcurrency {

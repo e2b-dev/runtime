@@ -115,3 +115,50 @@ func TestFork_GenericFailureStays500(t *testing.T) {
 
 	require.Equal(t, http.StatusInternalServerError, recorder.Code, recorder.Body.String())
 }
+
+func TestFork_ParkedAtZeroReturnsNonRetryable429(t *testing.T) {
+	t.Parallel()
+
+	sandboxID := "i" + id.Generate()
+	recorder := httptest.NewRecorder()
+	ginCtx, _ := gin.CreateTestContext(recorder)
+	ginCtx.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/sandboxes/"+sandboxID+"/fork", bytes.NewBufferString(`{"count": 1}`))
+	ginCtx.Request.Header.Set("Content-Type", "application/json")
+	auth.SetTeamInfoForTest(t, ginCtx, &authtypes.Team{
+		Team: &dbtypes.Team{ID: uuid.New(), Slug: "test-team"},
+		Limits: &authtypes.TeamLimits{
+			MaxLengthHours:     24,
+			SandboxConcurrency: 0,
+		},
+	})
+
+	store := &APIStore{forkBackendOverride: forkBackendStub{}, createBackendOverride: forkBackendStub{}}
+	store.PostSandboxesSandboxIDFork(ginCtx, sandboxID, api.PostSandboxesSandboxIDForkParams{})
+
+	require.Equal(t, http.StatusTooManyRequests, recorder.Code, recorder.Body.String())
+	assert.Equal(t, []string{"false"}, recorder.Header().Values(apierrors.ShouldRetryHeader))
+	assert.Equal(t,
+		orchestrator.ParkedProjectConcurrencyMessage,
+		forkErrorMessage(t, recorder),
+	)
+}
+
+func TestFork_LegacyConcurrencyPreCheckStays400(t *testing.T) {
+	t.Parallel()
+
+	sandboxID := "i" + id.Generate()
+	recorder := httptest.NewRecorder()
+	ginCtx, _ := gin.CreateTestContext(recorder)
+	ginCtx.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/sandboxes/"+sandboxID+"/fork", bytes.NewBufferString(`{"count": 1}`))
+	ginCtx.Request.Header.Set("Content-Type", "application/json")
+	auth.SetTeamInfoForTest(t, ginCtx, &authtypes.Team{
+		Team:   &dbtypes.Team{ID: uuid.New(), Slug: "test-team"},
+		Limits: &authtypes.TeamLimits{MaxLengthHours: 24, SandboxConcurrency: 1},
+	})
+
+	store := &APIStore{forkBackendOverride: forkBackendStub{}, createBackendOverride: forkBackendStub{}}
+	store.PostSandboxesSandboxIDFork(ginCtx, sandboxID, api.PostSandboxesSandboxIDForkParams{})
+
+	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	assert.Equal(t, "Count must be lower than the maximum number of concurrent sandboxes (1)", forkErrorMessage(t, recorder))
+}

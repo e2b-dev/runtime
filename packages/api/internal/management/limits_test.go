@@ -86,11 +86,12 @@ func TestValidateProjectLimitsProjection(t *testing.T) {
 	require.NoError(t, validateProjectLimitsProjection(projectLimits(uuid.New(), 1)))
 
 	accepted := map[string]func(*ProjectLimitsProjection){
-		"no default free disk":   func(p *ProjectLimitsProjection) { p.DefaultFreeDiskSizeMB = 0 },
-		"disabled list rate":     func(p *ProjectLimitsProjection) { p.APITeamRPSList = 0 },
-		"disabled delete rate":   func(p *ProjectLimitsProjection) { p.APITeamRPSDelete = 0 },
-		"free disk at ceiling":   func(p *ProjectLimitsProjection) { p.DefaultFreeDiskSizeMB = p.MaxFreeDiskSizeMB },
-		"every limit at a floor": func(p *ProjectLimitsProjection) { *p = floors(p.ProjectID) },
+		"parked at zero sandboxes": func(p *ProjectLimitsProjection) { p.ConcurrentSandboxes = 0 },
+		"no default free disk":     func(p *ProjectLimitsProjection) { p.DefaultFreeDiskSizeMB = 0 },
+		"disabled list rate":       func(p *ProjectLimitsProjection) { p.APITeamRPSList = 0 },
+		"disabled delete rate":     func(p *ProjectLimitsProjection) { p.APITeamRPSDelete = 0 },
+		"free disk at ceiling":     func(p *ProjectLimitsProjection) { p.DefaultFreeDiskSizeMB = p.MaxFreeDiskSizeMB },
+		"every limit at a floor":   func(p *ProjectLimitsProjection) { *p = floors(p.ProjectID) },
 	}
 	for name, change := range accepted {
 		projection := projectLimits(uuid.New(), 1)
@@ -103,7 +104,7 @@ func TestValidateProjectLimitsProjection(t *testing.T) {
 		"zero revision":               func(p *ProjectLimitsProjection) { p.Revision = 0 },
 		"negative revision":           func(p *ProjectLimitsProjection) { p.Revision = -1 },
 		"zero sandbox length":         func(p *ProjectLimitsProjection) { p.MaxLengthHours = 0 },
-		"zero sandboxes":              func(p *ProjectLimitsProjection) { p.ConcurrentSandboxes = 0 },
+		"negative sandboxes":          func(p *ProjectLimitsProjection) { p.ConcurrentSandboxes = -1 },
 		"zero template builds":        func(p *ProjectLimitsProjection) { p.ConcurrentTemplateBuilds = 0 },
 		"zero vcpu":                   func(p *ProjectLimitsProjection) { p.MaxVCPU = 0 },
 		"zero ram":                    func(p *ProjectLimitsProjection) { p.MaxRAMMB = 0 },
@@ -125,7 +126,7 @@ func TestValidateProjectLimitsProjection(t *testing.T) {
 
 func floors(projectID uuid.UUID) ProjectLimitsProjection {
 	return ProjectLimitsProjection{
-		ProjectID: projectID, Revision: 1, MaxLengthHours: 1, ConcurrentSandboxes: 1,
+		ProjectID: projectID, Revision: 1, MaxLengthHours: 1, ConcurrentSandboxes: 0,
 		ConcurrentTemplateBuilds: 1, MaxVCPU: 1, MaxRAMMB: 1, DiskMB: 1, EventsTTLDays: 1,
 		MaxFreeDiskSizeMB: 1, MaxSecrets: 1,
 	}

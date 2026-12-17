@@ -1589,7 +1589,9 @@ type ManagementProjectLimits struct {
 	ApiTeamRpsDelete int64 `json:"api_team_rps_delete"`
 
 	// ApiTeamRpsList Requests per second a project may make to each list endpoint. Zero disables the limit.
-	ApiTeamRpsList           int64 `json:"api_team_rps_list"`
+	ApiTeamRpsList int64 `json:"api_team_rps_list"`
+
+	// ConcurrentSandboxes Maximum concurrent running sandboxes allowed for the project. Zero parks the project with no new running sandbox starts while keeping existing running sandboxes and non-sandbox operations available.
 	ConcurrentSandboxes      int32 `json:"concurrent_sandboxes"`
 	ConcurrentTemplateBuilds int32 `json:"concurrent_template_builds"`
 
@@ -1626,6 +1628,11 @@ type ManagementProjectLimits0 = any
 // ManagementProjectLimits1 defines model for ManagementProjectLimits.1.
 type ManagementProjectLimits1 = any
 
+// ManagementProjectLimitsUsage defines model for ManagementProjectLimitsUsage.
+type ManagementProjectLimitsUsage struct {
+	ConcurrentSandboxes int64 `json:"concurrent_sandboxes"`
+}
+
 // ManagementProjectMemberApplyRequest defines model for ManagementProjectMemberApplyRequest.
 type ManagementProjectMemberApplyRequest struct {
 	Identities *[]ManagementProjectMemberIdentity `json:"identities,omitempty"`
@@ -1646,6 +1653,21 @@ type ManagementProjectMemberApplyRequestRole string
 type ManagementProjectMemberIdentity struct {
 	Issuer  string `json:"issuer"`
 	Subject string `json:"subject"`
+}
+
+// ManagementProjectProvisionRequest Project metadata and effective limits applied together in a single transaction.
+type ManagementProjectProvisionRequest struct {
+	// Limits A project's effective limits, already resolved by the caller. Every field is absolute: this side stores what it is given and performs no arithmetic of its own.
+	//
+	// The minimums below are the contract for what a limit may be, at least as strict as the CHECK constraints on default_limits. project_limits stores the same values under looser constraints on purpose — it is a push target, and a floor that only rejects the impossible keeps a future decision about what is allowed a change to this schema rather than a migration.
+	//
+	// `max_disk_size_mb` and `max_free_disk_size_mb` are one ceiling under two names, and either name alone carries it. A caller that sends both must send them equal; a caller that sends neither is refused. Sending both is what a caller does while receivers older than the second name are still running.
+	Limits ManagementProjectLimits `json:"limits"`
+
+	// Project The properties of a project this side stores. Name, slug and email are synchronized on every accepted push. The cluster is fixed at creation.
+	//
+	// A project's tier is not among them, and this side assigns none. Limits arrive separately and in full through managementUpsertProjectLimits.
+	Project ManagementProjectUpsertRequest `json:"project"`
 }
 
 // ManagementProjectSettingsRequest defines model for ManagementProjectSettingsRequest.
@@ -4182,6 +4204,9 @@ type ManagementUpsertProjectLimitsJSONRequestBody = ManagementProjectLimits
 // ManagementApplyProjectMemberJSONRequestBody defines body for ManagementApplyProjectMember for application/json ContentType.
 type ManagementApplyProjectMemberJSONRequestBody = ManagementProjectMemberApplyRequest
 
+// ManagementProvisionProjectJSONRequestBody defines body for ManagementProvisionProject for application/json ContentType.
+type ManagementProvisionProjectJSONRequestBody = ManagementProjectProvisionRequest
+
 // ManagementSetProjectSettingsJSONRequestBody defines body for ManagementSetProjectSettings for application/json ContentType.
 type ManagementSetProjectSettingsJSONRequestBody = ManagementProjectSettingsRequest
 
@@ -5956,6 +5981,11 @@ type ClientInterface interface {
 	// Corresponds with PUT /unstable/management/projects/{projectID}/limits (the `ManagementUpsertProjectLimits` operationId).
 	ManagementUpsertProjectLimits(ctx context.Context, projectID openapi_types.UUID, body ManagementUpsertProjectLimitsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// ManagementGetProjectLimitsUsage Read live consumption against enforced limits for a project.
+	//
+	// Corresponds with GET /unstable/management/projects/{projectID}/limits/usage (the `ManagementGetProjectLimitsUsage` operationId).
+	ManagementGetProjectLimitsUsage(ctx context.Context, projectID openapi_types.UUID, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// ManagementApplyProjectMemberWithBody Apply one versioned project member projection.
 	//
 	// Applies the newest desired presence for one project member. An older or duplicate revision is accepted without changing target state.
@@ -5973,6 +6003,24 @@ type ClientInterface interface {
 	//
 	// Corresponds with PUT /unstable/management/projects/{projectID}/members/{userID} (the `ManagementApplyProjectMember` operationId).
 	ManagementApplyProjectMember(ctx context.Context, projectID openapi_types.UUID, userID openapi_types.UUID, body ManagementApplyProjectMemberJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ManagementProvisionProjectWithBody Create or reconcile a project and its effective limits atomically.
+	//
+	// Creates or reconciles a project and applies its effective limits in a single transaction, so a newly created project never serves default limits before its initial limits arrive. Answers 201 when the project was created and 200 when an existing project was reconciled.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with PUT /unstable/management/projects/{projectID}/provision (the `ManagementProvisionProject` operationId).
+	ManagementProvisionProjectWithBody(ctx context.Context, projectID openapi_types.UUID, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ManagementProvisionProject Create or reconcile a project and its effective limits atomically.
+	//
+	// Creates or reconciles a project and applies its effective limits in a single transaction, so a newly created project never serves default limits before its initial limits arrive. Answers 201 when the project was created and 200 when an existing project was reconciled.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with PUT /unstable/management/projects/{projectID}/provision (the `ManagementProvisionProject` operationId).
+	ManagementProvisionProject(ctx context.Context, projectID openapi_types.UUID, body ManagementProvisionProjectJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// ManagementSetProjectSettingsWithBody Apply a project's settings revision.
 	//
@@ -8720,6 +8768,21 @@ func (c *Client) ManagementUpsertProjectLimits(ctx context.Context, projectID op
 	return c.Client.Do(req)
 }
 
+// ManagementGetProjectLimitsUsage Read live consumption against enforced limits for a project.
+//
+// Corresponds with GET /unstable/management/projects/{projectID}/limits/usage (the `ManagementGetProjectLimitsUsage` operationId).
+func (c *Client) ManagementGetProjectLimitsUsage(ctx context.Context, projectID openapi_types.UUID, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewManagementGetProjectLimitsUsageRequest(c.Server, projectID)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
 // ManagementApplyProjectMemberWithBody Apply one versioned project member projection.
 //
 // Applies the newest desired presence for one project member. An older or duplicate revision is accepted without changing target state.
@@ -8748,6 +8811,44 @@ func (c *Client) ManagementApplyProjectMemberWithBody(ctx context.Context, proje
 // Corresponds with PUT /unstable/management/projects/{projectID}/members/{userID} (the `ManagementApplyProjectMember` operationId).
 func (c *Client) ManagementApplyProjectMember(ctx context.Context, projectID openapi_types.UUID, userID openapi_types.UUID, body ManagementApplyProjectMemberJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewManagementApplyProjectMemberRequest(c.Server, projectID, userID, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ManagementProvisionProjectWithBody Create or reconcile a project and its effective limits atomically.
+//
+// Creates or reconciles a project and applies its effective limits in a single transaction, so a newly created project never serves default limits before its initial limits arrive. Answers 201 when the project was created and 200 when an existing project was reconciled.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with PUT /unstable/management/projects/{projectID}/provision (the `ManagementProvisionProject` operationId).
+func (c *Client) ManagementProvisionProjectWithBody(ctx context.Context, projectID openapi_types.UUID, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewManagementProvisionProjectRequestWithBody(c.Server, projectID, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ManagementProvisionProject Create or reconcile a project and its effective limits atomically.
+//
+// Creates or reconciles a project and applies its effective limits in a single transaction, so a newly created project never serves default limits before its initial limits arrive. Answers 201 when the project was created and 200 when an existing project was reconciled.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with PUT /unstable/management/projects/{projectID}/provision (the `ManagementProvisionProject` operationId).
+func (c *Client) ManagementProvisionProject(ctx context.Context, projectID openapi_types.UUID, body ManagementProvisionProjectJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewManagementProvisionProjectRequest(c.Server, projectID, body)
 	if err != nil {
 		return nil, err
 	}
@@ -14558,6 +14659,40 @@ func NewManagementUpsertProjectLimitsRequestWithBody(server string, projectID op
 	return req, nil
 }
 
+// NewManagementGetProjectLimitsUsageRequest constructs an http.Request for the ManagementGetProjectLimitsUsage method
+func NewManagementGetProjectLimitsUsageRequest(server string, projectID openapi_types.UUID) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "projectID", projectID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: "uuid"})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/unstable/management/projects/" + pathParam0 + "/limits/usage"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 // NewManagementApplyProjectMemberRequest calls the generic ManagementApplyProjectMember builder with application/json body
 func NewManagementApplyProjectMemberRequest(server string, projectID openapi_types.UUID, userID openapi_types.UUID, body ManagementApplyProjectMemberJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -14593,6 +14728,53 @@ func NewManagementApplyProjectMemberRequestWithBody(server string, projectID ope
 	}
 
 	operationPath := "/unstable/management/projects/" + pathParam0 + "/members/" + pathParam1
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPut, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewManagementProvisionProjectRequest calls the generic ManagementProvisionProject builder with application/json body
+func NewManagementProvisionProjectRequest(server string, projectID openapi_types.UUID, body ManagementProvisionProjectJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewManagementProvisionProjectRequestWithBody(server, projectID, "application/json", bodyReader)
+}
+
+// NewManagementProvisionProjectRequestWithBody constructs an http.Request for the ManagementProvisionProject method, with any body, and a specified content type
+func NewManagementProvisionProjectRequestWithBody(server string, projectID openapi_types.UUID, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "projectID", projectID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: "uuid"})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/unstable/management/projects/" + pathParam0 + "/provision"
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -16979,6 +17161,13 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with PUT /unstable/management/projects/{projectID}/limits (the `ManagementUpsertProjectLimits` operationId).
 	ManagementUpsertProjectLimitsWithResponse(ctx context.Context, projectID openapi_types.UUID, body ManagementUpsertProjectLimitsJSONRequestBody, reqEditors ...RequestEditorFn) (*ManagementUpsertProjectLimitsResponse, error)
 
+	// ManagementGetProjectLimitsUsageWithResponse Read live consumption against enforced limits for a project.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /unstable/management/projects/{projectID}/limits/usage (the `ManagementGetProjectLimitsUsage` operationId).
+	ManagementGetProjectLimitsUsageWithResponse(ctx context.Context, projectID openapi_types.UUID, reqEditors ...RequestEditorFn) (*ManagementGetProjectLimitsUsageResponse, error)
+
 	// ManagementApplyProjectMemberWithBodyWithResponse Apply one versioned project member projection.
 	//
 	// Applies the newest desired presence for one project member. An older or duplicate revision is accepted without changing target state.
@@ -16996,6 +17185,24 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with PUT /unstable/management/projects/{projectID}/members/{userID} (the `ManagementApplyProjectMember` operationId).
 	ManagementApplyProjectMemberWithResponse(ctx context.Context, projectID openapi_types.UUID, userID openapi_types.UUID, body ManagementApplyProjectMemberJSONRequestBody, reqEditors ...RequestEditorFn) (*ManagementApplyProjectMemberResponse, error)
+
+	// ManagementProvisionProjectWithBodyWithResponse Create or reconcile a project and its effective limits atomically.
+	//
+	// Creates or reconciles a project and applies its effective limits in a single transaction, so a newly created project never serves default limits before its initial limits arrive. Answers 201 when the project was created and 200 when an existing project was reconciled.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /unstable/management/projects/{projectID}/provision (the `ManagementProvisionProject` operationId).
+	ManagementProvisionProjectWithBodyWithResponse(ctx context.Context, projectID openapi_types.UUID, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ManagementProvisionProjectResponse, error)
+
+	// ManagementProvisionProjectWithResponse Create or reconcile a project and its effective limits atomically.
+	//
+	// Creates or reconciles a project and applies its effective limits in a single transaction, so a newly created project never serves default limits before its initial limits arrive. Answers 201 when the project was created and 200 when an existing project was reconciled.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /unstable/management/projects/{projectID}/provision (the `ManagementProvisionProject` operationId).
+	ManagementProvisionProjectWithResponse(ctx context.Context, projectID openapi_types.UUID, body ManagementProvisionProjectJSONRequestBody, reqEditors ...RequestEditorFn) (*ManagementProvisionProjectResponse, error)
 
 	// ManagementSetProjectSettingsWithBodyWithResponse Apply a project's settings revision.
 	//
@@ -25801,6 +26008,68 @@ func (r ManagementUpsertProjectLimitsResponse) ContentType() string {
 	return ""
 }
 
+type ManagementGetProjectLimitsUsageResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *ManagementProjectLimitsUsage
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *N401
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *N404
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *N500
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ManagementGetProjectLimitsUsageResponse) GetJSON200() *ManagementProjectLimitsUsage {
+	return r.JSON200
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ManagementGetProjectLimitsUsageResponse) GetJSON401() *N401 {
+	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ManagementGetProjectLimitsUsageResponse) GetJSON404() *N404 {
+	return r.JSON404
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r ManagementGetProjectLimitsUsageResponse) GetJSON500() *N500 {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r ManagementGetProjectLimitsUsageResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ManagementGetProjectLimitsUsageResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ManagementGetProjectLimitsUsageResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ManagementGetProjectLimitsUsageResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type ManagementApplyProjectMemberResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -25864,6 +26133,103 @@ func (r ManagementApplyProjectMemberResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r ManagementApplyProjectMemberResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// ManagementProvisionProjectResponse503Headers the declared response headers of an HTTP 503 response for ManagementProvisionProject
+type ManagementProvisionProjectResponse503Headers struct {
+	ShouldRetry *bool
+}
+
+type ManagementProvisionProjectResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *ManagementProject
+	// JSON201 the response for an HTTP 201 `application/json` response
+	JSON201 *ManagementProject
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *N400
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *N401
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *N404
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *N409
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *N500
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *Error
+	// Headers503 the parsed response headers for an HTTP 503 response
+	Headers503 *ManagementProvisionProjectResponse503Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ManagementProvisionProjectResponse) GetJSON200() *ManagementProject {
+	return r.JSON200
+}
+
+// GetJSON201 returns the response for an HTTP 201 `application/json` response
+func (r ManagementProvisionProjectResponse) GetJSON201() *ManagementProject {
+	return r.JSON201
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r ManagementProvisionProjectResponse) GetJSON400() *N400 {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ManagementProvisionProjectResponse) GetJSON401() *N401 {
+	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ManagementProvisionProjectResponse) GetJSON404() *N404 {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r ManagementProvisionProjectResponse) GetJSON409() *N409 {
+	return r.JSON409
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r ManagementProvisionProjectResponse) GetJSON500() *N500 {
+	return r.JSON500
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r ManagementProvisionProjectResponse) GetJSON503() *Error {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r ManagementProvisionProjectResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ManagementProvisionProjectResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ManagementProvisionProjectResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ManagementProvisionProjectResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -29765,6 +30131,19 @@ func (c *ClientWithResponses) ManagementUpsertProjectLimitsWithResponse(ctx cont
 	return ParseManagementUpsertProjectLimitsResponse(rsp)
 }
 
+// ManagementGetProjectLimitsUsageWithResponse Read live consumption against enforced limits for a project.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /unstable/management/projects/{projectID}/limits/usage (the `ManagementGetProjectLimitsUsage` operationId).
+func (c *ClientWithResponses) ManagementGetProjectLimitsUsageWithResponse(ctx context.Context, projectID openapi_types.UUID, reqEditors ...RequestEditorFn) (*ManagementGetProjectLimitsUsageResponse, error) {
+	rsp, err := c.ManagementGetProjectLimitsUsage(ctx, projectID, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseManagementGetProjectLimitsUsageResponse(rsp)
+}
+
 // ManagementApplyProjectMemberWithBodyWithResponse Apply one versioned project member projection.
 //
 // Applies the newest desired presence for one project member. An older or duplicate revision is accepted without changing target state.
@@ -29793,6 +30172,36 @@ func (c *ClientWithResponses) ManagementApplyProjectMemberWithResponse(ctx conte
 		return nil, err
 	}
 	return ParseManagementApplyProjectMemberResponse(rsp)
+}
+
+// ManagementProvisionProjectWithBodyWithResponse Create or reconcile a project and its effective limits atomically.
+//
+// Creates or reconciles a project and applies its effective limits in a single transaction, so a newly created project never serves default limits before its initial limits arrive. Answers 201 when the project was created and 200 when an existing project was reconciled.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /unstable/management/projects/{projectID}/provision (the `ManagementProvisionProject` operationId).
+func (c *ClientWithResponses) ManagementProvisionProjectWithBodyWithResponse(ctx context.Context, projectID openapi_types.UUID, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ManagementProvisionProjectResponse, error) {
+	rsp, err := c.ManagementProvisionProjectWithBody(ctx, projectID, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseManagementProvisionProjectResponse(rsp)
+}
+
+// ManagementProvisionProjectWithResponse Create or reconcile a project and its effective limits atomically.
+//
+// Creates or reconciles a project and applies its effective limits in a single transaction, so a newly created project never serves default limits before its initial limits arrive. Answers 201 when the project was created and 200 when an existing project was reconciled.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /unstable/management/projects/{projectID}/provision (the `ManagementProvisionProject` operationId).
+func (c *ClientWithResponses) ManagementProvisionProjectWithResponse(ctx context.Context, projectID openapi_types.UUID, body ManagementProvisionProjectJSONRequestBody, reqEditors ...RequestEditorFn) (*ManagementProvisionProjectResponse, error) {
+	rsp, err := c.ManagementProvisionProject(ctx, projectID, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseManagementProvisionProjectResponse(rsp)
 }
 
 // ManagementSetProjectSettingsWithBodyWithResponse Apply a project's settings revision.
@@ -37818,6 +38227,53 @@ func ParseManagementUpsertProjectLimitsResponse(rsp *http.Response) (*Management
 	return response, nil
 }
 
+// ParseManagementGetProjectLimitsUsageResponse parses an HTTP response from a ManagementGetProjectLimitsUsageWithResponse call
+func ParseManagementGetProjectLimitsUsageResponse(rsp *http.Response) (*ManagementGetProjectLimitsUsageResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ManagementGetProjectLimitsUsageResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest ManagementProjectLimitsUsage
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest N401
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest N404
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest N500
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	return response, nil
+}
+
 // ParseManagementApplyProjectMemberResponse parses an HTTP response from a ManagementApplyProjectMemberWithResponse call
 func ParseManagementApplyProjectMemberResponse(rsp *http.Response) (*ManagementApplyProjectMemberResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -37870,6 +38326,94 @@ func ParseManagementApplyProjectMemberResponse(rsp *http.Response) (*ManagementA
 		}
 		response.JSON500 = &dest
 
+	}
+
+	return response, nil
+}
+
+// ParseManagementProvisionProjectResponse parses an HTTP response from a ManagementProvisionProjectWithResponse call
+func ParseManagementProvisionProjectResponse(rsp *http.Response) (*ManagementProvisionProjectResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ManagementProvisionProjectResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest ManagementProject
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 201:
+		var dest ManagementProject
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON201 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest N400
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest N401
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest N404
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest N409
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest N500
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Error
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 503:
+		var headers ManagementProvisionProjectResponse503Headers
+		if values := rsp.Header.Values("Should-Retry"); len(values) > 0 {
+			var value bool
+			if err := runtime.BindStyledParameterWithOptions("simple", "Should-Retry", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "boolean", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.ShouldRetry = &value
+		}
+		response.Headers503 = &headers
 	}
 
 	return response, nil

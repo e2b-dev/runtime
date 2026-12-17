@@ -522,12 +522,20 @@ retries.
   user's role becomes. A revocation removes only that user's `users_teams` row;
   projected users and identities are retained. Auth caches member authorization, so each accepted
   command evicts that user's authorization for the project after commit.
+- `PUT /unstable/management/projects/{projectID}/provision` creates or reconciles the project
+  row and applies its effective limits in one transaction on the project database, answering 201
+  or 200 like the upsert route. Because both commit together, a newly created project never
+  serves `default_limits` before its initial limits arrive.
+- `GET /unstable/management/projects/{projectID}/limits/usage` returns live consumption against
+  enforced project limits (currently running sandboxes) for a non-deleted project (404 when
+  missing or deleted).
 - `PUT .../limits` syncs the project's effective limits into `project_limits`, which the team
   lookups read in preference to `default_limits`. It is gated by a monotonic per-project revision
   in `projection.project_limits`: the caller raises it whenever the limits it resolved change, and
   a delivery at or below the recorded revision is dropped and still answers 204. The ledger and the
   values advance in one transaction, so a revision is never recorded without the values it
-  admitted.
+  admitted. `concurrent_sandboxes` may be `0` to park a project with no new running sandbox
+  starts.
 - `PUT .../block` applies a revision-fenced block state: the `projection.project_blocks` revision
   and `teams.is_blocked` / `blocked_reason` commit together, and an older or duplicate revision
   leaves stored state unchanged. Every accepted delivery, a dropped one included, evicts the team's
@@ -580,8 +588,8 @@ deletes memberships, keys and envs created since (a sandbox that paused before t
 it leaves a snapshot); and enqueues the teardown again, which is a no-op while one is still open.
 
 Afterwards the API's deleted-project middleware, running after authentication, answers 404 to every
-non-GET route under `/unstable/management/` that names `{projectID}`: the upsert, member, limits,
-block, ban and settings writes. The DELETE is exempt so a retry
+non-GET route under `/unstable/management/` that names `{projectID}`: the upsert, provision, member,
+limits, block, ban and settings writes. The DELETE is exempt so a retry
 still reaches it. Shared auth refuses a membership or API key still left for the project with 403, and the API leaves the project out of a user's team list. Volumes, builds
 and stored artifacts are not reclaimed.
 

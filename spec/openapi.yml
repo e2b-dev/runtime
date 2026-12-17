@@ -5054,7 +5054,11 @@ components:
         concurrent_sandboxes:
           type: integer
           format: int32
-          minimum: 1
+          minimum: 0
+          description: >-
+            Maximum concurrent running sandboxes allowed for the project. Zero
+            parks the project with no new running sandbox starts while keeping
+            existing running sandboxes and non-sandbox operations available.
         max_sandbox_length_hours:
           type: integer
           format: int32
@@ -5124,6 +5128,30 @@ components:
           description: Live secrets the project may hold.
         decided_at:
           $ref: "#/components/schemas/ManagementDecidedAt"
+
+    ManagementProjectProvisionRequest:
+      type: object
+      description: >-
+        Project metadata and effective limits applied together in a single
+        transaction.
+      required:
+        - project
+        - limits
+      properties:
+        project:
+          $ref: "#/components/schemas/ManagementProjectUpsertRequest"
+        limits:
+          $ref: "#/components/schemas/ManagementProjectLimits"
+
+    ManagementProjectLimitsUsage:
+      type: object
+      required:
+        - concurrent_sandboxes
+      properties:
+        concurrent_sandboxes:
+          type: integer
+          format: int64
+          minimum: 0
 
 tags:
   - name: templates
@@ -8555,6 +8583,64 @@ paths:
         "500":
           $ref: "#/components/responses/500"
 
+  /unstable/management/projects/{projectID}/provision:
+    parameters:
+      - name: projectID
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    put:
+      operationId: managementProvisionProject
+      summary: Create or reconcile a project and its effective limits atomically.
+      description: >-
+        Creates or reconciles a project and applies its effective limits in a
+        single transaction, so a newly created project never serves default
+        limits before its initial limits arrive. Answers 201 when the project
+        was created and 200 when an existing project was reconciled.
+      tags: [admin]
+      security:
+        - AdminJWTAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ManagementProjectProvisionRequest"
+      responses:
+        "200":
+          description: Existing project and limits reconciled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagementProject"
+        "201":
+          description: Project created with initial limits.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagementProject"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "409":
+          $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          description: Cluster admission is unavailable. The project provision can be retried.
+          headers:
+            Should-Retry:
+              $ref: "#/components/headers/ShouldRetry"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /unstable/management/projects/{projectID}/members/{userID}:
     parameters:
       - name: projectID
@@ -8623,6 +8709,34 @@ paths:
           description: Effective limits are synchronized.
         "400":
           $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /unstable/management/projects/{projectID}/limits/usage:
+    parameters:
+      - name: projectID
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: managementGetProjectLimitsUsage
+      summary: Read live consumption against enforced limits for a project.
+      tags: [admin]
+      security:
+        - AdminJWTAuth: []
+      responses:
+        "200":
+          description: Current usage against enforced project limits.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagementProjectLimitsUsage"
         "401":
           $ref: "#/components/responses/401"
         "404":

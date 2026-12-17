@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/internal/teamindex"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 	storage_redis "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/storage/redis"
 )
@@ -691,4 +692,41 @@ func TestReservation_StalePendingCleanup(t *testing.T) {
 	remaining, err := client.HGetAll(ctx, owners).Result()
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"new-sandbox": testExecutionID}, remaining)
+}
+
+func TestCountActiveIncludesRunningAndLivePendingAcrossLegacyAndShardedLayouts(t *testing.T) {
+	t.Parallel()
+	storage, client := setupTestReservationStorage(t)
+	teamID := uuid.New()
+	teamIDStr := teamID.String()
+
+	indexKey := storage_redis.GetSandboxStorageTeamIndexKey(teamIDStr)
+	require.NoError(t, client.SAdd(t.Context(), indexKey, "sbx-run-1", "sbx-run-2").Err())
+
+	reserved, err := storage.Reserve(t.Context(), teamID, "sbx-pending-1", "exec-pending-1", 10)
+	require.NoError(t, err)
+	require.True(t, reserved)
+
+	staleTimestamp := float64(time.Now().Add(-3 * time.Minute).Unix())
+	require.NoError(t, client.ZAdd(t.Context(), getPendingSetKey(teamIDStr), goredis.Z{
+		Score:  staleTimestamp,
+		Member: "sbx-stale-1",
+	}).Err())
+
+	count, err := CountActive(t.Context(), client, teamID)
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, count)
+
+	require.NoError(t, client.Set(t.Context(), teamindex.ShardedUsedKey(teamIDStr), "1", 0).Err())
+	bucket0 := teamindex.BucketPrefix(teamIDStr, 0)
+	bucket7 := teamindex.BucketPrefix(teamIDStr, 7)
+	require.NoError(t, client.SAdd(t.Context(), bucket0.IndexKey(), "sbx-shard-run-1").Err())
+	require.NoError(t, client.ZAdd(t.Context(), bucket7.PendingKey(),
+		goredis.Z{Score: float64(time.Now().Unix()), Member: "sbx-shard-pending-1"},
+		goredis.Z{Score: staleTimestamp, Member: "sbx-shard-stale-1"},
+	).Err())
+
+	shardedCount, err := CountActive(t.Context(), client, teamID)
+	require.NoError(t, err)
+	assert.EqualValues(t, 5, shardedCount)
 }

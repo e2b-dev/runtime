@@ -110,33 +110,34 @@ type APIStore struct {
 	snapshotBackendOverride snapshotOrchestrator
 	// autoResumeBackendOverride does the same for the client-proxy auto-resume
 	// RPC: a running sandbox is routed before its snapshot kind is consulted.
-	autoResumeBackendOverride autoResumeOrchestrator
-	teamSandboxCounter        teamRunningSandboxCounter
-	sandboxLifecycles         sandboxLifecycleReader
-	templateManager           *template_manager.TemplateManager
-	sqlcDB                    *sqlcdb.Client
-	sqlcReadDB                *sqlcdb.Client
-	authDB                    *authdb.Client
-	redisClient               redis.UniversalClient
-	templateCache             *templatecache.TemplateCache
-	templateBuildsCache       *templatecache.TemplatesBuildCache
-	snapshotCache             *snapshotcache.SnapshotCache
-	authService               authservice.Service
-	projectAuthCache          outbox.ProjectAuthCache
-	projectTokens             *projectTokenVerifier
-	managementService         *management.Service
-	teamService               *team.Service
-	riverClient               *river.Client[pgx.Tx] // set by NewOutbox
-	templateSpawnCounter      *utils.TemplateSpawnCounter
-	clickhouseStore           clickhouse.Clickhouse
-	sandboxLogsReader         *sandboxlogs.Reader
-	accessTokenGenerator      *sandbox.AccessTokenGenerator
-	featureFlags              *featureflags.Client
-	clusters                  *clusters.Pool
-	snapshotUpsertSem         *sharedutils.AdjustableSemaphore
-	sandboxListSem            *sharedutils.AdjustableSemaphore
-	snapshotDeleteSem         *sharedutils.AdjustableSemaphore
-	templateListCapHits       metric.Int64Counter
+	autoResumeBackendOverride          autoResumeOrchestrator
+	projectConcurrentSandboxesOverride projectConcurrentSandboxCounter
+	teamSandboxCounter                 teamRunningSandboxCounter
+	sandboxLifecycles                  sandboxLifecycleReader
+	templateManager                    *template_manager.TemplateManager
+	sqlcDB                             *sqlcdb.Client
+	sqlcReadDB                         *sqlcdb.Client
+	authDB                             *authdb.Client
+	redisClient                        redis.UniversalClient
+	templateCache                      *templatecache.TemplateCache
+	templateBuildsCache                *templatecache.TemplatesBuildCache
+	snapshotCache                      *snapshotcache.SnapshotCache
+	authService                        authservice.Service
+	projectAuthCache                   outbox.ProjectAuthCache
+	projectTokens                      *projectTokenVerifier
+	managementService                  *management.Service
+	teamService                        *team.Service
+	riverClient                        *river.Client[pgx.Tx] // set by NewOutbox
+	templateSpawnCounter               *utils.TemplateSpawnCounter
+	clickhouseStore                    clickhouse.Clickhouse
+	sandboxLogsReader                  *sandboxlogs.Reader
+	accessTokenGenerator               *sandbox.AccessTokenGenerator
+	featureFlags                       *featureflags.Client
+	clusters                           *clusters.Pool
+	snapshotUpsertSem                  *sharedutils.AdjustableSemaphore
+	sandboxListSem                     *sharedutils.AdjustableSemaphore
+	snapshotDeleteSem                  *sharedutils.AdjustableSemaphore
+	templateListCapHits                metric.Int64Counter
 
 	// secretsConn and secretsManagement are nil when no secrets store backend
 	// address is configured. The routes stay registered either way and answer

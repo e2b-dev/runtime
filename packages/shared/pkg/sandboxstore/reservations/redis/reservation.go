@@ -451,3 +451,46 @@ func (s *ReservationStorage) tryReadResult(
 	// Still pending, no result yet.
 	return false, nil, nil
 }
+
+// CountActive returns the number of active and non-stale pending sandboxes
+// counted against a team's concurrent sandbox limit across both the legacy
+// single-slot layout and, when marked, the 32 sharded buckets.
+func CountActive(ctx context.Context, client redis.UniversalClient, teamID uuid.UUID) (int64, error) {
+	if client == nil {
+		return 0, errors.New("redis client is not configured")
+	}
+
+	teamIDStr := teamID.String()
+	staleCutoffStr := fmt.Sprintf("(%d", time.Now().Add(-StaleTTL).Unix())
+	legacy := teamindex.LegacyPrefix(teamIDStr)
+
+	pipe := client.Pipeline()
+	legacyRunning := pipe.SCard(ctx, legacy.IndexKey())
+	legacyPending := pipe.ZCount(ctx, legacy.PendingKey(), staleCutoffStr, "+inf")
+	shardedUsed := pipe.Exists(ctx, teamindex.ShardedUsedKey(teamIDStr))
+	if _, err := pipe.Exec(ctx); err != nil {
+		return 0, fmt.Errorf("count legacy active sandboxes: %w", err)
+	}
+
+	total := legacyRunning.Val() + legacyPending.Val()
+	if shardedUsed.Val() == 0 {
+		return total, nil
+	}
+
+	bucketPipe := client.Pipeline()
+	var bucketCmds [teamindex.BucketCount]struct{ running, pending *redis.IntCmd }
+	for i := range bucketCmds {
+		prefix := teamindex.BucketPrefix(teamIDStr, i)
+		bucketCmds[i].running = bucketPipe.SCard(ctx, prefix.IndexKey())
+		bucketCmds[i].pending = bucketPipe.ZCount(ctx, prefix.PendingKey(), staleCutoffStr, "+inf")
+	}
+	if _, err := bucketPipe.Exec(ctx); err != nil {
+		return 0, fmt.Errorf("count sharded active sandboxes: %w", err)
+	}
+
+	for _, cmd := range bucketCmds {
+		total += cmd.running.Val() + cmd.pending.Val()
+	}
+
+	return total, nil
+}

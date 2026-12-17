@@ -117,7 +117,7 @@ func StartErrorKeepsRetryHint(apiErr *api.APIError) bool {
 		return false
 	}
 
-	return isMemoryRefusal(apiErr.ErrorCode) || isCPUCountRefusal(apiErr.ErrorCode) || apiErr.ErrorCode == errCodeSizedStartFailed
+	return isMemoryRefusal(apiErr.ErrorCode) || isCPUCountRefusal(apiErr.ErrorCode) || apiErr.ErrorCode == errCodeSizedStartFailed || apiErr.ErrorCode == errCodeConcurrencyParked
 }
 
 // publishedStartError is what a failed start hands the requests that joined
@@ -149,14 +149,7 @@ func (o *Orchestrator) reserveStart(ctx context.Context, team *teamtypes.Team, s
 	var limitErr *sandbox.LimitExceededError
 	switch {
 	case errors.As(err, &limitErr):
-		return nil, nil, &api.APIError{
-			Code: http.StatusTooManyRequests,
-			ClientMsg: fmt.Sprintf(
-				"you have reached the maximum number of concurrent E2B sandboxes (%d). If you need more, "+
-					"please visit 'https://e2b.dev/docs/billing'", limit),
-			Err:       fmt.Errorf("team '%s' has reached the maximum number of sandboxes (%d): %w", team.ID, limit, err),
-			Retryable: apierrors.CanRetry,
-		}
+		return nil, nil, concurrencyLimitError(team, limit, err)
 	case errors.Is(err, sandbox.ErrSandboxKilled):
 		return nil, nil, &api.APIError{
 			Code:      http.StatusNotFound,
@@ -172,6 +165,35 @@ func (o *Orchestrator) reserveStart(ctx context.Context, team *teamtypes.Team, s
 			Err:       err,
 			Retryable: apierrors.CanRetry,
 		}
+	}
+}
+
+const (
+	// ParkedProjectConcurrencyMessage is the client message for a project whose
+	// concurrent sandbox limit is set to zero.
+	ParkedProjectConcurrencyMessage = "this project has 0 concurrent sandboxes allocated; allocate capacity to this project to start, resume, or fork sandboxes"
+	errCodeConcurrencyParked        = "concurrency_parked"
+)
+
+func concurrencyLimitError(team *teamtypes.Team, limit int, err error) *api.APIError {
+	wrappedErr := fmt.Errorf("team '%s' has reached the maximum number of sandboxes (%d): %w", team.ID, limit, err)
+	if limit == 0 {
+		return &api.APIError{
+			Code:      http.StatusTooManyRequests,
+			ClientMsg: ParkedProjectConcurrencyMessage,
+			Err:       wrappedErr,
+			ErrorCode: errCodeConcurrencyParked,
+			Retryable: apierrors.NoRetry,
+		}
+	}
+
+	return &api.APIError{
+		Code: http.StatusTooManyRequests,
+		ClientMsg: fmt.Sprintf(
+			"you have reached the maximum number of concurrent E2B sandboxes (%d). If you need more, "+
+				"please visit 'https://e2b.dev/docs/billing'", limit),
+		Err:       wrappedErr,
+		Retryable: apierrors.CanRetry,
 	}
 }
 
