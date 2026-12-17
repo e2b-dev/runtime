@@ -16,6 +16,7 @@ import (
 	"github.com/MicahParks/jwkset"
 	"github.com/MicahParks/keyfunc/v3"
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/time/rate"
 )
 
 // httpTimeout is the timeout used for discovery and JWKS HTTP requests.
@@ -62,6 +63,10 @@ func NewVerifier(ctx context.Context, entry Config, httpClient *http.Client, opt
 		return nil, err
 	}
 
+	httpClient, err = internalIssuerClient(httpClient, entry.Issuer)
+	if err != nil {
+		return nil, err
+	}
 	discoveryURL := entry.discoveryURL()
 	if err := ValidateHTTPSURL(discoveryURL, "discoveryURL"); err != nil {
 		return nil, err
@@ -90,6 +95,10 @@ func NewVerifierFromIssuerJWKS(ctx context.Context, entry Config, httpClient *ht
 		return nil, err
 	}
 
+	httpClient, err = internalIssuerClient(httpClient, entry.Issuer)
+	if err != nil {
+		return nil, err
+	}
 	jwksURL := strings.TrimRight(entry.Issuer.URL, "/") + defaultJWKSPath
 	if err := ValidateHTTPSURL(jwksURL, "jwksURL"); err != nil {
 		return nil, err
@@ -130,9 +139,20 @@ func newVerifier(ctx context.Context, entry Config, jwksURL string, httpClient *
 		go pollJWKS(ctx, storage, jwksURL, httpClient)
 	}
 
+	keys := storage
+	if entry.Issuer.InternalURL != "" {
+		keys, err = jwkset.NewHTTPClient(jwkset.HTTPClientOptions{
+			HTTPURLs:          map[string]jwkset.Storage{jwksURL: storage},
+			RefreshUnknownKID: rate.NewLimiter(rate.Every(10*time.Second), 1),
+			RateLimitWaitMax:  time.Second,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("configure installation key refresh: %w", err)
+		}
+	}
 	keyFunc, err := keyfunc.New(keyfunc.Options{
 		Ctx:     ctx,
-		Storage: storage,
+		Storage: keys,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create JWKS keyfunc: %w", err)

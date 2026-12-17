@@ -115,6 +115,8 @@ image, which E2B Embed runs on port 3001 against the API alone.
   registered before the validator, which rejects undeclared paths.
 - **Auth** (via `packages/auth`): team API keys (`X-API-Key`, `e2b_` prefix), auth-provider JWTs
   (OIDC), and either an admin token or a service JWT verified from the configured admin JWKS.
+  Self-hosted issuers can set `internalURL` to fetch discovery and signing keys over the
+  installation network. Tokens still have to match the configured issuer URL and audience.
   Routes accepting API keys also accept STS project bearer tokens when `PROJECT_TOKEN_BUNDLE_URL`
   is configured. This requires `PROJECT_TOKEN_AUDIENCE` and `PROJECT_HOST_DOMAIN`.
   The API verifies the JWT-SVID against that bundle, audience and project domain

@@ -27,6 +27,7 @@ type Config struct {
 
 // Issuer describes an OIDC issuer endpoint plus audience policy.
 type Issuer struct {
+	InternalURL         string              `json:"internalURL,omitempty"`
 	URL                 string              `json:"url"`
 	DiscoveryURL        string              `json:"discoveryURL"`
 	Audiences           []string            `json:"audiences"`

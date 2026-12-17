@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -87,4 +88,68 @@ func signedTestToken(t *testing.T, method jwt.SigningMethod, privateKey any, key
 	require.NoError(t, err)
 
 	return signed
+}
+
+func TestVerifierInternalIssuerTransport(t *testing.T) {
+	t.Parallel()
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	const issuer = "https://browser.example.test/auth"
+	const keyID = "internal-key"
+	const audience = "api"
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	mux.HandleFunc("/identity/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{"issuer": issuer, "jwks_uri": issuer + defaultJWKSPath}))
+	})
+	mux.HandleFunc("/identity"+defaultJWKSPath, func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: publicKey, KeyID: keyID, Algorithm: "EdDSA", Use: "sig"}}}))
+	})
+	for _, direct := range []bool{false, true} {
+		t.Run(fmt.Sprintf("direct-jwks=%t", direct), func(t *testing.T) {
+			t.Parallel()
+			config := Config{Issuer: Issuer{URL: issuer, InternalURL: server.URL + "/identity", Audiences: []string{audience}}}
+			factory := NewVerifier
+			if direct {
+				factory = NewVerifierFromIssuerJWKS
+			}
+			verifier, err := factory(t.Context(), config, server.Client())
+			require.NoError(t, err)
+			_, err = verifier.Verify(t.Context(), signedTestToken(t, jwt.SigningMethodEdDSA, privateKey, keyID, issuer, audience))
+			require.NoError(t, err)
+			_, err = verifier.Verify(t.Context(), signedTestToken(t, jwt.SigningMethodEdDSA, privateKey, keyID, server.URL, audience))
+			require.Error(t, err)
+			_, err = verifier.Verify(t.Context(), signedTestToken(t, jwt.SigningMethodEdDSA, privateKey, keyID, issuer, "other"))
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestVerifierRefreshesUnknownKeyBeforeCacheExpiry(t *testing.T) {
+	t.Parallel()
+	firstPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	nextPublic, nextPrivate, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	var keys atomic.Value
+	keys.Store(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: firstPublic, KeyID: "first", Algorithm: "EdDSA", Use: "sig"}}})
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		assert.NoError(t, json.NewEncoder(w).Encode(keys.Load()))
+	}))
+	t.Cleanup(server.Close)
+	verifier, err := NewVerifierFromIssuerJWKS(t.Context(), Config{
+		Issuer:        Issuer{URL: server.URL, InternalURL: server.URL, Audiences: []string{"api"}},
+		CacheDuration: time.Hour,
+	}, server.Client())
+	require.NoError(t, err)
+	keys.Store(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: nextPublic, KeyID: "next", Algorithm: "EdDSA", Use: "sig"}}})
+	_, err = verifier.Verify(t.Context(), signedTestToken(t, jwt.SigningMethodEdDSA, nextPrivate, "next", server.URL, "api"))
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, requests.Load())
+	_, err = verifier.Verify(t.Context(), signedTestToken(t, jwt.SigningMethodEdDSA, nextPrivate, "unrecognized", server.URL, "api"))
+	require.Error(t, err)
+	assert.EqualValues(t, 2, requests.Load())
 }
