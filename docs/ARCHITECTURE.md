@@ -334,8 +334,15 @@ image, which E2B Embed runs on port 3001 against the API alone.
   A network rule using a randomized placeholder trims outer spaces and tabs from the configured
   header value. The proxy substitutes the secret only when the request supplies that header once
   and the full value matches. Sandbox details omit those headers.
-- **Trust bindings**: `GET` and `POST /trust-bindings` and `DELETE /trust-bindings/{bindingID}`
-  require a user login and project selection. The handlers return `501` until STS is connected.
+- **Trust bindings**: `/trust-bindings` lists, creates and deletes a project's trust bindings:
+  rules that let an outside workload exchange its platform token (Vercel, Google Cloud, AWS) for
+  a project token. The API stores none of them. It authenticates the signed-in member, takes the
+  project from the authenticated team and the actor from the user ID, and forwards each request
+  over `e2b.trustbindings.management.v1` to the backend named by
+  `TRUST_BINDINGS_BACKEND_GRPC_ADDRESS`, which owns the provider rules and refuses a create while
+  the project's feature flag is off. The routes accept a login token only, never an API key.
+  `POST /trust-bindings/check` takes a token's decoded claims, never the token, and answers which
+  binding an exchange would match. Without the address every route answers `503`.
 - **Sandbox events and webhooks**: `/events/sandboxes` reads a team's sandbox lifecycle events,
   and `/events/webhooks` manages the webhook subscriptions those events are delivered to, along
   with each subscription's delivery attempts and delivery statistics. The API stores none of

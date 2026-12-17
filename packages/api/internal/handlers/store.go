@@ -49,6 +49,7 @@ import (
 	placementpb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/sandbox/placement"
 	nodepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/node"
 	managementv1 "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
+	trustbindings "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/trustbindings/management"
 	webhookevents "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/webhooks/events"
 	webhookmanagement "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/webhooks/management"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -150,6 +151,11 @@ type APIStore struct {
 	webhooksConn      *grpc.ClientConn
 	webhookManagement webhookmanagement.WebhookManagementServiceClient
 	sandboxEvents     webhookevents.SandboxEventsServiceClient
+
+	// The trust binding management backend, dialed only when an address is
+	// configured. Its routes stay registered either way and answer 503.
+	trustBindingsConn *grpc.ClientConn
+	trustBindings     trustbindings.TrustBindingManagementServiceClient
 
 	// clusterService is nil when no cluster service address is configured.
 	clusterServiceConn *grpc.ClientConn
@@ -393,6 +399,19 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 		sandboxEvents = webhookevents.NewSandboxEventsServiceClient(webhooksConn)
 	}
 
+	var (
+		trustBindingsConn *grpc.ClientConn
+		trustBindings     trustbindings.TrustBindingManagementServiceClient
+	)
+	if config.TrustBindingsBackendGrpcAddress != "" {
+		trustBindingsConn, err = newTrustBindingsClient(config.TrustBindingsBackendGrpcAddress, hops.TrustBindings)
+		if err != nil {
+			logger.L().Fatal(ctx, "Initializing trust bindings backend client", zap.Error(err))
+		}
+
+		trustBindings = trustbindings.NewTrustBindingManagementServiceClient(trustBindingsConn)
+	}
+
 	a := &APIStore{
 		startupReady:         make(chan struct{}),
 		config:               config,
@@ -428,6 +447,8 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 		secretsConn:          secretsConn,
 		webhooksConn:         webhooksConn,
 		webhookManagement:    webhookManagement,
+		trustBindingsConn:    trustBindingsConn,
+		trustBindings:        trustBindings,
 		sandboxEvents:        sandboxEvents,
 		secretsManagement:    secretsManagement,
 		clusterServiceConn:   clusterServiceConn,
@@ -575,6 +596,12 @@ func (a *APIStore) Close(ctx context.Context) error {
 	if a.webhooksConn != nil {
 		if err := a.webhooksConn.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("closing webhooks backend client: %w", err))
+		}
+	}
+
+	if a.trustBindingsConn != nil {
+		if err := a.trustBindingsConn.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("closing trust bindings backend client: %w", err))
 		}
 	}
 

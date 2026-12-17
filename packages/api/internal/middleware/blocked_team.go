@@ -44,6 +44,7 @@ var blockedTeamAllowlist = auth.BlockedTeamAllowlist{
 		"/templates/:templateID/tags/groups":            {},
 		"/templates/:templateID/tags/:tag/assignments":  {},
 		"/templates/aliases/:alias":                     {},
+		"/trust-bindings":                               {},
 		"/unstable/templates/search":                    {},
 		"/unstable/builds":                              {},
 		"/unstable/builds/statuses":                     {},
@@ -63,6 +64,8 @@ var blockedTeamAllowlist = auth.BlockedTeamAllowlist{
 		"/templates/tags":        {},
 		"/volumes/:volumeID":     {},
 		"/api-keys/:apiKeyID":    {},
+		// A blocked project can still revoke a workload it no longer trusts.
+		"/trust-bindings/:bindingID": {},
 	},
 }
 

@@ -152,6 +152,11 @@ type Config struct {
 	// when the backend is absent, so the surface does not depend on the wiring.
 	WebhooksBackendGrpcAddress string `env:"WEBHOOKS_BACKEND_GRPC_ADDRESS"`
 
+	// TrustBindingsBackendGrpcAddress is the trust binding management
+	// backend, which owns a project's keyless access rules. Unset leaves the
+	// trust binding routes registered and answering 503.
+	TrustBindingsBackendGrpcAddress string `env:"TRUST_BINDINGS_BACKEND_GRPC_ADDRESS"`
+
 	// ClusterServiceGrpcAddress is the gRPC target of the cluster service,
 	// which stores the remote clusters. Optional: when empty the API runs on
 	// the local cluster alone and answers the cluster admin and management

@@ -4522,6 +4522,59 @@ components:
               type: string
               format: date-time
 
+    TrustClaimsCheck:
+      type: object
+      required: [claims]
+      properties:
+        claims:
+          type: object
+          description: A token's top-level string claims, decoded by the caller. Must include iss. Never send the token itself.
+          minProperties: 1
+          maxProperties: 16
+          additionalProperties:
+            type: string
+            maxLength: 2048
+
+    TrustClaimMismatch:
+      type: object
+      required: [claim, expected]
+      properties:
+        claim:
+          type: string
+        expected:
+          type: string
+        actual:
+          type: string
+          description: Omitted when the claims do not carry this claim.
+
+    TrustClaimsCheckCandidate:
+      type: object
+      required: [bindingID, mismatches]
+      properties:
+        bindingID:
+          type: string
+        mismatches:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrustClaimMismatch"
+
+    TrustClaimsCheckResult:
+      type: object
+      description: What an exchange of a valid token with these claims would do.
+      required: [outcome]
+      properties:
+        outcome:
+          type: string
+          enum: [matched, unknown_issuer, no_match]
+        bindingID:
+          type: string
+          description: The binding that matched. Set when the outcome is matched.
+        candidates:
+          type: array
+          description: Each binding with the token's issuer and the claims that differ. Set when the outcome is no_match.
+          items:
+            $ref: "#/components/schemas/TrustClaimsCheckCandidate"
+
     WebhookCreate:
       description: Configuration for registering new webhooks
       required:
@@ -10293,8 +10346,6 @@ paths:
           $ref: "#/components/responses/403"
         "500":
           $ref: "#/components/responses/500"
-        "501":
-          $ref: "#/components/responses/501"
         "503":
           $ref: "#/components/responses/503"
     post:
@@ -10326,8 +10377,38 @@ paths:
           $ref: "#/components/responses/409"
         "500":
           $ref: "#/components/responses/500"
-        "501":
-          $ref: "#/components/responses/501"
+        "503":
+          $ref: "#/components/responses/503"
+
+  /trust-bindings/check:
+    post:
+      summary: Check claims against the project's trust bindings
+      description: Says which trust binding a valid token with these claims would match, or which claims differ. Nothing is verified, and the token itself must not be sent.
+      tags: [trust-bindings]
+      security:
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrustClaimsCheck"
+      responses:
+        "200":
+          description: The check's result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrustClaimsCheckResult"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "500":
+          $ref: "#/components/responses/500"
         "503":
           $ref: "#/components/responses/503"
 
@@ -10359,8 +10440,6 @@ paths:
           $ref: "#/components/responses/404"
         "500":
           $ref: "#/components/responses/500"
-        "501":
-          $ref: "#/components/responses/501"
         "503":
           $ref: "#/components/responses/503"
 
