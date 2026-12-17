@@ -359,6 +359,7 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 	type sandboxGroup struct {
 		teamID string
 		mode   catalog.NetworkMode
+		byop   bool
 	}
 	networkModes := []catalog.NetworkMode{catalog.NetworkModeLegacy, catalog.NetworkModeEgressRouter, catalog.NetworkModeFullRouter}
 	_, err = telemetry.GetObservableUpDownCounter(meter, telemetry.OrchestratorSandboxNetworkModeCountMeterName, func(_ context.Context, observer metric.Int64Observer) error {
@@ -370,10 +371,26 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 			counts[sandboxGroup{mode: mode}] = 0
 		}
 		for _, sbx := range server.sandboxFactory.Sandboxes.Items() {
-			counts[sandboxGroup{sbx.Runtime.TeamID, sbx.NetworkMode()}]++
+			group := sandboxGroup{teamID: sbx.Runtime.TeamID, mode: sbx.NetworkMode()}
+			// A network update can publish a proxy before it commits or rolls back.
+			sbx.ReadCommitted(func(uint64) {
+				group.byop = sbx.Config.GetNetworkEgress().GetEgressProxyAddress() != ""
+			})
+			counts[group]++
+
+			// Report both counts while this project and mode are active. Otherwise
+			// a proxy change can leave the old count visible during query lookback.
+			group.byop = !group.byop
+			if _, seen := counts[group]; !seen {
+				counts[group] = 0
+			}
 		}
 		for group, count := range counts {
-			observer.Observe(count, metric.WithAttributes(telemetry.WithTeamID(group.teamID), attribute.String("network_mode", string(group.mode))))
+			observer.Observe(count, metric.WithAttributes(
+				telemetry.WithTeamID(group.teamID),
+				attribute.String("network_mode", string(group.mode)),
+				attribute.Bool("byop", group.byop),
+			))
 		}
 
 		return nil

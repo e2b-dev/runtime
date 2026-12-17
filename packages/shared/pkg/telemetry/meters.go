@@ -1236,7 +1236,7 @@ var observableCounterUnits = map[ObservableCounterType]string{
 
 var observableUpDownCounterDesc = map[ObservableUpDownCounterType]string{
 	OrchestratorSandboxCountMeterName:                  "Counter of running sandboxes on the orchestrator.",
-	OrchestratorSandboxNetworkModeCountMeterName:       "Running sandboxes by project and assigned network mode.",
+	OrchestratorSandboxNetworkModeCountMeterName:       "Running sandboxes by project, assigned network mode and current BYOP configuration.",
 	OrchestratorBlockCachePunchInflight:                "Block cache hole punches in progress, a refused punch's zero-filling included; one that stays above zero is a punch that has not returned.",
 	OrchestratorBlockReadAheadInflight:                 "Rootfs read-ahead fetches in progress on the orchestrator, against the node cap (nodeMaxInflight in the rootfs-read-ahead flag).",
 	ClientProxyServerConnectionsMeterCounterName:       "Open connections to the client proxy from load balancer.",

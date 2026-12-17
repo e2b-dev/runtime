@@ -76,6 +76,50 @@ func TestSandboxLimitMetric(t *testing.T) {
 	})
 }
 
+func TestSandboxNetworkModeMetric(t *testing.T) {
+	t.Parallel()
+
+	server, reader := newSandboxLimitTestServer(t, t.Context(), ldtestdata.DataSource())
+	direct := admissionTestSandbox(t, "direct", 1, nil)
+	proxied := admissionTestSandbox(t, "proxied", 2, nil)
+	for _, sbx := range []*sandbox.Sandbox{direct, proxied} {
+		sbx.NetworkPlacement = &orchestrator.SandboxNetworkPlacement{NetworkMode: "full-router"}
+		require.NoError(t, server.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+	}
+	counts := func() map[string]int64 {
+		t.Helper()
+		var data metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(t.Context(), &data))
+		got := make(map[string]int64)
+		for _, scope := range data.ScopeMetrics {
+			for _, m := range scope.Metrics {
+				if m.Name != string(telemetry.OrchestratorSandboxNetworkModeCountMeterName) {
+					continue
+				}
+				sum, ok := m.Data.(metricdata.Sum[int64])
+				require.True(t, ok)
+				for _, point := range sum.DataPoints {
+					attrs := attrsAsMap(t, point.Attributes)
+					if attrs["team.id"] == admissionTestTeamID && attrs["network_mode"] == "full-router" {
+						got[attrs["byop"]] = point.Value
+					}
+				}
+			}
+		}
+
+		return got
+	}
+
+	proxy := &orchestrator.SandboxNetworkEgressConfig{EgressProxyAddress: "proxy.example:1080"}
+	proxied.Config.SetNetworkEgress(proxy)
+	require.Equal(t, map[string]int64{"true": 1, "false": 1}, counts())
+	proxied.Config.SetNetworkEgress(nil)
+	require.Equal(t, map[string]int64{"true": 0, "false": 2}, counts())
+	direct.Config.SetNetworkEgress(proxy)
+	proxied.Config.SetNetworkEgress(proxy)
+	require.Equal(t, map[string]int64{"true": 2, "false": 0}, counts())
+}
+
 func TestSandboxLimitFallback(t *testing.T) {
 	t.Parallel()
 
