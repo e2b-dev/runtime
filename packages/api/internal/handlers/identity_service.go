@@ -8,6 +8,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/authservice"
 	"github.com/e2b-dev/infra/packages/api/pkg/identity"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
+	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 )
 
 // IdentityService serves identity.Service with the REST security schemes'
@@ -54,7 +55,11 @@ func (s IdentityService) ResolveUser(ctx context.Context, token, teamID string) 
 }
 
 func identityTeam(team *types.Team) identity.Team {
-	result := identity.Team{ID: team.ID, Blocked: team.IsBlocked}
+	result := identity.Team{
+		ID:            team.ID,
+		Blocked:       team.IsBlocked,
+		RemoteCluster: team.ClusterID != nil && *team.ClusterID != consts.LocalClusterID,
+	}
 	if team.IsBlocked && team.BlockedReason != nil {
 		result.BlockedReason = *team.BlockedReason
 	}

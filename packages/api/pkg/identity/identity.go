@@ -32,6 +32,9 @@ type Team struct {
 	// resources. The REST API still serves its reads.
 	Blocked       bool
 	BlockedReason string
+	// RemoteCluster is set for a team whose sandboxes run in a remote
+	// cluster.
+	RemoteCluster bool
 }
 
 type User struct {
