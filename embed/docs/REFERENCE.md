@@ -195,11 +195,11 @@ instance's `.env`; the [GCP](../terraform/gcp/README.md#variables),
 
 ### Usage report
 
-From the release that adds the usage report, a new install sends E2B one small report a day: usage counts, the machine's size and the versions it runs. It names no person, team or sandbox, and carries none of your code, data or logs.
+From the release that adds the usage report, an install sends E2B one small report a day: usage counts, the machine's size and the versions it runs. It names no person, team or sandbox, and carries none of your code, data or logs.
 
-**Who sends.** A new install. An install that existed before that release sends nothing until it is turned on. Neither does one packaged under another distribution name, nor one whose choice could not be recorded before it was first ready. Wiping the install's data forgets the choice, and so does replacing a Terraform instance, which starts from an empty disk.
+**Who sends.** Every install of E2B's own package whose operator has not turned the report off: a new install, and an install upgraded to the release that adds the report, from its first start with that release. An upgraded install reports no day that began before that start, so its numbers begin with the next UTC day. An install packaged under another distribution name sends nothing until it is turned on. Wiping the install's data forgets the choice, and so does replacing a Terraform instance, which starts from an empty disk.
 
-**When.** The first report leaves no sooner than one hour after the install first starts, then one leaves a day. Each is one `POST` to `https://telemetry.e2b.dev/v1/events`: one attempt, 10 seconds at most, never retried. A host that cannot reach it works as before. The log of the `ready` container (`docker compose logs ready`, or `kubectl -n e2b logs e2b-0 -c ready`) shows a notice at every start and each report as sent.
+**When.** The first report leaves no sooner than one hour after the report is turned on, then one leaves a day. Each is one `POST` to `https://telemetry.e2b.dev/v1/events`: one attempt, 10 seconds at most, never retried. A host that cannot reach it works as before. The log of the `ready` container (`docker compose logs ready`, or `kubectl -n e2b logs e2b-0 -c ready`) shows a notice at every start and each report as sent.
 
 **What is sent.** One JSON document. Four fields say what kind of message it is: `specversion`, `type`, `source` and `id`, a random ID made for each report. The rest is under `data`, and every field of it is listed here:
 

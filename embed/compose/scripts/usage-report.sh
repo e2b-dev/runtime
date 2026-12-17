@@ -58,34 +58,44 @@ ur_off_command() {
 # `on` is written to the switch as off, so it holds once the setting is gone.
 # A switch that exists is otherwise left alone: a start-time `on` never lifts
 # a recorded off, only the on command does.
-# With no switch, an SDK file means the install has been ready with no choice
-# recorded: it ran before it had this script, or its first start with it could
-# not write the switch. It stays off, under a word of its own that tells it
-# from an operator's off. With no SDK file the install has not been ready
-# before, and is on when the setting is `on`, or is empty and the distribution
-# is `e2b`. Its on-since is the start of the current UTC day, so that this
-# first day is sent: no day that starts before on-since is.
+# With no switch, the install is on when the setting is `on`, or is empty and
+# the distribution is `e2b`: a next-due and a first-hour left behind are
+# removed first, so that the first hour starts again. Otherwise off is
+# recorded. The SDK file decides only from when an install that is turned on
+# this way reports: no day that starts before on-since is sent. With no SDK
+# file the install has not been ready before, and its on-since is the start of
+# the current UTC day, so that this first day is sent. An SDK file means the
+# install has been ready with no choice recorded: it ran before it had this
+# script, or its first start with it could not write the switch. Its on-since
+# is now, so it reports no day that began before this start.
 # A first verdict that cannot be recorded leaves no switch, which reads as
-# off. When a start-time off cannot be written and the switch reads on, the
-# switch is emptied when it can be, not removed: an empty switch reads as off
-# too, and an install with no switch is decided again at its next start. When
-# the switch can be neither written nor emptied, a line says that the install
-# is still on. The switch is emptied with `true >`, not `: >`: in bash's POSIX
-# mode a failed redirection on `:` ends the shell at once.
+# off. When a start-time off cannot be written, and no switch exists that
+# reads off, the switch is left empty, not missing: an empty switch reads as
+# off too, and an install with no switch is decided again at its next start.
+# When that fails too, a line says whether the install is still on, or is off
+# only while the setting says so. The switch is emptied with `true >`, not
+# `: >`: in bash's POSIX mode a failed redirection on `:` ends the shell at
+# once. The braces send that redirection's own error to /dev/null: a `2>`
+# written after it would come too late.
 # Every start then prints the notice when the install is on, and one line with
 # the on command when it is off. A command that fails while printing either is
 # passed over, so init returns 0 in every case.
 ur_init() {
-  local setting="${E2B_USAGE_REPORT:-}" now cmd
+  local setting="${E2B_USAGE_REPORT:-}" since cmd
   if [ -n "$setting" ] && [ "$setting" != on ]; then
-    ur_write switch off || [ "$(ur_switch)" = off ] || true > "$UR_STATE/switch" ||
-      ur_log "off could not be recorded and the switch could not be emptied: this install is still ON"
+    if ! ur_write switch off && ! { [ -e "$UR_STATE/switch" ] && [ "$(ur_switch)" = off ]; } &&
+      ! { true > "$UR_STATE/switch"; } 2>/dev/null; then
+      if [ "$(ur_switch)" = on ]; then
+        ur_log "off could not be recorded and the switch could not be emptied: this install is still ON"
+      else
+        ur_log "off could not be recorded: this install is off only while E2B_USAGE_REPORT says so"
+      fi
+    fi
   elif [ ! -e "$UR_STATE/switch" ]; then
-    if [ -e "$UR_SDK_ENV" ]; then
-      ur_write switch off-earlier-install
-    elif [ "$setting" = on ] || { [ -z "$setting" ] && [ "${E2B_USAGE_DISTRIBUTION:-}" = e2b ]; }; then
-      now="$(ur_now)"
-      ur_write on-since "$((now - now % 86400))" && ur_write switch on
+    if [ "$setting" = on ] || { [ -z "$setting" ] && [ "${E2B_USAGE_DISTRIBUTION:-}" = e2b ]; }; then
+      since="$(ur_now)"
+      if [ ! -e "$UR_SDK_ENV" ]; then since="$((since - since % 86400))"; fi
+      rm -f "$UR_STATE/next-due" "$UR_STATE/first-hour" && ur_write on-since "$since" && ur_write switch on
     else
       ur_write switch off
     fi
@@ -415,7 +425,9 @@ ur_post() {
 # The notice. Four lines say that a report goes out once a day, where it goes
 # and when the next one leaves, how to turn it off in place, and where every
 # field is explained. Then comes the document: this machine's values, an event
-# ID of its own and the current day so far.
+# ID of its own and the current day so far. That day is there only when
+# ur_days would carry it in a first report: a day that began before on-since
+# is never sent, so the document does not show it.
 # The four lines are printed first, and no step before them can fail. A
 # next-due that holds no number prints as the first minute of 1970: that time
 # has passed, and such a stamp counts as due. The document is left out when it
@@ -424,7 +436,7 @@ ur_post() {
 # When the stop mark names this report type and script version, the notice is
 # one line that says so and gives the on command.
 ur_notice() {
-  local cmd due day when="The first one leaves no sooner than one hour after this install first started."
+  local cmd due day when="The first one leaves no sooner than one hour after the report was turned on."
   cmd="$(ur_off_command)"
   if ur_stopped; then
     ur_log "STOPPED by E2B. This script version sends nothing. A newer release, or the on command, starts it again:  ${cmd% off} on"
@@ -439,7 +451,8 @@ ur_notice() {
   ur_log 'Every field is explained in the reference guide, section "Usage report".'
   ur_identity || return 0
   ur_machine
-  day="$(ur_day_json "$(ur_utc_day "$(ur_now)")" true 2>/dev/null)" || true
+  day="$(ur_days 1 | sed -n 's/ true$//p')"
+  if [ -n "$day" ]; then day="$(ur_day_json "$day" true 2>/dev/null)" || true; fi
   ur_document "$(ur_hex 16)" "[$day]" | jq . || true
 }
 

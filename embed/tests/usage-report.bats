@@ -49,21 +49,23 @@ EOF
   [ "$(cat "$UR_STATE/switch")" = on ]; [ "$(cat "$UR_STATE/on-since")" = "$DAY" ]
   [[ "$output" == *"docker compose exec ready bash /opt/e2b/scripts/usage-report.sh off"* ]]
 }
-@test "init: an SDK file with no report state is an install from before, and off under its own word" {
+@test "init: an install that was ready before it had this script is on too, from this moment" {
   echo x > "$UR_SDK_ENV"; run ur_init
-  [ "$(cat "$UR_STATE/switch")" = off-earlier-install ]; [ "$(ur_switch)" = off ]
-  [[ "$output" == *"usage-report.sh on"* ]]
+  [ "$(cat "$UR_STATE/switch")" = on ]; [ "$(cat "$UR_STATE/on-since")" = "$NOW" ]
+  [[ "$output" == *"docker compose exec ready bash /opt/e2b/scripts/usage-report.sh off"* ]]
+  [[ "$output" == *'"days": []'* ]]     # the notice's document holds no day: the current one began before the switch-on
+  [ -z "$(ur_days 1)" ]
 }
-@test "an install from before: a start-time on changes nothing, the on command turns it on, a start-time off records off" {
-  echo x > "$UR_SDK_ENV"; ur_init >/dev/null
-  E2B_USAGE_REPORT=on ur_init >/dev/null; [ "$(cat "$UR_STATE/switch")" = off-earlier-install ]
+@test "an install from before stays off when the setting says off at its first start with this script" {
+  echo x > "$UR_SDK_ENV"; E2B_USAGE_REPORT=off run ur_init; [ "$(cat "$UR_STATE/switch")" = off ]
+  [[ "$output" == *"docker compose exec ready bash /opt/e2b/scripts/usage-report.sh on"* ]]
+  ur_init >/dev/null; [ "$(ur_switch)" = off ]
+  E2B_USAGE_REPORT=on ur_init >/dev/null; [ "$(ur_switch)" = off ]
   ur_set on >/dev/null; [ "$(ur_switch)" = on ]; [ "$(cat "$UR_STATE/on-since")" = "$NOW" ]
-  rm -rf "$UR_STATE"; ur_init >/dev/null; E2B_USAGE_REPORT=off ur_init >/dev/null
-  [ "$(cat "$UR_STATE/switch")" = off ]
 }
 @test "init: a recorded choice survives later starts" {
   ur_init >/dev/null; echo x > "$UR_SDK_ENV"; ur_init >/dev/null
-  [ "$(ur_switch)" = on ]
+  [ "$(ur_switch)" = on ]; [ "$(cat "$UR_STATE/on-since")" = "$DAY" ]
 }
 @test "an off from the start-time setting holds after the setting is gone" {
   ur_init >/dev/null; E2B_USAGE_REPORT=off ur_init >/dev/null; ur_init >/dev/null
@@ -85,9 +87,12 @@ EOF
 @test "a distribution other than e2b starts off unless the setting says on" {
   E2B_USAGE_DISTRIBUTION=partner ur_init >/dev/null; [ "$(ur_switch)" = off ]
   rm -rf "$UR_STATE"; E2B_USAGE_DISTRIBUTION=partner E2B_USAGE_REPORT=on ur_init >/dev/null; [ "$(ur_switch)" = on ]
+  rm -rf "$UR_STATE"; echo x > "$UR_SDK_ENV"; E2B_USAGE_DISTRIBUTION=partner ur_init >/dev/null; [ "$(cat "$UR_STATE/switch")" = off ]
 }
 @test "a switch file that holds anything but on reads as off" {
   mkdir -p "$UR_STATE"; echo maybe > "$UR_STATE/switch"; [ "$(ur_switch)" = off ]
+  ur_init >/dev/null; [ "$(ur_switch)" = off ]
+  E2B_USAGE_REPORT=on ur_init >/dev/null; [ "$(ur_switch)" = off ]
 }
 @test "the script version is three numbers with dots" {
   [[ "$UR_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -95,13 +100,14 @@ EOF
 @test "no switch file reads as off" {
   [ "$(ur_switch)" = off ]
 }
-@test "the off command records off on an install from before" {
-  echo x > "$UR_SDK_ENV"; ur_init >/dev/null; ur_set off >/dev/null
-  [ "$(cat "$UR_STATE/switch")" = off ]
-}
 @test "the on command starts the first hour again" {
   ur_init >/dev/null; ur_set off >/dev/null; ur_write first-hour "a 1"; ur_set on >/dev/null
   [ ! -e "$UR_STATE/first-hour" ]
+}
+@test "a first verdict of on starts the first hour again" {
+  echo x > "$UR_SDK_ENV"; ur_write next-due 1; ur_write first-hour "$BOOT 0"; UP=3600     # a schedule left behind, each file due at once
+  ur_init >/dev/null; [ "$(ur_switch)" = on ]
+  run ur_due; [ "$status" -ne 0 ]
 }
 @test "a start-time setting that is neither empty nor on is an off" {
   ur_init >/dev/null; E2B_USAGE_REPORT=false ur_init >/dev/null
@@ -118,6 +124,19 @@ EOF
   unset -f mv
   [ "$status" -eq 1 ]; [ "$(ur_switch)" = off ]; [ -e "$UR_STATE/switch" ]
   run ls "$UR_STATE"; [[ "$output" != *switch.* ]]
+}
+@test "a start-time off that cannot be written on an install with no switch is not forgotten" {
+  echo x > "$UR_SDK_ENV"; mv() { return 1; }
+  E2B_USAGE_REPORT=off ur_init >/dev/null; [ -e "$UR_STATE/switch" ]; [ "$(ur_switch)" = off ]
+  unset -f mv
+  ur_init >/dev/null; [ "$(ur_switch)" = off ]
+  E2B_USAGE_REPORT=on ur_init >/dev/null; [ "$(ur_switch)" = off ]
+}
+@test "a start-time off with a state folder that cannot be made says so, prints no shell error and returns 0" {
+  echo x > "$UR_SDK_ENV"; echo x > "$BATS_TEST_TMPDIR/file"; UR_STATE="$BATS_TEST_TMPDIR/file/state"     # no folder can be made under a file
+  E2B_USAGE_REPORT=off run ur_init
+  [ "$status" -eq 0 ]; [[ "$output" != *"usage-report.sh: line "* ]]     # the shell's own error for a failed redirection names the script and a line
+  [[ "$output" == *"usage-report: off could not be recorded: this install is off only while E2B_USAGE_REPORT says so"* ]]
 }
 @test "as a process: init, off, on and a wrong word" {
   run env -u UR_NO_MAIN bash compose/scripts/usage-report.sh init
@@ -201,7 +220,7 @@ EOF
   [ "$(ur_days 0 | tr '\n' ' ')" = "2026-11-26 false 2026-11-27 false 2026-11-28 false 2026-11-29 false 2026-12-01 false " ]
 }
 @test "no day that began before the switch-on is carried" {
-  echo x > "$UR_SDK_ENV"; ur_init >/dev/null; ur_set on >/dev/null     # switched on at noon, 2 December
+  echo x > "$UR_SDK_ENV"; ur_init >/dev/null     # switched on at noon, 2 December
   [ -z "$(ur_days 1)" ]
   NOW=$((NOW + 2 * 86400)); [ "$(ur_days 0)" = "2026-12-03 false" ]
 }
@@ -217,7 +236,7 @@ EOF
   NOW=$((NOW + 777600)); [ "$(ur_days 0)" = "2026-12-10 false" ]     # nine days on: the first day that starts after it
 }
 @test "a clock that runs behind for a while brings back no day from before the switch-on" {
-  echo x > "$UR_SDK_ENV"; ur_init >/dev/null; ur_set on >/dev/null     # switched on at noon, 2 December
+  echo x > "$UR_SDK_ENV"; ur_init >/dev/null     # switched on at noon, 2 December
   on="$NOW"; NOW=$((NOW - 400 * 86400)); [ -z "$(ur_days 0)" ]
   NOW=$((on + 86400)); [ -z "$(ur_days 0)" ]; [ "$(cat "$UR_STATE/on-since")" = "$on" ]
 }
@@ -388,7 +407,8 @@ first_report() { ur_init >/dev/null; ur_due || true; UP=$((UP + 3600)); }
   E2B_USAGE_SHAPE=kubernetes run ur_notice
   [[ "$output" == *"kubectl -n e2b exec e2b-0 -c ready -- bash /opt/e2b/scripts/usage-report.sh off"* ]]
   [[ "$output" == *'"type": "dev.e2b.embed.usage_report"'* ]]; [[ "$output" == *"https://telemetry.e2b.dev/v1/events"* ]]
-  [[ "$output" == *"no sooner than one hour after this install first started"* ]]
+  [[ "$output" == *"no sooner than one hour after the report was turned on"* ]]
+  [[ "$output" == *'"day": "2026-12-02"'* ]]     # a new install sends its first day, so the document holds it
   ur_stamp; run ur_notice
   [[ "$output" == *"The next one leaves at 2026-12-03 12:0"* ]]; [[ "$output" != *"no sooner than one hour"* ]]
 }
