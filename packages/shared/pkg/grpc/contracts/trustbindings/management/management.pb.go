@@ -22,6 +22,57 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type CheckOutcome int32
+
+const (
+	CheckOutcome_CHECK_OUTCOME_UNSPECIFIED CheckOutcome = 0
+	// A binding matched; an exchange of a valid token with these claims
+	// succeeds.
+	CheckOutcome_CHECK_OUTCOME_MATCHED CheckOutcome = 1
+	// The project has no binding for the token's issuer.
+	CheckOutcome_CHECK_OUTCOME_UNKNOWN_ISSUER CheckOutcome = 2
+	// The project has bindings for the issuer, and none matched.
+	CheckOutcome_CHECK_OUTCOME_NO_MATCH CheckOutcome = 3
+)
+
+// Enum value maps for CheckOutcome.
+var (
+	CheckOutcome_name = map[int32]string{
+		0: "CHECK_OUTCOME_UNSPECIFIED",
+		1: "CHECK_OUTCOME_MATCHED",
+		2: "CHECK_OUTCOME_UNKNOWN_ISSUER",
+		3: "CHECK_OUTCOME_NO_MATCH",
+	}
+	CheckOutcome_value = map[string]int32{
+		"CHECK_OUTCOME_UNSPECIFIED":    0,
+		"CHECK_OUTCOME_MATCHED":        1,
+		"CHECK_OUTCOME_UNKNOWN_ISSUER": 2,
+		"CHECK_OUTCOME_NO_MATCH":       3,
+	}
+)
+
+func (x CheckOutcome) Enum() *CheckOutcome {
+	p := new(CheckOutcome)
+	*p = x
+	return p
+}
+
+func (x CheckOutcome) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (CheckOutcome) Descriptor() protoreflect.EnumDescriptor {
+	return file_e2b_trustbindings_management_v1_management_proto_enumTypes[0].Descriptor()
+}
+
+func (CheckOutcome) Type() protoreflect.EnumType {
+	return &file_e2b_trustbindings_management_v1_management_proto_enumTypes[0]
+}
+
+func (x CheckOutcome) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
 type TrustBinding struct {
 	state                protoimpl.MessageState `protogen:"opaque.v1"`
 	xxx_hidden_BindingId string                 `protobuf:"bytes,1,opt,name=binding_id,json=bindingId"`
@@ -458,10 +509,10 @@ func (b0 CreateTrustBindingResponse_builder) Build() *CreateTrustBindingResponse
 }
 
 type DeleteTrustBindingRequest struct {
-	state                protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_ProjectId string                 `protobuf:"bytes,1,opt,name=project_id,json=projectId"`
-	xxx_hidden_UserId    string                 `protobuf:"bytes,2,opt,name=user_id,json=userId"`
-	xxx_hidden_BindingId string                 `protobuf:"bytes,3,opt,name=binding_id,json=bindingId"`
+	state                protoimpl.MessageState            `protogen:"opaque.v1"`
+	xxx_hidden_ProjectId string                            `protobuf:"bytes,1,opt,name=project_id,json=projectId"`
+	xxx_hidden_Actor     isDeleteTrustBindingRequest_Actor `protobuf_oneof:"actor"`
+	xxx_hidden_BindingId string                            `protobuf:"bytes,3,opt,name=binding_id,json=bindingId"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -500,7 +551,18 @@ func (x *DeleteTrustBindingRequest) GetProjectId() string {
 
 func (x *DeleteTrustBindingRequest) GetUserId() string {
 	if x != nil {
-		return x.xxx_hidden_UserId
+		if x, ok := x.xxx_hidden_Actor.(*deleteTrustBindingRequest_UserId); ok {
+			return x.UserId
+		}
+	}
+	return ""
+}
+
+func (x *DeleteTrustBindingRequest) GetStaff() string {
+	if x != nil {
+		if x, ok := x.xxx_hidden_Actor.(*deleteTrustBindingRequest_Staff); ok {
+			return x.Staff
+		}
 	}
 	return ""
 }
@@ -517,18 +579,88 @@ func (x *DeleteTrustBindingRequest) SetProjectId(v string) {
 }
 
 func (x *DeleteTrustBindingRequest) SetUserId(v string) {
-	x.xxx_hidden_UserId = v
+	x.xxx_hidden_Actor = &deleteTrustBindingRequest_UserId{v}
+}
+
+func (x *DeleteTrustBindingRequest) SetStaff(v string) {
+	x.xxx_hidden_Actor = &deleteTrustBindingRequest_Staff{v}
 }
 
 func (x *DeleteTrustBindingRequest) SetBindingId(v string) {
 	x.xxx_hidden_BindingId = v
 }
 
+func (x *DeleteTrustBindingRequest) HasActor() bool {
+	if x == nil {
+		return false
+	}
+	return x.xxx_hidden_Actor != nil
+}
+
+func (x *DeleteTrustBindingRequest) HasUserId() bool {
+	if x == nil {
+		return false
+	}
+	_, ok := x.xxx_hidden_Actor.(*deleteTrustBindingRequest_UserId)
+	return ok
+}
+
+func (x *DeleteTrustBindingRequest) HasStaff() bool {
+	if x == nil {
+		return false
+	}
+	_, ok := x.xxx_hidden_Actor.(*deleteTrustBindingRequest_Staff)
+	return ok
+}
+
+func (x *DeleteTrustBindingRequest) ClearActor() {
+	x.xxx_hidden_Actor = nil
+}
+
+func (x *DeleteTrustBindingRequest) ClearUserId() {
+	if _, ok := x.xxx_hidden_Actor.(*deleteTrustBindingRequest_UserId); ok {
+		x.xxx_hidden_Actor = nil
+	}
+}
+
+func (x *DeleteTrustBindingRequest) ClearStaff() {
+	if _, ok := x.xxx_hidden_Actor.(*deleteTrustBindingRequest_Staff); ok {
+		x.xxx_hidden_Actor = nil
+	}
+}
+
+const DeleteTrustBindingRequest_Actor_not_set_case case_DeleteTrustBindingRequest_Actor = 0
+const DeleteTrustBindingRequest_UserId_case case_DeleteTrustBindingRequest_Actor = 2
+const DeleteTrustBindingRequest_Staff_case case_DeleteTrustBindingRequest_Actor = 4
+
+func (x *DeleteTrustBindingRequest) WhichActor() case_DeleteTrustBindingRequest_Actor {
+	if x == nil {
+		return DeleteTrustBindingRequest_Actor_not_set_case
+	}
+	switch x.xxx_hidden_Actor.(type) {
+	case *deleteTrustBindingRequest_UserId:
+		return DeleteTrustBindingRequest_UserId_case
+	case *deleteTrustBindingRequest_Staff:
+		return DeleteTrustBindingRequest_Staff_case
+	default:
+		return DeleteTrustBindingRequest_Actor_not_set_case
+	}
+}
+
 type DeleteTrustBindingRequest_builder struct {
 	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
 
 	ProjectId string
-	UserId    string
+	// Who deleted the binding, for the audit record.
+
+	// Fields of oneof xxx_hidden_Actor:
+	// A project member.
+	UserId *string
+	// A staff caller. Its administrative credential names no staff member,
+	// so this names the route it came through; the staff tool records the
+	// person.
+	Staff *string
+	// -- end of xxx_hidden_Actor
 	BindingId string
 }
 
@@ -537,10 +669,45 @@ func (b0 DeleteTrustBindingRequest_builder) Build() *DeleteTrustBindingRequest {
 	b, x := &b0, m0
 	_, _ = b, x
 	x.xxx_hidden_ProjectId = b.ProjectId
-	x.xxx_hidden_UserId = b.UserId
+	if b.UserId != nil {
+		x.xxx_hidden_Actor = &deleteTrustBindingRequest_UserId{*b.UserId}
+	}
+	if b.Staff != nil {
+		x.xxx_hidden_Actor = &deleteTrustBindingRequest_Staff{*b.Staff}
+	}
 	x.xxx_hidden_BindingId = b.BindingId
 	return m0
 }
+
+type case_DeleteTrustBindingRequest_Actor protoreflect.FieldNumber
+
+func (x case_DeleteTrustBindingRequest_Actor) String() string {
+	md := file_e2b_trustbindings_management_v1_management_proto_msgTypes[5].Descriptor()
+	if x == 0 {
+		return "not set"
+	}
+	return protoimpl.X.MessageFieldStringOf(md, protoreflect.FieldNumber(x))
+}
+
+type isDeleteTrustBindingRequest_Actor interface {
+	isDeleteTrustBindingRequest_Actor()
+}
+
+type deleteTrustBindingRequest_UserId struct {
+	// A project member.
+	UserId string `protobuf:"bytes,2,opt,name=user_id,json=userId,oneof"`
+}
+
+type deleteTrustBindingRequest_Staff struct {
+	// A staff caller. Its administrative credential names no staff member,
+	// so this names the route it came through; the staff tool records the
+	// person.
+	Staff string `protobuf:"bytes,4,opt,name=staff,oneof"`
+}
+
+func (*deleteTrustBindingRequest_UserId) isDeleteTrustBindingRequest_Actor() {}
+
+func (*deleteTrustBindingRequest_Staff) isDeleteTrustBindingRequest_Actor() {}
 
 type DeleteTrustBindingResponse struct {
 	state         protoimpl.MessageState `protogen:"opaque.v1"`
@@ -585,6 +752,465 @@ func (b0 DeleteTrustBindingResponse_builder) Build() *DeleteTrustBindingResponse
 	return m0
 }
 
+type CheckTrustClaimsRequest struct {
+	state                protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_ProjectId string                 `protobuf:"bytes,1,opt,name=project_id,json=projectId"`
+	xxx_hidden_Claims    map[string]string      `protobuf:"bytes,2,rep,name=claims" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *CheckTrustClaimsRequest) Reset() {
+	*x = CheckTrustClaimsRequest{}
+	mi := &file_e2b_trustbindings_management_v1_management_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CheckTrustClaimsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CheckTrustClaimsRequest) ProtoMessage() {}
+
+func (x *CheckTrustClaimsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_trustbindings_management_v1_management_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+func (x *CheckTrustClaimsRequest) GetProjectId() string {
+	if x != nil {
+		return x.xxx_hidden_ProjectId
+	}
+	return ""
+}
+
+func (x *CheckTrustClaimsRequest) GetClaims() map[string]string {
+	if x != nil {
+		return x.xxx_hidden_Claims
+	}
+	return nil
+}
+
+func (x *CheckTrustClaimsRequest) SetProjectId(v string) {
+	x.xxx_hidden_ProjectId = v
+}
+
+func (x *CheckTrustClaimsRequest) SetClaims(v map[string]string) {
+	x.xxx_hidden_Claims = v
+}
+
+type CheckTrustClaimsRequest_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+	ProjectId string
+	// The token's top-level string claims. Must include iss; other claims the
+	// service does not match on are ignored.
+	Claims map[string]string
+}
+
+func (b0 CheckTrustClaimsRequest_builder) Build() *CheckTrustClaimsRequest {
+	m0 := &CheckTrustClaimsRequest{}
+	b, x := &b0, m0
+	_, _ = b, x
+	x.xxx_hidden_ProjectId = b.ProjectId
+	x.xxx_hidden_Claims = b.Claims
+	return m0
+}
+
+type ClaimMismatch struct {
+	state                  protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_Claim       string                 `protobuf:"bytes,1,opt,name=claim"`
+	xxx_hidden_Expected    string                 `protobuf:"bytes,2,opt,name=expected"`
+	xxx_hidden_Actual      *string                `protobuf:"bytes,3,opt,name=actual"`
+	XXX_raceDetectHookData protoimpl.RaceDetectHookData
+	XXX_presence           [1]uint32
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
+}
+
+func (x *ClaimMismatch) Reset() {
+	*x = ClaimMismatch{}
+	mi := &file_e2b_trustbindings_management_v1_management_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClaimMismatch) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClaimMismatch) ProtoMessage() {}
+
+func (x *ClaimMismatch) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_trustbindings_management_v1_management_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+func (x *ClaimMismatch) GetClaim() string {
+	if x != nil {
+		return x.xxx_hidden_Claim
+	}
+	return ""
+}
+
+func (x *ClaimMismatch) GetExpected() string {
+	if x != nil {
+		return x.xxx_hidden_Expected
+	}
+	return ""
+}
+
+func (x *ClaimMismatch) GetActual() string {
+	if x != nil {
+		if x.xxx_hidden_Actual != nil {
+			return *x.xxx_hidden_Actual
+		}
+		return ""
+	}
+	return ""
+}
+
+func (x *ClaimMismatch) SetClaim(v string) {
+	x.xxx_hidden_Claim = v
+}
+
+func (x *ClaimMismatch) SetExpected(v string) {
+	x.xxx_hidden_Expected = v
+}
+
+func (x *ClaimMismatch) SetActual(v string) {
+	x.xxx_hidden_Actual = &v
+	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 2, 3)
+}
+
+func (x *ClaimMismatch) HasActual() bool {
+	if x == nil {
+		return false
+	}
+	return protoimpl.X.Present(&(x.XXX_presence[0]), 2)
+}
+
+func (x *ClaimMismatch) ClearActual() {
+	protoimpl.X.ClearPresent(&(x.XXX_presence[0]), 2)
+	x.xxx_hidden_Actual = nil
+}
+
+type ClaimMismatch_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+	Claim    string
+	Expected string
+	// Omitted when the claims do not carry this claim.
+	Actual *string
+}
+
+func (b0 ClaimMismatch_builder) Build() *ClaimMismatch {
+	m0 := &ClaimMismatch{}
+	b, x := &b0, m0
+	_, _ = b, x
+	x.xxx_hidden_Claim = b.Claim
+	x.xxx_hidden_Expected = b.Expected
+	if b.Actual != nil {
+		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 2, 3)
+		x.xxx_hidden_Actual = b.Actual
+	}
+	return m0
+}
+
+type CheckCandidate struct {
+	state                 protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_BindingId  string                 `protobuf:"bytes,1,opt,name=binding_id,json=bindingId"`
+	xxx_hidden_Mismatches *[]*ClaimMismatch      `protobuf:"bytes,2,rep,name=mismatches"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
+}
+
+func (x *CheckCandidate) Reset() {
+	*x = CheckCandidate{}
+	mi := &file_e2b_trustbindings_management_v1_management_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CheckCandidate) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CheckCandidate) ProtoMessage() {}
+
+func (x *CheckCandidate) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_trustbindings_management_v1_management_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+func (x *CheckCandidate) GetBindingId() string {
+	if x != nil {
+		return x.xxx_hidden_BindingId
+	}
+	return ""
+}
+
+func (x *CheckCandidate) GetMismatches() []*ClaimMismatch {
+	if x != nil {
+		if x.xxx_hidden_Mismatches != nil {
+			return *x.xxx_hidden_Mismatches
+		}
+	}
+	return nil
+}
+
+func (x *CheckCandidate) SetBindingId(v string) {
+	x.xxx_hidden_BindingId = v
+}
+
+func (x *CheckCandidate) SetMismatches(v []*ClaimMismatch) {
+	x.xxx_hidden_Mismatches = &v
+}
+
+type CheckCandidate_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+	BindingId  string
+	Mismatches []*ClaimMismatch
+}
+
+func (b0 CheckCandidate_builder) Build() *CheckCandidate {
+	m0 := &CheckCandidate{}
+	b, x := &b0, m0
+	_, _ = b, x
+	x.xxx_hidden_BindingId = b.BindingId
+	x.xxx_hidden_Mismatches = &b.Mismatches
+	return m0
+}
+
+type CheckTrustClaimsResponse struct {
+	state                       protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_Outcome          CheckOutcome           `protobuf:"varint,1,opt,name=outcome,enum=e2b.trustbindings.management.v1.CheckOutcome"`
+	xxx_hidden_MatchedBindingId string                 `protobuf:"bytes,2,opt,name=matched_binding_id,json=matchedBindingId"`
+	xxx_hidden_Candidates       *[]*CheckCandidate     `protobuf:"bytes,3,rep,name=candidates"`
+	unknownFields               protoimpl.UnknownFields
+	sizeCache                   protoimpl.SizeCache
+}
+
+func (x *CheckTrustClaimsResponse) Reset() {
+	*x = CheckTrustClaimsResponse{}
+	mi := &file_e2b_trustbindings_management_v1_management_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CheckTrustClaimsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CheckTrustClaimsResponse) ProtoMessage() {}
+
+func (x *CheckTrustClaimsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_trustbindings_management_v1_management_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+func (x *CheckTrustClaimsResponse) GetOutcome() CheckOutcome {
+	if x != nil {
+		return x.xxx_hidden_Outcome
+	}
+	return CheckOutcome_CHECK_OUTCOME_UNSPECIFIED
+}
+
+func (x *CheckTrustClaimsResponse) GetMatchedBindingId() string {
+	if x != nil {
+		return x.xxx_hidden_MatchedBindingId
+	}
+	return ""
+}
+
+func (x *CheckTrustClaimsResponse) GetCandidates() []*CheckCandidate {
+	if x != nil {
+		if x.xxx_hidden_Candidates != nil {
+			return *x.xxx_hidden_Candidates
+		}
+	}
+	return nil
+}
+
+func (x *CheckTrustClaimsResponse) SetOutcome(v CheckOutcome) {
+	x.xxx_hidden_Outcome = v
+}
+
+func (x *CheckTrustClaimsResponse) SetMatchedBindingId(v string) {
+	x.xxx_hidden_MatchedBindingId = v
+}
+
+func (x *CheckTrustClaimsResponse) SetCandidates(v []*CheckCandidate) {
+	x.xxx_hidden_Candidates = &v
+}
+
+type CheckTrustClaimsResponse_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+	Outcome CheckOutcome
+	// Set when the outcome is MATCHED.
+	MatchedBindingId string
+	// Set when the outcome is NO_MATCH: one entry for each binding with the
+	// claims' issuer, in the order an exchange tries them.
+	Candidates []*CheckCandidate
+}
+
+func (b0 CheckTrustClaimsResponse_builder) Build() *CheckTrustClaimsResponse {
+	m0 := &CheckTrustClaimsResponse{}
+	b, x := &b0, m0
+	_, _ = b, x
+	x.xxx_hidden_Outcome = b.Outcome
+	x.xxx_hidden_MatchedBindingId = b.MatchedBindingId
+	x.xxx_hidden_Candidates = &b.Candidates
+	return m0
+}
+
+type DeleteProjectTrustBindingsRequest struct {
+	state                protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_ProjectId string                 `protobuf:"bytes,1,opt,name=project_id,json=projectId"`
+	xxx_hidden_Job       string                 `protobuf:"bytes,2,opt,name=job"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *DeleteProjectTrustBindingsRequest) Reset() {
+	*x = DeleteProjectTrustBindingsRequest{}
+	mi := &file_e2b_trustbindings_management_v1_management_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteProjectTrustBindingsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteProjectTrustBindingsRequest) ProtoMessage() {}
+
+func (x *DeleteProjectTrustBindingsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_trustbindings_management_v1_management_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+func (x *DeleteProjectTrustBindingsRequest) GetProjectId() string {
+	if x != nil {
+		return x.xxx_hidden_ProjectId
+	}
+	return ""
+}
+
+func (x *DeleteProjectTrustBindingsRequest) GetJob() string {
+	if x != nil {
+		return x.xxx_hidden_Job
+	}
+	return ""
+}
+
+func (x *DeleteProjectTrustBindingsRequest) SetProjectId(v string) {
+	x.xxx_hidden_ProjectId = v
+}
+
+func (x *DeleteProjectTrustBindingsRequest) SetJob(v string) {
+	x.xxx_hidden_Job = v
+}
+
+type DeleteProjectTrustBindingsRequest_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+	ProjectId string
+	// The lifecycle job that asked, such as project-delete or
+	// project-workspace-move, for the audit record.
+	Job string
+}
+
+func (b0 DeleteProjectTrustBindingsRequest_builder) Build() *DeleteProjectTrustBindingsRequest {
+	m0 := &DeleteProjectTrustBindingsRequest{}
+	b, x := &b0, m0
+	_, _ = b, x
+	x.xxx_hidden_ProjectId = b.ProjectId
+	x.xxx_hidden_Job = b.Job
+	return m0
+}
+
+type DeleteProjectTrustBindingsResponse struct {
+	state         protoimpl.MessageState `protogen:"opaque.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteProjectTrustBindingsResponse) Reset() {
+	*x = DeleteProjectTrustBindingsResponse{}
+	mi := &file_e2b_trustbindings_management_v1_management_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteProjectTrustBindingsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteProjectTrustBindingsResponse) ProtoMessage() {}
+
+func (x *DeleteProjectTrustBindingsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_trustbindings_management_v1_management_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+type DeleteProjectTrustBindingsResponse_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+}
+
+func (b0 DeleteProjectTrustBindingsResponse_builder) Build() *DeleteProjectTrustBindingsResponse {
+	m0 := &DeleteProjectTrustBindingsResponse{}
+	b, x := &b0, m0
+	_, _ = b, x
+	return m0
+}
+
 var File_e2b_trustbindings_management_v1_management_proto protoreflect.FileDescriptor
 
 const file_e2b_trustbindings_management_v1_management_proto_rawDesc = "" +
@@ -620,49 +1246,104 @@ const file_e2b_trustbindings_management_v1_management_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"e\n" +
 	"\x1aCreateTrustBindingResponse\x12G\n" +
-	"\abinding\x18\x01 \x01(\v2-.e2b.trustbindings.management.v1.TrustBindingR\abinding\"\xad\x01\n" +
+	"\abinding\x18\x01 \x01(\v2-.e2b.trustbindings.management.v1.TrustBindingR\abinding\"\xf6\x01\n" +
 	"\x19DeleteTrustBindingRequest\x12'\n" +
 	"\n" +
-	"project_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\tprojectId\x12!\n" +
-	"\auser_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x06userId\x12D\n" +
+	"project_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\tprojectId\x12#\n" +
+	"\auser_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x00R\x06userId\x125\n" +
+	"\x05staff\x18\x04 \x01(\tB\x1d\xbaH\x1ar\x182\x16^[a-z][a-z0-9-]{0,63}$H\x00R\x05staff\x12D\n" +
 	"\n" +
-	"binding_id\x18\x03 \x01(\tB%\xbaH\"r 2\x17^[A-Za-z0-9._-]{1,128}$Z\x01.Z\x02..R\tbindingId\"\x1c\n" +
-	"\x1aDeleteTrustBindingResponse2\xcc\x03\n" +
+	"binding_id\x18\x03 \x01(\tB%\xbaH\"r 2\x17^[A-Za-z0-9._-]{1,128}$Z\x01.Z\x02..R\tbindingIdB\x0e\n" +
+	"\x05actor\x12\x05\xbaH\x02\b\x01\"\x1c\n" +
+	"\x1aDeleteTrustBindingResponse\"\xd1\x02\n" +
+	"\x17CheckTrustClaimsRequest\x12'\n" +
+	"\n" +
+	"project_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\tprojectId\x12\xd1\x01\n" +
+	"\x06claims\x18\x02 \x03(\v2D.e2b.trustbindings.management.v1.CheckTrustClaimsRequest.ClaimsEntryBs\xbaHp\xba\x01W\n" +
+	"\x13claims.iss_required\x12\x1cmust include a non-empty iss\x1a\"'iss' in this && this['iss'] != ''\x9a\x01\x13\b\x01\x10\x10\"\x06r\x04\x10\x01\x18@*\x05r\x03\x18\x80\x10R\x06claims\x1a9\n" +
+	"\vClaimsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"`\n" +
+	"\rClaimMismatch\x12\x14\n" +
+	"\x05claim\x18\x01 \x01(\tR\x05claim\x12\x1a\n" +
+	"\bexpected\x18\x02 \x01(\tR\bexpected\x12\x1d\n" +
+	"\x06actual\x18\x03 \x01(\tB\x05\xaa\x01\x02\b\x01R\x06actual\"\x7f\n" +
+	"\x0eCheckCandidate\x12\x1d\n" +
+	"\n" +
+	"binding_id\x18\x01 \x01(\tR\tbindingId\x12N\n" +
+	"\n" +
+	"mismatches\x18\x02 \x03(\v2..e2b.trustbindings.management.v1.ClaimMismatchR\n" +
+	"mismatches\"\xe2\x01\n" +
+	"\x18CheckTrustClaimsResponse\x12G\n" +
+	"\aoutcome\x18\x01 \x01(\x0e2-.e2b.trustbindings.management.v1.CheckOutcomeR\aoutcome\x12,\n" +
+	"\x12matched_binding_id\x18\x02 \x01(\tR\x10matchedBindingId\x12O\n" +
+	"\n" +
+	"candidates\x18\x03 \x03(\v2/.e2b.trustbindings.management.v1.CheckCandidateR\n" +
+	"candidates\"}\n" +
+	"!DeleteProjectTrustBindingsRequest\x12'\n" +
+	"\n" +
+	"project_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\tprojectId\x12/\n" +
+	"\x03job\x18\x02 \x01(\tB\x1d\xbaH\x1ar\x182\x16^[a-z][a-z0-9-]{0,63}$R\x03job\"$\n" +
+	"\"DeleteProjectTrustBindingsResponse*\x86\x01\n" +
+	"\fCheckOutcome\x12\x1d\n" +
+	"\x19CHECK_OUTCOME_UNSPECIFIED\x10\x00\x12\x19\n" +
+	"\x15CHECK_OUTCOME_MATCHED\x10\x01\x12 \n" +
+	"\x1cCHECK_OUTCOME_UNKNOWN_ISSUER\x10\x02\x12\x1a\n" +
+	"\x16CHECK_OUTCOME_NO_MATCH\x10\x032\xfe\x05\n" +
 	"\x1dTrustBindingManagementService\x12\x8a\x01\n" +
 	"\x11ListTrustBindings\x129.e2b.trustbindings.management.v1.ListTrustBindingsRequest\x1a:.e2b.trustbindings.management.v1.ListTrustBindingsResponse\x12\x8d\x01\n" +
 	"\x12CreateTrustBinding\x12:.e2b.trustbindings.management.v1.CreateTrustBindingRequest\x1a;.e2b.trustbindings.management.v1.CreateTrustBindingResponse\x12\x8d\x01\n" +
-	"\x12DeleteTrustBinding\x12:.e2b.trustbindings.management.v1.DeleteTrustBindingRequest\x1a;.e2b.trustbindings.management.v1.DeleteTrustBindingResponseB\x05\x92\x03\x02\b\x02b\beditionsp\xe9\a"
+	"\x12DeleteTrustBinding\x12:.e2b.trustbindings.management.v1.DeleteTrustBindingRequest\x1a;.e2b.trustbindings.management.v1.DeleteTrustBindingResponse\x12\x87\x01\n" +
+	"\x10CheckTrustClaims\x128.e2b.trustbindings.management.v1.CheckTrustClaimsRequest\x1a9.e2b.trustbindings.management.v1.CheckTrustClaimsResponse\x12\xa5\x01\n" +
+	"\x1aDeleteProjectTrustBindings\x12B.e2b.trustbindings.management.v1.DeleteProjectTrustBindingsRequest\x1aC.e2b.trustbindings.management.v1.DeleteProjectTrustBindingsResponseB\x05\x92\x03\x02\b\x02b\beditionsp\xe9\a"
 
-var file_e2b_trustbindings_management_v1_management_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_e2b_trustbindings_management_v1_management_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_e2b_trustbindings_management_v1_management_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_e2b_trustbindings_management_v1_management_proto_goTypes = []any{
-	(*TrustBinding)(nil),               // 0: e2b.trustbindings.management.v1.TrustBinding
-	(*ListTrustBindingsRequest)(nil),   // 1: e2b.trustbindings.management.v1.ListTrustBindingsRequest
-	(*ListTrustBindingsResponse)(nil),  // 2: e2b.trustbindings.management.v1.ListTrustBindingsResponse
-	(*CreateTrustBindingRequest)(nil),  // 3: e2b.trustbindings.management.v1.CreateTrustBindingRequest
-	(*CreateTrustBindingResponse)(nil), // 4: e2b.trustbindings.management.v1.CreateTrustBindingResponse
-	(*DeleteTrustBindingRequest)(nil),  // 5: e2b.trustbindings.management.v1.DeleteTrustBindingRequest
-	(*DeleteTrustBindingResponse)(nil), // 6: e2b.trustbindings.management.v1.DeleteTrustBindingResponse
-	nil,                                // 7: e2b.trustbindings.management.v1.TrustBinding.ClaimsEntry
-	nil,                                // 8: e2b.trustbindings.management.v1.CreateTrustBindingRequest.ClaimsEntry
-	(*timestamppb.Timestamp)(nil),      // 9: google.protobuf.Timestamp
+	(CheckOutcome)(0),                          // 0: e2b.trustbindings.management.v1.CheckOutcome
+	(*TrustBinding)(nil),                       // 1: e2b.trustbindings.management.v1.TrustBinding
+	(*ListTrustBindingsRequest)(nil),           // 2: e2b.trustbindings.management.v1.ListTrustBindingsRequest
+	(*ListTrustBindingsResponse)(nil),          // 3: e2b.trustbindings.management.v1.ListTrustBindingsResponse
+	(*CreateTrustBindingRequest)(nil),          // 4: e2b.trustbindings.management.v1.CreateTrustBindingRequest
+	(*CreateTrustBindingResponse)(nil),         // 5: e2b.trustbindings.management.v1.CreateTrustBindingResponse
+	(*DeleteTrustBindingRequest)(nil),          // 6: e2b.trustbindings.management.v1.DeleteTrustBindingRequest
+	(*DeleteTrustBindingResponse)(nil),         // 7: e2b.trustbindings.management.v1.DeleteTrustBindingResponse
+	(*CheckTrustClaimsRequest)(nil),            // 8: e2b.trustbindings.management.v1.CheckTrustClaimsRequest
+	(*ClaimMismatch)(nil),                      // 9: e2b.trustbindings.management.v1.ClaimMismatch
+	(*CheckCandidate)(nil),                     // 10: e2b.trustbindings.management.v1.CheckCandidate
+	(*CheckTrustClaimsResponse)(nil),           // 11: e2b.trustbindings.management.v1.CheckTrustClaimsResponse
+	(*DeleteProjectTrustBindingsRequest)(nil),  // 12: e2b.trustbindings.management.v1.DeleteProjectTrustBindingsRequest
+	(*DeleteProjectTrustBindingsResponse)(nil), // 13: e2b.trustbindings.management.v1.DeleteProjectTrustBindingsResponse
+	nil,                           // 14: e2b.trustbindings.management.v1.TrustBinding.ClaimsEntry
+	nil,                           // 15: e2b.trustbindings.management.v1.CreateTrustBindingRequest.ClaimsEntry
+	nil,                           // 16: e2b.trustbindings.management.v1.CheckTrustClaimsRequest.ClaimsEntry
+	(*timestamppb.Timestamp)(nil), // 17: google.protobuf.Timestamp
 }
 var file_e2b_trustbindings_management_v1_management_proto_depIdxs = []int32{
-	7, // 0: e2b.trustbindings.management.v1.TrustBinding.claims:type_name -> e2b.trustbindings.management.v1.TrustBinding.ClaimsEntry
-	9, // 1: e2b.trustbindings.management.v1.TrustBinding.created_at:type_name -> google.protobuf.Timestamp
-	0, // 2: e2b.trustbindings.management.v1.ListTrustBindingsResponse.bindings:type_name -> e2b.trustbindings.management.v1.TrustBinding
-	8, // 3: e2b.trustbindings.management.v1.CreateTrustBindingRequest.claims:type_name -> e2b.trustbindings.management.v1.CreateTrustBindingRequest.ClaimsEntry
-	0, // 4: e2b.trustbindings.management.v1.CreateTrustBindingResponse.binding:type_name -> e2b.trustbindings.management.v1.TrustBinding
-	1, // 5: e2b.trustbindings.management.v1.TrustBindingManagementService.ListTrustBindings:input_type -> e2b.trustbindings.management.v1.ListTrustBindingsRequest
-	3, // 6: e2b.trustbindings.management.v1.TrustBindingManagementService.CreateTrustBinding:input_type -> e2b.trustbindings.management.v1.CreateTrustBindingRequest
-	5, // 7: e2b.trustbindings.management.v1.TrustBindingManagementService.DeleteTrustBinding:input_type -> e2b.trustbindings.management.v1.DeleteTrustBindingRequest
-	2, // 8: e2b.trustbindings.management.v1.TrustBindingManagementService.ListTrustBindings:output_type -> e2b.trustbindings.management.v1.ListTrustBindingsResponse
-	4, // 9: e2b.trustbindings.management.v1.TrustBindingManagementService.CreateTrustBinding:output_type -> e2b.trustbindings.management.v1.CreateTrustBindingResponse
-	6, // 10: e2b.trustbindings.management.v1.TrustBindingManagementService.DeleteTrustBinding:output_type -> e2b.trustbindings.management.v1.DeleteTrustBindingResponse
-	8, // [8:11] is the sub-list for method output_type
-	5, // [5:8] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	14, // 0: e2b.trustbindings.management.v1.TrustBinding.claims:type_name -> e2b.trustbindings.management.v1.TrustBinding.ClaimsEntry
+	17, // 1: e2b.trustbindings.management.v1.TrustBinding.created_at:type_name -> google.protobuf.Timestamp
+	1,  // 2: e2b.trustbindings.management.v1.ListTrustBindingsResponse.bindings:type_name -> e2b.trustbindings.management.v1.TrustBinding
+	15, // 3: e2b.trustbindings.management.v1.CreateTrustBindingRequest.claims:type_name -> e2b.trustbindings.management.v1.CreateTrustBindingRequest.ClaimsEntry
+	1,  // 4: e2b.trustbindings.management.v1.CreateTrustBindingResponse.binding:type_name -> e2b.trustbindings.management.v1.TrustBinding
+	16, // 5: e2b.trustbindings.management.v1.CheckTrustClaimsRequest.claims:type_name -> e2b.trustbindings.management.v1.CheckTrustClaimsRequest.ClaimsEntry
+	9,  // 6: e2b.trustbindings.management.v1.CheckCandidate.mismatches:type_name -> e2b.trustbindings.management.v1.ClaimMismatch
+	0,  // 7: e2b.trustbindings.management.v1.CheckTrustClaimsResponse.outcome:type_name -> e2b.trustbindings.management.v1.CheckOutcome
+	10, // 8: e2b.trustbindings.management.v1.CheckTrustClaimsResponse.candidates:type_name -> e2b.trustbindings.management.v1.CheckCandidate
+	2,  // 9: e2b.trustbindings.management.v1.TrustBindingManagementService.ListTrustBindings:input_type -> e2b.trustbindings.management.v1.ListTrustBindingsRequest
+	4,  // 10: e2b.trustbindings.management.v1.TrustBindingManagementService.CreateTrustBinding:input_type -> e2b.trustbindings.management.v1.CreateTrustBindingRequest
+	6,  // 11: e2b.trustbindings.management.v1.TrustBindingManagementService.DeleteTrustBinding:input_type -> e2b.trustbindings.management.v1.DeleteTrustBindingRequest
+	8,  // 12: e2b.trustbindings.management.v1.TrustBindingManagementService.CheckTrustClaims:input_type -> e2b.trustbindings.management.v1.CheckTrustClaimsRequest
+	12, // 13: e2b.trustbindings.management.v1.TrustBindingManagementService.DeleteProjectTrustBindings:input_type -> e2b.trustbindings.management.v1.DeleteProjectTrustBindingsRequest
+	3,  // 14: e2b.trustbindings.management.v1.TrustBindingManagementService.ListTrustBindings:output_type -> e2b.trustbindings.management.v1.ListTrustBindingsResponse
+	5,  // 15: e2b.trustbindings.management.v1.TrustBindingManagementService.CreateTrustBinding:output_type -> e2b.trustbindings.management.v1.CreateTrustBindingResponse
+	7,  // 16: e2b.trustbindings.management.v1.TrustBindingManagementService.DeleteTrustBinding:output_type -> e2b.trustbindings.management.v1.DeleteTrustBindingResponse
+	11, // 17: e2b.trustbindings.management.v1.TrustBindingManagementService.CheckTrustClaims:output_type -> e2b.trustbindings.management.v1.CheckTrustClaimsResponse
+	13, // 18: e2b.trustbindings.management.v1.TrustBindingManagementService.DeleteProjectTrustBindings:output_type -> e2b.trustbindings.management.v1.DeleteProjectTrustBindingsResponse
+	14, // [14:19] is the sub-list for method output_type
+	9,  // [9:14] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_e2b_trustbindings_management_v1_management_proto_init() }
@@ -670,18 +1351,23 @@ func file_e2b_trustbindings_management_v1_management_proto_init() {
 	if File_e2b_trustbindings_management_v1_management_proto != nil {
 		return
 	}
+	file_e2b_trustbindings_management_v1_management_proto_msgTypes[5].OneofWrappers = []any{
+		(*deleteTrustBindingRequest_UserId)(nil),
+		(*deleteTrustBindingRequest_Staff)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_e2b_trustbindings_management_v1_management_proto_rawDesc), len(file_e2b_trustbindings_management_v1_management_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   9,
+			NumEnums:      1,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_e2b_trustbindings_management_v1_management_proto_goTypes,
 		DependencyIndexes: file_e2b_trustbindings_management_v1_management_proto_depIdxs,
+		EnumInfos:         file_e2b_trustbindings_management_v1_management_proto_enumTypes,
 		MessageInfos:      file_e2b_trustbindings_management_v1_management_proto_msgTypes,
 	}.Build()
 	File_e2b_trustbindings_management_v1_management_proto = out.File

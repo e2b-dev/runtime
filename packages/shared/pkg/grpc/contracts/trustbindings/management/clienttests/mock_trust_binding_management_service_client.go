@@ -48,6 +48,89 @@ func (_m *MockTrustBindingManagementServiceClient) EXPECT() *MockTrustBindingMan
 	return &MockTrustBindingManagementServiceClient_Expecter{mock: &_m.Mock}
 }
 
+// CheckTrustClaims provides a mock function for the type MockTrustBindingManagementServiceClient
+func (_mock *MockTrustBindingManagementServiceClient) CheckTrustClaims(ctx context.Context, in *management.CheckTrustClaimsRequest, opts ...grpc.CallOption) (*management.CheckTrustClaimsResponse, error) {
+	var tmpRet mock.Arguments
+	if len(opts) > 0 {
+		tmpRet = _mock.Called(ctx, in, opts)
+	} else {
+		tmpRet = _mock.Called(ctx, in)
+	}
+	ret := tmpRet
+
+	if len(ret) == 0 {
+		panic("no return value specified for CheckTrustClaims")
+	}
+
+	var r0 *management.CheckTrustClaimsResponse
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, *management.CheckTrustClaimsRequest, ...grpc.CallOption) (*management.CheckTrustClaimsResponse, error)); ok {
+		return returnFunc(ctx, in, opts...)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, *management.CheckTrustClaimsRequest, ...grpc.CallOption) *management.CheckTrustClaimsResponse); ok {
+		r0 = returnFunc(ctx, in, opts...)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*management.CheckTrustClaimsResponse)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, *management.CheckTrustClaimsRequest, ...grpc.CallOption) error); ok {
+		r1 = returnFunc(ctx, in, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockTrustBindingManagementServiceClient_CheckTrustClaims_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CheckTrustClaims'
+type MockTrustBindingManagementServiceClient_CheckTrustClaims_Call struct {
+	*mock.Call
+}
+
+// CheckTrustClaims is a helper method to define mock.On call
+//   - ctx context.Context
+//   - in *management.CheckTrustClaimsRequest
+//   - opts ...grpc.CallOption
+func (_e *MockTrustBindingManagementServiceClient_Expecter) CheckTrustClaims(ctx any, in any, opts ...any) *MockTrustBindingManagementServiceClient_CheckTrustClaims_Call {
+	return &MockTrustBindingManagementServiceClient_CheckTrustClaims_Call{Call: _e.mock.On("CheckTrustClaims",
+		append([]any{ctx, in}, opts...)...)}
+}
+
+func (_c *MockTrustBindingManagementServiceClient_CheckTrustClaims_Call) Run(run func(ctx context.Context, in *management.CheckTrustClaimsRequest, opts ...grpc.CallOption)) *MockTrustBindingManagementServiceClient_CheckTrustClaims_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 *management.CheckTrustClaimsRequest
+		if args[1] != nil {
+			arg1 = args[1].(*management.CheckTrustClaimsRequest)
+		}
+		var arg2 []grpc.CallOption
+		var variadicArgs []grpc.CallOption
+		if len(args) > 2 {
+			variadicArgs = args[2].([]grpc.CallOption)
+		}
+		arg2 = variadicArgs
+		run(
+			arg0,
+			arg1,
+			arg2...,
+		)
+	})
+	return _c
+}
+
+func (_c *MockTrustBindingManagementServiceClient_CheckTrustClaims_Call) Return(checkTrustClaimsResponse *management.CheckTrustClaimsResponse, err error) *MockTrustBindingManagementServiceClient_CheckTrustClaims_Call {
+	_c.Call.Return(checkTrustClaimsResponse, err)
+	return _c
+}
+
+func (_c *MockTrustBindingManagementServiceClient_CheckTrustClaims_Call) RunAndReturn(run func(ctx context.Context, in *management.CheckTrustClaimsRequest, opts ...grpc.CallOption) (*management.CheckTrustClaimsResponse, error)) *MockTrustBindingManagementServiceClient_CheckTrustClaims_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // CreateTrustBinding provides a mock function for the type MockTrustBindingManagementServiceClient
 func (_mock *MockTrustBindingManagementServiceClient) CreateTrustBinding(ctx context.Context, in *management.CreateTrustBindingRequest, opts ...grpc.CallOption) (*management.CreateTrustBindingResponse, error) {
 	var tmpRet mock.Arguments
@@ -127,6 +210,89 @@ func (_c *MockTrustBindingManagementServiceClient_CreateTrustBinding_Call) Retur
 }
 
 func (_c *MockTrustBindingManagementServiceClient_CreateTrustBinding_Call) RunAndReturn(run func(ctx context.Context, in *management.CreateTrustBindingRequest, opts ...grpc.CallOption) (*management.CreateTrustBindingResponse, error)) *MockTrustBindingManagementServiceClient_CreateTrustBinding_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DeleteProjectTrustBindings provides a mock function for the type MockTrustBindingManagementServiceClient
+func (_mock *MockTrustBindingManagementServiceClient) DeleteProjectTrustBindings(ctx context.Context, in *management.DeleteProjectTrustBindingsRequest, opts ...grpc.CallOption) (*management.DeleteProjectTrustBindingsResponse, error) {
+	var tmpRet mock.Arguments
+	if len(opts) > 0 {
+		tmpRet = _mock.Called(ctx, in, opts)
+	} else {
+		tmpRet = _mock.Called(ctx, in)
+	}
+	ret := tmpRet
+
+	if len(ret) == 0 {
+		panic("no return value specified for DeleteProjectTrustBindings")
+	}
+
+	var r0 *management.DeleteProjectTrustBindingsResponse
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, *management.DeleteProjectTrustBindingsRequest, ...grpc.CallOption) (*management.DeleteProjectTrustBindingsResponse, error)); ok {
+		return returnFunc(ctx, in, opts...)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, *management.DeleteProjectTrustBindingsRequest, ...grpc.CallOption) *management.DeleteProjectTrustBindingsResponse); ok {
+		r0 = returnFunc(ctx, in, opts...)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*management.DeleteProjectTrustBindingsResponse)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, *management.DeleteProjectTrustBindingsRequest, ...grpc.CallOption) error); ok {
+		r1 = returnFunc(ctx, in, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockTrustBindingManagementServiceClient_DeleteProjectTrustBindings_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DeleteProjectTrustBindings'
+type MockTrustBindingManagementServiceClient_DeleteProjectTrustBindings_Call struct {
+	*mock.Call
+}
+
+// DeleteProjectTrustBindings is a helper method to define mock.On call
+//   - ctx context.Context
+//   - in *management.DeleteProjectTrustBindingsRequest
+//   - opts ...grpc.CallOption
+func (_e *MockTrustBindingManagementServiceClient_Expecter) DeleteProjectTrustBindings(ctx any, in any, opts ...any) *MockTrustBindingManagementServiceClient_DeleteProjectTrustBindings_Call {
+	return &MockTrustBindingManagementServiceClient_DeleteProjectTrustBindings_Call{Call: _e.mock.On("DeleteProjectTrustBindings",
+		append([]any{ctx, in}, opts...)...)}
+}
+
+func (_c *MockTrustBindingManagementServiceClient_DeleteProjectTrustBindings_Call) Run(run func(ctx context.Context, in *management.DeleteProjectTrustBindingsRequest, opts ...grpc.CallOption)) *MockTrustBindingManagementServiceClient_DeleteProjectTrustBindings_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 *management.DeleteProjectTrustBindingsRequest
+		if args[1] != nil {
+			arg1 = args[1].(*management.DeleteProjectTrustBindingsRequest)
+		}
+		var arg2 []grpc.CallOption
+		var variadicArgs []grpc.CallOption
+		if len(args) > 2 {
+			variadicArgs = args[2].([]grpc.CallOption)
+		}
+		arg2 = variadicArgs
+		run(
+			arg0,
+			arg1,
+			arg2...,
+		)
+	})
+	return _c
+}
+
+func (_c *MockTrustBindingManagementServiceClient_DeleteProjectTrustBindings_Call) Return(deleteProjectTrustBindingsResponse *management.DeleteProjectTrustBindingsResponse, err error) *MockTrustBindingManagementServiceClient_DeleteProjectTrustBindings_Call {
+	_c.Call.Return(deleteProjectTrustBindingsResponse, err)
+	return _c
+}
+
+func (_c *MockTrustBindingManagementServiceClient_DeleteProjectTrustBindings_Call) RunAndReturn(run func(ctx context.Context, in *management.DeleteProjectTrustBindingsRequest, opts ...grpc.CallOption) (*management.DeleteProjectTrustBindingsResponse, error)) *MockTrustBindingManagementServiceClient_DeleteProjectTrustBindings_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -19,9 +19,11 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	TrustBindingManagementService_ListTrustBindings_FullMethodName  = "/e2b.trustbindings.management.v1.TrustBindingManagementService/ListTrustBindings"
-	TrustBindingManagementService_CreateTrustBinding_FullMethodName = "/e2b.trustbindings.management.v1.TrustBindingManagementService/CreateTrustBinding"
-	TrustBindingManagementService_DeleteTrustBinding_FullMethodName = "/e2b.trustbindings.management.v1.TrustBindingManagementService/DeleteTrustBinding"
+	TrustBindingManagementService_ListTrustBindings_FullMethodName          = "/e2b.trustbindings.management.v1.TrustBindingManagementService/ListTrustBindings"
+	TrustBindingManagementService_CreateTrustBinding_FullMethodName         = "/e2b.trustbindings.management.v1.TrustBindingManagementService/CreateTrustBinding"
+	TrustBindingManagementService_DeleteTrustBinding_FullMethodName         = "/e2b.trustbindings.management.v1.TrustBindingManagementService/DeleteTrustBinding"
+	TrustBindingManagementService_CheckTrustClaims_FullMethodName           = "/e2b.trustbindings.management.v1.TrustBindingManagementService/CheckTrustClaims"
+	TrustBindingManagementService_DeleteProjectTrustBindings_FullMethodName = "/e2b.trustbindings.management.v1.TrustBindingManagementService/DeleteProjectTrustBindings"
 )
 
 // TrustBindingManagementServiceClient is the client API for TrustBindingManagementService service.
@@ -29,12 +31,24 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
 // Only the regional API may call this service. It authenticates the member
-// and supplies the project and user IDs. The service validates the rule.
+// or staff caller and supplies the project and the actor. Reaching this
+// service is the access-control boundary: a caller that can connect can act
+// for any project it names. The service validates the rule.
 type TrustBindingManagementServiceClient interface {
 	ListTrustBindings(ctx context.Context, in *ListTrustBindingsRequest, opts ...grpc.CallOption) (*ListTrustBindingsResponse, error)
+	// Only a project member adds a binding. Returns FailedPrecondition while
+	// keyless access is off for the project, InvalidArgument when the binding
+	// breaks its provider's rules, and AlreadyExists for a duplicate.
 	CreateTrustBinding(ctx context.Context, in *CreateTrustBindingRequest, opts ...grpc.CallOption) (*CreateTrustBindingResponse, error)
 	// Returns NotFound if the binding does not exist in this project.
 	DeleteTrustBinding(ctx context.Context, in *DeleteTrustBindingRequest, opts ...grpc.CallOption) (*DeleteTrustBindingResponse, error)
+	// Checks a token's claims against the project's bindings the way an
+	// exchange does, and says which binding matched or which claims differ. The
+	// caller sends claims only, never a token, and nothing is verified.
+	CheckTrustClaims(ctx context.Context, in *CheckTrustClaimsRequest, opts ...grpc.CallOption) (*CheckTrustClaimsResponse, error)
+	// Deletes every binding of the project, when the project is deleted or
+	// moves to another workspace. Repeated calls are safe.
+	DeleteProjectTrustBindings(ctx context.Context, in *DeleteProjectTrustBindingsRequest, opts ...grpc.CallOption) (*DeleteProjectTrustBindingsResponse, error)
 }
 
 type trustBindingManagementServiceClient struct {
@@ -75,17 +89,49 @@ func (c *trustBindingManagementServiceClient) DeleteTrustBinding(ctx context.Con
 	return out, nil
 }
 
+func (c *trustBindingManagementServiceClient) CheckTrustClaims(ctx context.Context, in *CheckTrustClaimsRequest, opts ...grpc.CallOption) (*CheckTrustClaimsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CheckTrustClaimsResponse)
+	err := c.cc.Invoke(ctx, TrustBindingManagementService_CheckTrustClaims_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *trustBindingManagementServiceClient) DeleteProjectTrustBindings(ctx context.Context, in *DeleteProjectTrustBindingsRequest, opts ...grpc.CallOption) (*DeleteProjectTrustBindingsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteProjectTrustBindingsResponse)
+	err := c.cc.Invoke(ctx, TrustBindingManagementService_DeleteProjectTrustBindings_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // TrustBindingManagementServiceServer is the server API for TrustBindingManagementService service.
 // All implementations must embed UnimplementedTrustBindingManagementServiceServer
 // for forward compatibility.
 //
 // Only the regional API may call this service. It authenticates the member
-// and supplies the project and user IDs. The service validates the rule.
+// or staff caller and supplies the project and the actor. Reaching this
+// service is the access-control boundary: a caller that can connect can act
+// for any project it names. The service validates the rule.
 type TrustBindingManagementServiceServer interface {
 	ListTrustBindings(context.Context, *ListTrustBindingsRequest) (*ListTrustBindingsResponse, error)
+	// Only a project member adds a binding. Returns FailedPrecondition while
+	// keyless access is off for the project, InvalidArgument when the binding
+	// breaks its provider's rules, and AlreadyExists for a duplicate.
 	CreateTrustBinding(context.Context, *CreateTrustBindingRequest) (*CreateTrustBindingResponse, error)
 	// Returns NotFound if the binding does not exist in this project.
 	DeleteTrustBinding(context.Context, *DeleteTrustBindingRequest) (*DeleteTrustBindingResponse, error)
+	// Checks a token's claims against the project's bindings the way an
+	// exchange does, and says which binding matched or which claims differ. The
+	// caller sends claims only, never a token, and nothing is verified.
+	CheckTrustClaims(context.Context, *CheckTrustClaimsRequest) (*CheckTrustClaimsResponse, error)
+	// Deletes every binding of the project, when the project is deleted or
+	// moves to another workspace. Repeated calls are safe.
+	DeleteProjectTrustBindings(context.Context, *DeleteProjectTrustBindingsRequest) (*DeleteProjectTrustBindingsResponse, error)
 	mustEmbedUnimplementedTrustBindingManagementServiceServer()
 }
 
@@ -104,6 +150,12 @@ func (UnimplementedTrustBindingManagementServiceServer) CreateTrustBinding(conte
 }
 func (UnimplementedTrustBindingManagementServiceServer) DeleteTrustBinding(context.Context, *DeleteTrustBindingRequest) (*DeleteTrustBindingResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteTrustBinding not implemented")
+}
+func (UnimplementedTrustBindingManagementServiceServer) CheckTrustClaims(context.Context, *CheckTrustClaimsRequest) (*CheckTrustClaimsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CheckTrustClaims not implemented")
+}
+func (UnimplementedTrustBindingManagementServiceServer) DeleteProjectTrustBindings(context.Context, *DeleteProjectTrustBindingsRequest) (*DeleteProjectTrustBindingsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteProjectTrustBindings not implemented")
 }
 func (UnimplementedTrustBindingManagementServiceServer) mustEmbedUnimplementedTrustBindingManagementServiceServer() {
 }
@@ -181,6 +233,42 @@ func _TrustBindingManagementService_DeleteTrustBinding_Handler(srv interface{}, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TrustBindingManagementService_CheckTrustClaims_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CheckTrustClaimsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TrustBindingManagementServiceServer).CheckTrustClaims(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TrustBindingManagementService_CheckTrustClaims_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TrustBindingManagementServiceServer).CheckTrustClaims(ctx, req.(*CheckTrustClaimsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _TrustBindingManagementService_DeleteProjectTrustBindings_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteProjectTrustBindingsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TrustBindingManagementServiceServer).DeleteProjectTrustBindings(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TrustBindingManagementService_DeleteProjectTrustBindings_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TrustBindingManagementServiceServer).DeleteProjectTrustBindings(ctx, req.(*DeleteProjectTrustBindingsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // TrustBindingManagementService_ServiceDesc is the grpc.ServiceDesc for TrustBindingManagementService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -199,6 +287,14 @@ var TrustBindingManagementService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteTrustBinding",
 			Handler:    _TrustBindingManagementService_DeleteTrustBinding_Handler,
+		},
+		{
+			MethodName: "CheckTrustClaims",
+			Handler:    _TrustBindingManagementService_CheckTrustClaims_Handler,
+		},
+		{
+			MethodName: "DeleteProjectTrustBindings",
+			Handler:    _TrustBindingManagementService_DeleteProjectTrustBindings_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
