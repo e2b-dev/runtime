@@ -358,16 +358,6 @@ func snapshotEnvdUnresponsive(build queries.EnvBuild) bool {
 	return build.EnvdUnresponsive != nil && *build.EnvdUnresponsive
 }
 
-// envdUnresponsiveAtPause is the API's optional field for the mark: set only
-// when it is true, so a running sandbox and an ordinary snapshot omit it.
-func envdUnresponsiveAtPause(mark *bool) *api.EnvdUnresponsiveAtPause {
-	if mark == nil || !*mark {
-		return nil
-	}
-
-	return new(true)
-}
-
 // demandsFilesystemBoot reports whether the request explicitly demands a cold
 // boot that an in-flight start might not honor: memory:false on a snapshot not
 // already filesystem-only (an fs-only snapshot cold-boots on any start, so a

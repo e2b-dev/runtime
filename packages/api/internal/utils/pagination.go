@@ -118,6 +118,12 @@ func (p *Pagination[T]) CursorID() string {
 	return p.cursor.ID
 }
 
+// CursorAfter returns the token that continues the list after the item with
+// timestamp and id.
+func (p *Pagination[T]) CursorAfter(timestamp time.Time, id string) string {
+	return generateCursor(timestamp, id, p.config.Order)
+}
+
 // setNextToken sets the next token from the last item in the results
 func (p *Pagination[T]) setNextToken(timestamp time.Time, id string) {
 	cursor := generateCursor(timestamp, id, p.config.Order)
@@ -159,17 +165,20 @@ func (p *Pagination[T]) ProcessResultsWithHeader(c *gin.Context, results []T, ge
 	return trimmed
 }
 
-// ProcessResultsWithHeaderContinuing is ProcessResultsWithHeader for results whose source
-// stopped early at continueAfter: when they do not fill the page, the next token still
-// continues after that position, so the short page does not end pagination.
-func (p *Pagination[T]) ProcessResultsWithHeaderContinuing(c *gin.Context, results []T, getTimestampAndID func(T) (time.Time, string), continueAfter *Cursor) []T {
+// ProcessResultsContinuing is processResults for results whose source stopped early at
+// continueAfter: when they do not fill the page, the next token still continues after
+// that position, so the short page does not end pagination. It returns the page and
+// the next token, empty when the list ends.
+func (p *Pagination[T]) ProcessResultsContinuing(results []T, getTimestampAndID func(T) (time.Time, string), continueAfter *Cursor) ([]T, string) {
 	trimmed := p.processResults(results, getTimestampAndID)
 	if p.nextToken == nil && continueAfter != nil {
 		p.setNextToken(continueAfter.Time, continueAfter.ID)
 	}
-	p.setHeader(c)
+	if p.nextToken == nil {
+		return trimmed, ""
+	}
 
-	return trimmed
+	return trimmed, *p.nextToken
 }
 
 // setHeader sets the X-Next-Token header if there are more results

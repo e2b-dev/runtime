@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/e2b-dev/infra/packages/api/internal/api"
 	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
@@ -35,19 +37,27 @@ const (
 //
 // telemetryMessage labels the critical error reported for an unexpected failure.
 func (a *APIStore) resolveTemplateFilter(c *gin.Context, identifier, teamSlug, telemetryMessage string) (string, templateFilterOutcome) {
-	ctx := c.Request.Context()
+	templateID, outcome, apiErr := a.resolveTemplateFilterID(c.Request.Context(), identifier, teamSlug, telemetryMessage)
+	if apiErr != nil {
+		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
+	}
 
+	return templateID, outcome
+}
+
+// resolveTemplateFilterID is resolveTemplateFilter that returns the error response
+// with templateFilterFailed instead of writing it.
+func (a *APIStore) resolveTemplateFilterID(ctx context.Context, identifier, teamSlug, telemetryMessage string) (string, templateFilterOutcome, *api.APIError) {
 	aliasInfo, err := a.templateCache.ResolveAlias(ctx, identifier, teamSlug)
 	switch {
 	case err == nil:
-		return aliasInfo.TemplateID, templateFilterResolved
+		return aliasInfo.TemplateID, templateFilterResolved, nil
 	case errors.Is(err, templatecache.ErrTemplateNotFound):
-		return "", templateFilterNoMatch
+		return "", templateFilterNoMatch, nil
 	default:
 		apiErr := templatecache.ErrorToAPIError(err, identifier)
-		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
 		telemetry.ReportCriticalError(ctx, telemetryMessage, apiErr.Err)
 
-		return "", templateFilterFailed
+		return "", templateFilterFailed, apiErr
 	}
 }

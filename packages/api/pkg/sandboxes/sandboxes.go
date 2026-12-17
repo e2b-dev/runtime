@@ -3,7 +3,7 @@
 // has verified that it may act for the team: the lifecycle checks no team
 // permissions, except that, as the REST API does, it refuses a banned or
 // blocked team for create, its template check, resume, extend and pause, and
-// serves it for kill and get.
+// serves it for kill, get and list.
 package sandboxes
 
 import (
@@ -34,6 +34,8 @@ type Service interface {
 	// network rules' transforms from a member who may only read. sandboxID
 	// may end in a client ID suffix, as the REST path takes it.
 	Get(ctx context.Context, teamID uuid.UUID, sandboxID string) (Sandbox, error)
+	// List answers the page the REST API's GET /v2/sandboxes answers.
+	List(ctx context.Context, teamID uuid.UUID, req ListRequest) (ListPage, error)
 	Kill(ctx context.Context, teamID uuid.UUID, sandboxID string) error
 	Pause(ctx context.Context, teamID uuid.UUID, sandboxID string) error
 	// Resume resumes a paused sandbox; a zero timeout is the REST default.
@@ -229,6 +231,40 @@ const (
 	StateRunning State = "running"
 	StatePaused  State = "paused"
 )
+
+// ListRequest is the query of GET /v2/sandboxes.
+type ListRequest struct {
+	// States are the states to list. Empty lists running and paused sandboxes.
+	States []State
+	// Metadata keeps the sandboxes whose metadata has every key with its
+	// value. Empty sets no filter.
+	Metadata map[string]string
+	// Ascending lists the oldest sandboxes first instead of the newest.
+	Ascending bool
+	// StartedAfter keeps the sandboxes started at or after it. Zero keeps all.
+	StartedAfter time.Time
+	// Template keeps the sandboxes of a template ID or alias. Nil keeps all.
+	Template *string
+	// Limit is the page size, capped at 100. Zero is 100.
+	Limit int32
+	// PageToken is the previous page's NextPageToken. Empty is the first page.
+	PageToken string
+}
+
+// ListPage is a page of listed sandboxes. A listed sandbox carries only what
+// GET /v2/sandboxes answers: no tokens, domain, network, lifecycle or size
+// limits, and its Pause has no Mode.
+type ListPage struct {
+	Sandboxes []Sandbox
+	// NextPageToken continues the list. Empty on the last page.
+	NextPageToken string
+	// PageTokens[i] continues the list after Sandboxes[i], for a caller that
+	// answers only the first i+1 sandboxes.
+	PageTokens []string
+	// TotalRunning counts the running sandboxes the filters match, across all
+	// pages. Nil when running sandboxes are not listed.
+	TotalRunning *int
+}
 
 // Template is the template a create would start.
 type Template struct {

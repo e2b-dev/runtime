@@ -12,7 +12,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/e2b-dev/infra/packages/api/internal/api"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -20,9 +20,9 @@ const (
 	MaxSandboxID = "zzzzzzzzzzzzzzzzzzzz"
 )
 
-// PaginatedSandbox extends the api.ListedSandbox with a timestamp to use for pagination
+// PaginatedSandbox extends a listed sandbox with a timestamp to use for pagination
 type PaginatedSandbox struct {
-	api.ListedSandbox
+	sandboxes.Sandbox
 
 	PaginationTimestamp time.Time `json:"-"`
 }
@@ -193,7 +193,7 @@ func FilterSandboxesOnMetadata(sandboxes []PaginatedSandbox, metadata *map[strin
 
 		matchesAll := true
 		for key, value := range *metadata {
-			if metadataValue, ok := (*sbx.Metadata)[key]; !ok || metadataValue != value {
+			if metadataValue, ok := sbx.Metadata[key]; !ok || metadataValue != value {
 				matchesAll = false
 
 				break

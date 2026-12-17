@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -129,6 +132,67 @@ func (s SandboxesService) Get(ctx context.Context, teamID uuid.UUID, sandboxID s
 	sbx.TrafficAccessToken = trafficAccessToken
 
 	return sbx, nil
+}
+
+func (s SandboxesService) List(ctx context.Context, teamID uuid.UUID, req sandboxes.ListRequest) (sandboxes.ListPage, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, team, apiErr := s.loadTeam(ctx, teamID)
+	if apiErr != nil {
+		return sandboxes.ListPage{}, asError(ctx, apiErr)
+	}
+	page, apiErr := s.store.listSandboxes(ctx, team, mapListParams(req))
+	if apiErr != nil {
+		return sandboxes.ListPage{}, asError(ctx, apiErr)
+	}
+
+	return page, nil
+}
+
+// mapListParams maps a list request to the REST query it stands for.
+func mapListParams(req sandboxes.ListRequest) api.GetV2SandboxesParams {
+	params := api.GetV2SandboxesParams{
+		Metadata: encodeMetadataFilter(req.Metadata),
+		Template: req.Template,
+	}
+	if len(req.States) > 0 {
+		states := make([]api.SandboxState, 0, len(req.States))
+		for _, state := range req.States {
+			states = append(states, api.SandboxState(state))
+		}
+		params.State = &states
+	}
+	if req.Ascending {
+		params.Order = new(api.Asc)
+	}
+	if !req.StartedAfter.IsZero() {
+		params.StartedAfter = new(req.StartedAfter)
+	}
+	if req.Limit > 0 {
+		params.Limit = new(req.Limit)
+	}
+	if req.PageToken != "" {
+		params.NextToken = new(req.PageToken)
+	}
+
+	return params
+}
+
+// encodeMetadataFilter encodes a metadata filter as the REST metadata
+// parameter that utils.ParseMetadata decodes to it. The parser unescapes the
+// whole value before it splits the pairs and unescapes each key and value
+// again, so each key and value is escaped twice. Nil for an empty filter.
+func encodeMetadataFilter(metadata map[string]string) *string {
+	if len(metadata) == 0 {
+		return nil
+	}
+	pairs := make([]string, 0, len(metadata))
+	for key, value := range metadata {
+		pairs = append(pairs, url.QueryEscape(url.QueryEscape(key))+"="+url.QueryEscape(url.QueryEscape(value)))
+	}
+	slices.Sort(pairs)
+
+	return new(strings.Join(pairs, "&"))
 }
 
 func (s SandboxesService) Kill(ctx context.Context, teamID uuid.UUID, sandboxID string) error {

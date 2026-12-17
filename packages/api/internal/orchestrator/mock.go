@@ -32,6 +32,17 @@ func NewTestOrchestratorWithStore(store *sandbox.Store, nodes ...*nodemanager.No
 	return o
 }
 
+// NewTestOrchestratorForLists is NewTestOrchestratorWithStore that can also
+// list a team's sandboxes, reading the list flags from flags.
+func NewTestOrchestratorForLists(store *sandbox.Store, flags *featureflags.Client) *Orchestrator {
+	o := NewTestOrchestratorWithStore(store)
+	o.featureFlagsClient = flags
+	o.listReadsCounter = noop.Int64Counter{}
+	o.listAgeHistogram = noop.Int64Histogram{}
+
+	return o
+}
+
 // NewTestOrchestratorWithNode holds the given sandbox store and one ready
 // local test node, for handler tests that start sandboxes through the
 // orchestrator's create.

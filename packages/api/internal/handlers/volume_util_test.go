@@ -257,7 +257,7 @@ func TestExecuteOnNodes(t *testing.T) {
 	}
 }
 
-func TestConvertFromDBMountsToAPIMounts(t *testing.T) {
+func TestMapDBMountsToVolumeMounts(t *testing.T) {
 	t.Parallel()
 
 	t.Run("converts valid mounts", func(t *testing.T) {
@@ -268,7 +268,7 @@ func TestConvertFromDBMountsToAPIMounts(t *testing.T) {
 			{Name: "v2", Path: "/mnt/data2"},
 		}
 
-		res := convertFromDBMountsToAPIMounts(mounts)
+		res := mapDBMountsToVolumeMounts(mounts)
 		require.NotNil(t, res)
 		assert.Len(t, *res, 2)
 		assert.Equal(t, "v1", (*res)[0].Name)
@@ -286,7 +286,7 @@ func TestConvertFromDBMountsToAPIMounts(t *testing.T) {
 			{Name: "v2", Path: "/mnt/data2"},
 		}
 
-		res := convertFromDBMountsToAPIMounts(mounts)
+		res := mapDBMountsToVolumeMounts(mounts)
 		require.NotNil(t, res)
 		assert.Len(t, *res, 2)
 		assert.Equal(t, "v1", (*res)[0].Name)
@@ -296,7 +296,7 @@ func TestConvertFromDBMountsToAPIMounts(t *testing.T) {
 	t.Run("empty input returns non-nil pointer to empty slice", func(t *testing.T) {
 		t.Parallel()
 
-		res := convertFromDBMountsToAPIMounts(nil)
+		res := mapDBMountsToVolumeMounts(nil)
 		require.NotNil(t, res)
 		assert.Empty(t, *res)
 	})
