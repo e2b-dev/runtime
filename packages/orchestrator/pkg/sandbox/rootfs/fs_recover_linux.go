@@ -282,10 +282,10 @@ func classifyE2fsckResult(runErr error, rcOut []byte, timedOut bool, journal jou
 			// tooling).
 			return RecoverOutcomeFailed, RecoverReasonKilled, fmt.Errorf("%w: recovery unit signalled: %w", ErrRecoveryFailed, runErr)
 		case isLaunchFailure(runErr):
-			// systemd-run exited with a real, non-signal, non-zero code: it could not
-			// START the unit (a completed script exits 0 via the trailing printf; a
-			// signalled one is caught above), so e2fsck never ran and nothing was
-			// written. Boot on the guest kernel's mount-time replay (flag-off parity).
+			// systemd-run was missing or could not start the unit. A completed
+			// script exits 0 via the trailing printf, and signals are handled
+			// above. e2fsck never ran and wrote nothing, so the guest kernel
+			// can replay the journal at mount time as it does with recovery off.
 			return RecoverOutcomeFailedOpen, RecoverReasonLauncherFailure, nil
 		default:
 			// Unrecognized: systemd-run exited 0 with the sentinel lost, or a non-exit
@@ -348,10 +348,15 @@ func isSignalExit(err error) bool {
 	return ok && (code < 0 || code >= 128)
 }
 
-// isLaunchFailure reports a real, non-signal, non-zero exit (1..127): systemd-run
-// could not start the unit, so e2fsck never ran. This is the ONLY no-sentinel shape
-// that fails open — everything else fails closed.
+// isLaunchFailure reports a missing systemd-run or a non-signal exit (1..127)
+// indicating that it could not start the unit. Only these failures allow a
+// boot without a result sentinel. In other cases e2fsck may have started
+// writing, so the caller must fail closed.
 func isLaunchFailure(err error) bool {
+	if errors.Is(err, exec.ErrNotFound) {
+		return true
+	}
+
 	code, ok := exitCode(err)
 
 	return ok && code > 0 && code < 128

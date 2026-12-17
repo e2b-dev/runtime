@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -56,6 +57,7 @@ func TestClassifyE2fsckResult(t *testing.T) {
 		// device — fail OPEN (boot on the guest kernel's mount replay, flag-off parity).
 		{"exec fail not-executable (126)", rcStream(126), nil, false, RecoverOutcomeFailedOpen, RecoverReasonExecFailure, nil},
 		{"exec fail e2fsck missing (127)", rcStream(127), nil, false, RecoverOutcomeFailedOpen, RecoverReasonExecFailure, nil},
+		{"missing launcher", nil, &exec.Error{Name: "systemd-run", Err: exec.ErrNotFound}, false, RecoverOutcomeFailedOpen, RecoverReasonLauncherFailure, nil},
 		// No sentinel + a non-zero, non-signal exit without the deadline firing: the
 		// jail could not START the unit (a completed script exits 0 via the trailing
 		// printf, a signalled one exits 128+N), so e2fsck never ran — fail OPEN.

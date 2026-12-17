@@ -240,9 +240,9 @@ var (
 	// FsFreezeViaExecFlag freezes the guest rootfs with `fsfreeze -f /` run through
 	// the envd exec API before a filesystem-only pause, for guests whose envd
 	// predates the native /fsfreeze endpoint. Off = those guests fall back to a
-	// plain guest sync (today's behavior). Falls back to sync per-pause if the
-	// guest lacks fsfreeze or the freeze fails.
-	FsFreezeViaExecFlag = NewBoolFlag("fsfreeze-via-exec", false)
+	// plain guest sync. If the guest lacks fsfreeze or the freeze fails, that
+	// pause still falls back to sync.
+	FsFreezeViaExecFlag = NewBoolFlag("fsfreeze-via-exec", true)
 
 	// FsOnlyResumeAPIFlag accepts memory:false on resume/connect of a
 	// memory-inclusive snapshot (an explicit cold-boot rescue). Off = the
@@ -253,7 +253,7 @@ var (
 	// boot of a rootfs that was not frozen at pause (fs_quiesced absent/false).
 	// Separate from FsOnlyResumeAPIFlag because it also changes the behavior of
 	// existing filesystem-only cold boots whose pause fell back to sync.
-	PrebootFsRecoveryFlag = NewBoolFlag("preboot-fs-recovery", false)
+	PrebootFsRecoveryFlag = NewBoolFlag("preboot-fs-recovery", true)
 
 	// StorageSoftDeleteCheckFlag enables reading the storage-index soft-delete
 	// tombstone on header load (one extra GCS Attrs on cold load). Off = no overhead.
@@ -349,17 +349,18 @@ var (
 	// resumed afterwards, and a sandbox created from the build cold-boots.
 	// Independent of InPlaceCheckpointFlag: no memory is exported, so the
 	// sync-WP tracking, the Firecracker release and the balloon that gate the
-	// memory in-place path play no part. Off (the default) refuses the
-	// request before anything is touched; there is no memory fallback, since
-	// the caller asked for a template that cold-boots.
-	FilesystemOnlyCheckpointFlag = NewBoolFlag("filesystem-only-checkpoint", false)
+	// memory in-place path play no part. When off, the API and orchestrator
+	// reject the request before changing the sandbox. There is no memory
+	// fallback because the caller asked for a template that cold-boots.
+	FilesystemOnlyCheckpointFlag = NewBoolFlag("filesystem-only-checkpoint", true)
 
 	// EnvdInitHeldRequestFlag makes a start whose envd is at or above
 	// utils.MinEnvdVersionForHeldInit wait on one /init for its whole envd-wait budget
 	// instead of abandoning an attempt every envd-init-request-timeout-milliseconds, and
 	// send that /init's body, timestamp included, only once envd asks for it
-	// (Expect: 100-continue). Off (the default) runs today's retry loop on every start.
-	EnvdInitHeldRequestFlag = NewBoolFlag("envd-init-held-request", false)
+	// (Expect: 100-continue). Turning it off restores the per-request timeout
+	// and retry loop on every start. Older envd versions always use that loop.
+	EnvdInitHeldRequestFlag = NewBoolFlag("envd-init-held-request", true)
 
 	// EnvdVsockDeviceFlag attaches a virtio-vsock device on a cold boot, so envd
 	// also serves the host over vsock. Snapshots keep the device: every sandbox
@@ -454,7 +455,7 @@ var (
 	// header, and serving during the dedup drain before the compacted diff is
 	// ready. Only affects the memfd-dedup path; off restores the prior
 	// wait-for-dedup behavior.
-	MemfdDedupInflightServeFlag = NewBoolFlag("memfd-dedup-inflight-serve", false)
+	MemfdDedupInflightServeFlag = NewBoolFlag("memfd-dedup-inflight-serve", true)
 
 	// MemfdDedupFreeIndexFlag frees the memfd dedup cache's packed index when
 	// its memfd is released. The index only translates in-flight drain reads
@@ -462,7 +463,7 @@ var (
 	// otherwise stays on the cache for as long as the diff store keeps it.
 	// Only MemfdDedupInflightServeFlag pauses build an index, so elsewhere
 	// this flag has nothing to free.
-	MemfdDedupFreeIndexFlag = NewBoolFlag("memfd-dedup-free-index", false)
+	MemfdDedupFreeIndexFlag = NewBoolFlag("memfd-dedup-free-index", true)
 
 	// SnapshotCacheDropProvisionalHeaderFlag drops the two long-lived holders
 	// of a pause's provisional memfile header: the local template's header
@@ -471,7 +472,7 @@ var (
 	// keeps its own reference until the deduped or the published header
 	// replaces it. Only MemfdDedupInflightServeFlag pauses build a provisional
 	// header.
-	SnapshotCacheDropProvisionalHeaderFlag = NewBoolFlag("snapshot-cache-drop-provisional-header", false)
+	SnapshotCacheDropProvisionalHeaderFlag = NewBoolFlag("snapshot-cache-drop-provisional-header", true)
 
 	// PeerToPeerChunkTransferFlag enables peer-to-peer chunk routing.
 	PeerToPeerChunkTransferFlag = NewBoolFlag("peer-to-peer-chunk-transfer", false)
@@ -501,24 +502,24 @@ var (
 	// reflinks the diff in the background — nothing reads the diff until a later
 	// resume. On the in-place checkpoint path, pause() swaps a fresh writable
 	// cache in, resumes the VM, seals the frozen old cache in the background and
-	// folds it back into the writable cache when done. Off by default; falls
-	// back to the synchronous export when off or on a non-NBD provider.
-	DeferRootfsExportFlag = NewBoolFlag("defer-rootfs-export", false)
+	// folds it back into the writable cache when done. Export stays synchronous
+	// when the flag is off or the provider does not use NBD.
+	DeferRootfsExportFlag = NewBoolFlag("defer-rootfs-export", true)
 
 	PersistentVolumesFlag           = NewBoolFlag("can-use-persistent-volumes", env.IsDevelopment())
 	SandboxLabelBasedSchedulingFlag = NewBoolFlag("sandbox-label-based-scheduling", false)
 	FreePageReportingFlag           = NewBoolFlag("free-page-reporting", false)
 	FreezeUserCgroupFlag            = NewBoolFlag("freeze-user-cgroup", env.IsDevelopment())
-	// FreezeGuestHierarchyFlag selects the hierarchy walk over the static user/pty list,
-	// i.e. whether cgroups the customer created anywhere in the tree are frozen before a
-	// pause. Default off: it changes which cgroups are stopped, which is a behaviour
-	// change on the pause path.
+	// FreezeGuestHierarchyFlag selects which cgroups envd stops before a pause.
+	// The original fallback kept the static user/pty list because walking the
+	// hierarchy also freezes customer-created cgroups outside that list.
+	// FreezeUserCgroupFlag still gates the freeze itself.
 	//
 	// Evaluated here rather than in envd because envd has no LaunchDarkly, so the mode
 	// travels on the /freeze call. That also means it can be ON at pause and OFF at the
 	// following resume, which is why the thaw discovers what is frozen instead of
 	// recomputing what should have been.
-	FreezeGuestHierarchyFlag = NewBoolFlag("freeze-guest-hierarchy", false)
+	FreezeGuestHierarchyFlag = NewBoolFlag("freeze-guest-hierarchy", true)
 
 	// FreezeGuestHierarchyMaxCgroupsFlag bounds one hierarchy sweep. A safety guard, not
 	// a performance one -- the walk is breadth-bounded along a 2-deep chain, so a normal
@@ -531,8 +532,10 @@ var (
 
 	// CollapseEnvdHeapFlag makes the orchestrator ask envd to collapse its own
 	// anonymous heap into 2 MiB hugepages just before pause, reducing the number
-	// of distinct frames envd faults on resume. Off by default; rolled out via LD.
-	CollapseEnvdHeapFlag = NewBoolFlag("collapse-envd-heap", false)
+	// of distinct frames envd faults on resume. LaunchDarkly controlled the
+	// initial rollout while the fallback was false. Turning it off skips the
+	// collapse without disabling the other reclaim steps.
+	CollapseEnvdHeapFlag = NewBoolFlag("collapse-envd-heap", true)
 
 	// CollapseEnvdHeapTimeoutMsFlag bounds the pre-pause POST /collapse call, in
 	// milliseconds. Collapsing migrates envd's scattered heap pages into
@@ -732,7 +735,7 @@ var (
 	// Builds map always gets. Evaluated at each wait that reaches that case.
 	// It changes bytes written into headers that reach storage, and turning it
 	// off does not rewrite headers written while it was on.
-	SnapshotCacheAncestorStorageFallbackFlag = NewBoolFlag("snapshot-cache-ancestor-storage-fallback", false)
+	SnapshotCacheAncestorStorageFallbackFlag = NewBoolFlag("snapshot-cache-ancestor-storage-fallback", true)
 
 	// SnapshotCacheReleaseSupersededFlag lets the template cache delete a pause
 	// layer as soon as a later pause on the node has superseded it, nothing
@@ -744,7 +747,7 @@ var (
 	// it is read wherever the release would act, so a flip takes effect at each
 	// entry's next pin return, supersession or fetch completion. Turning it off
 	// stops further releases and restores nothing already released.
-	SnapshotCacheReleaseSupersededFlag = NewBoolFlag("snapshot-cache-release-superseded", false)
+	SnapshotCacheReleaseSupersededFlag = NewBoolFlag("snapshot-cache-release-superseded", true)
 
 	// ResumeOriginNodeRemapFlag enables repointing a snapshot's origin_node_id to
 	// the fallback node a resume timed out on. The node's local cache is warming
@@ -1002,8 +1005,8 @@ var (
 	// Inline handling can stall the read loop via head-of-line blocking on the
 	// shared write lock (when a reply writer is blocked on a full socket send
 	// buffer), which makes the kernel time out the NBD connection and surfaces
-	// as guest I/O errors. Disabled by default.
-	NBDAsyncWriteZeroesFlag = NewBoolFlag("nbd-async-write-zeroes", false)
+	// as guest I/O errors.
+	NBDAsyncWriteZeroesFlag = NewBoolFlag("nbd-async-write-zeroes", true)
 
 	// MemoryPrefetchMaxFetchWorkers is the maximum number of parallel fetch workers per sandbox for memory prefetching.
 	// Fetching is I/O bound so we can have more parallelism.
@@ -1667,8 +1670,8 @@ var (
 	// isolates is the cache serving a stale binary — an upgrade delivering
 	// something other than the version it recorded. That is recoverable (the
 	// version arbiter refuses to record a success it cannot confirm) but worth a
-	// kill switch that needs no deploy. Falls back on in development, where there
-	// is no LD and the path would otherwise never be exercised.
+	// kill switch that needs no deploy. The cache originally defaulted on only
+	// in development, where there is no LaunchDarkly to exercise this path.
 	// The fallback is env-overridable (ENVD_BINARY_CACHE) so the cached and
 	// uncached paths can be compared on a cluster with no LaunchDarkly, where the
 	// alternative is two binary deploys.
@@ -1685,7 +1688,7 @@ var (
 	// limitation worth lifting: the subject of this flag is a cache shared by every
 	// sandbox on the node, so the node, its group and its cluster are the cohorts
 	// that mean anything.
-	EnvdBinaryCacheFlag = NewBoolFlag("envd-binary-cache", envBoolOr("ENVD_BINARY_CACHE", env.IsDevelopment()))
+	EnvdBinaryCacheFlag = NewBoolFlag("envd-binary-cache", envBoolOr("ENVD_BINARY_CACHE", true))
 	// FsOnlyResumeCPUModelFlag restricts where a cold boot (a resume of a
 	// filesystem-only snapshot, a memory:false resume, or a sandbox created from a
 	// memory:false snapshot template) may run: placement keeps only nodes

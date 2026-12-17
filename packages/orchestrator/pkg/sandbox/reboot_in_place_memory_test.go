@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -21,7 +20,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
-	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
@@ -42,9 +40,7 @@ func resumedWithRegion(t *testing.T, versions fc.Config) (*Sandbox, *Factory, *i
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, nil, 0o755))
 	}
-	flags, err := featureflags.NewClientWithDatasource(ldtestdata.DataSource())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
+	flags := constructionFlags(t)
 
 	from := testMapSandbox(t, "resumed-with-region")
 	from.Config = NewConfig(Config{Vcpu: 1, RamMB: 1024, Network: &orchestrator.SandboxNetworkConfig{}, FirecrackerConfig: versions, Envd: EnvdMetadata{Version: "0.9.0"}})
