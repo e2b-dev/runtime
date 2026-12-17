@@ -25,6 +25,19 @@ resource "random_bytes" "team_api_key" {
   length = 16
 }
 
+# The usage report's install ID and the secret made with it. Kept in state,
+# so a replaced instance, which starts from an empty disk, keeps both. The
+# report script accepts exactly an ID of 32 and a secret of 64 lowercase hex
+# characters, which is what 16 and 32 bytes give, and with any other size it
+# makes its own ID on the instance's disk.
+resource "random_bytes" "usage_install_id" {
+  length = 16
+}
+
+resource "random_bytes" "usage_secret" {
+  length = 32
+}
+
 # Azure refuses a Linux instance that has neither a password nor an SSH key.
 # No port 22 is opened, so this one is for the serial console only (README,
 # Reaching the instance).
@@ -74,6 +87,11 @@ locals {
     # points the services there unless an endpoint of the operator's own wins.
     otel_endpoint    = var.otel_collector_grpc_endpoint != "" ? var.otel_collector_grpc_endpoint : (var.otel_collector ? "127.0.0.1:4317" : "")
     compose_profiles = var.otel_collector ? "otel" : ""
+    usage_report     = var.usage_report ? "on" : "off"
+    usage_cloud      = "azure"
+    usage_install_id = random_bytes.usage_install_id.hex
+    usage_secret     = random_bytes.usage_secret.hex
+    usage_org_domain = var.usage_report_org_domain
   })
 }
 
@@ -121,7 +139,7 @@ resource "azurerm_orchestrated_virtual_machine_scale_set" "this" {
   }
 
   # Azure encrypts every managed disk at rest with a platform key, so the
-  # .env and its three secrets are encrypted without a setting here.
+  # .env and its secrets are encrypted without a setting here.
   os_disk {
     caching              = "ReadWrite"
     storage_account_type = var.os_disk_type

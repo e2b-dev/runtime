@@ -31,7 +31,8 @@ when it stops.
 Kubernetes runs 7 of them: there the api's 2 secrets come from a Secret
 instead. `ready` is the marker that everything above worked. It is a
 long-running container, not a one-shot, and its readiness is the whole
-stack's.
+stack's. Its loop also runs the [usage report](#usage-report) script, which
+sends a report when one is due.
 
 The dashboard starts once api is healthy.
 
@@ -121,13 +122,15 @@ api, the orchestrator and client-proxy carry the platform's OpenTelemetry
 instrumentation, and 1 setting points it at a collector:
 `E2B_OTEL_COLLECTOR_GRPC_ENDPOINT` in [`compose/.env`](../compose/.env), a
 `host:port` the 3 services reach over OTLP/gRPC without TLS. It ships
-commented, and empty or absent it exports nothing, which is how the stack runs
-by default. Set, each of the 3 sends its metrics every 15 seconds, its traces
+commented, and empty or absent the 3 services export nothing, which is how
+the stack runs by default.
+Set, each of the 3 sends its metrics every 15 seconds, its traces
 and its logs there. api and the orchestrator also export the `e2b.*` product
 metrics on their own: a team's running and created sandboxes, and each
 sandbox's CPU, memory and disk. With no endpoint those exporters time out and
 log `failed to upload metrics: exporter export timeout`; that line stops once
-the endpoint names a collector that answers.
+the endpoint names a collector that answers. The
+[usage report](#usage-report) does not go through this setting.
 
 ### The built-in collector
 
@@ -232,6 +235,27 @@ The numbers are what the machine's own ClickHouse holds for the day. A day on wh
 The request also carries the script's version in its `User-Agent` header, and in its `Authorization` header a random secret that the install made together with its ID.
 
 E2B also sees the public IP address a report comes from, as with any request. It stores that address with the install ID for 90 days, apart from the usage numbers.
+
+#### Turning it off
+
+One command turns it off in place, with no restart. `on` in place of `off` turns it back on. While `E2B_USAGE_REPORT=off` or `usage_report = false` is set, that lasts only until the `ready` container next starts.
+
+- Compose: `docker compose exec ready bash /opt/e2b/scripts/usage-report.sh off`
+- Kubernetes: `kubectl -n e2b exec e2b-0 -c ready -- bash /opt/e2b/scripts/usage-report.sh off`
+- Terraform: the Compose command, on the instance in `/opt/e2b`. It lasts until the instance is next replaced, which the cloud also does on its own after a failed health check. For an off that lasts set `usage_report = false`. On GCP, also replace the instance as the module's guide says under Upgrading: until then, a recreate by the cloud boots the earlier settings.
+
+An off holds for as long as the install's data. The settings below keep an install off after its data is wiped.
+
+#### Settings
+
+| Setting | Compose | Kubernetes | Terraform | What it does |
+|---------|---------|------------|-----------|--------------|
+| `E2B_USAGE_REPORT` | `.env`, shipped as the commented line `#E2B_USAGE_REPORT=off` | the literal of `e2b-settings`, shipped empty | the `usage_report` input: `true` writes `on`, `false` writes `off` | acted on each time the `ready` container starts. Empty leaves a recorded choice alone, and with none recorded an install under the distribution `e2b` reports, a new one and an upgraded one alike. `on` matters only while no choice is recorded: it then turns the report on under any distribution name. Any other value, such as `off`, records off at every start. Set to `off` before an install's first start with the report, it keeps a new install and an upgraded one off |
+| `E2B_USAGE_SHAPE` | `compose`, the default in `compose.yaml` | `kubernetes`, fixed in the manifest | `terraform`, written by the module | `embed.shape` in the report. Each shape sets it for you |
+| `E2B_USAGE_DISTRIBUTION` | `.env`, shipped commented; unset, it is `e2b` | the literal of `e2b-settings`, shipped as `e2b` | no input: the shipped `.env` applies, as on Compose | `embed.distribution`, who packaged the install. Under any name but `e2b` a new install starts off, unless `E2B_USAGE_REPORT=on` is set before its first start |
+| `E2B_USAGE_ORG_DOMAIN` | `.env`, shipped commented | the literal of `e2b-settings`, shipped empty | the `usage_report_org_domain` input | your domain, sent as `embed.org_domain`. Empty, the report carries none |
+
+A changed setting reaches `ready` when its container is created again: `docker compose up -d --wait` on Compose, another `kubectl apply -k` on Kubernetes, which rolls the pod and ends its sandboxes, and on Terraform the instance replacement under Upgrading in its guide.
 
 ## Secrets
 

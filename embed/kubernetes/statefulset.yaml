@@ -294,7 +294,8 @@ spec:
             failureThreshold: 30
       containers:
         # The only main container: prints the SDK variables, re-renders them on
-        # a key rotation, and is the pod's readiness.
+        # a key rotation, sends the daily usage report when one is due, and is
+        # the pod's readiness.
         - name: ready
           image: E2B_TOOLS_IMAGE
           volumeMounts:
@@ -323,6 +324,7 @@ spec:
                 echo "FIX: E2B_SEED_IMAGE must be a release whose seed knows SEED_TEAM_API_KEY_FILE (the published seed images do); run $LOG_HINT" >&2
                 exit 1
               }
+              timeout 20 /bin/bash /opt/e2b/scripts/usage-report.sh init || true
               last=""
               while :; do
                 key="$(cat /run/e2b/team-api-key 2>/dev/null)"
@@ -339,10 +341,18 @@ spec:
                   fi
                   last="$key"
                 fi
+                timeout 60 /bin/bash /opt/e2b/scripts/usage-report.sh run || true
                 sleep 5
               done
           env:
             - { name: NODE_IP, valueFrom: { fieldRef: { fieldPath: status.hostIP } } }
+            - { name: E2B_USAGE_REPORT, valueFrom: { configMapKeyRef: { name: e2b-settings, key: E2B_USAGE_REPORT } } }
+            - { name: E2B_USAGE_SHAPE, value: kubernetes }
+            - { name: E2B_USAGE_DISTRIBUTION, valueFrom: { configMapKeyRef: { name: e2b-settings, key: E2B_USAGE_DISTRIBUTION } } }
+            - { name: E2B_USAGE_ORG_DOMAIN, valueFrom: { configMapKeyRef: { name: e2b-settings, key: E2B_USAGE_ORG_DOMAIN } } }
+            - { name: E2B_USAGE_API_IMAGE, valueFrom: { configMapKeyRef: { name: e2b-versions, key: E2B_USAGE_API_IMAGE } } }
+            - { name: E2B_USAGE_BUILD_IMAGE, valueFrom: { configMapKeyRef: { name: e2b-versions, key: E2B_USAGE_BUILD_IMAGE } } }
+            - { name: MAX_SANDBOXES_PER_NODE, valueFrom: { configMapKeyRef: { name: e2b-settings, key: MAX_SANDBOXES_PER_NODE } } }
       volumes:
         - name: host-root
           hostPath: { path: /, type: Directory }

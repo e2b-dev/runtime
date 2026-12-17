@@ -79,7 +79,9 @@ the hub is [`../README.md`](../README.md).
   leave one sandbox's memory spare if you take them.
 - Outbound HTTPS to Docker Hub, `us-docker.pkg.dev`, `storage.googleapis.com`,
   `github.com` and `raw.githubusercontent.com`. No account and no token:
-  every image and binary the stack pulls is public.
+  every image and binary the stack pulls is public. The daily
+  [usage report](#usage-report) goes to `telemetry.e2b.dev`. A host that
+  cannot reach it works as before.
 
 ## Install
 
@@ -162,7 +164,7 @@ whose files the purge removed.
 | Command | Effect |
 |---------|--------|
 | `docker compose up -d --wait` | start (or reconcile) everything and wait until the `base` template exists |
-| `docker compose ps` | service status; `ready` running means the stack is usable |
+| `docker compose ps` | service status; `ready` healthy means the stack is usable |
 | `docker compose logs -f api orchestrator` | follow logs |
 | `docker compose logs ready` | the four `export` lines, this install's team API key and dashboard URL included |
 | `docker compose --profile test run --rm smoke` | run the SDK smoke test in a container |
@@ -420,11 +422,11 @@ api-secrets /run/e2b/api.env`.
 
 ### Telemetry
 
-Nothing is exported by default, so the dashboard's monitoring charts and the
-SDK's `getMetrics` (`get_metrics` in Python) stay empty. To run the built-in
-OpenTelemetry collector, which keeps those metrics in this stack's
-ClickHouse, uncomment the two lines that ship commented at the end of the
-optional block in `.env`:
+The services export no metrics, traces or logs by default, so the dashboard's
+monitoring charts and the SDK's `getMetrics` (`get_metrics` in Python) stay
+empty. To run the built-in OpenTelemetry collector, which keeps those metrics
+in this stack's ClickHouse, uncomment the two lines that ship commented at
+the end of the optional block in `.env`:
 
 ```bash
 E2B_OTEL_COLLECTOR_GRPC_ENDPOINT=127.0.0.1:4317
@@ -445,6 +447,33 @@ lines out, run `docker compose rm -sf otel-collector` and then
 [Observability](../docs/REFERENCE.md#observability) says what each choice
 gives you and how to forward traces and logs as well.
 
+The daily [usage report](#usage-report) is separate from this setting.
+
+### Usage report
+
+An install sends E2B one small usage report a day: usage counts, the
+machine's size and the versions it runs. It names no person, team or
+sandbox, and carries none of your code, data or logs. The reference's
+[Usage report](../docs/REFERENCE.md#usage-report) lists every field. This
+turns it off in place, with no restart:
+
+```bash
+docker compose exec ready bash /opt/e2b/scripts/usage-report.sh off
+```
+
+It prints `usage-report: off`, and `on` in place of `off` turns the report
+back on. An install upgraded to the release that adds the report sends it
+too, from its first start with that release, and nothing about the days
+before.
+
+That off is kept with the install's data, so `docker compose down -v` forgets
+it and the next `up` starts a new install, which reports again. To keep an
+install off after a wipe as well, uncomment `E2B_USAGE_REPORT=off` in `.env`.
+Set before the first `up` with a release that has the report, the line keeps
+a new install, or an upgraded one, from sending at all. On a running install,
+`docker compose up -d --wait` applies it and recreates only the `ready`
+service.
+
 ### Upgrading
 
 Download `compose.yaml` and `.env` again, with the same command as
@@ -454,7 +483,11 @@ Download `compose.yaml` and `.env` again, with the same command as
 does not define. Before that `up`, carry the optional lines you had set, such as
 `E2B_DASHBOARD_HOST` or the two under [Telemetry](#telemetry), over into the
 new `.env`: it ships them commented again, and without the Telemetry pair the
-services stop exporting. The `.env` you get pins the stack images that go with
+services stop exporting. An install upgraded from a release without the usage
+report starts to send it: [Usage report](#usage-report) says what is sent and
+how to keep it off. An install whose [usage report](#usage-report) was
+switched off stays off through an upgrade, with or without its `.env` line.
+The `.env` you get pins the stack images that go with
 those files, so the two always move together. To take a particular commit
 rather than the newest, put the commit in place of `main` in the two URLs, as
 in `raw.githubusercontent.com/e2b-dev/runtime/<commit>/embed/compose/…`; the raw

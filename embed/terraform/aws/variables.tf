@@ -126,6 +126,22 @@ variable "otel_collector" {
   default     = false
 }
 
+variable "usage_report" {
+  description = "Required: true or false. true lets the install send E2B one small usage report a day, counts and the machine's size, listed field by field in the reference guide's Usage report section. false sends nothing. Reaches the instance's .env at first boot as E2B_USAGE_REPORT."
+  type        = bool
+}
+
+variable "usage_report_org_domain" {
+  description = "Optional domain of your organisation, sent with the usage report when usage_report is true (E2B_USAGE_ORG_DOMAIN in .env)."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.usage_report_org_domain == "" || can(regex("^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$", var.usage_report_org_domain))
+    error_message = "usage_report_org_domain must be empty or a domain name."
+  }
+}
+
 variable "ami" {
   description = "AMI id. Empty uses Canonical's current Ubuntu 24.04 LTS amd64 image, read from its public SSM parameter at each plan; a set id skips that read. It must be known at plan time (a literal, a variable or a data source read at plan), because it decides whether the parameter is read; an id from a resource created in the same apply fails the plan with Invalid count argument. The stack requires Ubuntu 24.04 (apt, writable /etc, glibc >= 2.34) on x86-64, and the root volume settings apply to /dev/sda1, the root device of Canonical's images."
   type        = string

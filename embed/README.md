@@ -46,9 +46,14 @@ One node holds the complete E2B runtime. Your application talks to it
 through the SDK, your team through the dashboard. The control plane is the
 same API as E2B Cloud, the data plane runs the same E2B sandboxes, storage
 keeps your templates and snapshots, and telemetry keeps your logs and
-metrics. Nothing leaves the node. It is the same node wherever you run it,
-on a Linux host you own with Docker Compose, on one VM on Google Cloud,
-AWS or Azure with Terraform, or on one node in your Kubernetes cluster.
+metrics. Your code and data stay on the node. So do its logs and metrics,
+unless you set a collector of your own. An install sends E2B one small
+usage report a day: usage counts, the machine's size and the versions it
+runs. It names no person, team or sandbox. One command turns it off
+([Usage report](docs/REFERENCE.md#usage-report)). It is the same node
+wherever you run it, on a Linux host you own with Docker Compose, on one VM
+on Google Cloud, AWS or Azure with Terraform, or on one node in your
+Kubernetes cluster.
 
 ## What you get
 
@@ -56,8 +61,9 @@ AWS or Azure with Terraform, or on one node in your Kubernetes cluster.
   demand.
 - **The same SDK and API.** Moving your application over from E2B Cloud is a
   configuration change.
-- **Everything stays on one single machine.** Templates, sandbox logs and data live
-  on its disk and go nowhere else.
+- **Your data stays on one single machine.** Templates, sandbox logs and data
+  live on its disk. The one thing an install sends to E2B is a daily usage
+  report, [listed field by field](docs/REFERENCE.md#usage-report).
 - **Private by design.** Only your application and your dashboard users need
   to reach the node, and the Terraform installs let in only the addresses you
   name. The [reference](docs/REFERENCE.md#ports-on-the-host-network) lists
@@ -89,6 +95,7 @@ module "e2b" {
   source       = "github.com/e2b-dev/runtime//embed/terraform/gcp?ref=main"
   project_id   = "my-project"
   client_cidrs = ["203.0.113.0/24"]   # where your SDK clients connect from
+  usage_report = true   # or false: the daily usage report, see Usage report
 }
 ```
 
@@ -104,6 +111,7 @@ Create the machine in your AWS account. [Full guide](terraform/aws/README.md#ins
 module "e2b" {
   source       = "github.com/e2b-dev/runtime//embed/terraform/aws?ref=main"
   client_cidrs = ["203.0.113.0/24"]   # where your SDK clients connect from
+  usage_report = true   # or false: the daily usage report, see Usage report
 }
 ```
 
@@ -124,6 +132,7 @@ provider "azurerm" {
 module "e2b" {
   source       = "github.com/e2b-dev/runtime//embed/terraform/azure?ref=main"
   client_cidrs = ["203.0.113.0/24"]   # where your SDK clients connect from
+  usage_report = true   # or false: the daily usage report, see Usage report
 }
 ```
 

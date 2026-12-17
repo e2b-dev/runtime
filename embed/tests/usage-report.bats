@@ -513,3 +513,17 @@ first_report() { ur_init >/dev/null; ur_due || true; UP=$((UP + 3600)); }
   run ur_run; [ "$status" -eq 0 ]
   run grep -v '127.0.0.1:8123' "$CURL_LOG"; [ -z "$output" ]
 }
+@test "ready checks for an earlier install before its loop and reports inside it" {
+  script="$(docker compose --project-directory compose config --format json | jq -r '.services.ready.command[2]' | sed 's/\$\$/$/g')"
+  n() { printf '%s\n' "$script" | grep -n -m1 -F "$1" | cut -d: -f1; }
+  [ "$(n 'usage-report.sh init')" -lt "$(n 'while :; do')" ]
+  [ "$(n 'usage-report.sh init')" -lt "$(n '> /run/e2b/sdk.env')" ]     # init tells a new install from an earlier one by this file
+  [ "$(n '> /run/e2b/sdk.env')" -lt "$(n 'usage-report.sh run')" ]
+  [ "$(n 'usage-report.sh run')" -lt "$(n 'sleep 5')" ]
+  printf '%s\n' "$script" | grep -qxE ' *timeout 20 /bin/bash /opt/e2b/scripts/usage-report.sh init \|\| true'
+  printf '%s\n' "$script" | grep -qxE ' *timeout 60 /bin/bash /opt/e2b/scripts/usage-report.sh run \|\| true'
+}
+@test "no guide says that nothing leaves the node" {
+  run grep -n 'Nothing leaves the node' README.md compose/README.md kubernetes/README.md terraform/*/README.md docs/*.md
+  [ "$status" -eq 1 ]
+}

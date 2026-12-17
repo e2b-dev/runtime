@@ -44,6 +44,7 @@ provider "azurerm" {
 module "e2b" {
   source       = "github.com/e2b-dev/runtime//embed/terraform/azure?ref=<commit>"
   client_cidrs = ["203.0.113.0/24"]   # where your SDK clients connect from
+  usage_report = true   # or false: the daily usage report, see Usage report
 }
 
 output "api_url" { value = module.e2b.api_url }
@@ -136,15 +137,16 @@ terraform destroy   # the resource group and everything the module made in it
 ### What it creates
 
 One resource group and, in it: a virtual network with one subnet; a security
-group with one inbound rule and its subnet association; a static Standard
+group with two inbound rules and its subnet association; a static Standard
 public IP for clients, and a second one behind a NAT gateway for egress; a
 user-assigned managed identity, a custom role definition and three role
 assignments, and a 60-second `time_sleep` that gives them time to propagate
 (Timings); a storage account that refuses shared keys, with one private
 container holding the two files; a scale set of one
 (`Standard_D4ds_v7`, a 50 GB Premium SSD OS disk, the Application Health
-extension, the startup script as custom data); and the four secrets under
-Secrets below. The providers are azurerm, random and time.
+extension, the startup script as custom data); the four secrets under
+Secrets below; and the [usage report](#usage-report)'s install ID and its
+secret. The providers are azurerm, random and time.
 
 The scale set replaces the instance when the health extension reports
 `GET :3000/health` dead past the grace period. The extension runs in Binary
@@ -271,6 +273,13 @@ it. Set `image.version` to pin one.
 commit instead of the files the module ships, for example
 `https://raw.githubusercontent.com/e2b-dev/runtime/<commit>/embed/compose`.
 
+The module needs `usage_report` set: until the module block has that line,
+`terraform plan` stops with `Missing required argument`. An install made with
+a module that does not have that input, and that takes newer Compose files
+through `compose_base_url`, sends the daily [usage report](#usage-report)
+after its next replacement, as a new Docker Compose install does, because
+that module writes no usage setting.
+
 ### Secrets
 
 `ADMIN_TOKEN`, `SANDBOX_ACCESS_TOKEN_HASH_SEED` and the team API key are all
@@ -292,7 +301,9 @@ read the key with `terraform output -raw e2b_api_key`. Set `team_api_key` to
 choose the key instead; change it and replace the instance to rotate it.
 Keeping the three out of custom data, in a key vault only the instance's
 identity can read, would narrow who can see them; this module does not do
-that.
+that. The [usage report](#usage-report)'s install ID and its secret are
+generated the same way, and sit in the state and in the custom data with
+them.
 
 The fourth secret is the `e2b` user's password, for the serial console only
 (Reaching the instance). It exists because Azure refuses a Linux instance with
@@ -319,6 +330,33 @@ built-in collector receives nothing, so the dashboard's charts stay empty.
 Both reach the instance's `.env` at first boot only, so changing either later
 takes the replacement under Upgrading; the reference's
 [Observability](../../docs/REFERENCE.md#observability) has the rest.
+
+### Usage report
+
+`usage_report = true` lets the install send E2B one small usage report a day:
+usage counts, the machine's size and the versions it runs. It names no person,
+team or sandbox, and carries none of your code, data or logs. `false` sends
+nothing. The reference's [Usage report](../../docs/REFERENCE.md#usage-report)
+lists every field.
+
+The variable reaches the instance's `.env` at first boot only, so changing it
+later takes the replacement under Upgrading. A replaced instance keeps its
+install ID, which is in the Terraform state, and its first report leaves no
+sooner than one hour after it first starts. An instance that existed before
+the module had this input sends nothing until it is replaced, and follows
+`usage_report` after that.
+
+To turn the report off in place, with no restart, run the Compose command on
+the instance:
+
+```bash
+eval "$(terraform output -raw run_command) 'cd /opt/e2b && docker compose exec ready bash /opt/e2b/scripts/usage-report.sh off'"
+```
+
+Its output holds `usage-report: off`. On Terraform the in-place off lasts
+until the instance is next replaced, which the cloud also does on its own
+after a failed health check. For an off that lasts set
+`usage_report = false`.
 
 ### Limitations
 
@@ -362,6 +400,8 @@ takes the replacement under Upgrading; the reference's
 | Input | Default | What it is |
 |-------|---------|------------|
 | `client_cidrs` | required | the IPv4 CIDRs allowed to reach 3000, 3001 and 3002, as network addresses (`203.0.113.0/24`, `198.51.100.7/32`); at least one, and a browser's has to be its public IPv4 address |
+| `usage_report` | required | `true` or `false`: whether the install sends the daily [usage report](#usage-report) |
+| `usage_report_org_domain` | empty | your organisation's domain, sent with the report |
 | `name` | `e2b-embed` | name prefix for the resource group and everything in it; the custom role definition takes it too, and role definition names are unique per tenant, so a second install in the same tenant needs its own `name` |
 | `location` | `eastus` | the region for the resource group and everything in it |
 | `zone` | `1` | the availability zone for the instance, as a bare number; empty places it regionally, for a region that has no zones |

@@ -277,6 +277,27 @@ compose_config_json_clean() {
   [ "$status" -eq 0 ] || { echo "compose's ready script does not parse:"; echo "$output"; return 1; }
 }
 
+# `docker compose up -d --wait` returns when ready turns healthy, and the pod
+# is Ready when its readiness probe passes. Both have to wait for the same
+# thing, the SDK file, so compose's healthcheck runs the probe's own command.
+# The probe is one flow-style line of the manifest, and its command list is
+# JSON as written.
+@test "ready turns healthy in compose on what makes the pod ready" {
+  probe="$(awk '
+    $0 == "        - name: ready" { f = 1; next }
+    f && /^        - name: / { exit }
+    f && $0 == "          readinessProbe:" { p = 1; next }
+    p { print; exit }' kubernetes/statefulset.yaml |
+    sed -n 's/^ *exec: { command: \(\[.*]\) }$/\1/p')"
+  [ -n "$probe" ] || { echo "the ready container has no exec readiness probe in kubernetes/statefulset.yaml"; return 1; }
+  want="$(jq -c '["CMD"] + .' <<<"$probe")"
+  got="$(docker compose --project-directory compose config --format json | jq -c '.services.ready.healthcheck.test')"
+  [ "$got" = "$want" ] || {
+    echo "ready: compose's healthcheck test is $got, the pod's readiness command makes it $want"
+    return 1
+  }
+}
+
 # compose.yaml and the StatefulSet configure the same processes, so a variable
 # one shape sets and the other does not, or sets to a different value, is a
 # behavioural difference between two installs meant to be the same stack.
@@ -372,6 +393,20 @@ ALLOWED = {
     # network. That assignment is the prologue the ready-script test above
     # excludes, for the same reason.
     ("ready", "NODE_IP"): ("<absent>", "<field:status.hostIP>"),
+
+    # The usage report names the shape it runs in, so each side carries its
+    # own word. The cloud, the install ID and the secret exist only for a
+    # Terraform install, which runs the Compose files.
+    ("ready", "E2B_USAGE_SHAPE"): ("compose", "kubernetes"),
+    ("ready", "E2B_USAGE_CLOUD"): ("", "<absent>"),
+    ("ready", "E2B_USAGE_INSTALL_ID"): ("", "<absent>"),
+    ("ready", "E2B_USAGE_SECRET"): ("", "<absent>"),
+
+    # The pod's fetch-artifacts container takes the whole e2b-versions map,
+    # and with it the two image pins that only ready reads. ready's own
+    # entries are what hold both to compose's values.
+    ("fetch-artifacts", "E2B_USAGE_API_IMAGE"): ("<absent>", None),
+    ("fetch-artifacts", "E2B_USAGE_BUILD_IMAGE"): ("<absent>", None),
 }
 
 manifest = open(sys.argv[1]).read().splitlines()

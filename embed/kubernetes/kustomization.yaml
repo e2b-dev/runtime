@@ -27,13 +27,13 @@ images:
     newTag: v0.5.1
   - name: E2B_TOOLS_IMAGE
     newName: us-docker.pkg.dev/e2b-artifacts/embed/tools
-    newTag: v0.32.0 # x-release-please-version
+    newTag: v0.32.202612170507-3ca1ef235dc # x-release-please-version
   - name: E2B_NODE_E2B_IMAGE
     newName: us-docker.pkg.dev/e2b-artifacts/embed/node-e2b
-    newTag: v0.32.0 # x-release-please-version
+    newTag: v0.32.202612170507-3ca1ef235dc # x-release-please-version
   - name: E2B_SEED_IMAGE
     newName: us-docker.pkg.dev/e2b-artifacts/embed/seed
-    newTag: v0.32.0 # x-release-please-version
+    newTag: v0.32.202612170507-3ca1ef235dc # x-release-please-version
 
 # Content-hashed names: a changed literal or file renames the map and rolls the
 # pod. Older maps are left behind (kustomize does not prune); delete them by
@@ -46,6 +46,8 @@ configMapGenerator:
       - E2B_KERNEL_VERSION=vmlinux-6.1.177_5008931
       - E2B_FIRECRACKER_VERSION=v1.17-0.5.0
       - E2B_BUSYBOX_VERSION=1.36.1
+      - E2B_USAGE_API_IMAGE=us-docker.pkg.dev/e2b-artifacts/api/api:v0.32.0 # x-release-please-version
+      - E2B_USAGE_BUILD_IMAGE=us-docker.pkg.dev/e2b-artifacts/embed/tools:v0.32.202612170507-3ca1ef235dc # x-release-please-version
   - name: e2b-settings
     literals:
       # host:port of an OpenTelemetry collector the api, orchestrator and
@@ -60,6 +62,16 @@ configMapGenerator:
       - MAX_SANDBOXES_PER_NODE=
       - MAX_STARTING_INSTANCES_PER_NODE=
       - NETWORK_REUSED_SLOTS_POOL_SIZE=0
+      # The daily usage report (docs/REFERENCE.md, Usage report). Empty: the
+      # install reports, a new one and an upgraded one alike. off keeps this
+      # install off, also after its data is wiped, and keeps an upgraded
+      # install off when it is set before the first start with these files.
+      # The distribution names who packaged the install; any value but e2b
+      # starts off unless the first literal is on. The domain is yours, and
+      # optional.
+      - E2B_USAGE_REPORT=
+      - E2B_USAGE_DISTRIBUTION=e2b
+      - E2B_USAGE_ORG_DOMAIN=
   - name: clickhouse-config
     files:
       - config.xml=config/clickhouse-config.xml
