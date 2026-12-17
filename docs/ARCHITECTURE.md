@@ -334,6 +334,8 @@ image, which E2B Embed runs on port 3001 against the API alone.
   A network rule using a randomized placeholder trims outer spaces and tabs from the configured
   header value. The proxy substitutes the secret only when the request supplies that header once
   and the full value matches. Sandbox details omit those headers.
+- **Trust bindings**: `GET` and `POST /trust-bindings` and `DELETE /trust-bindings/{bindingID}`
+  require a user login and project selection. The handlers return `501` until STS is connected.
 - **Sandbox events and webhooks**: `/events/sandboxes` reads a team's sandbox lifecycle events,
   and `/events/webhooks` manages the webhook subscriptions those events are delivered to, along
   with each subscription's delivery attempts and delivery statistics. The API stores none of

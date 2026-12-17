@@ -4483,6 +4483,45 @@ components:
           type: string
           format: uuid
           description: Team identifier associated with the sandbox
+    TrustBindingProvider:
+      type: string
+      enum: [vercel, google, aws]
+      x-enum-varnames: [TrustBindingProviderVercel, TrustBindingProviderGoogle, TrustBindingProviderAws]
+
+    NewTrustBinding:
+      type: object
+      required: [provider, issuer, claims]
+      properties:
+        provider:
+          $ref: "#/components/schemas/TrustBindingProvider"
+        issuer:
+          type: string
+          description: The exact issuer URL from the workload token.
+          minLength: 1
+          maxLength: 2048
+        claims:
+          type: object
+          description: Vercel requires owner_id and project_id. Google and AWS require sub.
+          minProperties: 1
+          maxProperties: 8
+          additionalProperties:
+            type: string
+            minLength: 1
+            maxLength: 2048
+
+    TrustBinding:
+      allOf:
+        - $ref: "#/components/schemas/NewTrustBinding"
+        - type: object
+          required: [id, createdAt]
+          properties:
+            id:
+              type: string
+              description: Opaque binding ID assigned by the service.
+            createdAt:
+              type: string
+              format: date-time
+
     WebhookCreate:
       description: Configuration for registering new webhooks
       required:
@@ -5094,6 +5133,7 @@ tags:
   - name: tags
   - name: volumes
   - name: secrets
+  - name: trust-bindings
 
 paths:
   /health:
@@ -10116,6 +10156,99 @@ paths:
           $ref: "#/components/responses/401"
         "500":
           $ref: "#/components/responses/500"
+
+  /trust-bindings:
+    get:
+      summary: List the project's trust bindings
+      tags: [trust-bindings]
+      security:
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+      responses:
+        "200":
+          description: Trust bindings, oldest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TrustBinding"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "500":
+          $ref: "#/components/responses/500"
+        "501":
+          $ref: "#/components/responses/501"
+        "503":
+          $ref: "#/components/responses/503"
+    post:
+      summary: Trust an external workload to obtain tokens for this project
+      tags: [trust-bindings]
+      security:
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewTrustBinding"
+      responses:
+        "201":
+          description: The new trust binding.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrustBinding"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "409":
+          $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+        "501":
+          $ref: "#/components/responses/501"
+        "503":
+          $ref: "#/components/responses/503"
+
+  /trust-bindings/{bindingID}:
+    delete:
+      summary: Delete a trust binding from the project
+      description: Existing tokens remain valid until they expire, at most 15 minutes.
+      tags: [trust-bindings]
+      security:
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+      parameters:
+        - name: bindingID
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9._-]{1,128}$"
+      responses:
+        "204":
+          description: The trust binding was deleted.
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+        "501":
+          $ref: "#/components/responses/501"
+        "503":
+          $ref: "#/components/responses/503"
 
   /events/webhooks:
     post:

@@ -383,6 +383,27 @@ func (e TemplateBuildStatus) Valid() bool {
 	}
 }
 
+// Defines values for TrustBindingProvider.
+const (
+	TrustBindingProviderAws    TrustBindingProvider = "aws"
+	TrustBindingProviderGoogle TrustBindingProvider = "google"
+	TrustBindingProviderVercel TrustBindingProvider = "vercel"
+)
+
+// Valid indicates whether the value is a known member of the TrustBindingProvider enum.
+func (e TrustBindingProvider) Valid() bool {
+	switch e {
+	case TrustBindingProviderAws:
+		return true
+	case TrustBindingProviderGoogle:
+		return true
+	case TrustBindingProviderVercel:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WebhookDeliveryErrorClass.
 const (
 	Canceled       WebhookDeliveryErrorClass = "canceled"
@@ -1767,6 +1788,16 @@ type NewSecret struct {
 type NewTeamAPIKey struct {
 	// Name Name of the API key
 	Name string `json:"name"`
+}
+
+// NewTrustBinding defines model for NewTrustBinding.
+type NewTrustBinding struct {
+	// Claims Vercel requires owner_id and project_id. Google and AWS require sub.
+	Claims map[string]string `json:"claims"`
+
+	// Issuer The exact issuer URL from the workload token.
+	Issuer   string               `json:"issuer"`
+	Provider TrustBindingProvider `json:"provider"`
 }
 
 // NewVolume defines model for NewVolume.
@@ -3160,6 +3191,23 @@ type TemplateWithBuilds struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 
+// TrustBinding defines model for TrustBinding.
+type TrustBinding struct {
+	// Claims Vercel requires owner_id and project_id. Google and AWS require sub.
+	Claims    map[string]string `json:"claims"`
+	CreatedAt time.Time         `json:"createdAt"`
+
+	// Id Opaque binding ID assigned by the service.
+	Id string `json:"id"`
+
+	// Issuer The exact issuer URL from the workload token.
+	Issuer   string               `json:"issuer"`
+	Provider TrustBindingProvider `json:"provider"`
+}
+
+// TrustBindingProvider defines model for TrustBindingProvider.
+type TrustBindingProvider string
+
 // UpdateTeamAPIKey defines model for UpdateTeamAPIKey.
 type UpdateTeamAPIKey struct {
 	// Name New name for the API key
@@ -4091,6 +4139,9 @@ type PostTemplatesTagsJSONRequestBody = AssignTemplateTagsRequest
 //
 // Deprecated: this type has been marked as deprecated upstream, but no `x-deprecated-reason` was set
 type PatchTemplatesTemplateIDJSONRequestBody = TemplateUpdateRequest
+
+// PostTrustBindingsJSONRequestBody defines body for PostTrustBindings for application/json ContentType.
+type PostTrustBindingsJSONRequestBody = NewTrustBinding
 
 // PostUnstableAdminSandboxesSandboxIDBuildsRestoreJSONRequestBody defines body for PostUnstableAdminSandboxesSandboxIDBuildsRestore for application/json ContentType.
 type PostUnstableAdminSandboxesSandboxIDBuildsRestoreJSONRequestBody = AdminSandboxBuildRestoreRequest
@@ -5490,6 +5541,32 @@ type ClientInterface interface {
 	//
 	// Corresponds with GET /templates/{templateID}/tags/{tag}/assignments (the `GetTemplatesTemplateIDTagsTagAssignments` operationId).
 	GetTemplatesTemplateIDTagsTagAssignments(ctx context.Context, templateID TemplateID, tag Tag, params *GetTemplatesTemplateIDTagsTagAssignmentsParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetTrustBindings List the project's trust bindings
+	//
+	// Corresponds with GET /trust-bindings (the `GetTrustBindings` operationId).
+	GetTrustBindings(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// PostTrustBindingsWithBody Trust an external workload to obtain tokens for this project
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /trust-bindings (the `PostTrustBindings` operationId).
+	PostTrustBindingsWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// PostTrustBindings Trust an external workload to obtain tokens for this project
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /trust-bindings (the `PostTrustBindings` operationId).
+	PostTrustBindings(ctx context.Context, body PostTrustBindingsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// DeleteTrustBindingsBindingID Delete a trust binding from the project
+	//
+	// Existing tokens remain valid until they expire, at most 15 minutes.
+	//
+	// Corresponds with DELETE /trust-bindings/{bindingID} (the `DeleteTrustBindingsBindingID` operationId).
+	DeleteTrustBindingsBindingID(ctx context.Context, bindingID string, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// AdminListClusterTeamCounts Count each cluster's teams as admin
 	//
@@ -7749,6 +7826,72 @@ func (c *Client) GetTemplatesTemplateIDTagsGroups(ctx context.Context, templateI
 // Corresponds with GET /templates/{templateID}/tags/{tag}/assignments (the `GetTemplatesTemplateIDTagsTagAssignments` operationId).
 func (c *Client) GetTemplatesTemplateIDTagsTagAssignments(ctx context.Context, templateID TemplateID, tag Tag, params *GetTemplatesTemplateIDTagsTagAssignmentsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetTemplatesTemplateIDTagsTagAssignmentsRequest(c.Server, templateID, tag, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetTrustBindings List the project's trust bindings
+//
+// Corresponds with GET /trust-bindings (the `GetTrustBindings` operationId).
+func (c *Client) GetTrustBindings(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetTrustBindingsRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// PostTrustBindingsWithBody Trust an external workload to obtain tokens for this project
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /trust-bindings (the `PostTrustBindings` operationId).
+func (c *Client) PostTrustBindingsWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewPostTrustBindingsRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// PostTrustBindings Trust an external workload to obtain tokens for this project
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /trust-bindings (the `PostTrustBindings` operationId).
+func (c *Client) PostTrustBindings(ctx context.Context, body PostTrustBindingsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewPostTrustBindingsRequest(c.Server, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// DeleteTrustBindingsBindingID Delete a trust binding from the project
+//
+// Existing tokens remain valid until they expire, at most 15 minutes.
+//
+// Corresponds with DELETE /trust-bindings/{bindingID} (the `DeleteTrustBindingsBindingID` operationId).
+func (c *Client) DeleteTrustBindingsBindingID(ctx context.Context, bindingID string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewDeleteTrustBindingsBindingIDRequest(c.Server, bindingID)
 	if err != nil {
 		return nil, err
 	}
@@ -12916,6 +13059,107 @@ func NewGetTemplatesTemplateIDTagsTagAssignmentsRequest(server string, templateI
 	return req, nil
 }
 
+// NewGetTrustBindingsRequest constructs an http.Request for the GetTrustBindings method
+func NewGetTrustBindingsRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/trust-bindings"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewPostTrustBindingsRequest calls the generic PostTrustBindings builder with application/json body
+func NewPostTrustBindingsRequest(server string, body PostTrustBindingsJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewPostTrustBindingsRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewPostTrustBindingsRequestWithBody constructs an http.Request for the PostTrustBindings method, with any body, and a specified content type
+func NewPostTrustBindingsRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/trust-bindings"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewDeleteTrustBindingsBindingIDRequest constructs an http.Request for the DeleteTrustBindingsBindingID method
+func NewDeleteTrustBindingsBindingIDRequest(server string, bindingID string) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "bindingID", bindingID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/trust-bindings/" + pathParam0
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodDelete, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 // NewAdminListClusterTeamCountsRequest constructs an http.Request for the AdminListClusterTeamCounts method
 func NewAdminListClusterTeamCountsRequest(server string) (*http.Request, error) {
 	var err error
@@ -16278,6 +16522,36 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with GET /templates/{templateID}/tags/{tag}/assignments (the `GetTemplatesTemplateIDTagsTagAssignments` operationId).
 	GetTemplatesTemplateIDTagsTagAssignmentsWithResponse(ctx context.Context, templateID TemplateID, tag Tag, params *GetTemplatesTemplateIDTagsTagAssignmentsParams, reqEditors ...RequestEditorFn) (*GetTemplatesTemplateIDTagsTagAssignmentsResponse, error)
+
+	// GetTrustBindingsWithResponse List the project's trust bindings
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /trust-bindings (the `GetTrustBindings` operationId).
+	GetTrustBindingsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetTrustBindingsResponse, error)
+
+	// PostTrustBindingsWithBodyWithResponse Trust an external workload to obtain tokens for this project
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /trust-bindings (the `PostTrustBindings` operationId).
+	PostTrustBindingsWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*PostTrustBindingsResponse, error)
+
+	// PostTrustBindingsWithResponse Trust an external workload to obtain tokens for this project
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /trust-bindings (the `PostTrustBindings` operationId).
+	PostTrustBindingsWithResponse(ctx context.Context, body PostTrustBindingsJSONRequestBody, reqEditors ...RequestEditorFn) (*PostTrustBindingsResponse, error)
+
+	// DeleteTrustBindingsBindingIDWithResponse Delete a trust binding from the project
+	//
+	// Existing tokens remain valid until they expire, at most 15 minutes.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with DELETE /trust-bindings/{bindingID} (the `DeleteTrustBindingsBindingID` operationId).
+	DeleteTrustBindingsBindingIDWithResponse(ctx context.Context, bindingID string, reqEditors ...RequestEditorFn) (*DeleteTrustBindingsBindingIDResponse, error)
 
 	// AdminListClusterTeamCountsWithResponse Count each cluster's teams as admin
 	//
@@ -23027,6 +23301,255 @@ func (r GetTemplatesTemplateIDTagsTagAssignmentsResponse) ContentType() string {
 	return ""
 }
 
+type GetTrustBindingsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *[]TrustBinding
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *N401
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *N403
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *N500
+	// JSON501 the response for an HTTP 501 `application/json` response
+	JSON501 *N501
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *N503
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetTrustBindingsResponse) GetJSON200() *[]TrustBinding {
+	return r.JSON200
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetTrustBindingsResponse) GetJSON401() *N401 {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r GetTrustBindingsResponse) GetJSON403() *N403 {
+	return r.JSON403
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r GetTrustBindingsResponse) GetJSON500() *N500 {
+	return r.JSON500
+}
+
+// GetJSON501 returns the response for an HTTP 501 `application/json` response
+func (r GetTrustBindingsResponse) GetJSON501() *N501 {
+	return r.JSON501
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r GetTrustBindingsResponse) GetJSON503() *N503 {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r GetTrustBindingsResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetTrustBindingsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetTrustBindingsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetTrustBindingsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type PostTrustBindingsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON201 the response for an HTTP 201 `application/json` response
+	JSON201 *TrustBinding
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *N400
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *N401
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *N403
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *N409
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *N500
+	// JSON501 the response for an HTTP 501 `application/json` response
+	JSON501 *N501
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *N503
+}
+
+// GetJSON201 returns the response for an HTTP 201 `application/json` response
+func (r PostTrustBindingsResponse) GetJSON201() *TrustBinding {
+	return r.JSON201
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r PostTrustBindingsResponse) GetJSON400() *N400 {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r PostTrustBindingsResponse) GetJSON401() *N401 {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r PostTrustBindingsResponse) GetJSON403() *N403 {
+	return r.JSON403
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r PostTrustBindingsResponse) GetJSON409() *N409 {
+	return r.JSON409
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r PostTrustBindingsResponse) GetJSON500() *N500 {
+	return r.JSON500
+}
+
+// GetJSON501 returns the response for an HTTP 501 `application/json` response
+func (r PostTrustBindingsResponse) GetJSON501() *N501 {
+	return r.JSON501
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r PostTrustBindingsResponse) GetJSON503() *N503 {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r PostTrustBindingsResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r PostTrustBindingsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r PostTrustBindingsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r PostTrustBindingsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type DeleteTrustBindingsBindingIDResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *N400
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *N401
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *N403
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *N404
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *N500
+	// JSON501 the response for an HTTP 501 `application/json` response
+	JSON501 *N501
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *N503
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r DeleteTrustBindingsBindingIDResponse) GetJSON400() *N400 {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r DeleteTrustBindingsBindingIDResponse) GetJSON401() *N401 {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r DeleteTrustBindingsBindingIDResponse) GetJSON403() *N403 {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r DeleteTrustBindingsBindingIDResponse) GetJSON404() *N404 {
+	return r.JSON404
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r DeleteTrustBindingsBindingIDResponse) GetJSON500() *N500 {
+	return r.JSON500
+}
+
+// GetJSON501 returns the response for an HTTP 501 `application/json` response
+func (r DeleteTrustBindingsBindingIDResponse) GetJSON501() *N501 {
+	return r.JSON501
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r DeleteTrustBindingsBindingIDResponse) GetJSON503() *N503 {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r DeleteTrustBindingsBindingIDResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r DeleteTrustBindingsBindingIDResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r DeleteTrustBindingsBindingIDResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r DeleteTrustBindingsBindingIDResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type AdminListClusterTeamCountsResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -28502,6 +29025,60 @@ func (c *ClientWithResponses) GetTemplatesTemplateIDTagsTagAssignmentsWithRespon
 		return nil, err
 	}
 	return ParseGetTemplatesTemplateIDTagsTagAssignmentsResponse(rsp)
+}
+
+// GetTrustBindingsWithResponse List the project's trust bindings
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /trust-bindings (the `GetTrustBindings` operationId).
+func (c *ClientWithResponses) GetTrustBindingsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetTrustBindingsResponse, error) {
+	rsp, err := c.GetTrustBindings(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetTrustBindingsResponse(rsp)
+}
+
+// PostTrustBindingsWithBodyWithResponse Trust an external workload to obtain tokens for this project
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /trust-bindings (the `PostTrustBindings` operationId).
+func (c *ClientWithResponses) PostTrustBindingsWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*PostTrustBindingsResponse, error) {
+	rsp, err := c.PostTrustBindingsWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePostTrustBindingsResponse(rsp)
+}
+
+// PostTrustBindingsWithResponse Trust an external workload to obtain tokens for this project
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /trust-bindings (the `PostTrustBindings` operationId).
+func (c *ClientWithResponses) PostTrustBindingsWithResponse(ctx context.Context, body PostTrustBindingsJSONRequestBody, reqEditors ...RequestEditorFn) (*PostTrustBindingsResponse, error) {
+	rsp, err := c.PostTrustBindings(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePostTrustBindingsResponse(rsp)
+}
+
+// DeleteTrustBindingsBindingIDWithResponse Delete a trust binding from the project
+//
+// Existing tokens remain valid until they expire, at most 15 minutes.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with DELETE /trust-bindings/{bindingID} (the `DeleteTrustBindingsBindingID` operationId).
+func (c *ClientWithResponses) DeleteTrustBindingsBindingIDWithResponse(ctx context.Context, bindingID string, reqEditors ...RequestEditorFn) (*DeleteTrustBindingsBindingIDResponse, error) {
+	rsp, err := c.DeleteTrustBindingsBindingID(ctx, bindingID, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseDeleteTrustBindingsBindingIDResponse(rsp)
 }
 
 // AdminListClusterTeamCountsWithResponse Count each cluster's teams as admin
@@ -35135,6 +35712,213 @@ func ParseGetTemplatesTemplateIDTagsTagAssignmentsResponse(rsp *http.Response) (
 			headers.RetryAfter = &value
 		}
 		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseGetTrustBindingsResponse parses an HTTP response from a GetTrustBindingsWithResponse call
+func ParseGetTrustBindingsResponse(rsp *http.Response) (*GetTrustBindingsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetTrustBindingsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest []TrustBinding
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest N401
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest N403
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest N500
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 501:
+		var dest N501
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON501 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest N503
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParsePostTrustBindingsResponse parses an HTTP response from a PostTrustBindingsWithResponse call
+func ParsePostTrustBindingsResponse(rsp *http.Response) (*PostTrustBindingsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &PostTrustBindingsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 201:
+		var dest TrustBinding
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON201 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest N400
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest N401
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest N403
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest N409
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest N500
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 501:
+		var dest N501
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON501 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest N503
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseDeleteTrustBindingsBindingIDResponse parses an HTTP response from a DeleteTrustBindingsBindingIDWithResponse call
+func ParseDeleteTrustBindingsBindingIDResponse(rsp *http.Response) (*DeleteTrustBindingsBindingIDResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &DeleteTrustBindingsBindingIDResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case rsp.StatusCode == 204:
+		break // No content-type
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest N400
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest N401
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest N403
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest N404
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest N500
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 501:
+		var dest N501
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON501 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest N503
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
 	}
 
 	return response, nil
