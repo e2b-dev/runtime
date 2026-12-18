@@ -1083,7 +1083,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 			logger.L().Fatal(ctx, "failed to create v2 veth observer", zap.Error(obsErr))
 		}
 
-		v2Pool := networkv2.NewV2Pool(slotStorage, config.NetworkConfig, hostFw, observer, networkv2.WithPoolMetrics(v2Metrics), networkv2.WithNonDNSUDPFlag(featureFlags))
+		v2Pool := networkv2.NewV2Pool(slotStorage, config.NetworkConfig, hostFw, observer, networkv2.WithPoolMetrics(v2Metrics), networkv2.WithFirewallFlags(featureFlags))
 		startService("network pool", func() error {
 			v2Pool.Populate(ctx)
 
@@ -1097,7 +1097,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 				logger.L().Fatal(ctx, "refusing to start v1: stale v2 host firewall table could hijack v1 sandbox egress", zap.Error(err))
 			}
 		}
-		v1Pool := network.NewPool(network.NewSlotsPoolSize, config.NetworkConfig.ReusedPoolSize(), slotStorage, config.NetworkConfig, network.WithNonDNSUDPFlag(featureFlags))
+		v1Pool := network.NewPool(network.NewSlotsPoolSize, config.NetworkConfig.ReusedPoolSize(), slotStorage, config.NetworkConfig, network.WithFirewallFlags(featureFlags))
 		startService("network pool", func() error {
 			v1Pool.Populate(ctx)
 

@@ -107,6 +107,10 @@ type Slot struct {
 	// nonDNSUDPMode is consulted at every firewall chain build; nil means off.
 	nonDNSUDPMode NonDNSUDPModeProvider
 
+	// internalCIDRsFlags evaluates the internal CIDRs a tenant's flag contexts
+	// add to the configured list; nil adds none.
+	internalCIDRsFlags *featureflags.Client
+
 	// sandboxID names the tenant for the release log line. Not a
 	// synchronization point: the owning sandbox sets it and the pool's
 	// return path, which runs after, reads and clears it.
@@ -124,11 +128,13 @@ type Slot struct {
 	// cleanup.
 	networkCreated atomic.Bool
 
-	// tenantMode evaluates the mode with the flag contexts of the hand-out or
+	// tenantPolicy evaluates both flags with the contexts of the hand-out or
 	// the last egress update, so a flag change keeps the tenant's targeting;
-	// tenantEgress is what the chain was last built from. All under firewallMu.
-	tenantMode   func() NonDNSUDPMode
-	tenantEgress *orchestrator.SandboxNetworkEgressConfig
+	// tenantEgress and tenantInternalCIDRs are what the chain was last built
+	// from. All under firewallMu.
+	tenantPolicy        func() (NonDNSUDPMode, []string)
+	tenantEgress        *orchestrator.SandboxNetworkEgressConfig
+	tenantInternalCIDRs []string
 }
 
 // NonDNSUDPModeProvider returns the configured non-DNS UDP mode value
@@ -314,6 +320,19 @@ func (s *Slot) UseNonDNSUDPMode(provider NonDNSUDPModeProvider) {
 	s.nonDNSUDPMode = provider
 }
 
+// UseInternalCIDRsFlag sets the client that adds a tenant's internal CIDRs,
+// featureflags.AllowSandboxInternalCIDRsListFlag, at every later hand-out and
+// egress update.
+func (s *Slot) UseInternalCIDRsFlag(flags *featureflags.Client) {
+	s.internalCIDRsFlags = flags
+}
+
+// tenantInternalCIDRsFor is the configured internal CIDRs followed by those
+// the flag adds for the tenant whose flag contexts ctx carries.
+func (s *Slot) tenantInternalCIDRsFor(ctx context.Context) []string {
+	return featureflags.AllowSandboxInternalCIDRs(ctx, s.internalCIDRsFlags, s.config.AllowSandboxInternalCIDRs)
+}
+
 // AssignSandbox names the tenant the slot was handed to.
 func (s *Slot) AssignSandbox(sandboxID string) {
 	s.sandboxID = sandboxID
@@ -380,21 +399,24 @@ func (s *Slot) setHandedOut(handedOut bool) {
 // apply leaves the kernel on the previous chain, so the memory stays what
 // that chain was built from and a later rebuild cannot install an egress
 // the caller was told failed. Caller holds firewallMu.
-func (s *Slot) rememberTenant(ctx context.Context, egress *orchestrator.SandboxNetworkEgressConfig) {
+func (s *Slot) rememberTenant(ctx context.Context, egress *orchestrator.SandboxNetworkEgressConfig, internalCIDRs []string) {
 	flagCtx := featureflags.DetachContext(ctx)
-	s.tenantMode = func() NonDNSUDPMode { return s.currentNonDNSUDPMode(flagCtx) }
+	s.tenantPolicy = func() (NonDNSUDPMode, []string) {
+		return s.currentNonDNSUDPMode(flagCtx), s.tenantInternalCIDRsFor(flagCtx)
+	}
 	s.tenantEgress = egress
+	s.tenantInternalCIDRs = internalCIDRs
 }
 
-// reapplyNonDNSUDPMode rebuilds the chain when the tenant's mode now differs
-// from the installed one; the rebuild keeps the egress rules and the tally. A
+// reapplyPolicy rebuilds the chain when the tenant's mode or internal CIDRs
+// differ from the installed policy; it keeps the egress rules and the tally. A
 // slot on its way back is left to its release, and an isolated chain carries
 // no rule whatever the mode. Reports whether the chain was rebuilt.
-func (s *Slot) reapplyNonDNSUDPMode(ctx context.Context) (bool, error) {
+func (s *Slot) reapplyPolicy(ctx context.Context) (bool, error) {
 	s.firewallMu.Lock()
 	defer s.firewallMu.Unlock()
 
-	if !s.handedOut.Load() || s.tenantMode == nil {
+	if !s.handedOut.Load() || s.tenantPolicy == nil {
 		return false, nil
 	}
 
@@ -408,15 +430,21 @@ func (s *Slot) reapplyNonDNSUDPMode(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	mode := s.tenantMode()
-	if mode == installed.Mode {
+	mode, internalCIDRs := s.tenantPolicy()
+	if mode == installed.Mode && slices.Equal(internalCIDRs, s.tenantInternalCIDRs) {
 		return false, nil
 	}
 
 	egress := s.tenantEgress
-	if err := fw.ApplyRules(ctx, egress.GetEgressProxyAddress() != "", mode, egress.GetAllowedCidrs(), egress.GetDeniedCidrs()); err != nil {
+	// A live grant must be removed before the next tenant can reuse the slot.
+	if !slices.Equal(internalCIDRs, s.tenantInternalCIDRs) {
+		s.firewallCustomRules.Store(true)
+	}
+	if err := fw.ApplyRules(ctx, egress.GetEgressProxyAddress() != "", mode, internalCIDRs, egress.GetAllowedCidrs(), egress.GetDeniedCidrs()); err != nil {
 		return false, err
 	}
+
+	s.tenantInternalCIDRs = internalCIDRs
 
 	return true, nil
 }
@@ -580,13 +608,16 @@ func (s *Slot) ConfigureInternet(ctx context.Context, network *orchestrator.Sand
 		return err
 	}
 
-	// The incoming tenant's mode decides, not the one the slot was built or
-	// recycled under; a default-posture slot already in that mode is left
-	// alone, as internet access is allowed by default.
+	// The incoming tenant's mode and internal CIDRs decide, not the ones the
+	// slot was built or recycled under; a default-posture slot already in
+	// that mode, whose tenant adds no internal CIDR, is left alone, as
+	// internet access is allowed by default.
 	mode := s.currentNonDNSUDPMode(ctx)
-	if !hasUserRules && !hasBYOP {
+	internalCIDRs := s.tenantInternalCIDRsFor(ctx)
+	addsInternalCIDRs := len(internalCIDRs) != len(s.config.AllowSandboxInternalCIDRs)
+	if !hasUserRules && !hasBYOP && !addsInternalCIDRs {
 		if fw.NonDNSUDPMode() == mode {
-			s.rememberTenant(ctx, egress)
+			s.rememberTenant(ctx, egress, internalCIDRs)
 
 			return nil
 		}
@@ -594,10 +625,10 @@ func (s *Slot) ConfigureInternet(ctx context.Context, network *orchestrator.Sand
 		s.firewallCustomRules.Store(true)
 	}
 
-	if err := fw.ApplyRules(ctx, hasBYOP, mode, egress.GetAllowedCidrs(), egress.GetDeniedCidrs()); err != nil {
+	if err := fw.ApplyRules(ctx, hasBYOP, mode, internalCIDRs, egress.GetAllowedCidrs(), egress.GetDeniedCidrs()); err != nil {
 		return err
 	}
-	s.rememberTenant(ctx, egress)
+	s.rememberTenant(ctx, egress, internalCIDRs)
 
 	return nil
 }
@@ -624,10 +655,11 @@ func (s *Slot) UpdateInternet(ctx context.Context, egress *orchestrator.SandboxN
 	// Set before mutating: a partial failure must still trigger cleanup.
 	s.firewallCustomRules.Store(true)
 
-	if err := fw.ApplyRules(ctx, hasBYOP, s.currentNonDNSUDPMode(ctx), allowedCIDRs, deniedCIDRs); err != nil {
+	internalCIDRs := s.tenantInternalCIDRsFor(ctx)
+	if err := fw.ApplyRules(ctx, hasBYOP, s.currentNonDNSUDPMode(ctx), internalCIDRs, allowedCIDRs, deniedCIDRs); err != nil {
 		return err
 	}
-	s.rememberTenant(ctx, egress)
+	s.rememberTenant(ctx, egress, internalCIDRs)
 
 	return nil
 }
@@ -679,8 +711,9 @@ func (s *Slot) ResetInternet(ctx context.Context) error {
 	}
 
 	if s.firewallCustomRules.Load() {
-		// Revert BYOP so the next tenant can't inherit non-TCP-only deny rules.
-		if err := fw.ApplyRules(ctx, false, s.currentNonDNSUDPMode(ctx), nil, nil); err != nil {
+		// Revert BYOP and the tenant's internal CIDRs so the next tenant
+		// inherits neither.
+		if err := fw.ApplyRules(ctx, false, s.currentNonDNSUDPMode(ctx), s.config.AllowSandboxInternalCIDRs, nil, nil); err != nil {
 			return err
 		}
 	}
@@ -707,8 +740,9 @@ func (s *Slot) release(ctx context.Context, fw *Firewall) {
 	s.exportNonDNSUDP(ctx, fw)
 	s.firewallCustomRules.Store(false)
 	s.sandboxID = ""
-	s.tenantMode = nil
+	s.tenantPolicy = nil
 	s.tenantEgress = nil
+	s.tenantInternalCIDRs = nil
 }
 
 func getHostNetworkCIDR() *net.IPNet {

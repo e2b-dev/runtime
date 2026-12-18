@@ -338,11 +338,27 @@ func TestEnvdAccessTokenAutoResumeViaProxy(t *testing.T) {
 	require.NotNil(t, res.JSON200, "expected 200 response, got status %d", res.StatusCode())
 	require.Equal(t, api.Paused, res.JSON200.State)
 
-	// While paused, missing envd access token must not auto-resume.
-	req = utils.NewRequest(sbx, &envdHealthURL, envdPort, nil)
+	// The SDKs send the health check to ask whether the sandbox runs; a resume
+	// here would make the answer true.
+	req = utils.NewRequest(sbx, &envdHealthURL, envdPort, headers)
 	resp, err = client.Do(req)
 	require.NoError(t, err)
-	require.Equal(t, http.StatusForbidden, resp.StatusCode)
+	assert.Equal(t, http.StatusBadGateway, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
+
+	res, err = c.GetSandboxesSandboxIDWithResponse(ctx, sbx.SandboxID, setup.WithAPIKey())
+	require.NoError(t, err)
+	require.NotNil(t, res.JSON200, "expected 200 response, got status %d", res.StatusCode())
+	require.Equal(t, api.Paused, res.JSON200.State)
+
+	envdEnvsURL := *proxyURL
+	envdEnvsURL.Path = "/envs"
+
+	// While paused, missing envd access token must not auto-resume.
+	req = utils.NewRequest(sbx, &envdEnvsURL, envdPort, nil)
+	resp, err = client.Do(req)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
 	require.NoError(t, resp.Body.Close())
 
 	res, err = c.GetSandboxesSandboxIDWithResponse(ctx, sbx.SandboxID, setup.WithAPIKey())
@@ -351,10 +367,10 @@ func TestEnvdAccessTokenAutoResumeViaProxy(t *testing.T) {
 	require.Equal(t, api.Paused, res.JSON200.State)
 
 	// Valid envd access token should auto-resume.
-	req = utils.NewRequest(sbx, &envdHealthURL, envdPort, headers)
+	req = utils.NewRequest(sbx, &envdEnvsURL, envdPort, headers)
 	resp, err = client.Do(req)
 	require.NoError(t, err)
-	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	require.NoError(t, resp.Body.Close())
 
 	res, err = c.GetSandboxesSandboxIDWithResponse(ctx, sbx.SandboxID, setup.WithAPIKey())

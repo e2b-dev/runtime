@@ -22,3 +22,18 @@ type PausedSandboxResumer interface {
 	Init(ctx context.Context)
 	SandboxResumer
 }
+
+type routeOnlyKey struct{}
+
+// withRouteOnly marks a resume that only routes a sandbox already running, or
+// running once the transition under way ends, and never starts one; a
+// sandbox that would need a resume answers NotFound.
+func withRouteOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, routeOnlyKey{}, true)
+}
+
+func isRouteOnly(ctx context.Context) bool {
+	routeOnly, _ := ctx.Value(routeOnlyKey{}).(bool)
+
+	return routeOnly
+}

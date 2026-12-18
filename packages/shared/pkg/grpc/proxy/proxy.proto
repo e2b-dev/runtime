@@ -12,6 +12,11 @@ message SandboxResumeRequest {
   string sandbox_id = 1;
   reserved 2;
   reserved "timeout_seconds";
+  // Answer with the route of a sandbox that is running, or that becomes
+  // running when the transition under way ends, and never start one: a
+  // sandbox that would need a resume answers NotFound. For requests that
+  // only ask whether the sandbox runs, such as envd's /health.
+  bool route_only = 3;
 }
 
 // Response with routing info for the resumed/running sandbox.

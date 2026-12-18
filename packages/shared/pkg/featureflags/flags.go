@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2217,6 +2219,91 @@ func GetExtraCompatibleNodeModels(ctx context.Context, ff *Client, contexts ...l
 	}
 
 	return extra
+}
+
+// AllowSandboxInternalCIDRsListFlag adds CIDRs to the ALLOW_SANDBOX_INTERNAL_CIDRS
+// list, as a JSON array such as ["10.0.0.0/24"]. Every entry must lie inside a
+// private range: RFC 1918 or IPv6 unique-local. A value with any other entry
+// adds nothing. Sandbox targeting uses its key and template-id, and team
+// targeting uses its key. Process contexts, including deployment environment,
+// also apply. Other tenant attributes are unavailable on the Router.
+var AllowSandboxInternalCIDRsListFlag = NewJSONFlag("allow-sandbox-internal-cidrs-list", ldvalue.ArrayOf())
+
+// flagPrivateRanges are the ranges AllowSandboxInternalCIDRsListFlag may open.
+// Link-local, shared address space and loopback stay out. The egress proxy
+// separately blocks metadata endpoints inside IPv6 unique-local space.
+var flagPrivateRanges = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("fc00::/7"),
+}
+
+// malformedInternalCIDRs records the malformed values already logged.
+var malformedInternalCIDRs sync.Map
+
+// AllowSandboxInternalCIDRs returns env, the ALLOW_SANDBOX_INTERNAL_CIDRS list,
+// followed by the CIDRs AllowSandboxInternalCIDRsListFlag adds for contexts. A
+// nil client or a malformed value adds nothing; a malformed value is logged
+// once per distinct value. The result may share env's backing array.
+func AllowSandboxInternalCIDRs(ctx context.Context, ff *Client, env []string, contexts ...ldcontext.Context) []string {
+	if ff == nil {
+		return env
+	}
+
+	// Admission has more tenant attributes than a Router binding. Evaluate only
+	// those both carry, so the same rule grants the same sandbox permissions.
+	contexts = mergeContexts(ctx, ff.allContexts(ctx, contexts)).GetAllIndividualContexts(nil)
+	for i, c := range contexts {
+		switch c.Kind() {
+		case SandboxKind:
+			contexts[i] = ldcontext.NewBuilder(c.Key()).Kind(SandboxKind).
+				SetValue(SandboxTemplateAttribute, c.GetValue(SandboxTemplateAttribute)).Build()
+		case TeamKind:
+			contexts[i] = TeamContext(c.Key())
+		}
+	}
+	ctx = context.WithValue(ctx, ctxKey{}, ldcontext.Context{})
+	value := getFlag(ctx, ff.ld, ff.ld.JSONVariationCtx, AllowSandboxInternalCIDRsListFlag, contexts)
+	extra, err := parsePrivateCIDRs(value.JSONString())
+	if err != nil {
+		if _, dup := malformedInternalCIDRs.LoadOrStore(value.JSONString(), struct{}{}); !dup {
+			logger.L().Warn(ctx, "malformed feature flag value, ignoring",
+				zap.String("flag", AllowSandboxInternalCIDRsListFlag.Key()), zap.String("value", value.JSONString()), zap.Error(err))
+		}
+
+		return env
+	}
+	if len(extra) == 0 {
+		return env
+	}
+
+	return slices.Concat(env, extra)
+}
+
+// parsePrivateCIDRs parses a JSON array of CIDRs that lie inside
+// flagPrivateRanges and returns them masked.
+func parsePrivateCIDRs(value string) ([]string, error) {
+	var entries []string
+	if err := json.Unmarshal([]byte(value), &entries); err != nil {
+		return nil, err
+	}
+
+	cidrs := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		prefix, err := netip.ParsePrefix(entry)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.ContainsFunc(flagPrivateRanges, func(r netip.Prefix) bool {
+			return r.Bits() <= prefix.Bits() && r.Contains(prefix.Addr())
+		}) {
+			return nil, fmt.Errorf("%q is not inside a private range", entry)
+		}
+		cidrs = append(cidrs, prefix.Masked().String())
+	}
+
+	return cidrs, nil
 }
 
 // RemoteClusterConnectionLimits reads RemoteClusterMinConnectionsFlag and

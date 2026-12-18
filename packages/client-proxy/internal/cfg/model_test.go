@@ -100,3 +100,19 @@ func TestParse_TLS(t *testing.T) {
 	require.Equal(t, "api.example.internal", cfg.TLS.API.ServerName)
 	require.Equal(t, mtls.HopSettings{Mode: "on", Expect: []string{"spiffe://td.example.internal/ns/router/sa/router"}}, cfg.TLS.Router)
 }
+
+func TestParse_ProjectHostDomainsNeedDataPlaneDomain(t *testing.T) {
+	t.Setenv("ORCHESTRATOR_PROXY_PORT", "")
+	t.Setenv("PROJECT_HOST_DOMAINS", "hosts.example")
+	t.Setenv("DATA_PLANE_DOMAIN", "")
+
+	_, err := Parse()
+	require.Error(t, err)
+
+	t.Setenv("DATA_PLANE_DOMAIN", " plane.example. ")
+
+	cfg, err := Parse()
+	require.NoError(t, err)
+	require.Equal(t, []string{"hosts.example"}, cfg.ProjectHostDomains)
+	require.Equal(t, "plane.example", cfg.DataPlaneDomain)
+}

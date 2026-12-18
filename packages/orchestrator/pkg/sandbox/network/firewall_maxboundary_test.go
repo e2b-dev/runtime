@@ -10,8 +10,13 @@ import (
 	"testing"
 
 	"github.com/google/nftables"
+	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
+	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 )
 
 type ipv4SetProbe struct {
@@ -73,11 +78,11 @@ func TestApplyRules_MaxBoundaryCIDRs(t *testing.T) { //nolint:paralleltest // mu
 
 	for _, cidr := range cidrs {
 		t.Run("deny/"+cidr, func(t *testing.T) {
-			require.NoErrorf(t, slot.Firewall.ApplyRules(t.Context(), false, NonDNSUDPModeOff, nil, []string{cidr}),
+			require.NoErrorf(t, slot.Firewall.ApplyRules(t.Context(), false, NonDNSUDPModeOff, nil, nil, []string{cidr}),
 				"denyOut %s must apply without error", cidr)
 		})
 		t.Run("allow/"+cidr, func(t *testing.T) {
-			require.NoErrorf(t, slot.Firewall.ApplyRules(t.Context(), false, NonDNSUDPModeOff, []string{cidr}, nil),
+			require.NoErrorf(t, slot.Firewall.ApplyRules(t.Context(), false, NonDNSUDPModeOff, nil, []string{cidr}, nil),
 				"allowOut %s must apply without error", cidr)
 		})
 	}
@@ -96,11 +101,11 @@ func TestApplyRules_MaxBoundaryCIDRs(t *testing.T) { //nolint:paralleltest // mu
 	}
 	for _, b := range batches {
 		t.Run("deny-batch/"+strings.Join(b, ","), func(t *testing.T) {
-			require.NoErrorf(t, slot.Firewall.ApplyRules(t.Context(), false, NonDNSUDPModeOff, nil, b),
+			require.NoErrorf(t, slot.Firewall.ApplyRules(t.Context(), false, NonDNSUDPModeOff, nil, nil, b),
 				"denyOut %v must apply without error", b)
 		})
 		t.Run("allow-batch/"+strings.Join(b, ","), func(t *testing.T) {
-			require.NoErrorf(t, slot.Firewall.ApplyRules(t.Context(), false, NonDNSUDPModeOff, b, nil),
+			require.NoErrorf(t, slot.Firewall.ApplyRules(t.Context(), false, NonDNSUDPModeOff, nil, b, nil),
 				"allowOut %v must apply without error", b)
 		})
 	}
@@ -133,13 +138,13 @@ func TestApplyRules_MaxBoundaryCIDRs(t *testing.T) { //nolint:paralleltest // mu
 	for _, tc := range overlaps { //nolint:paralleltest // shares the test's single netns/nftables slot, cannot run in parallel
 		name := strings.Join(tc.cidrs, ",")
 		t.Run("deny-overlap/"+name, func(t *testing.T) {
-			require.NoError(t, slot.Firewall.ApplyRules(t.Context(), false, NonDNSUDPModeOff, nil, tc.cidrs))
+			require.NoError(t, slot.Firewall.ApplyRules(t.Context(), false, NonDNSUDPModeOff, nil, nil, tc.cidrs))
 			elements, err := slot.Firewall.conn.GetSetElements(slot.Firewall.userDenySet.Set())
 			require.NoError(t, err)
 			assertIPv4SetMembership(t, elements, tc.probes)
 		})
 		t.Run("allow-overlap/"+name, func(t *testing.T) {
-			require.NoError(t, slot.Firewall.ApplyRules(t.Context(), false, NonDNSUDPModeOff, tc.cidrs, nil))
+			require.NoError(t, slot.Firewall.ApplyRules(t.Context(), false, NonDNSUDPModeOff, nil, tc.cidrs, nil))
 			elements, err := slot.Firewall.conn.GetSetElements(slot.Firewall.userAllowSet.Set())
 			require.NoError(t, err)
 			assertIPv4SetMembership(t, elements, tc.probes)
@@ -248,4 +253,47 @@ func TestFirewallInternalCIDRs(t *testing.T) { //nolint:paralleltest // changes 
 			assertIPv4SetMembership(t, elements, tc.probes)
 		})
 	}
+}
+
+// The internal CIDRs flag adds a tenant's CIDRs to its slot's allow set, for
+// the targeted team only, and the release takes them back out.
+func TestSlotTenantInternalCIDRs(t *testing.T) { //nolint:paralleltest // changes the caller's network namespace
+	if os.Geteuid() != 0 {
+		t.Skip("requires root for netns + nftables")
+	}
+	td := ldtestdata.DataSource()
+	td.Update(td.Flag(featureflags.AllowSandboxInternalCIDRsListFlag.Key()).
+		Variations(ldvalue.ArrayOf(), ldvalue.ArrayOf(ldvalue.String("10.20.0.0/24"))).FallthroughVariationIndex(0).
+		IfMatchContext(featureflags.TeamKind, "key", ldvalue.String("team-a")).ThenReturnIndex(1))
+	flags, err := featureflags.NewClientWithDatasource(td)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
+
+	config, err := ParseConfig()
+	require.NoError(t, err)
+	config.AllowSandboxInternalCIDRs = []string{"10.1.0.0/16"}
+	slot, err := NewSlot("fw-tenant-internal-test", reserveNSTestIdx(t), config, NewNoopEgressProxy())
+	require.NoError(t, err)
+	slot.UseInternalCIDRsFlag(flags)
+	require.NoError(t, slot.CreateNetwork(t.Context()))
+	t.Cleanup(func() { _ = slot.RemoveNetwork(context.WithoutCancel(t.Context())) })
+	assertAllowed := func(tenantRange bool) {
+		t.Helper()
+		elements, err := slot.Firewall.conn.GetSetElements(slot.Firewall.predefinedAllowSet.Set())
+		require.NoError(t, err)
+		assertIPv4SetMembership(t, elements, []ipv4SetProbe{
+			{netip.MustParseAddr("10.1.0.1"), true},
+			{netip.MustParseAddr("10.20.0.1"), tenantRange},
+		})
+	}
+
+	teamA := featureflags.AddToContext(t.Context(), featureflags.TeamContext("team-a"))
+	require.NoError(t, slot.ConfigureInternet(teamA, &orchestrator.SandboxNetworkConfig{}))
+	assertAllowed(true)
+	require.NoError(t, slot.ResetInternet(t.Context()))
+	assertAllowed(false)
+
+	teamB := featureflags.AddToContext(t.Context(), featureflags.TeamContext("team-b"))
+	require.NoError(t, slot.ConfigureInternet(teamB, &orchestrator.SandboxNetworkConfig{}))
+	assertAllowed(false)
 }

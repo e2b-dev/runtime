@@ -47,6 +47,11 @@ func TestObjectIDRoundTrip(t *testing.T) {
 	project, err := ParseProjectID(ProjectID(v4).String())
 	require.NoError(t, err)
 	assert.Equal(t, v4, uuid.UUID(project))
+	assert.Equal(t, "7mfb0gpp6c8dsaasre0asc7n3s", project.Label())
+
+	fromLabel, err := ParseProjectLabel(project.Label())
+	require.NoError(t, err)
+	assert.Equal(t, project, fromLabel)
 
 	workspace, err := ParseWorkspaceID(WorkspaceID(v4).String())
 	require.NoError(t, err)
@@ -71,6 +76,7 @@ func TestObjectIDParseRejectsInvalidInput(t *testing.T) {
 		{"project wrong kind", parseProjectError, "wrk_" + validProject[len(projectIDPrefix):]},
 		{"project uppercase", parseProjectError, strings.ToUpper(validProject)},
 		{"project short", parseProjectError, validProject[:len(validProject)-1]},
+		{"project suffix overflows 128 bits", parseProjectError, "prj_80000000000000000000000000"},
 		{"project bad alphabet", parseProjectError, validProject[:len(validProject)-1] + "i"},
 		{"workspace wrong kind", parseWorkspaceError, validProject},
 		{"secret wrong kind", parseSecretError, "prj_" + validSecret[len(SecretIDPrefix):]},

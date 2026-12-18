@@ -108,6 +108,7 @@ func (c *grpcPausedSandboxResumer) Resume(ctx context.Context, sandboxId string,
 
 	resp, err := c.client.ResumeSandbox(ctx, &proxygrpc.SandboxResumeRequest{
 		SandboxId: sandboxId,
+		RouteOnly: isRouteOnly(ctx),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("grpc resume: %w", err)

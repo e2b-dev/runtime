@@ -287,16 +287,16 @@ type Pool struct {
 
 	slotStorage Storage
 
-	modeFollower *NonDNSUDPModeFollower
+	policyFollower *FirewallPolicyFollower
 }
 
 type PoolOption func(*Pool)
 
-// WithNonDNSUDPFlag has every slot build its chain in the mode the flag
-// serves and the pool follow the flag for the slots it has handed out.
-// Without it every slot builds in off mode.
-func WithNonDNSUDPFlag(flags *featureflags.Client) PoolOption {
-	return func(pool *Pool) { pool.modeFollower = NewNonDNSUDPModeFollower(flags) }
+// WithFirewallFlags evaluates firewall policy for each tenant and follows
+// flag changes for active slots. Without it only the environment CIDRs apply
+// and non-DNS UDP filtering is off.
+func WithFirewallFlags(flags *featureflags.Client) PoolOption {
+	return func(pool *Pool) { pool.policyFollower = NewFirewallPolicyFollower(flags) }
 }
 
 var ErrClosed = errors.New("cannot read from a closed pool")
@@ -310,12 +310,12 @@ func NewPool(newSlotsPoolSize, reusedSlotsPoolSize int, slotStorage Storage, con
 	reusedSlots := make(chan *Slot, reusedSlotsPoolSize)
 
 	pool := &Pool{
-		config:       config,
-		done:         make(chan struct{}),
-		newSlots:     newSlots,
-		reusedSlots:  reusedSlots,
-		slotStorage:  slotStorage,
-		modeFollower: NewNonDNSUDPModeFollower(nil),
+		config:         config,
+		done:           make(chan struct{}),
+		newSlots:       newSlots,
+		reusedSlots:    reusedSlots,
+		slotStorage:    slotStorage,
+		policyFollower: NewFirewallPolicyFollower(nil),
 	}
 	for _, option := range options {
 		option(pool)
@@ -329,7 +329,7 @@ func (p *Pool) createNetworkSlot(ctx context.Context) (*Slot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire network slot: %w", err)
 	}
-	ips.UseNonDNSUDPMode(p.modeFollower.Provider())
+	p.policyFollower.Configure(ips)
 
 	err = ips.CreateNetwork(ctx)
 	if err != nil {
@@ -345,7 +345,7 @@ func (p *Pool) createNetworkSlot(ctx context.Context) (*Slot, error) {
 func (p *Pool) Populate(ctx context.Context) {
 	defer close(p.newSlots)
 
-	stopFollowing := p.modeFollower.Start(ctx)
+	stopFollowing := p.policyFollower.Start(ctx)
 	defer stopFollowing()
 
 	for {
@@ -426,7 +426,7 @@ func (p *Pool) Get(ctx context.Context, network *orchestrator.SandboxNetworkConf
 		return nil, err
 	}
 
-	p.modeFollower.HandOut(slot)
+	p.policyFollower.HandOut(slot)
 
 	poolName := "new"
 	event := "new network slot"
@@ -595,7 +595,7 @@ func (p *Pool) tryTrackReturn() bool {
 // pool. If the pool is already closed the slot is cleaned up synchronously,
 // unless a Close with a teardown deadline takes it (see cleanupWith).
 func (p *Pool) ReturnAsync(ctx context.Context, slot *Slot, releasedFn ReleaseNotify, returnDelay time.Duration) error {
-	p.modeFollower.TakeBack(slot)
+	p.policyFollower.TakeBack(slot)
 
 	if !p.tryTrackReturn() {
 		return p.returnSlot(ctx, slot, releasedFn, returnDelay)

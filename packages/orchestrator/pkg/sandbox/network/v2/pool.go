@@ -85,11 +85,11 @@ func WithPopulateRetryDelay(delay time.Duration) V2PoolOption {
 	return func(pool *V2Pool) { pool.populateRetryDelay = delay }
 }
 
-// WithNonDNSUDPFlag has every slot build its chain in the mode the flag
-// serves and the pool follow the flag for the slots it has handed out.
-// Without it every slot builds in off mode.
-func WithNonDNSUDPFlag(flags *featureflags.Client) V2PoolOption {
-	return func(pool *V2Pool) { pool.modeFollower = network.NewNonDNSUDPModeFollower(flags) }
+// WithFirewallFlags evaluates firewall policy for each tenant and follows
+// flag changes for active slots. Without it only the environment CIDRs apply
+// and non-DNS UDP filtering is off.
+func WithFirewallFlags(flags *featureflags.Client) V2PoolOption {
+	return func(pool *V2Pool) { pool.policyFollower = network.NewFirewallPolicyFollower(flags) }
 }
 
 // V2Pool implements network.PoolInterface using the v2 nftables datapath.
@@ -128,7 +128,7 @@ type V2Pool struct {
 
 	metrics            *Metrics
 	populateRetryDelay time.Duration
-	modeFollower       *network.NonDNSUDPModeFollower
+	policyFollower     *network.FirewallPolicyFollower
 }
 
 // Compile-time check that V2Pool satisfies network.PoolInterface.
@@ -180,7 +180,7 @@ func NewV2Pool(storage network.Storage, config network.Config, hostFw *HostFirew
 		reusedSlots:        make(chan *network.Slot, config.ReusedPoolSize()),
 		done:               make(chan struct{}),
 		populateRetryDelay: defaultPopulateRetryDelay,
-		modeFollower:       network.NewNonDNSUDPModeFollower(nil),
+		policyFollower:     network.NewFirewallPolicyFollower(nil),
 	}
 	for _, option := range options {
 		option(pool)
@@ -198,7 +198,7 @@ func (p *V2Pool) createNetworkSlot(ctx context.Context) (*network.Slot, error) {
 		return nil, &slotCreationError{stage: slotCreationStageAcquire, err: fmt.Errorf("failed to acquire network slot: %w", err)}
 	}
 
-	slot.UseNonDNSUDPMode(p.modeFollower.Provider())
+	p.policyFollower.Configure(slot)
 	slotV2 := NewSlotV2(slot)
 	p.registry.Store(slotV2)
 
@@ -215,7 +215,7 @@ func (p *V2Pool) createNetworkSlot(ctx context.Context) (*network.Slot, error) {
 func (p *V2Pool) Populate(ctx context.Context) {
 	defer close(p.newSlots)
 
-	stopFollowing := p.modeFollower.Start(ctx)
+	stopFollowing := p.policyFollower.Start(ctx)
 	defer stopFollowing()
 
 	for {
@@ -289,7 +289,7 @@ func (p *V2Pool) Get(ctx context.Context, netConfig *orchestrator.SandboxNetwork
 		return nil, err
 	}
 
-	p.modeFollower.HandOut(slot)
+	p.policyFollower.HandOut(slot)
 	if err := p.configureSlot(ctx, slot, netConfig, class); err != nil {
 		// Never handed out, so nobody listens for the release notification.
 		if rerr := p.ReturnAsync(context.WithoutCancel(ctx), slot, func(context.Context, string) error { return nil }, 0); rerr != nil {
@@ -420,7 +420,7 @@ func (p *V2Pool) tryTrackReturn() bool {
 // pool. If the pool is already closed the slot is cleaned up synchronously,
 // unless a Close with a teardown deadline takes it (see cleanupWith).
 func (p *V2Pool) ReturnAsync(ctx context.Context, slot *network.Slot, releasedFn network.ReleaseNotify, returnDelay time.Duration) error {
-	p.modeFollower.TakeBack(slot)
+	p.policyFollower.TakeBack(slot)
 
 	if !p.tryTrackReturn() {
 		return p.returnSlot(ctx, slot, releasedFn, returnDelay)

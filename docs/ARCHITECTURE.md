@@ -789,7 +789,10 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
   device (`envd-vsock-device`, on cold boot; snapshots keep it) and `envd-vsock-transport` is on,
   over Firecracker's vsock socket; a failed vsock dial falls back to the slot IP within the request
   deadline (`orchestrator.sandbox.envd.vsock_fallback`; the first fallback of each sandbox is also
-  logged). The health check and the metrics poll give each transport their whole 100 ms, so a call
+  logged). A refused vsock dial (the guest runs, envd does not listen on vsock yet, as on a cold
+  boot) keeps trying vsock every 5 ms while the TCP dial connects, until the request's deadline or
+  another vsock error; vsock is preferred, and only a request that ends up on TCP counts as a
+  fallback. The health check and the metrics poll give each transport their whole 100 ms, so a call
   that tries vsock first waits up to 200 ms. A sandbox whose envd version is below the first with vsock (release 0.14.0, or build
   0.13.202612091420) is not dialed over vsock: the version envd reported, else the envd binary the
   orchestrator installed for this boot by an upgrade, else the template's. A build boots its cached base layer with that layer's envd before replacing it, and a
@@ -854,8 +857,18 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
 ### Client proxy (`packages/client-proxy`)
 
 The stateless edge for all sandbox traffic (port 3002; health on 3003). Terminates
-`https://<port>-<sandboxID>.<domain>` requests (host parsing in `packages/shared/pkg/proxy/host.go`),
-looks the sandbox up in the Redis routing record to find the owning node, and reverse-proxies to
+`https://<port>-<sandboxID>.<domain>` requests (host parsing in `packages/shared/pkg/proxy/host.go`).
+The shared host `sandbox.<domain>` names the sandbox in the `E2b-Sandbox-Id` and
+`E2b-Sandbox-Port` headers instead. So does a project host, `<project>.<domain>`: one label
+directly under a domain the proxy lists, and that label is a public project ID without its `prj_`
+prefix. The host parser reads project hosts only under the domains a proxy passes it
+(`WithProjectHostDomains`), and a listed domain serves project hosts only: every other host under
+it, a `<port>-<sandboxID>` host and the shared host included, is refused. client-proxy is the
+only proxy that passes any: those in `PROJECT_HOST_DOMAINS`, empty by default. It always sends a
+project host on as `<port>-<sandboxID>.<DATA_PLANE_DOMAIN>`, the sandbox's host on its plane, which
+the plane serves, so the proxies behind it never see a project host and the sandbox sees a host its
+links can use. `PROJECT_HOST_DOMAINS` needs `DATA_PLANE_DOMAIN`.
+client-proxy then looks the sandbox up in the Redis routing record to find the owning node, and reverse-proxies to
 that node's orchestrator proxy on :5007 by default. `ORCHESTRATOR_PROXY_PORT` selects a
 different downstream port when the node proxy listens elsewhere. If the sandbox is not in the record (paused), it calls
 the API's `ResumeSandbox` gRPC — paused sandboxes wake transparently on traffic.
@@ -1151,6 +1164,11 @@ by `execution_id` and `lifecycle_id` in a Lua script, so a stale lifecycle never
 record of a newer execution, or of the lifecycle its execution moved to. A record without a
 `lifecycle_id`, written before the field was populated, is owned by its execution alone. On a
 miss client-proxy goes to the auto-resume path (`ResumeSandbox` gRPC to the API).
+A `GET` or `HEAD` of envd's `/health`, or a browser's preflight for one, never resumes: the SDKs
+send it to learn whether the sandbox is running. Its miss sets `route_only` on `ResumeSandbox`, so
+the API routes a sandbox that is running, or that becomes running once a pause or snapshot ends,
+and answers NotFound instead of starting one; a paused sandbox gets the not-found page (502).
+Route-only lookups never share a flight with resumes.
 
 `Publish` is for a lifecycle that must know its record landed, such as a migration target: it
 reads the record back and writes it again when it is missing or another lifecycle's. It is not

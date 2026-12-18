@@ -234,25 +234,141 @@ func dialEnvd(ctx context.Context, network, addr string) (net.Conn, error) {
 // dialEnvdVia dials target's vsock path when it is set, and addr over TCP when
 // it is not or the vsock dial fails.
 func dialEnvdVia(ctx context.Context, target vsockTarget, network, addr string) (net.Conn, error) {
-	if target.path != "" {
-		conn, err := dialVsock(ctx, target.path)
-		// Checked after the dial: not reaped by now means not reaped while
-		// the path was resolved, so the PID was still this Firecracker's.
-		if err == nil && target.reaped != nil && target.reaped() {
-			conn.Close()
-			err = errVsockReaped
-		}
-		if err == nil {
-			return conn, nil
-		}
-		reason := vsockFallbackReason(err)
-		envdVsockFallbackCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", reason)))
-		if target.onFallback != nil {
-			target.onFallback(ctx, reason, err)
-		}
+	return dialEnvdWith(ctx, target, func(ctx context.Context) (net.Conn, error) {
+		return envdTCPDialer.DialContext(ctx, network, addr)
+	})
+}
+
+// envdVsockRetryEvery is how often a dial whose vsock was refused tries vsock again
+// while its TCP dial is still connecting. A refusal means the guest runs but envd does
+// not listen on vsock yet, as on a cold boot. envd opens its vsock listener before its
+// TCP one, so a later vsock try can connect while TCP still waits, for example for the
+// guest to answer ARP. An envd without a vsock listener never answers there, and TCP
+// connects as it would have alone.
+const envdVsockRetryEvery = 5 * time.Millisecond
+
+// envdVsockRetryMax bounds one vsock try during that wait. dialVsock takes half of it,
+// so a held vsock connect delays a TCP connection that is already up by at most 25 ms.
+const envdVsockRetryMax = 50 * time.Millisecond
+
+// dialEnvdWith is dialEnvdVia with the TCP dial passed in. A refused vsock dial keeps
+// trying vsock while dialTCP runs, and only a connection that ends up on TCP counts as a
+// fallback.
+func dialEnvdWith(ctx context.Context, target vsockTarget, dialTCP func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	if target.path == "" {
+		return dialTCP(ctx)
 	}
 
-	return envdTCPDialer.DialContext(ctx, network, addr)
+	conn, err := target.dial(ctx)
+	if err == nil {
+		return conn, nil
+	}
+	if !errors.Is(err, errVsockRefused) {
+		target.fellBack(ctx, err)
+
+		return dialTCP(ctx)
+	}
+
+	conn, vsockErr, tcpErr := dialTCPRetryingVsock(ctx, target, err, dialTCP)
+	if vsockErr != nil {
+		target.fellBack(ctx, vsockErr)
+	}
+
+	return conn, tcpErr
+}
+
+// dialTCPRetryingVsock runs dialTCP and, while it connects, tries target's vsock every
+// envdVsockRetryEvery, preferring vsock: a vsock connection made by the time TCP's result
+// is read wins, and a TCP connection that loses is closed. It stops trying vsock at the
+// request's deadline, since net/http does not cancel a dial when its request ends, and
+// on a vsock error other than a refusal. vsockErr is the last vsock error when the
+// connection, or the error, comes from TCP; it is nil when vsock won.
+func dialTCPRetryingVsock(ctx context.Context, target vsockTarget, refused error, dialTCP func(context.Context) (net.Conn, error)) (conn net.Conn, vsockErr, err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type dialed struct {
+		conn net.Conn
+		err  error
+	}
+	tcp := make(chan dialed, 1)
+	go func() {
+		conn, err := dialTCP(ctx)
+		tcp <- dialed{conn, err}
+	}()
+
+	retryUntil, bounded := ctx.Deadline()
+	if !bounded {
+		retryUntil, bounded = ctx.Value(envdDeadlineKey{}).(time.Time)
+	}
+	ticker := time.NewTicker(envdVsockRetryEvery)
+	defer ticker.Stop()
+	retry := ticker.C
+	vsockErr = refused
+	for {
+		select {
+		case r := <-tcp:
+			return r.conn, vsockErr, r.err
+		case <-retry:
+			if bounded && !time.Now().Before(retryUntil) {
+				retry = nil
+
+				continue
+			}
+			tryCtx, tryCancel := context.WithDeadline(ctx, vsockRetryDeadline(time.Now(), retryUntil, bounded))
+			conn, err := target.dial(tryCtx)
+			tryCancel()
+			if err != nil {
+				vsockErr = err
+				if !errors.Is(err, errVsockRefused) {
+					retry = nil
+				}
+
+				continue
+			}
+			cancel()
+			if r := <-tcp; r.conn != nil {
+				r.conn.Close()
+			}
+
+			return conn, nil, nil
+		}
+	}
+}
+
+// vsockRetryDeadline ends one vsock retry by the request's deadline, if it has one.
+// The retry's own deadline replaces the request's in vsockDialBudget, so a later one
+// would let the retry run past the request while a connected TCP dial waits.
+func vsockRetryDeadline(now, requestDeadline time.Time, bounded bool) time.Time {
+	deadline := now.Add(envdVsockRetryMax)
+	if bounded && requestDeadline.Before(deadline) {
+		return requestDeadline
+	}
+
+	return deadline
+}
+
+// dial connects to the target's vsock path.
+func (t vsockTarget) dial(ctx context.Context) (net.Conn, error) {
+	conn, err := dialVsock(ctx, t.path)
+	// Checked after the dial: not reaped by now means not reaped while
+	// the path was resolved, so the PID was still this Firecracker's.
+	if err == nil && t.reaped != nil && t.reaped() {
+		conn.Close()
+
+		return nil, errVsockReaped
+	}
+
+	return conn, err
+}
+
+// fellBack counts and reports a request that went to TCP after its vsock dial failed with err.
+func (t vsockTarget) fellBack(ctx context.Context, err error) {
+	reason := vsockFallbackReason(err)
+	envdVsockFallbackCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", reason)))
+	if t.onFallback != nil {
+		t.onFallback(ctx, reason, err)
+	}
 }
 
 // dialVsock connects to envd's guest vsock port through Firecracker's Unix
