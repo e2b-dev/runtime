@@ -14,6 +14,7 @@ import (
 	sqlcdb "github.com/e2b-dev/infra/packages/api/internal/db/client"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/outbox"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
+	"github.com/e2b-dev/infra/packages/api/pkg/apikeys"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -59,6 +60,7 @@ func (a *APIStore) ManagementDeleteProject(c *gin.Context, projectID uuid.UUID) 
 }
 
 type deletedProjectAuth struct {
+	keys      []queries.DeleteProjectAPIKeysRow
 	keyHashes []string
 	memberIDs []uuid.UUID
 }
@@ -80,6 +82,18 @@ func (a *APIStore) deleteProject(ctx context.Context, projectID uuid.UUID) (dele
 	deletedAuth, err := softDeleteProject(ctx, txDB, projectID)
 	if err != nil {
 		return deletedProjectAuth{}, err
+	}
+
+	var producer apikeys.EventProducer
+	if a.authDB != nil {
+		producer = a.authDB.APIKeyEventProducer
+	}
+	if producer != nil {
+		for _, key := range deletedAuth.keys {
+			if err := producer(ctx, tx, apikeys.Change{ProjectID: projectID, KeyID: key.ID, Operation: apikeys.Revoked}); err != nil {
+				return deletedProjectAuth{}, err
+			}
+		}
 	}
 
 	if _, err := a.riverClient.InsertTx(ctx, tx, outbox.TeardownTeamResources{TeamID: projectID}, nil); err != nil {
@@ -136,12 +150,18 @@ func softDeleteProject(ctx context.Context, txDB *sqlcdb.Client, projectID uuid.
 		return deletedProjectAuth{}, fmt.Errorf("delete members: %w", err)
 	}
 
-	keyHashes, err := txDB.DeleteProjectAPIKeys(ctx, projectID)
+	deletedKeys, err := txDB.DeleteProjectAPIKeys(ctx, projectID)
 	if err != nil {
 		return deletedProjectAuth{}, fmt.Errorf("delete API keys: %w", err)
 	}
 
+	keyHashes := make([]string, 0, len(deletedKeys))
+	for _, key := range deletedKeys {
+		keyHashes = append(keyHashes, key.ApiKeyHash)
+	}
+
 	return deletedProjectAuth{
+		keys:      deletedKeys,
 		keyHashes: keyHashes,
 		memberIDs: memberIDs,
 	}, nil

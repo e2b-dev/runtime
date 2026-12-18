@@ -425,7 +425,16 @@ image, which E2B Embed runs on port 3001 against the API alone.
   the operator view that picks a sandbox to migrate. The migration manager decides whether
   a sandbox can move.
 - **Outbox** (`internal/outbox`): a River client on the shared database's `river` schema
-  runs workload teardown and webhook retirement. Its job arguments live in
+  runs workload teardown and webhook retirement. Binaries can register additional workers
+  and queues before startup through `apiserver.Options.ConfigureOutbox`.
+  `Options.APIKeyEventProducer` supplies an optional `apikeys.EventProducer`.
+  The producer runs in the data write transaction and can insert a River job through that
+  transaction. A failed producer rolls back both writes. Network delivery runs in a worker
+  after commit. API key change events for creation and revocation, including project deletion,
+  contain only project and key IDs and the operation. These events contain no raw keys or
+  hashes. Existing auth-cache eviction jobs keep their separate payloads for cache removal.
+  With no key event producer configured, key writes enqueue no additional jobs.
+  The built-in job arguments live in
   `packages/api/internal/db/pkg/outbox`. `teardown_team_resources` stops a deleted
   team's workloads; the API's own project deletion enqueues it. A
   guard runs first on every attempt: a team that exists and is not blocked fails the attempt,

@@ -61,6 +61,7 @@ type Config struct {
 }
 
 type Dependencies struct {
+	Configure        func(*river.Workers, map[string]river.QueueConfig) error
 	Webhooks         webhooksgrpc.WebhookManagementServiceClient
 	Pool             *pgxpool.Pool
 	Sandboxes        teamSandboxes
@@ -147,6 +148,11 @@ func New(deps Dependencies) (*River, error) {
 		periodic = append(periodic, expirePausedSandboxes(deps.Config.PausedExpiryInterval))
 	}
 
+	if deps.Configure != nil {
+		if err := deps.Configure(workers, queues); err != nil {
+			return nil, fmt.Errorf("configure outbox: %w", err)
+		}
+	}
 	stopAfter := deps.Config.SoftStopTimeout
 	if stopAfter <= 0 {
 		stopAfter = softStopTimeout
