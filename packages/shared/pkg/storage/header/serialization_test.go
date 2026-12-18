@@ -120,6 +120,20 @@ func TestSerializeDeserialize_V3_RoundTrip(t *testing.T) {
 	data, err := serializeV3(metadata, mustMapping(t, metadata.BlockSize, mappings))
 	require.NoError(t, err)
 
+	// A round trip alone would not catch a matching change to the reader.
+	// Existing V3 readers expect these bytes, with no count or padding.
+	var wire bytes.Buffer
+	require.NoError(t, binary.Write(&wire, binary.LittleEndian, metadata))
+	for _, m := range mappings {
+		require.NoError(t, binary.Write(&wire, binary.LittleEndian, v3SerializableBuildMap{
+			Offset:             m.Offset,
+			Length:             m.Length,
+			BuildId:            m.BuildId,
+			BuildStorageOffset: m.BuildStorageOffset,
+		}))
+	}
+	require.Equal(t, wire.Bytes(), data)
+
 	got, err := DeserializeBytes(data)
 	require.NoError(t, err)
 
@@ -1272,4 +1286,21 @@ func TestLoadStoredHeader_SkipsOwnBuildBackfill(t *testing.T) {
 	backfilled, _, err := LoadHeader(t.Context(), provider, path)
 	require.NoError(t, err)
 	require.Equal(t, map[uuid.UUID]BuildData{parentID: parentBD, selfID: {}}, backfilled.Builds)
+}
+
+func BenchmarkSerializeV3(b *testing.B) {
+	const page = 4096
+	ranges := make([]BuildMap, 2048)
+	for i := range ranges {
+		ranges[i] = BuildMap{Offset: uint64(i) * page, Length: page, BuildId: baseID, BuildStorageOffset: uint64(i) * 2 * page}
+	}
+	h, err := NewHeader(NewTemplateMetadata(baseID, page, uint64(len(ranges))*page), ranges)
+	require.NoError(b, err)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := SerializeHeader(h); err != nil {
+			require.NoError(b, err)
+		}
+	}
 }
