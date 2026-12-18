@@ -87,7 +87,7 @@ flowchart TB
 |---|---|---|---|
 | API | `packages/api` | API nodes | Public REST API; sandbox lifecycle, placement, auth, quotas |
 | Orchestrator | `packages/orchestrator` | every sandbox node | Runs Firecracker VMs; sandbox create/pause/resume/kill |
-| Template manager | `packages/orchestrator` (role) | build nodes | Builds templates from Docker images |
+| Template manager | `packages/orchestrator` (role) | build nodes | Builds templates from container images, existing templates or registered base sources |
 | Client proxy | `packages/client-proxy` | API nodes | Edge router: sandbox URL → correct node |
 | Envd | `packages/envd` | inside every VM | In-VM agent: process/filesystem API for SDKs |
 | Scheduling API | `packages/scheduling-api` | optional | gRPC scheduling service; serves the start reservation and sandbox state services on the API's Redis data; the API calls it behind a flag that is off by default |
@@ -1758,6 +1758,14 @@ orchestrator's evaluations carry no cluster context). With
 `DedupLayerMemfiles`, each build layer's pause deduplicates its memfile diff at 4 KiB whatever
 `memfile-diff-dedup` says, gated by `build-layer-memfile-dedup`, and keeps the raw diff if the
 dedup fails.
+
+The `managedImage` field in `TemplateCreate` takes `e2b://<source>:<revision-uuid>`.
+`factories.Options.BaseSources` registers a factory per source name at startup. Each request
+binds its own revision. The template manager rejects unknown sources, missing or noncanonical
+UUIDs, the zero UUID and the output build's own ID. A `fromImage` RPC
+field always selects the container registry path, even if the name matches a registered source.
+The source can prepare a parent in the builder's configured template store, boot it and check
+guest readiness. The builder owns the snapshot, upload and build status.
 
 Template creation holds node work through foreground setup and asynchronous build completion,
 including layer uploads, synchronous cleanup, and final status publication. Cancellation can mark

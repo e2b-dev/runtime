@@ -19,6 +19,7 @@ import (
 	sbxtemplate "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildcontext"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/envd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/metrics"
@@ -44,6 +45,8 @@ const consumerStatusCheckGracePeriod = 15 * time.Second
 
 type ServerStore struct {
 	templatemanager.UnimplementedTemplateServiceServer
+
+	BaseSources map[string]buildcontext.BaseSourceFactory
 
 	logger          logger.Logger
 	info            *service.ServiceInfo

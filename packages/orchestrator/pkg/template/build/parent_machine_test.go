@@ -63,6 +63,36 @@ func (pickyProfile) Firecracker() guest.FirecrackerSelection {
 
 var errWrongLine = errors.New("not the picky line")
 
+type preparedSource struct {
+	buildcontext.BaseSource
+
+	parent string
+}
+
+func (s preparedSource) Prepare(_ context.Context, bc *buildcontext.BuildContext, _ storage.StorageProvider, _ guest.Flags, _ logger.Logger) error {
+	bc.Config.Guest = pickyProfile{guest.Default()}
+	if s.parent != "" {
+		bc.Config.FromTemplate = &templatemanager.FromTemplateConfig{BuildID: s.parent}
+	}
+
+	return nil
+}
+
+func TestBaseSourceSelectsParentBeforeGuestValidation(t *testing.T) {
+	t.Parallel()
+	flags, err := featureflags.NewClient("", "", "")
+	require.NoError(t, err)
+	defer flags.Close(t.Context())
+	builder := &Builder{featureFlags: flags}
+	bc := buildcontext.BuildContext{Source: preparedSource{}}
+	_, err = runBuild(t.Context(), logger.NewNopLogger(), bc, builder)
+	require.ErrorContains(t, err, "did not select a parent build")
+
+	bc.Source = preparedSource{parent: "parent"}
+	_, err = runBuild(t.Context(), logger.NewNopLogger(), bc, builder)
+	require.ErrorIs(t, err, errWrongLine)
+}
+
 // pickyResumingProfile resumes its parent and refuses Firecracker versions as pickyProfile does.
 type pickyResumingProfile struct{ pickyProfile }
 

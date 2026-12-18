@@ -19,6 +19,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc/cputemplate"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildcontext"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/builderrors"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildlogger"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
@@ -49,6 +50,31 @@ var (
 	buildMemSizing   = utils.Must(telemetry.GetCounter(meter, telemetry.TemplateBuildMemorySizing))
 )
 
+// A plain fromImage always takes the OCI path, even if it names an installed source.
+func (s *ServerStore) baseSource(cfg *templatemanager.TemplateConfig) (buildcontext.BaseSource, error) {
+	if image := cfg.GetManagedImage(); image != "" {
+		name, revision, ok := templates.ParseManagedImage(image)
+		factory := s.BaseSources[name]
+		if !ok || factory == nil || revision.String() == cfg.GetBuildID() ||
+			len(cfg.GetSteps()) > 0 || cfg.GetStartCommand() != "" || cfg.GetReadyCommand() != "" ||
+			cfg.GetMaxVCpuCount() != 0 || cfg.GetMaxMemoryMB() != 0 || cfg.GetFromImageRegistry() != nil {
+			return nil, status.Error(codes.InvalidArgument, "unsupported managed image build")
+		}
+
+		source := factory(revision)
+		if source == nil {
+			return nil, status.Error(codes.InvalidArgument, "unsupported managed image revision")
+		}
+
+		return source, nil
+	}
+	if cfg.GetFromImage() == "" && cfg.GetFromTemplate() == nil {
+		return nil, status.Error(codes.InvalidArgument, "template build requires either fromImage or fromTemplate")
+	}
+
+	return nil, nil
+}
+
 func (s *ServerStore) TemplateCreate(ctx context.Context, templateRequest *templatemanager.TemplateCreateRequest) (*emptypb.Empty, error) {
 	done := s.info.TrackWork()
 	defer done()
@@ -59,8 +85,9 @@ func (s *ServerStore) TemplateCreate(ctx context.Context, templateRequest *templ
 	cfg := templateRequest.GetTemplate()
 	childSpan.SetAttributes(telemetry.WithTemplateID(cfg.GetTemplateID()), telemetry.WithBuildID(cfg.GetBuildID()))
 
-	if cfg.GetFromImage() == "" && cfg.GetFromTemplate() == nil {
-		return nil, status.Error(codes.InvalidArgument, "template build requires either fromImage or fromTemplate")
+	source, err := s.baseSource(cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := validateMaxVCpuCount(cfg); err != nil {
@@ -346,7 +373,7 @@ func (s *ServerStore) TemplateCreate(ctx context.Context, templateRequest *templ
 			}
 		}()
 
-		res, err := s.builder.Build(ctx, metadata, template, core)
+		res, err := s.builder.BuildFrom(ctx, metadata, template, core, source)
 		_ = core.Sync()
 		if err != nil {
 			userError := builderrors.UnwrapUserError(err)

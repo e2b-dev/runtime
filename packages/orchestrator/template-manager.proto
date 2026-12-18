@@ -84,6 +84,7 @@ message TemplateConfig {
   oneof source {
     string fromImage = 11;
     FromTemplateConfig fromTemplate = 14;
+    string managedImage = 20;
   }
 
   optional FromImageRegistry fromImageRegistry = 15;
