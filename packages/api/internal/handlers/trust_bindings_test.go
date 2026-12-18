@@ -45,10 +45,14 @@ func TestTrustBindingsWithoutBackend(t *testing.T) {
 
 	store := &APIStore{}
 	for name, call := range map[string]func(*gin.Context){
-		"list":   store.GetTrustBindings,
-		"create": store.PostTrustBindings,
-		"check":  store.PostTrustBindingsCheck,
-		"delete": func(c *gin.Context) { store.DeleteTrustBindingsBindingID(c, "tb_x") },
+		"list":       store.GetTrustBindings,
+		"create":     store.PostTrustBindings,
+		"check":      store.PostTrustBindingsCheck,
+		"delete":     func(c *gin.Context) { store.DeleteTrustBindingsBindingID(c, "tb_x") },
+		"admin list": func(c *gin.Context) { store.GetAdminTeamsTeamIDTrustBindings(c, uuid.New()) },
+		"admin delete": func(c *gin.Context) {
+			store.DeleteAdminTeamsTeamIDTrustBindingsBindingID(c, uuid.New(), "tb_x")
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -186,6 +190,48 @@ func TestTrustBindingsBackendErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The admin routes carry no signed-in member and no resolved team: the team
+// comes from the path, and the backend records a staff actor.
+func TestAdminTrustBindingsUseThePathTeamAndAStaffActor(t *testing.T) {
+	t.Parallel()
+
+	backend := clienttests.NewMockTrustBindingManagementServiceClient(t)
+	store := &APIStore{trustBindings: backend}
+	teamID := uuid.New()
+	backend.EXPECT().ListTrustBindings(mock.Anything, mock.MatchedBy(func(req *trustbindings.ListTrustBindingsRequest) bool {
+		return req.GetProjectId() == teamID.String()
+	})).Return(trustbindings.ListTrustBindingsResponse_builder{
+		Bindings: []*trustbindings.TrustBinding{trustbindings.TrustBinding_builder{
+			BindingId: "tb_abc",
+			ProjectId: teamID.String(),
+			Provider:  "vercel",
+			Issuer:    "https://oidc.vercel.com/acme",
+			Claims:    map[string]string{"owner_id": "team_1", "project_id": "prj_1"},
+			CreatedAt: timestamppb.New(time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)),
+		}.Build()},
+	}.Build(), nil)
+	backend.EXPECT().DeleteTrustBinding(mock.Anything, mock.MatchedBy(func(req *trustbindings.DeleteTrustBindingRequest) bool {
+		return req.GetProjectId() == teamID.String() &&
+			req.GetBindingId() == "tb_abc" &&
+			req.GetStaff() == trustBindingsAdminActor &&
+			!req.HasUserId()
+	})).Return(&trustbindings.DeleteTrustBindingResponse{}, nil)
+
+	listRecorder := httptest.NewRecorder()
+	list, _ := gin.CreateTestContext(listRecorder)
+	list.Request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/admin/teams/"+teamID.String()+"/trust-bindings", nil)
+	store.GetAdminTeamsTeamIDTrustBindings(list, teamID)
+	require.Equal(t, http.StatusOK, listRecorder.Code, listRecorder.Body.String())
+	assert.JSONEq(t, `[{"id":"tb_abc","provider":"vercel","issuer":"https://oidc.vercel.com/acme",
+		"claims":{"owner_id":"team_1","project_id":"prj_1"},"createdAt":"2026-12-16T12:00:00Z"}]`, listRecorder.Body.String())
+
+	deleteRecorder := httptest.NewRecorder()
+	del, _ := gin.CreateTestContext(deleteRecorder)
+	del.Request = httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/admin/teams/"+teamID.String()+"/trust-bindings/tb_abc", nil)
+	store.DeleteAdminTeamsTeamIDTrustBindingsBindingID(del, teamID, "tb_abc")
+	assert.Equal(t, http.StatusNoContent, del.Writer.Status(), deleteRecorder.Body.String())
 }
 
 func TestGetTrustBindingsProjectsEachBinding(t *testing.T) {

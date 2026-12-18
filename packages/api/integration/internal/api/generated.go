@@ -4955,6 +4955,20 @@ type ClientInterface interface {
 	// Corresponds with POST /admin/teams/{teamID}/sandboxes/kill (the `PostAdminTeamsTeamIDSandboxesKill` operationId).
 	PostAdminTeamsTeamIDSandboxesKill(ctx context.Context, teamID openapi_types.UUID, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// GetAdminTeamsTeamIDTrustBindings List a team's trust bindings as admin
+	//
+	// Lists the trust bindings of a team for internal service workflows. It does not resolve the team, so it also answers for a banned team.
+	//
+	// Corresponds with GET /admin/teams/{teamID}/trust-bindings (the `GetAdminTeamsTeamIDTrustBindings` operationId).
+	GetAdminTeamsTeamIDTrustBindings(ctx context.Context, teamID openapi_types.UUID, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// DeleteAdminTeamsTeamIDTrustBindingsBindingID Delete a team's trust binding as admin
+	//
+	// Stops new exchanges through the binding, for internal service workflows. Project tokens it already issued stay valid until they expire, at most 15 minutes. An admin caller may list and delete trust bindings, but not add them.
+	//
+	// Corresponds with DELETE /admin/teams/{teamID}/trust-bindings/{bindingID} (the `DeleteAdminTeamsTeamIDTrustBindingsBindingID` operationId).
+	DeleteAdminTeamsTeamIDTrustBindingsBindingID(ctx context.Context, teamID openapi_types.UUID, bindingID string, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetApiKeys List team API keys
 	//
 	// List all team API keys.
@@ -6441,6 +6455,40 @@ func (c *Client) PostAdminTeamsTeamIDBuildsCancel(ctx context.Context, teamID op
 // Corresponds with POST /admin/teams/{teamID}/sandboxes/kill (the `PostAdminTeamsTeamIDSandboxesKill` operationId).
 func (c *Client) PostAdminTeamsTeamIDSandboxesKill(ctx context.Context, teamID openapi_types.UUID, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewPostAdminTeamsTeamIDSandboxesKillRequest(c.Server, teamID)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetAdminTeamsTeamIDTrustBindings List a team's trust bindings as admin
+//
+// Lists the trust bindings of a team for internal service workflows. It does not resolve the team, so it also answers for a banned team.
+//
+// Corresponds with GET /admin/teams/{teamID}/trust-bindings (the `GetAdminTeamsTeamIDTrustBindings` operationId).
+func (c *Client) GetAdminTeamsTeamIDTrustBindings(ctx context.Context, teamID openapi_types.UUID, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetAdminTeamsTeamIDTrustBindingsRequest(c.Server, teamID)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// DeleteAdminTeamsTeamIDTrustBindingsBindingID Delete a team's trust binding as admin
+//
+// Stops new exchanges through the binding, for internal service workflows. Project tokens it already issued stay valid until they expire, at most 15 minutes. An admin caller may list and delete trust bindings, but not add them.
+//
+// Corresponds with DELETE /admin/teams/{teamID}/trust-bindings/{bindingID} (the `DeleteAdminTeamsTeamIDTrustBindingsBindingID` operationId).
+func (c *Client) DeleteAdminTeamsTeamIDTrustBindingsBindingID(ctx context.Context, teamID openapi_types.UUID, bindingID string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewDeleteAdminTeamsTeamIDTrustBindingsBindingIDRequest(c.Server, teamID, bindingID)
 	if err != nil {
 		return nil, err
 	}
@@ -9686,6 +9734,81 @@ func NewPostAdminTeamsTeamIDSandboxesKillRequest(server string, teamID openapi_t
 	}
 
 	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewGetAdminTeamsTeamIDTrustBindingsRequest constructs an http.Request for the GetAdminTeamsTeamIDTrustBindings method
+func NewGetAdminTeamsTeamIDTrustBindingsRequest(server string, teamID openapi_types.UUID) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "teamID", teamID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: "uuid"})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/admin/teams/" + pathParam0 + "/trust-bindings"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewDeleteAdminTeamsTeamIDTrustBindingsBindingIDRequest constructs an http.Request for the DeleteAdminTeamsTeamIDTrustBindingsBindingID method
+func NewDeleteAdminTeamsTeamIDTrustBindingsBindingIDRequest(server string, teamID openapi_types.UUID, bindingID string) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "teamID", teamID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: "uuid"})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam1 string
+
+	pathParam1, err = runtime.StyleParamWithOptions("simple", false, "bindingID", bindingID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/admin/teams/" + pathParam0 + "/trust-bindings/" + pathParam1
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodDelete, queryURL.String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -16099,6 +16222,24 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with POST /admin/teams/{teamID}/sandboxes/kill (the `PostAdminTeamsTeamIDSandboxesKill` operationId).
 	PostAdminTeamsTeamIDSandboxesKillWithResponse(ctx context.Context, teamID openapi_types.UUID, reqEditors ...RequestEditorFn) (*PostAdminTeamsTeamIDSandboxesKillResponse, error)
 
+	// GetAdminTeamsTeamIDTrustBindingsWithResponse List a team's trust bindings as admin
+	//
+	// Lists the trust bindings of a team for internal service workflows. It does not resolve the team, so it also answers for a banned team.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /admin/teams/{teamID}/trust-bindings (the `GetAdminTeamsTeamIDTrustBindings` operationId).
+	GetAdminTeamsTeamIDTrustBindingsWithResponse(ctx context.Context, teamID openapi_types.UUID, reqEditors ...RequestEditorFn) (*GetAdminTeamsTeamIDTrustBindingsResponse, error)
+
+	// DeleteAdminTeamsTeamIDTrustBindingsBindingIDWithResponse Delete a team's trust binding as admin
+	//
+	// Stops new exchanges through the binding, for internal service workflows. Project tokens it already issued stay valid until they expire, at most 15 minutes. An admin caller may list and delete trust bindings, but not add them.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with DELETE /admin/teams/{teamID}/trust-bindings/{bindingID} (the `DeleteAdminTeamsTeamIDTrustBindingsBindingID` operationId).
+	DeleteAdminTeamsTeamIDTrustBindingsBindingIDWithResponse(ctx context.Context, teamID openapi_types.UUID, bindingID string, reqEditors ...RequestEditorFn) (*DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse, error)
+
 	// GetApiKeysWithResponse List team API keys
 	//
 	// List all team API keys.
@@ -18136,6 +18277,144 @@ func (r PostAdminTeamsTeamIDSandboxesKillResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r PostAdminTeamsTeamIDSandboxesKillResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type GetAdminTeamsTeamIDTrustBindingsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *[]TrustBinding
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *N400
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *N401
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *N500
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *N503
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetAdminTeamsTeamIDTrustBindingsResponse) GetJSON200() *[]TrustBinding {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r GetAdminTeamsTeamIDTrustBindingsResponse) GetJSON400() *N400 {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetAdminTeamsTeamIDTrustBindingsResponse) GetJSON401() *N401 {
+	return r.JSON401
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r GetAdminTeamsTeamIDTrustBindingsResponse) GetJSON500() *N500 {
+	return r.JSON500
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r GetAdminTeamsTeamIDTrustBindingsResponse) GetJSON503() *N503 {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r GetAdminTeamsTeamIDTrustBindingsResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetAdminTeamsTeamIDTrustBindingsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetAdminTeamsTeamIDTrustBindingsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetAdminTeamsTeamIDTrustBindingsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *N400
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *N401
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *N404
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *N500
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *N503
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse) GetJSON400() *N400 {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse) GetJSON401() *N401 {
+	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse) GetJSON404() *N404 {
+	return r.JSON404
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse) GetJSON500() *N500 {
+	return r.JSON500
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse) GetJSON503() *N503 {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -28354,6 +28633,36 @@ func (c *ClientWithResponses) PostAdminTeamsTeamIDSandboxesKillWithResponse(ctx 
 	return ParsePostAdminTeamsTeamIDSandboxesKillResponse(rsp)
 }
 
+// GetAdminTeamsTeamIDTrustBindingsWithResponse List a team's trust bindings as admin
+//
+// Lists the trust bindings of a team for internal service workflows. It does not resolve the team, so it also answers for a banned team.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /admin/teams/{teamID}/trust-bindings (the `GetAdminTeamsTeamIDTrustBindings` operationId).
+func (c *ClientWithResponses) GetAdminTeamsTeamIDTrustBindingsWithResponse(ctx context.Context, teamID openapi_types.UUID, reqEditors ...RequestEditorFn) (*GetAdminTeamsTeamIDTrustBindingsResponse, error) {
+	rsp, err := c.GetAdminTeamsTeamIDTrustBindings(ctx, teamID, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetAdminTeamsTeamIDTrustBindingsResponse(rsp)
+}
+
+// DeleteAdminTeamsTeamIDTrustBindingsBindingIDWithResponse Delete a team's trust binding as admin
+//
+// Stops new exchanges through the binding, for internal service workflows. Project tokens it already issued stay valid until they expire, at most 15 minutes. An admin caller may list and delete trust bindings, but not add them.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with DELETE /admin/teams/{teamID}/trust-bindings/{bindingID} (the `DeleteAdminTeamsTeamIDTrustBindingsBindingID` operationId).
+func (c *ClientWithResponses) DeleteAdminTeamsTeamIDTrustBindingsBindingIDWithResponse(ctx context.Context, teamID openapi_types.UUID, bindingID string, reqEditors ...RequestEditorFn) (*DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse, error) {
+	rsp, err := c.DeleteAdminTeamsTeamIDTrustBindingsBindingID(ctx, teamID, bindingID, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseDeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse(rsp)
+}
+
 // GetApiKeysWithResponse List team API keys
 //
 // List all team API keys.
@@ -31311,6 +31620,117 @@ func ParsePostAdminTeamsTeamIDSandboxesKillResponse(rsp *http.Response) (*PostAd
 			headers.RetryAfter = &value
 		}
 		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseGetAdminTeamsTeamIDTrustBindingsResponse parses an HTTP response from a GetAdminTeamsTeamIDTrustBindingsWithResponse call
+func ParseGetAdminTeamsTeamIDTrustBindingsResponse(rsp *http.Response) (*GetAdminTeamsTeamIDTrustBindingsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetAdminTeamsTeamIDTrustBindingsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest []TrustBinding
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest N400
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest N401
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest N500
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest N503
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseDeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse parses an HTTP response from a DeleteAdminTeamsTeamIDTrustBindingsBindingIDWithResponse call
+func ParseDeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse(rsp *http.Response) (*DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &DeleteAdminTeamsTeamIDTrustBindingsBindingIDResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case rsp.StatusCode == 204:
+		break // No content-type
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest N400
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest N401
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest N404
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest N500
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest N503
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
 	}
 
 	return response, nil

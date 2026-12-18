@@ -5,6 +5,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	openapi_types "github.com/oapi-codegen/runtime/types"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -19,6 +20,9 @@ import (
 
 const (
 	trustBindingsReadinessService = "readiness"
+	// The staff actor the admin routes name. An administrative credential
+	// names no staff member.
+	trustBindingsAdminActor = "admin-api"
 
 	trustBindingsUnavailable = "Keyless access is not available"
 	trustBindingsGateClosed  = "Keyless access is not enabled for this project"
@@ -49,13 +53,30 @@ func (a *APIStore) trustBindingsBackend(c *gin.Context) (uuid.UUID, bool) {
 }
 
 func (a *APIStore) GetTrustBindings(c *gin.Context) {
-	ctx := c.Request.Context()
 	projectID, ok := a.trustBindingsBackend(c)
 	if !ok {
 		return
 	}
 
-	response, err := a.trustBindings.ListTrustBindings(ctx, trustbindings.ListTrustBindingsRequest_builder{
+	a.listTrustBindings(c, projectID)
+}
+
+// GetAdminTeamsTeamIDTrustBindings lists a team's bindings for staff. Like
+// the admin API key routes, it does not resolve the team, so it also answers
+// for a banned team.
+func (a *APIStore) GetAdminTeamsTeamIDTrustBindings(c *gin.Context, teamID openapi_types.UUID) {
+	if a.trustBindings == nil {
+		a.sendAPIStoreError(c, http.StatusServiceUnavailable, trustBindingsUnavailable)
+
+		return
+	}
+	telemetry.SetAttributes(c.Request.Context(), telemetry.WithTeamID(teamID.String()))
+
+	a.listTrustBindings(c, teamID)
+}
+
+func (a *APIStore) listTrustBindings(c *gin.Context, projectID uuid.UUID) {
+	response, err := a.trustBindings.ListTrustBindings(c.Request.Context(), trustbindings.ListTrustBindingsRequest_builder{
 		ProjectId: projectID.String(),
 	}.Build())
 	if err != nil {
@@ -116,18 +137,40 @@ func (a *APIStore) PostTrustBindings(c *gin.Context) {
 }
 
 func (a *APIStore) DeleteTrustBindingsBindingID(c *gin.Context, bindingID string) {
-	ctx := c.Request.Context()
 	projectID, ok := a.trustBindingsBackend(c)
 	if !ok {
 		return
 	}
 
 	userID := auth.MustGetUserID(c).String()
-	_, err := a.trustBindings.DeleteTrustBinding(ctx, trustbindings.DeleteTrustBindingRequest_builder{
+	a.deleteTrustBinding(c, trustbindings.DeleteTrustBindingRequest_builder{
 		ProjectId: projectID.String(),
 		UserId:    &userID,
 		BindingId: bindingID,
 	}.Build())
+}
+
+// DeleteAdminTeamsTeamIDTrustBindingsBindingID deletes a team's binding for
+// staff. The administrative credential names no staff member, so the backend
+// records the admin route as the actor; the staff tool records the person.
+func (a *APIStore) DeleteAdminTeamsTeamIDTrustBindingsBindingID(c *gin.Context, teamID openapi_types.UUID, bindingID string) {
+	if a.trustBindings == nil {
+		a.sendAPIStoreError(c, http.StatusServiceUnavailable, trustBindingsUnavailable)
+
+		return
+	}
+	telemetry.SetAttributes(c.Request.Context(), telemetry.WithTeamID(teamID.String()))
+
+	staff := trustBindingsAdminActor
+	a.deleteTrustBinding(c, trustbindings.DeleteTrustBindingRequest_builder{
+		ProjectId: teamID.String(),
+		Staff:     &staff,
+		BindingId: bindingID,
+	}.Build())
+}
+
+func (a *APIStore) deleteTrustBinding(c *gin.Context, request *trustbindings.DeleteTrustBindingRequest) {
+	_, err := a.trustBindings.DeleteTrustBinding(c.Request.Context(), request)
 	if err != nil {
 		a.sendTrustBindingsError(c, err, "Failed to delete trust binding")
 

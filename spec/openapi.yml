@@ -8412,6 +8412,76 @@ paths:
         "500":
           $ref: "#/components/responses/500"
 
+  /admin/teams/{teamID}/trust-bindings:
+    get:
+      summary: List a team's trust bindings as admin
+      description: Lists the trust bindings of a team for internal service workflows. It does not resolve the team, so it also answers for a banned team.
+      tags: [admin]
+      security:
+        - AdminApiKeyAuth: []
+        - AdminJWTAuth: []
+      parameters:
+        - name: teamID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Team ID
+      responses:
+        "200":
+          description: The team's trust bindings, oldest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TrustBinding"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
+
+  /admin/teams/{teamID}/trust-bindings/{bindingID}:
+    delete:
+      summary: Delete a team's trust binding as admin
+      description: Stops new exchanges through the binding, for internal service workflows. Project tokens it already issued stay valid until they expire, at most 15 minutes. An admin caller may list and delete trust bindings, but not add them.
+      tags: [admin]
+      security:
+        - AdminApiKeyAuth: []
+        - AdminJWTAuth: []
+      parameters:
+        - name: teamID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Team ID
+        - name: bindingID
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9._-]{1,128}$"
+      responses:
+        "204":
+          description: The trust binding was deleted.
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
+
   /unstable/management/telemetry/names:
     get:
       operationId: managementTelemetryNames
