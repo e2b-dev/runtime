@@ -1025,6 +1025,9 @@ answers 408.
 
 Azure Blob Storage and GCS support `CreateOnlyBlob` for imports that must never replace an existing object.
 
+A prepared disk can record its installed agent in `template.envd_version`
+for checks before cold boot. `running_envd_version` describes a memory snapshot.
+
 The scheduling listener requires mTLS by default. `E2B_TLS_GRPC_ALLOW` names
 the API SPIFFE identities allowed to call it. The shared TLS loader reads the
 certificate, key and CA bundle and reloads them every minute. Plaintext is
