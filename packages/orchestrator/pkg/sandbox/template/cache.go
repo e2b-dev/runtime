@@ -139,7 +139,7 @@ type Cache struct {
 	// be longer than the maximum possible sandbox lifetime"); an explicit pin
 	// states it directly, and is what makes bounding the cache safe.
 	//
-	// Refcounted, unlike build.DiffStore's boolean pin: one template is shared by
+	// Pins are counted because one template is shared by
 	// every sandbox started from the same build, so a boolean would let the first
 	// sandbox to exit expose templates its siblings are still running on.
 	//
@@ -992,10 +992,22 @@ func (c *Cache) AddSnapshot(
 	// provisional source was serving from.
 	provisionalSwapDone func(),
 ) (finishUpload func(UploadOutcome), err error) {
-	switch memfileDiff.(type) {
-	case *build.NoDiff:
-	default:
-		c.buildStore.Add(memfileDiff)
+	// Pin before publishing: the upload reads these paths directly, so its
+	// reads never refresh the diff store's eviction delay.
+	var uploadKeys []build.DiffStoreKey
+	for _, diff := range []build.Diff{memfileDiff, rootfsDiff} {
+		if _, empty := diff.(*build.NoDiff); empty {
+			continue
+		}
+		key := diff.CacheKey()
+		c.buildStore.Pin(key)
+		uploadKeys = append(uploadKeys, key)
+		c.buildStore.Add(diff)
+	}
+	releaseDiffs := func() {
+		for _, key := range uploadKeys {
+			c.buildStore.Unpin(key)
+		}
 	}
 	if provisionalMemfileDiff != nil {
 		if _, ok := provisionalMemfileDiff.(*build.NoDiff); !ok {
@@ -1008,12 +1020,6 @@ func (c *Cache) AddSnapshot(
 			// (hours) can't fire within the window (seconds).
 			c.buildStore.Add(provisionalMemfileDiff)
 		}
-	}
-
-	switch rootfsDiff.(type) {
-	case *build.NoDiff:
-	default:
-		c.buildStore.Add(rootfsDiff)
 	}
 
 	// A pause produces the provisional header and diff together, so a diff
@@ -1057,6 +1063,7 @@ func (c *Cache) AddSnapshot(
 		durableMemfileHeader,
 	)
 	if err != nil {
+		releaseDiffs()
 		// The swap goroutine below (which signals the release) is never spawned on
 		// this early-return path, so signal here — otherwise the dedup goroutine
 		// holds the provisional memfd for the full swap grace before releasing.
@@ -1099,7 +1106,7 @@ func (c *Cache) AddSnapshot(
 		pins = 2
 	}
 	cachedTemplate, releases := c.getTemplateWithFetch(ctx, storageTemplate, 0, pins, lineage.supersedes())
-	finishUpload = c.uploadFinisher(cachedTemplate, releases[0])
+	finishUpload = c.uploadFinisher(cachedTemplate, releases[0], releaseDiffs)
 	var releaseSwap func()
 	if swaps {
 		releaseSwap = releases[1]

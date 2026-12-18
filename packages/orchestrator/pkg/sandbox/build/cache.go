@@ -59,7 +59,7 @@ type DiffStore struct {
 	// applies). Used to protect a diff whose Close would tear down state another
 	// live entry depends on — e.g. the memfile diff whose DedupedMemfdCache is
 	// also serving an in-flight provisional resume.
-	pinned sync.Map // map[DiffStoreKey]struct{}
+	pinned map[DiffStoreKey]int // guarded by pdMu
 }
 
 func NewDiffStore(
@@ -84,6 +84,7 @@ func NewDiffStore(
 		config:    config,
 		flags:     flags,
 		pdSizes:   make(map[DiffStoreKey]*deleteDiff),
+		pinned:    make(map[DiffStoreKey]int),
 		pdDelay:   delay,
 	}
 
@@ -376,16 +377,31 @@ func (s *DiffStore) isBeingDeleted(key DiffStoreKey) bool {
 }
 
 // Pin protects a cached entry from disk-pressure eviction (TTL eviction still
-// applies). Idempotent; pair every Pin with an Unpin.
-func (s *DiffStore) Pin(key DiffStoreKey) { s.pinned.Store(key, struct{}{}) }
+// applies). The upload and provisional swap each hold their own pin.
+func (s *DiffStore) Pin(key DiffStoreKey) {
+	s.pdMu.Lock()
+	defer s.pdMu.Unlock()
 
-// Unpin lifts a Pin, making the entry eligible for disk-pressure eviction again.
-func (s *DiffStore) Unpin(key DiffStoreKey) { s.pinned.Delete(key) }
+	s.pinned[key]++
+}
+
+// Unpin makes the entry eligible for eviction once its last holder leaves.
+func (s *DiffStore) Unpin(key DiffStoreKey) {
+	s.pdMu.Lock()
+	defer s.pdMu.Unlock()
+
+	if s.pinned[key] <= 1 {
+		delete(s.pinned, key)
+	} else {
+		s.pinned[key]--
+	}
+}
 
 func (s *DiffStore) isPinned(key DiffStoreKey) bool {
-	_, ok := s.pinned.Load(key)
+	s.pdMu.RLock()
+	defer s.pdMu.RUnlock()
 
-	return ok
+	return s.pinned[key] > 0
 }
 
 func (s *DiffStore) scheduleDelete(ctx context.Context, key DiffStoreKey, dSize int64) {

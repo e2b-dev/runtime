@@ -345,7 +345,7 @@ func (c *Cache) releaseSupersededLocked(ctx context.Context, t Template) bool {
 // refs == 0 edge the return produces already reads the outcome. The other
 // order would evaluate the release with the upload still running and leave a
 // landed layer to its TTL. Only the first call acts.
-func (c *Cache) uploadFinisher(t Template, release func()) func(UploadOutcome) {
+func (c *Cache) uploadFinisher(t Template, release, releaseDiffs func()) func(UploadOutcome) {
 	var once sync.Once
 
 	return func(outcome UploadOutcome) {
@@ -355,7 +355,19 @@ func (c *Cache) uploadFinisher(t Template, release func()) func(UploadOutcome) {
 				if !m.mark().landed() {
 					m.mark().upload.Store(uint32(outcome))
 				}
+				if st, ok := t.(*storageTemplate); ok {
+					if m.mark().landed() {
+						st.releaseFailedDiffs()
+					} else if outcome == UploadFailed && releaseDiffs != nil {
+						// The only copy must survive as long as the resident template.
+						st.failedDiffs = append(st.failedDiffs, releaseDiffs)
+						releaseDiffs = nil
+					}
+				}
 				c.extendMu.Unlock()
+			}
+			if releaseDiffs != nil {
+				releaseDiffs()
 			}
 			release()
 		})
