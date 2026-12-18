@@ -117,8 +117,8 @@ func TestOtherTeamIsRefused(t *testing.T) {
 
 			return err
 		}, sandboxtypes.ErrNotFound},
-		{"Remove", func() error { return storage.Remove(ctx, caller, sbx.SandboxID, "") }, nil},
-		{"Remove of the execution", func() error { return storage.Remove(ctx, caller, sbx.SandboxID, sbx.ExecutionID) }, nil},
+		{"Remove", func() error { return storage.Remove(ctx, caller, sbx.SandboxID, "") }, sandboxtypes.ErrNotFound},
+		{"Remove of the execution", func() error { return storage.Remove(ctx, caller, sbx.SandboxID, sbx.ExecutionID) }, sandboxtypes.ErrNotFound},
 		{"WaitForStateChange", func() error { return storage.WaitForStateChange(ctx, caller, sbx.SandboxID) }, sandboxtypes.ErrNotFound},
 	} {
 		if tc.want == nil {

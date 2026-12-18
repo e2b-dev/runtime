@@ -192,6 +192,9 @@ func (s *Store) Remove(ctx context.Context, teamID uuid.UUID, sandboxID, expecte
 
 	err := b.storage.Remove(bctx, teamID, sandboxID, expectedExecutionID)
 	switch {
+	case errors.Is(err, ErrNotFound):
+		// A successor may have reserved the ID without publishing its record yet.
+		return
 	case errors.Is(err, ErrExecutionMismatch):
 		logger.L().Info(ctx, "Sandbox record superseded, left in place", logger.WithSandboxID(sandboxID))
 
@@ -206,6 +209,8 @@ func (s *Store) Remove(ctx context.Context, teamID uuid.UUID, sandboxID, expecte
 		return
 	case err != nil:
 		logger.L().Error(ctx, "Failed to remove sandbox from storage", zap.Error(err), logger.WithSandboxID(sandboxID))
+
+		return
 	}
 
 	err = b.reservations.Release(bctx, teamID, sandboxID)

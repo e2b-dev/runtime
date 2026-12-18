@@ -450,10 +450,10 @@ func (m *differentialModel) transition(ref recordRef, target sandboxtypes.State,
 }
 
 // staleRemoveTrace is what a Remove naming a removed execution shows: a
-// mismatch while a later execution's record exists, a success when none
+// mismatch while a later execution's record exists, not found when none
 // does, and in both cases nothing changed.
 func (m *differentialModel) staleRemoveTrace(ref recordRef) string {
-	result := "ok"
+	result := "notfound"
 	if m.present(ref) {
 		result = "mismatch"
 	}
@@ -890,6 +890,8 @@ func staleRemoveTrace(t *testing.T, s *Storage, ref recordRef, exec string) stri
 	team := uuid.MustParse(ref.TeamID)
 	result := "ok"
 	switch err := s.Remove(t.Context(), team, ref.SandboxID, exec); {
+	case errors.Is(err, sandboxtypes.ErrNotFound):
+		result = "notfound"
 	case errors.Is(err, sandboxtypes.ErrExecutionMismatch):
 		result = "mismatch"
 	case err != nil:

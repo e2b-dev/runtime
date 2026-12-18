@@ -236,7 +236,7 @@ func TestRedisRemove(t *testing.T) {
 		t.Parallel()
 
 		ctx := callContext(t)
-		assert.Equal(t, statepb.StateOutcome_STATE_OUTCOME_OK, s.remove(ctx, t, uuid.New(), newSandboxID(), ""))
+		assert.Equal(t, statepb.StateOutcome_STATE_OUTCOME_NOT_FOUND, s.remove(ctx, t, uuid.New(), newSandboxID(), ""))
 	})
 
 	t.Run("another execution expected", func(t *testing.T) {
