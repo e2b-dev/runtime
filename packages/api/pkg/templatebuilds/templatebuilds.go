@@ -2,7 +2,8 @@
 // for a team the caller names, as the REST template build API does. The
 // caller has verified that it may act for the team: the builds check no team
 // permissions, except that they refuse a banned or blocked team for a build
-// request, a file upload and a build start, and serve it for a build status.
+// request, a file upload and a build start, and serve it for a build status
+// and a template delete.
 package templatebuilds
 
 import (
@@ -31,6 +32,10 @@ type Service interface {
 	// GetBuildStatus answers a failure that names no build step with a
 	// generic message, as such a failure is not the template's.
 	GetBuildStatus(ctx context.Context, teamID uuid.UUID, templateID string, buildID uuid.UUID) (BuildStatus, error)
+	// DeleteTemplate soft-deletes a template of the team. A template of the
+	// team that is already deleted is no error. A template that a running,
+	// pausing or snapshotting sandbox or a snapshot uses is refused with 409.
+	DeleteTemplate(ctx context.Context, teamID uuid.UUID, templateID string) error
 }
 
 // ErrTeamBlocked marks a build request, file upload or build start refused
