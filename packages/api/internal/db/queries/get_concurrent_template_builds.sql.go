@@ -16,6 +16,11 @@ SELECT DISTINCT eb.id, eb.created_at, eb.updated_at, eb.finished_at, eb.dockerfi
 JOIN env_builds eb ON eb.id = eba.build_id
 WHERE
     eba.env_id = $1
+    -- A snapshot that is being saved under a template's name is assigned to
+    -- the template while its files are written. Its build stays the sandbox's
+    -- and is not the template's to cancel. A build that names no record is
+    -- still returned.
+    AND (eb.env_id IS NULL OR eb.env_id = eba.env_id)
     AND eb.status_group IN ('pending', 'in_progress')
     AND eb.id != $2
     AND eba.tag IN (

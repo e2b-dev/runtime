@@ -3,12 +3,14 @@ package builds
 import (
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
+	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 )
 
 func TestGetConcurrentTemplateBuilds_ReturnsBuildWithSameTag(t *testing.T) {
@@ -181,4 +183,37 @@ func TestGetConcurrentTemplateBuilds_NoDuplicatesWithMultipleOverlappingTags(t *
 
 	assert.Len(t, results, 1, "Should return build B exactly once despite multiple overlapping tags")
 	assert.Equal(t, buildB, results[0].ID)
+}
+
+// A snapshot that is being saved under a template's name is assigned to the
+// template, on any tag, but its build is the sandbox's.
+func TestGetConcurrentTemplateBuilds_LeavesOutABuildMadeForAnotherRecord(t *testing.T) {
+	t.Parallel()
+	db := testutils.SetupDatabase(t)
+	ctx := t.Context()
+
+	teamID := testutils.CreateTestTeam(t, db)
+	templateID := testutils.CreateTestTemplate(t, db, teamID)
+	current := testutils.CreateTestBuild(t, ctx, db, templateID, types.BuildStatusGroupPending)
+	own := testutils.CreateTestBuild(t, ctx, db, templateID, types.BuildStatusGroupInProgress)
+	// As a build written before every build named its record.
+	unnamed := testutils.CreateTestBuild(t, ctx, db, templateID, types.BuildStatusGroupInProgress)
+	require.NoError(t, db.SqlcClient.TestsRawSQL(ctx, "UPDATE public.env_builds SET env_id = NULL WHERE id = $1", unnamed))
+	sandboxID := id.Generate()
+	saved := testutils.UpsertTestSnapshotWithStatus(t, ctx, db, "snapshot-"+sandboxID, sandboxID, teamID, templateID, types.BuildStatusGroupInProgress).BuildID
+	for _, buildID := range []uuid.UUID{current, own, unnamed, saved} {
+		testutils.CreateTestBuildAssignment(t, ctx, db, templateID, buildID, "v1")
+	}
+
+	results, err := db.SqlcClient.GetConcurrentTemplateBuilds(ctx, queries.GetConcurrentTemplateBuildsParams{
+		TemplateID:     templateID,
+		CurrentBuildID: current,
+	})
+	require.NoError(t, err)
+
+	returned := make([]uuid.UUID, 0, len(results))
+	for _, build := range results {
+		returned = append(returned, build.ID)
+	}
+	assert.ElementsMatch(t, []uuid.UUID{own, unnamed}, returned)
 }

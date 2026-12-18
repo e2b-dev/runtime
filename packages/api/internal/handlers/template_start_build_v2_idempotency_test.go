@@ -41,6 +41,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	templatemanagergrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
+	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	sharedmiddleware "github.com/e2b-dev/infra/packages/shared/pkg/middleware"
 	redisutils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 )
@@ -387,6 +388,22 @@ func TestPostV2TemplateBuildStartFingerprintsTheRawRegistry(t *testing.T) {
 	}
 	requireBuildStartV2Error(t, env.start(t, buildStartV2Request{path: path, key: "start-registry"}), http.StatusConflict, "idempotency_request_mismatch", "false")
 	env.requireCounts(t, 1, 0)
+}
+
+// A snapshot that is being saved under the template's name is assigned to the
+// template while its files are written. Its build stays the sandbox's.
+func TestPostV2TemplateBuildStartLeavesASnapshotSavedUnderItsNameAlone(t *testing.T) {
+	t.Parallel()
+	env := newBuildStartV2Env(t, true, infogrpc.ServiceInfoStatus_Healthy)
+	build := env.registerBuild(t)
+	save := testutils.UpsertTestSnapshotWithStatus(t, t.Context(), env.db, "snapshot-"+uuid.NewString(), "sandbox-"+uuid.NewString(), env.team.ID, build.TemplateID, dbtypes.BuildStatusGroupInProgress)
+	testutils.CreateTestBuildAssignment(t, t.Context(), env.db, build.TemplateID, save.BuildID, id.DefaultTag)
+
+	started := env.start(t, buildStartV2Request{path: buildStartV2Path(build)})
+
+	require.Equal(t, http.StatusAccepted, started.Code, started.Body.String())
+	env.requireCounts(t, 1, 0)
+	env.waitForPoll(t)
 }
 
 func TestPostV2TemplateBuildStartRunsOnceForConcurrentDuplicates(t *testing.T) {
