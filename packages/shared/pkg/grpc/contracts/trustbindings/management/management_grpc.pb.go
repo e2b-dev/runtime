@@ -36,9 +36,8 @@ const (
 // for any project it names. The service validates the rule.
 type TrustBindingManagementServiceClient interface {
 	ListTrustBindings(ctx context.Context, in *ListTrustBindingsRequest, opts ...grpc.CallOption) (*ListTrustBindingsResponse, error)
-	// Only a project member adds a binding. Returns FailedPrecondition while
-	// keyless access is off for the project, InvalidArgument when the binding
-	// breaks its provider's rules, and AlreadyExists for a duplicate.
+	// Only a project member adds a binding. Returns InvalidArgument when the
+	// binding breaks its provider's rules, and AlreadyExists for a duplicate.
 	CreateTrustBinding(ctx context.Context, in *CreateTrustBindingRequest, opts ...grpc.CallOption) (*CreateTrustBindingResponse, error)
 	// Returns NotFound if the binding does not exist in this project.
 	DeleteTrustBinding(ctx context.Context, in *DeleteTrustBindingRequest, opts ...grpc.CallOption) (*DeleteTrustBindingResponse, error)
@@ -119,9 +118,8 @@ func (c *trustBindingManagementServiceClient) DeleteProjectTrustBindings(ctx con
 // for any project it names. The service validates the rule.
 type TrustBindingManagementServiceServer interface {
 	ListTrustBindings(context.Context, *ListTrustBindingsRequest) (*ListTrustBindingsResponse, error)
-	// Only a project member adds a binding. Returns FailedPrecondition while
-	// keyless access is off for the project, InvalidArgument when the binding
-	// breaks its provider's rules, and AlreadyExists for a duplicate.
+	// Only a project member adds a binding. Returns InvalidArgument when the
+	// binding breaks its provider's rules, and AlreadyExists for a duplicate.
 	CreateTrustBinding(context.Context, *CreateTrustBindingRequest) (*CreateTrustBindingResponse, error)
 	// Returns NotFound if the binding does not exist in this project.
 	DeleteTrustBinding(context.Context, *DeleteTrustBindingRequest) (*DeleteTrustBindingResponse, error)

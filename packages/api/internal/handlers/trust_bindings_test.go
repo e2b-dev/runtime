@@ -167,7 +167,6 @@ func TestTrustBindingsBackendErrors(t *testing.T) {
 		code       codes.Code
 		wantStatus int
 	}{
-		{codes.FailedPrecondition, http.StatusForbidden},
 		{codes.AlreadyExists, http.StatusConflict},
 		{codes.NotFound, http.StatusNotFound},
 		{codes.InvalidArgument, http.StatusBadRequest},
