@@ -803,43 +803,46 @@ func (d *DedupedMemfdCache) Wait(ctx context.Context) (*Cache, error) {
 	return d.done.WaitWithContext(ctx)
 }
 
-// tryInflightRead fills b from the memfd if inflight serving is active and the
-// drain has not yet finished. Returns ok=false to fall back to the drained
-// cache (inflight disabled, drain done, memfd already closed, or the range
-// can't be resolved from a single dirty run).
-func (d *DedupedMemfdCache) tryInflightRead(b []byte, off int64) (int, bool) {
+// tryInflightRead copies from the memfd into dst, allocating only for a served read.
+// A non-nil dst must match the requested length; otherwise it is left unchanged.
+// It returns false when the read must use the drained cache.
+func (d *DedupedMemfdCache) tryInflightRead(dst []byte, off, length int64) ([]byte, bool) {
 	if !d.inflight {
-		return 0, false
+		return dst, false
 	}
 	// Drain finished: the cache is authoritative, use it.
 	select {
 	case <-d.done.Done:
-		return 0, false
+		return dst, false
 	default:
+	}
+
+	if dst != nil && int64(len(dst)) != length {
+		return dst, false
 	}
 
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	if d.memfd == nil || d.index == nil {
-		return 0, false
+		return dst, false
 	}
-	absOff, ok := d.index.translate(off, int64(len(b)))
+	absOff, ok := d.index.translate(off, length)
 	if !ok {
-		return 0, false
+		return dst, false
 	}
-	src, err := d.memfd.Slice(absOff, int64(len(b)))
+	src, err := d.memfd.Slice(absOff, length)
 	if err != nil {
-		return 0, false
+		return dst, false
 	}
-	copy(b, src)
-	inflightServePagesCounter.Add(context.Background(), int64(len(b))/int64(header.PageSize), inflightServeDrainAttr)
+	dst = append(dst[:0], src...)
+	inflightServePagesCounter.Add(context.Background(), length/int64(header.PageSize), inflightServeDrainAttr)
 
-	return len(b), true
+	return dst, true
 }
 
 func (d *DedupedMemfdCache) ReadAt(b []byte, off int64) (int, error) {
-	if n, ok := d.tryInflightRead(b, off); ok {
-		return n, nil
+	if served, ok := d.tryInflightRead(b, off, int64(len(b))); ok {
+		return len(served), nil
 	}
 
 	c, err := d.Wait(context.Background())
@@ -851,11 +854,8 @@ func (d *DedupedMemfdCache) ReadAt(b []byte, off int64) (int, error) {
 }
 
 func (d *DedupedMemfdCache) Slice(off, length int64) ([]byte, error) {
-	if d.inflight {
-		buf := make([]byte, length)
-		if _, ok := d.tryInflightRead(buf, off); ok {
-			return buf, nil
-		}
+	if served, ok := d.tryInflightRead(nil, off, length); ok {
+		return served, nil
 	}
 
 	c, err := d.Wait(context.Background())

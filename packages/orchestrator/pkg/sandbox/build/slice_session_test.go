@@ -13,11 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
+	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
@@ -25,6 +27,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
+	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 // Reverse offsets expose any use of a guest offset as a build offset.
@@ -66,6 +69,59 @@ func addCacheDiff(tb testing.TB, store *DiffStore, id uuid.UUID, pages int) []by
 	require.NoError(tb, err)
 	tb.Cleanup(func() { _ = cache.Close() })
 	_, err = cache.WriteAt(data, 0)
+	require.NoError(tb, err)
+	diff, err := NewLocalDiffFromCache(GetDiffStoreKey(id.String(), Memfile), cache)
+	require.NoError(tb, err)
+	store.Add(diff)
+
+	return data
+}
+
+// zeroDevice is an all-zero dedup parent: every random page differs from it.
+type zeroDevice struct{ size int64 }
+
+func (z zeroDevice) ReadAt(_ context.Context, p []byte, _ int64) (int, error) {
+	clear(p)
+
+	return len(p), nil
+}
+
+func (z zeroDevice) Slice(_ context.Context, _, length int64) ([]byte, error) {
+	return make([]byte, length), nil
+}
+func (z zeroDevice) Size(context.Context) (int64, error) { return z.size, nil }
+func (z zeroDevice) Close() error                        { return nil }
+func (z zeroDevice) BlockSize() int64                    { return header.PageSize }
+func (z zeroDevice) Header() *header.Header              { return nil }
+func (z zeroDevice) SwapHeader(*header.Header)           {}
+
+// addDrainedDedupDiff adds a pause's dedup cache with inflight serving on,
+// after its drain finished and before the next pause compares against it.
+func addDrainedDedupDiff(tb testing.TB, store *DiffStore, id uuid.UUID, pages int) []byte {
+	tb.Helper()
+
+	size := int64(pages) * header.PageSize
+	fd, err := unix.MemfdCreate("dedup-parent", 0)
+	require.NoError(tb, err)
+	require.NoError(tb, unix.Ftruncate(fd, size))
+	data := make([]byte, size)
+	_, err = rand.Read(data)
+	require.NoError(tb, err)
+	_, err = unix.Pwrite(fd, data, 0)
+	require.NoError(tb, err)
+	memfd, err := block.NewFromFd(fd)
+	require.NoError(tb, err)
+	dirty := roaring.New()
+	dirty.AddRange(0, uint64(pages))
+	cache, err := block.NewCacheFromMemfdDeduped(
+		tb.Context(), zeroDevice{size: size}, header.PageSize, filepath.Join(tb.TempDir(), "dedup"), memfd, dirty,
+		false, false, block.DedupBudget{}, nil, utils.NewSetOnce[*header.DiffMetadata](), true, false,
+	)
+	require.NoError(tb, err)
+	tb.Cleanup(func() { _ = cache.Close() })
+	waitCtx, cancel := context.WithTimeout(tb.Context(), 15*time.Second)
+	defer cancel()
+	_, err = cache.Wait(waitCtx)
 	require.NoError(tb, err)
 	diff, err := NewLocalDiffFromCache(GetDiffStoreKey(id.String(), Memfile), cache)
 	require.NoError(tb, err)
@@ -142,6 +198,38 @@ func TestSliceSessionAsksStoreOncePerBuild(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, empty)
 	assert.Equal(t, asksBefore, store.cache.Metrics().Hits, "an empty read goes to File.Slice and asks for no build")
+}
+
+// The memfile dedup compares each page against the previous pause's diff,
+// which is still a dedup cache with inflight serving on. A leased page is a
+// view of its mapping, not a copy.
+//
+//nolint:paralleltest // AllocsPerRun panics in a parallel test
+func TestSliceSessionDrainedDedupParentAllocatesNothing(t *testing.T) {
+	const pages = 64
+	parent := uuid.New()
+	pageBuilds := make([]uuid.UUID, pages)
+	for i := range pageBuilds {
+		pageBuilds[i] = parent
+	}
+	file, store := newPagesFile(t, pageBuilds)
+	data := addDrainedDedupDiff(t, store, parent, pages)
+
+	var stats block.SliceSessionStats
+	session := file.BeginSliceSession(&stats)
+	t.Cleanup(session.Release)
+	got, err := session.Slice(t.Context(), 5*header.PageSize, header.PageSize)
+	require.NoError(t, err)
+	want := data[buildPage(pages, 5)*header.PageSize : (buildPage(pages, 5)+1)*header.PageSize]
+	require.True(t, bytes.Equal(want, got), "the session reads the parent's page")
+
+	allocs := testing.AllocsPerRun(10, func() {
+		for page := range int64(pages) {
+			_, _ = session.Slice(t.Context(), page*header.PageSize, header.PageSize)
+		}
+	})
+	assert.Zero(t, allocs, "a session read of a drained dedup parent allocates")
+	assert.Zero(t, stats.UnleasedCopies, "the drained parent is leased")
 }
 
 func TestSliceSessionUnleasedPagesKeepOtherBuilds(t *testing.T) {
