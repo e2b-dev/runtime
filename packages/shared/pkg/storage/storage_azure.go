@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
@@ -66,6 +67,7 @@ var (
 	_ Seekable       = (*azureObject)(nil)
 	_ Blob           = (*azureObject)(nil)
 	_ MetadataReader = (*azureObject)(nil)
+	_ CreateOnlyBlob = (*azureObject)(nil)
 )
 
 // newAzureStorage builds a Blob Storage backed provider. The "bucket name"
@@ -378,6 +380,30 @@ func (o *azureObject) StoreFile(ctx context.Context, path string, opts ...PutOpt
 	}
 
 	return nil, [32]byte{}, err
+}
+
+func (o *azureObject) CreateFrom(ctx context.Context, src io.Reader, metadata ObjectMetadata) error {
+	encoded, err := encodeAzureMetadata(metadata)
+	if err != nil {
+		return err
+	}
+	release, err := o.limiter.AcquireUploadSlot(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	opts := o.uploadFileOptions(ctx, encoded)
+	_, err = o.container.NewBlockBlobClient(o.path).UploadStream(ctx, src, &blockblob.UploadStreamOptions{
+		BlockSize:   opts.BlockSize,
+		Concurrency: int(opts.Concurrency),
+		Metadata:    opts.Metadata,
+		AccessConditions: &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{
+			IfNoneMatch: new(azcore.ETagAny),
+		}},
+	})
+
+	return err
 }
 
 func (o *azureObject) Put(ctx context.Context, data []byte, opts ...PutOption) error {
