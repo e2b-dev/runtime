@@ -156,10 +156,12 @@ func (h *APIStore) Logs(c *gin.Context) {
 		}(shadowURL, logs)
 	}
 
-	// A deployment without a collector does not gather sandbox logs here. A
-	// failed post would answer every envd log batch with an error.
+	// A deployment without a collector reads logs from the process output with
+	// its own tooling, so the sandbox's lines go there too. A failed post would
+	// answer every envd log batch with an error.
 	if route.PrimaryURL == "" {
-		recordLogForwardWrite(ctx, "primary", "dropped", "no_collector")
+		h.logger.Info(ctx, "sandbox log", logger.WithSandboxID(sbxID), zap.Any("sandbox_log", payload))
+		recordLogForwardWrite(ctx, "stdout", "success", "no_collector")
 		c.Status(http.StatusOK)
 
 		return

@@ -1832,7 +1832,10 @@ flowchart TB
   select a primary collector and shadow collectors, and local-cluster log reads can be switched to
   ClickHouse with `logs-read-config` after `sandbox_logs` is populated (`LOGS_READ_CONFIG` is the
   flag's fallback where LaunchDarkly has no value). Once reads are on ClickHouse, Loki can be left
-  out of a deployment and the api started without `LOKI_URL`.
+  out of a deployment and the api started without `LOKI_URL`. With no collector address at all
+  (`LOGS_COLLECTOR_ADDRESS` empty), the orchestrator writes the log lines that sandboxes send to
+  its own log output, one `sandbox log` entry per line, so the deployment's own log tooling
+  collects them with the service logs.
 
 ## Repository layout
 
