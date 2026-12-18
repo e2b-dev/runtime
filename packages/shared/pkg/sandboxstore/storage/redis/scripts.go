@@ -36,6 +36,28 @@ const isHeldLua = `
 
 // Lua scripts for atomic operations.
 // These scripts ensure true atomicity in Redis cluster mode
+// parseMetaLua defines parse_meta, which reads the fields the hot path needs --
+// execution ID and whether the record is held -- from packMeta's string without
+// decoding the record JSON. Layout: executionID US lifecycleHold US
+// lifecycleHoldUntil(ms). Returns (executionID, held). A hold whose deadline
+// Redis's clock has reached is released, matching is_held.
+const parseMetaLua = `
+	local function parse_meta(s)
+		local sep = string.char(31)
+		local i1 = string.find(s, sep, 1, true)
+		if not i1 then return s, false end
+		local eid = string.sub(s, 1, i1 - 1)
+		local i2 = string.find(s, sep, i1 + 1, true)
+		if not i2 then return eid, false end
+		local hold = string.sub(s, i1 + 1, i2 - 1)
+		if hold == '' then return eid, false end
+		local until_ms = tonumber(string.sub(s, i2 + 1))
+		if not until_ms then return eid, false end
+		local now = redis.call('TIME')
+		return eid, until_ms > tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+	end
+`
+
 var (
 	// A write past an expired lock can replace the record; compare it atomically before restoring it.
 	restoreSandboxScript = redis.NewScript(`
@@ -47,6 +69,7 @@ var (
 			return 0
 		end
 		redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+		redis.call('SET', KEYS[2], ARGV[3])
 		return 1
 	`)
 
@@ -60,6 +83,7 @@ var (
 			return 0
 		end
 		redis.call('SET', KEYS[2], ARGV[2], 'KEEPTTL')
+		redis.call('SET', KEYS[3], ARGV[3])
 		return 1
 	`)
 
@@ -121,6 +145,7 @@ var (
 			redis.call('EXPIRE', KEYS[2], ARGV[4])
 		end
 		redis.call('SET', KEYS[1], ARGV[1])
+		redis.call('SET', KEYS[3], ARGV[5])
 		return 1
 	`)
 
@@ -171,6 +196,7 @@ var (
 			return {0, data}
 		end
 		redis.call('DEL', KEYS[1])
+		redis.call('DEL', KEYS[4])
 		if ok and decoded['executionID'] then
 			redis.call('SADD', KEYS[2], decoded['executionID'])
 			redis.call('EXPIRE', KEYS[2], ARGV[3])
@@ -201,29 +227,36 @@ var (
 	// ARGV[4] = result key TTL in seconds
 	// ARGV[5] = expected execution ID, or "" to write unconditionally
 	// ARGV[6] = lock value (token and metadata)
-	startTransitionScript = redis.NewScript(isHeldLua + `
+	startTransitionScript = redis.NewScript(isHeldLua + parseMetaLua + `
 		if redis.call('GET', KEYS[4]) ~= ARGV[6] then
 			return 3
 		end
-		local current = redis.call('GET', KEYS[1])
-		local ok, decoded = false, nil
-		if current then
-			ok, decoded = pcall(cjson.decode, current)
+		local meta = redis.call('GET', KEYS[5])
+		local stored, held
+		if meta then
+			stored, held = parse_meta(meta)
+		else
+			local current = redis.call('GET', KEYS[1])
+			if current then
+				local ok, decoded = pcall(cjson.decode, current)
+				if ok then
+					stored = decoded['executionID']
+					held = is_held(decoded)
+				end
+			end
 		end
-		if ok and is_held(decoded) then
+		if held then
 			return 2
 		end
 		if ARGV[5] ~= '' then
-			if not current then
-				return 0
-			end
-			if not ok or decoded['executionID'] ~= ARGV[5] then
+			if not stored or stored ~= ARGV[5] then
 				return 0
 			end
 		end
 		redis.call('SET', KEYS[1], ARGV[1])
 		redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
 		redis.call('SET', KEYS[3], '', 'EX', ARGV[4])
+		redis.call('SET', KEYS[5], ARGV[7])
 		return 1
 	`)
 )
