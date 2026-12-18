@@ -268,6 +268,9 @@ func convertDatabaseMountsToOrchestratorMounts(volumes []*types.SandboxVolumeMou
 	results := make([]*orchestratorgrpc.SandboxVolumeMount, 0, len(volumes))
 
 	for _, item := range volumes {
+		if item == nil {
+			continue
+		}
 		results = append(results, &orchestratorgrpc.SandboxVolumeMount{
 			Id:   item.ID,
 			Type: item.Type,
@@ -277,13 +280,6 @@ func convertDatabaseMountsToOrchestratorMounts(volumes []*types.SandboxVolumeMou
 	}
 
 	return results
-}
-
-// buildResumeSandboxData returns a SandboxDataFetcher for resuming a sandbox
-// from its own snapshot. memory is the request's optional memory field; nil
-// (the implicit paths: auto-resume, fork) means a plain resume.
-func (a *APIStore) buildResumeSandboxData(sandboxID string, autoPauseOverride, memory *bool) orchestrator.SandboxDataFetcher {
-	return a.buildResumeSandboxDataFromSnapshot(sandboxID, sandboxID, autoPauseOverride, memory)
 }
 
 const (
@@ -409,11 +405,6 @@ func resolveFilesystemBoot(ctx context.Context, flags featureFlagsClient, memory
 	return true, nil
 }
 
-// buildResumeSandboxDataFromSnapshot returns a SandboxDataFetcher that fetches
-// snapshot data for snapshotSandboxID from the cache and builds SandboxMetadata
-// for resume operations. sandboxID is the ID the sandbox will run under — it
-// differs from snapshotSandboxID when forking — and scopes the envd access token.
-// The returned callback is called inside the sandbox lock to prevent race conditions.
 func resumeLoggerMetadata(sandboxID string, teamID uuid.UUID, snap queries.Snapshot) sbxlogger.SandboxMetadata {
 	var requested sandboxtypes.Workload
 	if snap.Config != nil {
@@ -431,14 +422,14 @@ func resumeLoggerMetadata(sandboxID string, teamID uuid.UUID, snap queries.Snaps
 	}
 }
 
-func (a *APIStore) buildResumeSandboxDataFromSnapshot(snapshotSandboxID, sandboxID string, autoPauseOverride, memory *bool) orchestrator.SandboxDataFetcher {
+func (a *APIStore) buildResumeSandboxData(sandboxID string, autoPauseOverride, memory *bool) orchestrator.SandboxDataFetcher {
 	return func(ctx context.Context) (orchestrator.SandboxMetadata, *api.APIError) {
-		lastSnapshot, err := a.snapshotCache.Get(ctx, snapshotSandboxID)
+		lastSnapshot, err := a.snapshotCache.Get(ctx, sandboxID)
 		if err != nil {
 			return orchestrator.SandboxMetadata{}, &api.APIError{
 				Code:      http.StatusInternalServerError,
 				ClientMsg: "Error when getting snapshot",
-				Err:       fmt.Errorf("error getting last snapshot for sandbox '%s': %w", snapshotSandboxID, err),
+				Err:       fmt.Errorf("error getting last snapshot for sandbox '%s': %w", sandboxID, err),
 			}
 		}
 
@@ -481,15 +472,8 @@ func (a *APIStore) buildResumeSandboxDataFromSnapshot(snapshotSandboxID, sandbox
 		// snapshot: there is no resume-time override for it. Changing the kind
 		// requires creating a new sandbox with the desired autoPauseMemory.
 		var autoPauseFilesystemOnly bool
-		// A fork (snapshotSandboxID != sandboxID) inherits the parent sandbox's IAM
-		// configuration from the snapshot, the same as a resume. The resumed/forked
-		// execution still gets a freshly generated execution ID upstream, so no
-		// stored identity subject is carried across.
 		var iam *types.SandboxIam
-		// A fork inherits the parent's TTL, as it does the rest of the config.
 		var pausedTTL *time.Duration
-		// Only a resume of the same sandbox keeps the workload its creator
-		// named: that creator did not start a fork.
 		var workload sandboxtypes.Workload
 		if snap.Config != nil {
 			network = snap.Config.Network
@@ -500,9 +484,7 @@ func (a *APIStore) buildResumeSandboxDataFromSnapshot(snapshotSandboxID, sandbox
 			if snap.Config.PausedTTL != nil {
 				pausedTTL = new(time.Duration(*snap.Config.PausedTTL) * time.Second)
 			}
-			if snapshotSandboxID == sandboxID {
-				workload = sandboxtypes.Workload{Type: snap.Config.WorkloadType, ID: snap.Config.WorkloadID, Revision: snap.Config.WorkloadRevision}
-			}
+			workload = sandboxtypes.Workload{Type: snap.Config.WorkloadType, ID: snap.Config.WorkloadID, Revision: snap.Config.WorkloadRevision}
 		}
 
 		return orchestrator.SandboxMetadata{
@@ -523,7 +505,6 @@ func (a *APIStore) buildResumeSandboxDataFromSnapshot(snapshotSandboxID, sandbox
 			PausedTTL:               pausedTTL,
 			PausedTTLStored:         pausedTTL != nil,
 			NodeID:                  &nodeID,
-			SnapshotSandboxID:       snapshotSandboxID,
 			FilesystemBoot:          filesystemBoot,
 			FilesystemOnlySnapshot:  snapshotIsFilesystemOnly(snap),
 		}, nil

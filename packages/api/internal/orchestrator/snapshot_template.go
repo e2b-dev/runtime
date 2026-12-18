@@ -28,6 +28,21 @@ import (
 type SnapshotTemplateResult struct {
 	TemplateID string
 	BuildID    uuid.UUID
+	ForkConfig ForkConfig
+}
+
+// ForkConfig contains only the settings that follow a fork. The child gets
+// its own identity, credentials and placement.
+type ForkConfig struct {
+	Metadata                map[string]string
+	AllowInternetAccess     *bool
+	Network                 *types.SandboxNetworkConfig
+	AutoPause               bool
+	AutoPauseFilesystemOnly bool
+	AutoResume              *types.SandboxAutoResumeConfig
+	PausedTTL               *time.Duration
+	VolumeMounts            []*types.SandboxVolumeMountConfig
+	Iam                     *types.SandboxIam
 }
 
 type SnapshotTemplateOpts struct {
@@ -115,7 +130,7 @@ func (o *Orchestrator) CreateSnapshotTemplate(ctx context.Context, teamID uuid.U
 		// Cleanup must run even when the checkpoint failed because this
 		// request's context was cancelled (e.g. client disconnect) — a
 		// cancelled ctx must not leave the build non-failed while the
-		// sandbox is restored to Running. Mirrors CheckpointSandbox.
+		// sandbox is restored to Running.
 		cleanupCtx := context.WithoutCancel(ctx)
 
 		o.failSnapshotBuild(cleanupCtx, upsertResult.BuildID, err)
@@ -123,7 +138,7 @@ func (o *Orchestrator) CreateSnapshotTemplate(ctx context.Context, teamID uuid.U
 		// The orchestrator returns these when the sandbox is still running
 		// healthy on its node (rejected before pausing the VM, or an
 		// in-place checkpoint that only lost its artifact): restore it to
-		// Running instead of killing it. Mirrors CheckpointSandbox.
+		// Running instead of killing it.
 		if st, ok := status.FromError(err); ok {
 			switch st.Code() {
 			case codes.FailedPrecondition:
@@ -191,6 +206,19 @@ func (o *Orchestrator) CreateSnapshotTemplate(ctx context.Context, teamID uuid.U
 	return SnapshotTemplateResult{
 		TemplateID: snapshotTemplateEnvID,
 		BuildID:    upsertResult.BuildID,
+		// Use the same record that supplied the checkpoint. A later read
+		// can see a different network policy or even another execution.
+		ForkConfig: ForkConfig{
+			Metadata:                sbx.Metadata,
+			AllowInternetAccess:     sbx.AllowInternetAccess,
+			Network:                 sbx.Network,
+			AutoPause:               sbx.AutoPause,
+			AutoPauseFilesystemOnly: sbx.AutoPauseFilesystemOnly,
+			AutoResume:              sbx.AutoResume,
+			PausedTTL:               sbx.PausedTTL,
+			VolumeMounts:            sbx.VolumeMounts,
+			Iam:                     sbx.Iam,
+		},
 	}, nil
 }
 

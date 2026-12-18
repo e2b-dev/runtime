@@ -51,7 +51,7 @@ func forkCheckpointRefusal(t *testing.T, code codes.Code, userCode orchestrator.
 // that wrote nothing. A node refusal arrives after the snapshot row and its
 // build were committed, so those stay recorded; a draining replica refuses
 // before any write.
-func TestCheckpointSandbox_ForkRefusalsFollowCommittedSnapshotBuild(t *testing.T) {
+func TestCreateSnapshotTemplate_ForkRefusalsFollowCommittedBuild(t *testing.T) {
 	t.Parallel()
 
 	for name, test := range map[string]struct {
@@ -77,7 +77,8 @@ func TestCheckpointSandbox_ForkRefusalsFollowCommittedSnapshotBuild(t *testing.T
 			f := newKindFixture(t, test.err)
 			require.Zero(t, forkCheckpointSnapshotBuilds(t, f.db, f.sbx.SandboxID))
 
-			require.ErrorIs(t, f.o.CheckpointSandbox(t.Context(), f.sbx.TeamID, f.sbx.SandboxID), test.want)
+			_, err := f.o.CreateSnapshotTemplate(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, SnapshotTemplateOpts{Tag: "default"})
+			require.ErrorIs(t, err, test.want)
 
 			require.Equal(t, 1, forkCheckpointSnapshotBuilds(t, f.db, f.sbx.SandboxID))
 			buildStatus, finished := snapshotBuildStatus(t, f.db, f.sbx.SandboxID)
@@ -93,7 +94,8 @@ func TestCheckpointSandbox_ForkRefusalsFollowCommittedSnapshotBuild(t *testing.T
 		f := newKindFixture(t, nil)
 		require.NoError(t, f.o.Drain(t.Context()))
 
-		require.ErrorIs(t, f.o.CheckpointSandbox(t.Context(), f.sbx.TeamID, f.sbx.SandboxID), ErrDraining)
+		_, err := f.o.CreateSnapshotTemplate(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, SnapshotTemplateOpts{Tag: "default"})
+		require.ErrorIs(t, err, ErrDraining)
 
 		assert.Zero(t, forkCheckpointSnapshotBuilds(t, f.db, f.sbx.SandboxID))
 		assert.Empty(t, f.client.requests)
@@ -107,7 +109,8 @@ func TestCheckpointSandbox_ForkRefusalsFollowCommittedSnapshotBuild(t *testing.T
 			TeamID: f.sbx.TeamID, SandboxID: f.sbx.SandboxID, ExecutionID: f.sbx.ExecutionID,
 			SourceNodeID: f.sbx.NodeID, ID: uuid.NewString(),
 		}, time.Now().Add(time.Minute).Truncate(time.Millisecond)))
-		require.ErrorIs(t, f.o.CheckpointSandbox(t.Context(), f.sbx.TeamID, f.sbx.SandboxID), sandbox.ErrLifecycleHeld)
+		_, err := f.o.CreateSnapshotTemplate(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, SnapshotTemplateOpts{Tag: "default"})
+		require.ErrorIs(t, err, sandbox.ErrLifecycleHeld)
 		assert.Zero(t, forkCheckpointSnapshotBuilds(t, f.db, f.sbx.SandboxID))
 		assert.Empty(t, f.client.requests)
 		assert.Equal(t, sandbox.StateRunning, f.state(t))

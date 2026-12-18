@@ -32,29 +32,10 @@ import (
 // bounding the parallel boots (and the result allocation) per request.
 const maxForkCount = 100
 
-type forkOrchestrator interface {
-	GetSandbox(ctx context.Context, teamID uuid.UUID, sandboxID string) (sandbox.Sandbox, error)
-	CheckpointSandbox(ctx context.Context, teamID uuid.UUID, sandboxID string) error
-}
-
-func (a *APIStore) forkBackend() forkOrchestrator {
-	if a.forkBackendOverride != nil {
-		return a.forkBackendOverride
-	}
-
-	return a.orchestrator
-}
-
-// PostSandboxesSandboxIDFork forks a running sandbox: it checkpoints the
-// sandbox in place (snapshot it and resume it on its node, so the original
-// keeps running with its ID and expiration untouched) and creates count new
-// sandboxes from that snapshot under fresh IDs. A fork starts as a new sandbox,
-// not a resume, so placement spreads the forks across the cluster instead of
-// pinning every one to the original's node. Each fork succeeds or fails
-// independently: the response carries one result per requested fork, holding
-// either the created sandbox or the error that prevented it from starting.
+// PostSandboxesSandboxIDFork creates one unnamed snapshot template. Each
+// child starts independently from that build with the source's settings.
 func (a *APIStore) PostSandboxesSandboxIDFork(c *gin.Context, sandboxID api.SandboxID, _ api.PostSandboxesSandboxIDForkParams) {
-	ctx := orchestrator.WithMemoryRoute(c.Request.Context(), orchestrator.MemoryRouteFork)
+	ctx := c.Request.Context()
 
 	sandboxID, err := utils.ShortID(sandboxID)
 	if err != nil {
@@ -80,7 +61,7 @@ func (a *APIStore) PostSandboxesSandboxIDFork(c *gin.Context, sandboxID api.Sand
 		teamInfo := auth.MustGetTeamInfo(c)
 		teamID := teamInfo.Team.ID
 
-		forkTimeout, apiErr := validateAndParseTimeout(body.Timeout, teamInfo.Limits.MaxLengthHours)
+		_, apiErr := validateAndParseTimeout(body.Timeout, teamInfo.Limits.MaxLengthHours)
 		if apiErr != nil {
 			apiErr.Retryable = apierrors.NoRetry
 
@@ -114,7 +95,7 @@ func (a *APIStore) PostSandboxesSandboxIDFork(c *gin.Context, sandboxID api.Sand
 			return &apierrors.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Count must be lower than the maximum number of concurrent sandboxes (%d)", teamInfo.Limits.SandboxConcurrency), Retryable: apierrors.NoRetry}
 		}
 
-		backend := a.forkBackend()
+		backend := a.snapshotBackend()
 
 		original, err := backend.GetSandbox(ctx, teamID, sandboxID)
 		if err != nil {
@@ -138,11 +119,12 @@ func (a *APIStore) PostSandboxesSandboxIDFork(c *gin.Context, sandboxID api.Sand
 		// may run again: they leave retry undefined, which keeps a key replay-only.
 		// Untyped checkpoint errors span both sides of that write, so their
 		// outcome is unknown.
-		err = backend.CheckpointSandbox(ctx, teamID, sandboxID)
+		snapshot, err := backend.CreateSnapshotTemplate(ctx, teamID, sandboxID, orchestrator.SnapshotTemplateOpts{Tag: id.DefaultTag})
 		var transErr *sandbox.InvalidStateTransitionError
 
 		switch {
 		case err == nil:
+			a.templateCache.InvalidateSnapshotTemplate(context.WithoutCancel(ctx), snapshot.TemplateID)
 		case errors.Is(err, sandbox.ErrNotFound):
 			return forkHandleNotRunningSandbox(ctx, a, sandboxID, teamID)
 		case errors.As(err, &transErr):
@@ -174,36 +156,31 @@ func (a *APIStore) PostSandboxesSandboxIDFork(c *gin.Context, sandboxID api.Sand
 
 		sbxlogger.E(original.LoggerMetadata()).Debug(ctx, "Creating forked sandboxes from snapshot", zap.Int("count", forkCount))
 
-		// All forks boot in parallel from the same immutable snapshot, each
-		// succeeding or failing independently.
+		// Pin the exact build even if the template's default tag moves between starts.
+		params := createSandboxParams{
+			NewSandbox: api.NewSandbox{
+				TemplateID: id.WithTag(snapshot.TemplateID, snapshot.BuildID.String()),
+				Timeout:    body.Timeout,
+			},
+			fork:    &snapshot.ForkConfig,
+			request: requestHooks{header: c.Request.Header},
+		}
 		results := make([]api.SandboxForkResult, forkCount)
 		forkNodeIDs := make([]string, forkCount)
 
 		wg := errgroup.Group{}
 		for i := range forkCount {
 			wg.Go(func() error {
-				forkedSandboxID := InstanceIDPrefix + id.Generate()
-
-				forkedSbx, createErr := a.startSandboxInternal(
-					ctx,
-					forkedSandboxID,
-					forkTimeout,
-					teamInfo,
-					a.buildResumeSandboxDataFromSnapshot(sandboxID, forkedSandboxID, nil, nil),
-					&c.Request.Header,
-					false, // isResume
-					false,
-					nil, // mcp
-				)
+				forkedSbx, createErr := a.startNewSandbox(ctx, teamInfo, params)
 				if createErr != nil {
-					telemetry.ReportError(ctx, "error creating forked sandbox", createErr.Err, telemetry.WithSandboxID(forkedSandboxID))
+					telemetry.ReportError(ctx, "error creating forked sandbox", createErr.Err, telemetry.WithSandboxID(sandboxID))
 					results[i] = api.SandboxForkResult{Error: &api.Error{Code: int32(createErr.Code), Message: createErr.ClientMsg}}
 
 					//nolint:nilerr // per-fork errors are reported in the result entry, not propagated
 					return nil
 				}
 
-				results[i] = api.SandboxForkResult{Sandbox: toAPISandbox(forkedSbx)}
+				results[i] = api.SandboxForkResult{Sandbox: toAPISandbox(*forkedSbx)}
 				forkNodeIDs[i] = forkedSbx.NodeID
 
 				return nil

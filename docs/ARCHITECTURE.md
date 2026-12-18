@@ -1018,7 +1018,7 @@ answers 408.
 
 | Store | Owner packages | What lives there |
 |---|---|---|
-| **PostgreSQL** | `packages/api/internal/db` (goose migrations, sqlc) | Durable control-plane state: `teams`, `users`, `default_limits` (the one row of quota defaults), `project_limits` (per-team quota overrides pushed in by the owning service; the team lookups read it in preference to `default_limits`), `envs` (templates), `env_builds` (build rows: vcpu, max_vcpu, ram_mb, max_ram_mb, start_memory_mb, status, versions; `max_vcpu` is NULL for a fixed-size build, else the VM capacity, while `vcpu` is the online count at start; `max_ram_mb` is NULL for a build whose memory cannot grow, else the most memory its sandboxes can grow to, while `ram_mb` is the boot RAM; `start_memory_mb` is the memory a start from the build runs at when it names none, boot RAM for a template build and the paused sandbox's whole size for a snapshot build, NULL when unknown), `env_aliases`, `snapshots` (paused sandboxes), `team_api_keys`, `volumes`, `clusters` (remote cluster records, which the API reaches only through the cluster service) |
+| **PostgreSQL** | `packages/api/internal/db` (goose migrations, sqlc) | Durable control-plane state: `teams`, `users`, `default_limits` (the one row of quota defaults), `project_limits` (per-team quota overrides pushed in by the owning service; the team lookups read it in preference to `default_limits`), `envs` (templates), `env_builds` (build rows: vcpu, max_vcpu, ram_mb, max_ram_mb, start_memory_mb, status, versions; `max_vcpu` is NULL for a fixed-size build, else the VM capacity, while `vcpu` is the online count at start; `max_ram_mb` is NULL for a build whose memory cannot grow, else the most memory its sandboxes can grow to, while `ram_mb` is the boot RAM; `start_memory_mb` is the memory a start from the build runs at when it names none, boot RAM for a template build and the paused sandbox's whole size for a snapshot build, NULL when unknown), `env_aliases`, `snapshots` (sandbox resume points), `snapshot_templates` (reusable snapshots), `team_api_keys`, `volumes`, `clusters` (remote cluster records, which the API reaches only through the cluster service) |
 | **Redis** | API, client-proxy, orchestrator | Ephemeral runtime state: running-sandbox store (source of truth), sandbox→node routing catalog, team/template/snapshot caches, rate limiting, P2P chunk peer registry |
 | **ClickHouse** | `packages/clickhouse` | Time-series/analytics: `metrics_gauge`/`metrics_sum` (written by the OTel collector), `sandbox_events`, `sandbox_host_stats` (written by orchestrator), team metrics, and optionally `sandbox_logs` during the log migration. Read by the API |
 | **Object storage** (GCS/S3/local, `packages/shared/pkg/storage`) | orchestrator, template-manager | Template & snapshot artifacts, keyed by build ID: `{buildID}/memfile`, `{buildID}/rootfs.ext4`, `{buildID}/snapfile`, `{buildID}/metadata.json` + `.header` index files |
@@ -1467,14 +1467,15 @@ sequenceDiagram
   because the outcome is unknown to it; it restores the sandbox to Running rather than kill it.
   A caller timeout therefore no longer means the snapshot or the VM creation stopped, only that
   the build row records a failure the node may have gone on to complete.
-- **Fork**: checkpoints the original in place, then starts each fork from that snapshot as a
-  new sandbox rather than a resume — like a sandbox created from a snapshot template — so
-  placement spreads the forks across nodes instead of preferring the original's node. Each fork
-  carries the configuration saved with that snapshot, as a resume does: metadata, internet
-  access, the network config including egress rules and their transforms, the workload-token
-  definitions, volume mounts, and the auto-pause and auto-resume settings. New for each fork are
-  the timeout from the fork request, its own sandbox ID, a fresh execution ID, and, for a secured
-  sandbox, an envd access token scoped to the fork.
+- **Snapshots and forks.** Creating a snapshot updates the running sandbox's resume point
+  and saves a reusable snapshot template for the same build. A fork creates one unnamed
+  memory snapshot and starts independent sandboxes from that exact build in parallel.
+  The snapshot appears in `GET /snapshots` and stays until deleted, even if a child fails
+  to start. Each child reports the snapshot template ID. It inherits the source's metadata,
+  internet access, ingress and egress settings, header transforms, workload-token definitions,
+  volume mounts, auto-pause policy, auto-resume settings and paused retention at checkpoint
+  time. Each child gets the requested timeout, a new sandbox ID and execution ID, and its
+  own access tokens. Placement can spread children across nodes.
 - **Filesystem-only checkpoint**: `memory: false` on snapshot-template creation exports the
   rootfs and no memfile, resumes the same Firecracker process, and produces a template whose
   sandboxes cold-boot; the source keeps running. Routed by its own flag,

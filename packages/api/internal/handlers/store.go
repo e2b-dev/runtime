@@ -100,13 +100,12 @@ type APIStore struct {
 	// pause handler's two calls — tests use it to assert the gate's wiring
 	// (refusal before RemoveSandbox) without a real orchestrator.
 	pauseBackendOverride   pauseOrchestrator
-	forkBackendOverride    forkOrchestrator
 	pauseLimiter           *pauselimit.Limiter
 	resumeBackendOverride  resumeWaitOrchestrator
 	connectBackendOverride connectOrchestrator
 	createBackendOverride  sandboxCreator
 	// snapshotBackendOverride does the same for the snapshot-template
-	// handler: the memory:false refusals must land before the sandbox leaves
+	// and fork handlers. The memory:false refusals must land before the sandbox leaves
 	// Running.
 	snapshotBackendOverride snapshotOrchestrator
 	// autoResumeBackendOverride does the same for the client-proxy auto-resume

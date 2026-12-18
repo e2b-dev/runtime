@@ -151,39 +151,6 @@ func refusedCheckpointErr() error {
 	return status.Error(codes.FailedPrecondition, "a checkpoint is already in progress")
 }
 
-// A fork checkpoint the node refuses restores the source to Running on its
-// previous build, so a filesystem-only row must stay filesystem-only: this is
-// the relabelling a memory:false snapshot followed by a fork used to cause.
-func TestCheckpointSandbox_RefusedKeepsFilesystemOnlyKind(t *testing.T) {
-	t.Parallel()
-
-	f := newKindFixture(t, refusedCheckpointErr())
-	seedFilesystemOnlyBuild(t, f.o, f.node, f.sbx)
-
-	require.Error(t, f.o.CheckpointSandbox(t.Context(), f.sbx.TeamID, f.sbx.SandboxID))
-
-	assert.True(t, f.kind(t), "a refused fork checkpoint must not relabel the ready build")
-	assert.Equal(t, sandbox.StateRunning, f.state(t))
-}
-
-// A fork checkpoint that succeeds is a memory snapshot, and the row says so
-// once its build is ready.
-func TestCheckpointSandbox_SuccessRecordsMemoryKind(t *testing.T) {
-	t.Parallel()
-
-	f := newKindFixture(t, nil)
-	seedFilesystemOnlyBuild(t, f.o, f.node, f.sbx)
-
-	require.NoError(t, f.o.CheckpointSandbox(t.Context(), f.sbx.TeamID, f.sbx.SandboxID))
-
-	assert.False(t, f.kind(t))
-	assert.False(t, lastSnapshotBuildKind(t, f.o, f.sbx.SandboxID), "the fork's build is labelled memory even though the previous one was filesystem-only")
-	assert.False(t, f.client.lastRequest(t).GetFilesystemOnly(), "a fork never asks for a filesystem-only checkpoint")
-	buildStatus, _ := snapshotBuildStatus(t, f.db, f.sbx.SandboxID)
-	assert.Equal(t, types.BuildStatusGroupReady, buildStatus)
-	assert.Equal(t, sandbox.StateRunning, f.state(t))
-}
-
 // templateBuildKind is the kind recorded on the build a sandbox created from
 // the template starts from.
 func (f kindFixture) templateBuildKind(t *testing.T, templateID string) bool {
@@ -214,8 +181,19 @@ func TestCreateSnapshotTemplate_RecordsRequestedKind(t *testing.T) {
 
 	memory, err := f.o.CreateSnapshotTemplate(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, SnapshotTemplateOpts{Tag: id.DefaultTag})
 	require.NoError(t, err)
+
+	// Fork uses this same unnamed memory snapshot. The template and the
+	// parent resume point must both refer to the checkpoint the node took.
+	template, err := f.o.sqlcDB.GetTemplateWithBuildByTag(t.Context(), queries.GetTemplateWithBuildByTagParams{TemplateID: memory.TemplateID})
+	require.NoError(t, err)
+	last, err := f.o.sqlcDB.GetLastSnapshot(t.Context(), f.sbx.SandboxID)
+	require.NoError(t, err)
+	assert.Equal(t, memory.BuildID, last.EnvBuild.ID)
+	assert.Equal(t, memory.BuildID, template.EnvBuild.ID)
+	assert.Equal(t, memory.BuildID.String(), f.client.lastRequest(t).GetBuildId())
+	assert.False(t, last.EnvBuild.FilesystemOnly)
 	assert.False(t, f.kind(t), "a memory snapshot records a memory build")
-	assert.False(t, f.templateBuildKind(t, memory.TemplateID), "the memory template's build is labelled memory")
+	assert.False(t, template.EnvBuild.FilesystemOnly, "the memory template's build is labelled memory")
 	assert.True(t, f.templateBuildKind(t, fsOnly.TemplateID), "a later memory snapshot does not relabel the earlier template")
 	assert.False(t, f.client.lastRequest(t).GetFilesystemOnly())
 	assert.Equal(t, sandbox.StateRunning, f.state(t))
@@ -233,4 +211,38 @@ func TestCreateSnapshotTemplate_RefusedKeepsCurrentKind(t *testing.T) {
 
 	assert.True(t, f.kind(t))
 	assert.Equal(t, sandbox.StateRunning, f.state(t))
+}
+
+func TestCreateSnapshotTemplate_CapturesForkConfig(t *testing.T) {
+	t.Parallel()
+
+	f := newKindFixture(t, nil)
+	ctx := t.Context()
+	parent, err := f.o.sandboxStore.Update(ctx, f.sbx.TeamID, f.sbx.SandboxID, func(sbx sandbox.Sandbox) (sandbox.Sandbox, error) {
+		sbx.Metadata = map[string]string{"task": "test"}
+		sbx.AllowInternetAccess = new(false)
+		sbx.Network = &types.SandboxNetworkConfig{Ingress: &types.SandboxNetworkIngressConfig{AllowPublicAccess: new(false)}}
+		sbx.AutoPause = true
+		sbx.AutoPauseFilesystemOnly = true
+		sbx.AutoResume = &types.SandboxAutoResumeConfig{Policy: types.SandboxAutoResumeOff}
+		sbx.PausedTTL = new(time.Hour)
+		sbx.VolumeMounts = []*types.SandboxVolumeMountConfig{{ID: "vol-1", Name: "data", Path: "/data", Type: "nfs"}}
+		sbx.Iam = &types.SandboxIam{Tokens: map[string]types.SandboxIamToken{"test": {Audience: "service", TokenType: "jwt-svid"}}}
+
+		return sbx, nil
+	})
+	require.NoError(t, err)
+
+	snapshot, err := f.o.CreateSnapshotTemplate(ctx, parent.TeamID, parent.SandboxID, SnapshotTemplateOpts{Tag: id.DefaultTag})
+	require.NoError(t, err)
+	got := snapshot.ForkConfig
+	assert.Equal(t, parent.Metadata, got.Metadata)
+	assert.Equal(t, parent.AllowInternetAccess, got.AllowInternetAccess)
+	assert.Equal(t, parent.Network, got.Network)
+	assert.True(t, got.AutoPause)
+	assert.True(t, got.AutoPauseFilesystemOnly)
+	assert.Equal(t, parent.AutoResume, got.AutoResume)
+	assert.Equal(t, parent.PausedTTL, got.PausedTTL)
+	assert.Equal(t, parent.VolumeMounts, got.VolumeMounts)
+	assert.Equal(t, parent.Iam, got.Iam)
 }

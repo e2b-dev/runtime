@@ -77,9 +77,6 @@ type SandboxMetadata struct {
 	PausedTTL       *time.Duration
 	PausedTTLStored bool
 	NodeID          *string
-	// SnapshotSandboxID is the sandbox ID the resume snapshot is stored under.
-	// It differs from the ID of the sandbox being started when forking.
-	SnapshotSandboxID string
 	// FilesystemBoot demands a cold boot of a memory-inclusive snapshot
 	// (explicit memory:false resume). Set only by the resume data fetchers;
 	// template creates and auto-resume never set it.
@@ -648,13 +645,7 @@ func (o *Orchestrator) CreateSandbox(
 	placed, err := placement.PlaceSandboxCompletingStartedCreate(ctx, o.placementAlgorithm, clusterNodes, node, sbxRequest, requirements, labelFilteringEnabled, allLabels, completeStartedCreateUntil)
 	if err != nil {
 		if isResume && placed.TimedOut {
-			// Remap by the snapshot's own sandbox ID: when forking, the started
-			// sandbox ID has no snapshot row and the remap would silently no-op.
-			snapshotSandboxID := sandboxID
-			if sbxData.SnapshotSandboxID != "" {
-				snapshotSandboxID = sbxData.SnapshotSandboxID
-			}
-			o.maybeRemapResumeOriginNode(ctx, snapshotSandboxID, team, sbxData.NodeID, placed.WarmedNode)
+			o.maybeRemapResumeOriginNode(ctx, sandboxID, team, sbxData.NodeID, placed.WarmedNode)
 		}
 
 		if unsupportedErr, ok := errors.AsType[placement.UnsupportedFeatureError](err); ok {
