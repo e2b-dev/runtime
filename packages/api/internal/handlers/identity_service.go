@@ -29,7 +29,10 @@ func (s IdentityService) ResolveAPIKey(ctx context.Context, key string) (identit
 		return identity.Team{}, apiErr
 	}
 
-	return identityTeam(team), nil
+	resolved := identityTeam(team)
+	resolved.APIKeyID = team.APIKeyID
+
+	return resolved, nil
 }
 
 func (s IdentityService) ResolveTeam(ctx context.Context, teamID uuid.UUID) (identity.Team, error) {

@@ -4,7 +4,7 @@
 -- migration recreating a view or function; TestTeamLookupsReturnEveryDefaultLimit
 -- in pkg/tests fails when a lookup misses one.
 -- name: GetTeamByAPIKey :one
-SELECT t.id, t.created_at, t.is_blocked, t.name, t.email, t.is_banned, t.blocked_reason,
+SELECT tak.id AS api_key_id, t.id, t.created_at, t.is_blocked, t.name, t.email, t.is_banned, t.blocked_reason,
     t.cluster_id, t.sandbox_scheduling_labels, t.sso_organization_id, t.sso_auto_join,
     t.deleted_at, t.slug,
     ps.sandbox_default_allow_public_traffic,

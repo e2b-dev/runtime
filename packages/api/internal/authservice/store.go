@@ -41,7 +41,8 @@ func (s *authStoreImpl) GetTeamByHashedAPIKey(ctx context.Context, hashedKey str
 		return nil, fmt.Errorf("failed to get team from API key: %w", err)
 	}
 
-	team := db.NewTeam(authqueries.GetTeamByTeamIDRow(result))
+	team := db.NewTeam(keyTeamRow(result))
+	team.APIKeyID = result.ApiKeyID
 	if err := auth.CheckTeamBanned(*team.Team); err != nil {
 		return nil, err
 	}
@@ -115,6 +116,39 @@ func (s *authStoreImpl) GetTeamByIDAndUserID(ctx context.Context, userID uuid.UU
 	}
 
 	return team, nil
+}
+
+func keyTeamRow(row authqueries.GetTeamByAPIKeyRow) authqueries.GetTeamByTeamIDRow {
+	return authqueries.GetTeamByTeamIDRow{
+		ID:                                 row.ID,
+		CreatedAt:                          row.CreatedAt,
+		IsBlocked:                          row.IsBlocked,
+		Name:                               row.Name,
+		Email:                              row.Email,
+		IsBanned:                           row.IsBanned,
+		BlockedReason:                      row.BlockedReason,
+		ClusterID:                          row.ClusterID,
+		SandboxSchedulingLabels:            row.SandboxSchedulingLabels,
+		SsoOrganizationID:                  row.SsoOrganizationID,
+		SsoAutoJoin:                        row.SsoAutoJoin,
+		DeletedAt:                          row.DeletedAt,
+		Slug:                               row.Slug,
+		SandboxDefaultAllowPublicTraffic:   row.SandboxDefaultAllowPublicTraffic,
+		SandboxDefaultExposeLocalhostPorts: row.SandboxDefaultExposeLocalhostPorts,
+		MaxLengthHours:                     row.MaxLengthHours,
+		ConcurrentSandboxes:                row.ConcurrentSandboxes,
+		ConcurrentTemplateBuilds:           row.ConcurrentTemplateBuilds,
+		MaxVcpu:                            row.MaxVcpu,
+		MaxRamMb:                           row.MaxRamMb,
+		DiskMb:                             row.DiskMb,
+		EventsTtlDays:                      row.EventsTtlDays,
+		DefaultFreeDiskSizeMb:              row.DefaultFreeDiskSizeMb,
+		MaxDiskSizeMb:                      row.MaxDiskSizeMb,
+		MaxFreeDiskSizeMb:                  row.MaxFreeDiskSizeMb,
+		ApiTeamRpsList:                     row.ApiTeamRpsList,
+		ApiTeamRpsDelete:                   row.ApiTeamRpsDelete,
+		MaxSecrets:                         row.MaxSecrets,
+	}
 }
 
 // memberTeamRow drops role, the one column a single-team lookup lacks.
