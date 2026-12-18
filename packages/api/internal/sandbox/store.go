@@ -20,6 +20,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
+	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/api/internal/sandbox")
@@ -329,12 +330,24 @@ func (s *Store) RemoveHeldExecution(ctx context.Context, hold Hold) (Sandbox, er
 	return removed, nil
 }
 
+// transitionDuration records the end-to-end wall-clock of a removal transition:
+// from StartRemoving acquiring its transition until the caller's finish callback
+// runs. Begin and finish were one callback-scoped call before the storage layer
+// split them into BeginRemoving + FinishTransition, so this is measured here in
+// the wrapper that still spans both.
+var transitionDuration, _ = telemetry.GetHistogram(
+	otel.Meter("github.com/e2b-dev/infra/packages/api/internal/sandbox"),
+	telemetry.ApiRedisStorageTransitionDuration,
+)
+
 // StartRemoving returns, for the caller that started the transition, the
 // callback that ends it with the caller's error; a no-op when this call
 // started no transition.
 func (s *Store) StartRemoving(ctx context.Context, teamID uuid.UUID, sandboxID string, opts RemoveOpts) (StateTransition, bool, func(context.Context, error), error) {
 	bctx, b, span := s.begin(ctx, "start-removing", teamID, sandboxID)
 	defer span.End()
+
+	transitionStart := time.Now()
 
 	var transition StateTransition
 	var alreadyDone bool
@@ -357,6 +370,8 @@ func (s *Store) StartRemoving(ctx context.Context, teamID uuid.UUID, sandboxID s
 	}
 
 	return transition, alreadyDone, func(ctx context.Context, workErr error) {
+		defer func() { transitionDuration.Record(ctx, time.Since(transitionStart).Milliseconds()) }()
+
 		err := b.storage.FinishTransition(ctx, teamID, sandboxID, transition.ID, opts.Action, sandboxtypes.TransitionOutcomeOf(workErr))
 		if err != nil {
 			logger.L().Warn(ctx, "Failed to finish state transition", logger.WithSandboxID(sandboxID), zap.String("transition_id", transition.ID), zap.Error(err))
