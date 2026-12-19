@@ -773,3 +773,64 @@ func TestDiffStoreEvictionSkipsUnsealedDeferredDiff(t *testing.T) {
 	assert.True(t, ok)
 	assert.True(t, store.isBeingDeleted(deferred.CacheKey()), "sealed deferred diff must be evictable")
 }
+
+// The parallel-read cap is evaluated once and kept current by a flag watch,
+// never per read: readAt runs on every UFFD page fault, where a LaunchDarkly
+// evaluation per fault (context construction, allocations, event bookkeeping)
+// is a measurable share of the CPU under a concurrent-resume storm.
+func TestMaxParallelReadSegmentsIsCachedAndFollowsTheFlag(t *testing.T) {
+	t.Parallel()
+	cachePath := t.TempDir()
+
+	c, err := cfg.Parse()
+	require.NoError(t, err)
+
+	datastore := ldtestdata.DataSource()
+	datastore.Update(
+		datastore.Flag(featureflags.MaxParallelBuildReadSegments.Key()).
+			ValueForAll(ldvalue.Int(4)),
+	)
+	flags, err := featureflags.NewClientWithDatasource(datastore)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, flags.Close(context.WithoutCancel(t.Context())))
+	})
+
+	store, err := NewDiffStore(c, flags, cachePath, 60*time.Second, 4*time.Second)
+	require.NoError(t, err)
+
+	// Even before Start the construction-time evaluation is visible.
+	assert.Equal(t, int32(4), store.maxParallelReadSegments.Load())
+
+	store.Start(t.Context())
+	t.Cleanup(store.Close)
+
+	// The change event arrives through the client's own goroutines, so poll
+	// until the watch has picked it up.
+	datastore.Update(
+		datastore.Flag(featureflags.MaxParallelBuildReadSegments.Key()).
+			ValueForAll(ldvalue.Int(8)),
+	)
+	require.Eventually(t, func() bool {
+		return store.maxParallelReadSegments.Load() == 8
+	}, 10*time.Second, 10*time.Millisecond,
+		"the watch keeps the cached value current without any read")
+}
+
+// A store built without a flag client — only tests do this — keeps the
+// fallback, so readAt serves reads serially as it did before the flag.
+func TestMaxParallelReadSegmentsWithoutFlagsIsTheFallback(t *testing.T) {
+	t.Parallel()
+
+	c, err := cfg.Parse()
+	require.NoError(t, err)
+
+	store, err := NewDiffStore(c, nil, t.TempDir(), 60*time.Second, 4*time.Second)
+	require.NoError(t, err)
+
+	store.Start(t.Context())
+	t.Cleanup(store.Close)
+
+	assert.Equal(t, int32(featureflags.MaxParallelBuildReadSegments.Fallback()),
+		store.maxParallelReadSegments.Load())
+}
