@@ -1414,7 +1414,7 @@ func TestResumeFlights_RunMakesNoAttemptForAFlightWithoutWaiters(t *testing.T) {
 	resumer := &sequenceResumer{route: testRoute}
 	flights := newTestResumeFlights(t, newMetricReader(t), resumer)
 	flights.featureFlags = newFFWithParking(t, true, 15000, 512)
-	key := newResumeFlightKey("sbx", 8000, "token", "")
+	key := newResumeFlightKey("sbx", 8000, "token", "", false)
 
 	abandoned := &resumeFlight{key: key, done: make(chan struct{}), retrying: make(chan struct{}), cancel: func(error) {}, changed: make(chan struct{})}
 	flights.flights[key] = abandoned
@@ -1522,7 +1522,7 @@ func TestResumeFlights_NoRetryStartsWithoutAParkedWaiter(t *testing.T) {
 
 		return true
 	}
-	key := newResumeFlightKey("sbx", 8000, "token", "")
+	key := newResumeFlightKey("sbx", 8000, "token", "", false)
 
 	ctx, cancel := context.WithCancelCause(context.WithoutCancel(t.Context()))
 	late := &resumeFlight{key: key, done: make(chan struct{}), retrying: make(chan struct{}), cancel: cancel, waiters: 1, changed: make(chan struct{})}
@@ -1563,7 +1563,7 @@ func TestResumeFlights_RetryNeedsAParkedWaiterAtItsStart(t *testing.T) {
 	t.Parallel()
 
 	flights := newTestResumeFlights(t, newMetricReader(t), &sequenceResumer{route: testRoute})
-	key := newResumeFlightKey("sbx", 8000, "token", "")
+	key := newResumeFlightKey("sbx", 8000, "token", "", false)
 	f := &resumeFlight{key: key, done: make(chan struct{}), retrying: make(chan struct{}), cancel: func(error) {}, waiters: 1, changed: make(chan struct{})}
 	flights.flights[key] = f
 
@@ -1621,7 +1621,7 @@ func TestResumeFlights_ParkedWaiterLeavingBeforeTheRetryStartsNoAttempt(t *testi
 	resumer := stillTransitioningForever()
 	flights := newTestResumeFlights(t, metrics, resumer)
 	flights.featureFlags = newFFWithParking(t, true, 15000, 512)
-	key := newResumeFlightKey("sbx", 8000, "token", "")
+	key := newResumeFlightKey("sbx", 8000, "token", "", false)
 
 	parkedCtx, leave := context.WithCancel(t.Context())
 	slept := make(chan struct{})

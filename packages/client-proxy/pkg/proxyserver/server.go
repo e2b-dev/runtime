@@ -224,6 +224,7 @@ func run(opts Options) int {
 		featureFlagsClient,
 		config.ForwardedHostDomains,
 		e2bproxy.WithRouterHop(routerHop),
+		e2bproxy.WithProjectHosts(config.ProjectHostDomains, config.DataPlaneDomain),
 	)
 	if err != nil {
 		l.Error(ctx, "Failed to create client proxy", zap.Error(err))

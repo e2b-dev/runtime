@@ -244,7 +244,9 @@ func TestSetPausedTTL(t *testing.T) {
 		f := newRefusalFixture(t, false, consts.LocalClusterID, nil)
 		f.paused(t, &hour)
 
-		finishStart, _, err := f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, 10)
+		resumed := f.sbx
+		resumed.ExecutionID = uuid.NewString()
+		finishStart, _, err := f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, resumed.ExecutionID, 10)
 		require.NoError(t, err)
 		require.NotNil(t, finishStart)
 
@@ -262,8 +264,6 @@ func TestSetPausedTTL(t *testing.T) {
 		default:
 		}
 
-		resumed := f.sbx
-		resumed.ExecutionID = uuid.NewString()
 		resumed.PausedTTL = &hour
 		resumed.PausedTTLStored = true
 		require.NoError(t, f.o.boundPausedExpiry(t.Context(), resumed))

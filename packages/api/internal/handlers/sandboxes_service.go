@@ -20,7 +20,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	sharedmiddleware "github.com/e2b-dev/infra/packages/shared/pkg/middleware"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
-	sharedUtils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 // SandboxesService serves sandboxes.Service with the REST handlers' cores.
@@ -34,10 +33,14 @@ func NewSandboxesService(store *APIStore) *SandboxesService {
 	return &SandboxesService{store: store}
 }
 
-// loadTeam returns the team and ctx with the team's feature-flag context, the
-// context a REST request gives the core.
 func (s SandboxesService) loadTeam(ctx context.Context, teamID uuid.UUID) (context.Context, *types.Team, *api.APIError) {
-	team, err := s.store.authService.GetTeamByIDIncludingBanned(ctx, teamID)
+	return s.store.loadServiceTeam(ctx, teamID)
+}
+
+// loadServiceTeam returns the team and ctx with the team's feature-flag
+// context, the context a REST request gives the core.
+func (a *APIStore) loadServiceTeam(ctx context.Context, teamID uuid.UUID) (context.Context, *types.Team, *api.APIError) {
+	team, err := a.authService.GetTeamByIDIncludingBanned(ctx, teamID)
 	if err != nil {
 		if dberrors.IsNotFoundError(err) {
 			return ctx, nil, &api.APIError{Code: http.StatusNotFound, ClientMsg: "Team not found", Err: err}
@@ -49,9 +52,13 @@ func (s SandboxesService) loadTeam(ctx context.Context, teamID uuid.UUID) (conte
 	return featureflags.AddToContext(ctx, middleware.TeamFlagContext(team)), team, nil
 }
 
-// refuseBlockedTeam refuses a banned or blocked team with the status and
-// message the REST API gives it.
 func refuseBlockedTeam(team *types.Team) *api.APIError {
+	return refuseBlockedTeamAs(team, sandboxes.ErrTeamBlocked)
+}
+
+// refuseBlockedTeamAs refuses a banned or blocked team with the status and
+// message the REST API gives it, and an Err that wraps blocked.
+func refuseBlockedTeamAs(team *types.Team, blocked error) *api.APIError {
 	err := auth.CheckTeamBanned(*team.Team)
 	if err == nil {
 		err = auth.CheckTeamBlocked(team)
@@ -60,7 +67,7 @@ func refuseBlockedTeam(team *types.Team) *api.APIError {
 		return nil
 	}
 
-	return &api.APIError{Code: http.StatusForbidden, ClientMsg: err.Error(), Err: fmt.Errorf("%w: %w", sandboxes.ErrTeamBlocked, err)}
+	return &api.APIError{Code: http.StatusForbidden, ClientMsg: err.Error(), Err: fmt.Errorf("%w: %w", blocked, err)}
 }
 
 func (s SandboxesService) Create(ctx context.Context, teamID uuid.UUID, req sandboxes.CreateSandboxRequest) (sandboxes.Sandbox, error) {
@@ -96,10 +103,8 @@ func (s SandboxesService) create(ctx context.Context, team *types.Team, req sand
 	if apiErr != nil {
 		return sandboxes.Sandbox{}, apiErr
 	}
-	result := sandboxResult(toAPISandbox(*sbx))
-	result.State, result.EndTime = sandboxes.StateRunning, sbx.EndTime
 
-	return result, nil
+	return mapRecordToSandbox(*sbx, sbx.Domain, sandboxes.StateRunning), nil
 }
 
 func (s SandboxesService) Get(ctx context.Context, teamID uuid.UUID, sandboxID string) (sandboxes.Sandbox, error) {
@@ -109,20 +114,18 @@ func (s SandboxesService) Get(ctx context.Context, teamID uuid.UUID, sandboxID s
 	if apiErr != nil {
 		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
-	detail, apiErr := s.store.getSandbox(ctx, team, sandboxID)
+	sbx, apiErr := s.store.getSandbox(ctx, team, sandboxID)
 	if apiErr != nil {
 		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
 	var allowPublicAccess *bool
-	if detail.Network != nil {
-		allowPublicAccess = detail.Network.AllowPublicTraffic
+	if sbx.Network != nil {
+		allowPublicAccess = sbx.Network.AllowPublicTraffic
 	}
-	trafficAccessToken, apiErr := s.store.accessTokenGenerator.TrafficAccessTokenFor(detail.SandboxID, allowPublicAccess)
+	trafficAccessToken, apiErr := s.store.accessTokenGenerator.TrafficAccessTokenFor(sbx.SandboxID, allowPublicAccess)
 	if apiErr != nil {
 		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
-
-	sbx := sandboxDetailResult(detail)
 	sbx.TrafficAccessToken = trafficAccessToken
 
 	return sbx, nil
@@ -172,7 +175,7 @@ func (s SandboxesService) Resume(ctx context.Context, teamID uuid.UUID, sandboxI
 		return sandboxes.Sandbox{}, asError(ctx, apiErr)
 	}
 
-	return sandboxResult(sbx), nil
+	return mapRecordToSandbox(*sbx, sbx.Domain, sandboxes.StateRunning), nil
 }
 
 func (s SandboxesService) SetTimeout(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (time.Time, error) {
@@ -209,37 +212,6 @@ func (s SandboxesService) CheckTemplate(ctx context.Context, teamID uuid.UUID, t
 	}
 
 	return sandboxes.Template{ID: tmpl.TemplateID, EnvdVersion: *build.EnvdVersion}, nil
-}
-
-func sandboxResult(sbx *api.Sandbox) sandboxes.Sandbox {
-	return sandboxes.Sandbox{
-		SandboxID:          sbx.SandboxID,
-		TemplateID:         sbx.TemplateID,
-		EnvdVersion:        sbx.EnvdVersion,
-		EnvdAccessToken:    sharedUtils.FromPtr(sbx.EnvdAccessToken),
-		TrafficAccessToken: sharedUtils.FromPtr(sbx.TrafficAccessToken),
-		Domain:             sharedUtils.FromPtr(sbx.Domain),
-		State:              sandboxes.StateRunning,
-		Alias:              sharedUtils.FromPtr(sbx.Alias),
-		CPUCount:           sharedUtils.FromPtr(sbx.CpuCount),
-		MemoryMB:           sharedUtils.FromPtr(sbx.MemoryMB),
-	}
-}
-
-func sandboxDetailResult(detail *api.SandboxDetail) sandboxes.Sandbox {
-	sbx := sandboxes.Sandbox{
-		SandboxID:   detail.SandboxID,
-		TemplateID:  detail.TemplateID,
-		EnvdVersion: detail.EnvdVersion,
-		Domain:      sharedUtils.FromPtr(detail.Domain),
-		State:       sandboxes.State(detail.State),
-		Metadata:    sharedUtils.FromPtr(detail.Metadata),
-	}
-	if detail.State != api.Paused {
-		sbx.EndTime = detail.EndAt
-	}
-
-	return sbx
 }
 
 // requestContext bounds a call as the REST API bounds a request.

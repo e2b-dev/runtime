@@ -118,7 +118,9 @@ type Firewall struct {
 
 	tapInterface string
 
-	allowedRanges []string
+	// controlRange is the orchestrator's in-sandbox address, which the
+	// predefined allow set always holds beside the internal CIDRs.
+	controlRange string
 
 	// headFilter holds the egress proxy's rules installRules puts ahead of
 	// its own.
@@ -151,10 +153,11 @@ var errFirewallClosed = errors.New("slot firewall is closed")
 var beforeFlush func()
 
 // NewFirewall builds the slot's table and default chain in the network
-// namespace at netNSPath, which it keeps open until Close. headFilter lists
-// the expressions of the rules the egress proxy puts ahead of the firewall's
-// own, EgressProxy.HeadFilterRules.
-func NewFirewall(netNSPath string, tapIf string, orchestratorInternalIP string, extraAllowedCIDRs []string, headFilter [][]expr.Any, nonDNSUDPMode NonDNSUDPMode) (_ *Firewall, err error) {
+// namespace at netNSPath, which it keeps open until Close. internalCIDRs are
+// the internal destinations the guest may reach until ApplyRules replaces
+// them. headFilter lists the expressions of the rules the egress proxy puts
+// ahead of the firewall's own, EgressProxy.HeadFilterRules.
+func NewFirewall(netNSPath string, tapIf string, orchestratorInternalIP string, internalCIDRs []string, headFilter [][]expr.Any, nonDNSUDPMode NonDNSUDPMode) (_ *Firewall, err error) {
 	netNS, err := ns.GetNS(netNSPath)
 	if err != nil {
 		return nil, fmt.Errorf("open slot network namespace: %w", err)
@@ -213,8 +216,6 @@ func NewFirewall(netNSPath string, tapIf string, orchestratorInternalIP string, 
 		return nil, fmt.Errorf("new allow set: %w", err)
 	}
 
-	controlIP := fmt.Sprintf("%s/32", orchestratorInternalIP)
-
 	counters := [2]namedCounter{
 		{obj: &nftables.CounterObj{Table: table, Name: nonDNSUDPCounterNameA}, chain: ChainDescriptor{Mode: NonDNSUDPModeOff}},
 		{obj: &nftables.CounterObj{Table: table, Name: nonDNSUDPCounterNameB}, chain: ChainDescriptor{Mode: NonDNSUDPModeOff}},
@@ -239,20 +240,17 @@ func NewFirewall(netNSPath string, tapIf string, orchestratorInternalIP string, 
 		userDenySet:        denySet,
 		userAllowSet:       allowSet,
 		tapInterface:       tapIf,
-		allowedRanges: append(
-			[]string{controlIP},
-			extraAllowedCIDRs...,
-		),
-		filterChain: filterChain,
-		headFilter:  headFilter,
-		counters:    counters,
-		live:        live,
-		installed:   installed,
+		controlRange:       orchestratorInternalIP + "/32",
+		filterChain:        filterChain,
+		headFilter:         headFilter,
+		counters:           counters,
+		live:               live,
+		installed:          installed,
 	}
 
 	// Install default rules and initial set data in a single flush.
 	fw.installRules(false, nonDNSUDPMode, counters[0].obj)
-	if err := fw.bufferUserRules(nil, nil); err != nil {
+	if err := fw.bufferUserRules(internalCIDRs, nil, nil); err != nil {
 		return nil, fmt.Errorf("error while configuring initial data: %w", err)
 	}
 	if err := fw.conn.Flush(); err != nil {
@@ -798,14 +796,13 @@ func (fw *Firewall) installRules(byop bool, nonDNSUDPMode NonDNSUDPMode, counter
 
 // bufferUserRules buffers a full replacement of every firewall set.
 // Buffer-only; the caller flushes.
-func (fw *Firewall) bufferUserRules(allowedCIDRs, deniedCIDRs []string) error {
+func (fw *Firewall) bufferUserRules(internalCIDRs, allowedCIDRs, deniedCIDRs []string) error {
 	// 1. Reset predefined deny set to default blocked ranges (buffered, no flush).
 	if err := fw.predefinedDenySet.ClearAndAddElements(fw.conn, sandbox_network.DeniedSandboxSetData); err != nil {
 		return fmt.Errorf("reset predefined deny set: %w", err)
 	}
 
-	// 2. Reset predefined allow set to allowedRanges (buffered, no flush).
-	allowedCIDRsIPv4, err := ipv4InternalCIDRs(fw.allowedRanges)
+	allowedCIDRsIPv4, err := ipv4InternalCIDRs(append([]string{fw.controlRange}, internalCIDRs...))
 	if err != nil {
 		return fmt.Errorf("parse initial allowed CIDRs: %w", err)
 	}
@@ -832,11 +829,12 @@ func (fw *Firewall) bufferUserRules(allowedCIDRs, deniedCIDRs []string) error {
 // from scratch; on flush failure the kernel keeps the previous ruleset and no
 // in-memory state can desync from it. The outgoing chain's packets are
 // harvested from its own counter after the switch, so a rebuild loses none
-// and credits none to the new chain.
+// and credits none to the new chain. internalCIDRs are the internal
+// destinations the guest may reach, beside the orchestrator's address.
 //
 // On any failure the conn is replaced via resetConn, so a poisoned batch can
 // never leak into a later flush.
-func (fw *Firewall) ApplyRules(ctx context.Context, byop bool, nonDNSUDPMode NonDNSUDPMode, allowedCIDRs, deniedCIDRs []string) (err error) {
+func (fw *Firewall) ApplyRules(ctx context.Context, byop bool, nonDNSUDPMode NonDNSUDPMode, internalCIDRs, allowedCIDRs, deniedCIDRs []string) (err error) {
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
 
@@ -855,7 +853,7 @@ func (fw *Firewall) ApplyRules(ctx context.Context, byop bool, nonDNSUDPMode Non
 	return fw.replaceChainLocked(ctx, next, func(counter *nftables.CounterObj) error {
 		fw.installRules(byop, nonDNSUDPMode, counter)
 
-		return fw.bufferUserRules(allowedCIDRs, deniedCIDRs)
+		return fw.bufferUserRules(internalCIDRs, allowedCIDRs, deniedCIDRs)
 	})
 }
 

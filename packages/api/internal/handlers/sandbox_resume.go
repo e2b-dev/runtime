@@ -111,10 +111,10 @@ func (a *APIStore) PostSandboxesSandboxIDResume(c *gin.Context, sandboxID api.Sa
 		return
 	}
 
-	c.JSON(http.StatusCreated, sbx)
+	c.JSON(http.StatusCreated, toAPISandbox(*sbx))
 }
 
-func (a *APIStore) resumeSandbox(ctx context.Context, team *typesteam.Team, sandboxID string, params resumeSandboxParams) (*api.Sandbox, *api.APIError) {
+func (a *APIStore) resumeSandbox(ctx context.Context, team *typesteam.Team, sandboxID string, params resumeSandboxParams) (*sandbox.Sandbox, *api.APIError) {
 	ctx = orchestrator.WithMemoryRoute(ctx, orchestrator.MemoryRouteResume)
 
 	sandboxID, err := utils.ShortID(sandboxID)
@@ -225,7 +225,7 @@ func (a *APIStore) resumeSandbox(ctx context.Context, team *typesteam.Team, sand
 
 	sbxlogger.E(resumeLoggerMetadata(sandboxID, teamID, lastSnapshot.Snapshot)).Debug(ctx, "Started resuming sandbox")
 
-	sbx, createErr := a.startSandbox(
+	sbx, createErr := a.startSandboxInternal(
 		ctx,
 		sandboxID,
 		timeout,
@@ -249,7 +249,7 @@ func (a *APIStore) resumeSandbox(ctx context.Context, team *typesteam.Team, sand
 		return nil, &responseErr
 	}
 
-	return sbx, nil
+	return &sbx, nil
 }
 
 // validateResumeSize refuses a cpuCount or memoryMB that the paused sandbox's

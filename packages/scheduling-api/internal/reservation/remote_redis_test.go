@@ -20,12 +20,13 @@ import (
 )
 
 type env struct {
-	team      uuid.UUID
-	sandboxID string
+	team        uuid.UUID
+	sandboxID   string
+	executionID string
 }
 
 func newEnv() env {
-	return env{team: uuid.New(), sandboxID: "sbx-" + uuid.NewString()}
+	return env{team: uuid.New(), sandboxID: "sbx-" + uuid.NewString(), executionID: uuid.NewString()}
 }
 
 func (e env) normalize(t *testing.T, value any) string {
@@ -91,29 +92,29 @@ func TestDirectVersusRemote(t *testing.T) {
 
 	scenarios := map[string]reservationScenario{
 		"Reserve reserved": func(ctx context.Context, _ *testing.T, _ redisSetup, store sandboxtypes.ReservationStorage, e env) (any, error) {
-			return store.Reserve(ctx, e.team, e.sandboxID, 10)
+			return store.Reserve(ctx, e.team, e.sandboxID, e.executionID, 10)
 		},
 		"Reserve already pending": func(ctx context.Context, t *testing.T, _ redisSetup, store sandboxtypes.ReservationStorage, e env) (any, error) {
 			t.Helper()
-			reserved, err := directStore.Reserve(ctx, e.team, e.sandboxID, 10)
+			reserved, err := directStore.Reserve(ctx, e.team, e.sandboxID, e.executionID, 10)
 			require.NoError(t, err)
 			require.True(t, reserved)
 
-			return store.Reserve(ctx, e.team, e.sandboxID, 10)
+			return store.Reserve(ctx, e.team, e.sandboxID, e.executionID, 10)
 		},
 		"Reserve already exists": func(ctx context.Context, t *testing.T, s redisSetup, store sandboxtypes.ReservationStorage, e env) (any, error) {
 			t.Helper()
 			s.storeRecord(ctx, t, e)
 
-			return store.Reserve(ctx, e.team, e.sandboxID, 10)
+			return store.Reserve(ctx, e.team, e.sandboxID, e.executionID, 10)
 		},
 		"Reserve limit exceeded": func(ctx context.Context, t *testing.T, _ redisSetup, store sandboxtypes.ReservationStorage, e env) (any, error) {
 			t.Helper()
-			reserved, err := directStore.Reserve(ctx, e.team, e.sandboxID+"-first", 1)
+			reserved, err := directStore.Reserve(ctx, e.team, e.sandboxID+"-first", e.executionID, 1)
 			require.NoError(t, err)
 			require.True(t, reserved)
 
-			return store.Reserve(ctx, e.team, e.sandboxID, 1)
+			return store.Reserve(ctx, e.team, e.sandboxID, e.executionID, 1)
 		},
 		"Reserve killed": func(ctx context.Context, t *testing.T, _ redisSetup, store sandboxtypes.ReservationStorage, e env) (any, error) {
 			t.Helper()
@@ -121,33 +122,33 @@ func TestDirectVersusRemote(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, claimed)
 
-			return store.Reserve(ctx, e.team, e.sandboxID, 10)
+			return store.Reserve(ctx, e.team, e.sandboxID, e.executionID, 10)
 		},
 		"FinishStart then WaitForStart": func(ctx context.Context, t *testing.T, _ redisSetup, store sandboxtypes.ReservationStorage, e env) (any, error) {
 			t.Helper()
-			reserved, err := store.Reserve(ctx, e.team, e.sandboxID, 10)
+			reserved, err := store.Reserve(ctx, e.team, e.sandboxID, e.executionID, 10)
 			require.NoError(t, err)
 			require.True(t, reserved)
-			require.NoError(t, store.FinishStart(ctx, e.team, e.sandboxID, notUTF8))
+			require.NoError(t, store.FinishStart(ctx, e.team, e.sandboxID, e.executionID, notUTF8))
 
 			return store.WaitForStart(ctx, e.team, e.sandboxID)
 		},
 		"FinishStart with an empty result then WaitForStart": func(ctx context.Context, t *testing.T, _ redisSetup, store sandboxtypes.ReservationStorage, e env) (any, error) {
 			t.Helper()
-			reserved, err := store.Reserve(ctx, e.team, e.sandboxID, 10)
+			reserved, err := store.Reserve(ctx, e.team, e.sandboxID, e.executionID, 10)
 			require.NoError(t, err)
 			require.True(t, reserved)
-			require.NoError(t, store.FinishStart(ctx, e.team, e.sandboxID, []byte{}))
+			require.NoError(t, store.FinishStart(ctx, e.team, e.sandboxID, e.executionID, []byte{}))
 			result, err := store.WaitForStart(ctx, e.team, e.sandboxID)
 
 			return []any{result, result == nil}, err
 		},
 		"Release then WaitForStart": func(ctx context.Context, t *testing.T, _ redisSetup, store sandboxtypes.ReservationStorage, e env) (any, error) {
 			t.Helper()
-			reserved, err := store.Reserve(ctx, e.team, e.sandboxID, 10)
+			reserved, err := store.Reserve(ctx, e.team, e.sandboxID, e.executionID, 10)
 			require.NoError(t, err)
 			require.True(t, reserved)
-			require.NoError(t, store.Release(ctx, e.team, e.sandboxID))
+			require.NoError(t, store.Release(ctx, e.team, e.sandboxID, e.executionID))
 
 			return store.WaitForStart(ctx, e.team, e.sandboxID)
 		},
@@ -155,13 +156,13 @@ func TestDirectVersusRemote(t *testing.T) {
 			t.Helper()
 			claimID, claimed, err := store.ClaimKill(ctx, e.team, e.sandboxID)
 			require.NoError(t, err)
-			_, reserveErr := directStore.Reserve(ctx, e.team, e.sandboxID, 10)
+			_, reserveErr := directStore.Reserve(ctx, e.team, e.sandboxID, e.executionID, 10)
 
 			return []any{claimID != "", claimed, errors.Is(reserveErr, sandboxtypes.ErrSandboxKilled)}, err
 		},
 		"ClaimKill of a pending start": func(ctx context.Context, t *testing.T, _ redisSetup, store sandboxtypes.ReservationStorage, e env) (any, error) {
 			t.Helper()
-			reserved, err := directStore.Reserve(ctx, e.team, e.sandboxID, 10)
+			reserved, err := directStore.Reserve(ctx, e.team, e.sandboxID, e.executionID, 10)
 			require.NoError(t, err)
 			require.True(t, reserved)
 			claimID, claimed, err := store.ClaimKill(ctx, e.team, e.sandboxID)
@@ -174,7 +175,7 @@ func TestDirectVersusRemote(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, claimed)
 			err = store.ReleaseKillClaim(ctx, e.team, e.sandboxID, claimID)
-			reserved, reserveErr := directStore.Reserve(ctx, e.team, e.sandboxID, 10)
+			reserved, reserveErr := directStore.Reserve(ctx, e.team, e.sandboxID, e.executionID, 10)
 			require.NoError(t, reserveErr)
 
 			return reserved, err
@@ -191,6 +192,56 @@ func TestDirectVersusRemote(t *testing.T) {
 
 			requireSameError(t, directErr, remoteErr, de, re)
 			assert.Equal(t, de.normalize(t, directValue), re.normalize(t, remoteValue), "the remote store returns what the Redis store returns")
+		})
+	}
+}
+
+// A start and the removal of its predecessor may use different backends.
+// Neither a delayed completion nor a repeated release can take the new
+// reservation or discard the new result.
+func TestStartOwnerAcrossBackends(t *testing.T) {
+	t.Parallel()
+
+	s := setupRedis(t, redis_utils.SetupInstance(t), hangTimeout)
+	local := s.waits.ReservationStorage
+	rpc := remote.NewReservationStorage(dialConn(t, serve(t, local, hangTimeout)))
+
+	for _, tt := range []struct {
+		name         string
+		start, other sandboxtypes.ReservationStorage
+	}{
+		{"local start", local, rpc},
+		{"remote start", rpc, local},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := callContext(t)
+			e := newEnv()
+			prev := uuid.NewString()
+			reserved, err := tt.start.Reserve(ctx, e.team, e.sandboxID, prev, 1)
+			require.NoError(t, err)
+			require.True(t, reserved)
+			require.NoError(t, tt.other.Release(ctx, e.team, e.sandboxID, prev))
+
+			reserved, err = tt.start.Reserve(ctx, e.team, e.sandboxID, e.executionID, 1)
+			require.NoError(t, err)
+			require.True(t, reserved)
+
+			for _, late := range []string{prev, ""} {
+				require.NoError(t, tt.other.FinishStart(ctx, e.team, e.sandboxID, late, []byte("old")))
+				require.NoError(t, tt.other.Release(ctx, e.team, e.sandboxID, late))
+			}
+			_, claimed, err := tt.other.ClaimKill(ctx, e.team, e.sandboxID)
+			require.NoError(t, err)
+			require.False(t, claimed, "the new start must still be pending")
+
+			require.NoError(t, tt.other.FinishStart(ctx, e.team, e.sandboxID, e.executionID, notUTF8))
+			require.NoError(t, tt.start.Release(ctx, e.team, e.sandboxID, prev))
+			require.NoError(t, tt.start.FinishStart(ctx, e.team, e.sandboxID, prev, []byte("old")))
+			got, err := tt.start.WaitForStart(ctx, e.team, e.sandboxID)
+			require.NoError(t, err)
+			assert.Equal(t, notUTF8, got)
 		})
 	}
 }
@@ -216,7 +267,7 @@ func TestRemoteWaitForStartAcrossPolls(t *testing.T) {
 	ctx := callContext(t)
 	e := newEnv()
 
-	reserved, err := directStore.Reserve(ctx, e.team, e.sandboxID, 10)
+	reserved, err := directStore.Reserve(ctx, e.team, e.sandboxID, e.executionID, 10)
 	require.NoError(t, err)
 	require.True(t, reserved)
 
@@ -236,7 +287,7 @@ func TestRemoteWaitForStartAcrossPolls(t *testing.T) {
 			require.Fail(t, "the wait never crossed two polls")
 		}
 	}
-	require.NoError(t, directStore.FinishStart(ctx, e.team, e.sandboxID, notUTF8))
+	require.NoError(t, directStore.FinishStart(ctx, e.team, e.sandboxID, e.executionID, notUTF8))
 
 	select {
 	case got := <-done:

@@ -202,14 +202,18 @@ func TestRemove_PutsBackAMemberReinstalledDuringItsRemoval(t *testing.T) {
 
 	var client redis.UniversalClient
 	var reinstalled atomic.Bool
-	storage, client := hookedStorage(t, commandHook{single: func(ctx context.Context, cmd redis.Cmder, next redis.ProcessHook) error {
-		if cmd.Name() == "zrem" && reinstalled.CompareAndSwap(false, true) {
-			if err := reinstallBeforeAssert(ctx, client, sbx); err != nil {
-				return err
+	storage, client := hookedStorage(t, commandHook{pipeline: func(ctx context.Context, cmds []redis.Cmder, next redis.ProcessPipelineHook) error {
+		for _, cmd := range cmds {
+			if cmd.Name() == "zrem" && reinstalled.CompareAndSwap(false, true) {
+				if err := reinstallBeforeAssert(ctx, client, sbx); err != nil {
+					return err
+				}
+
+				break
 			}
 		}
 
-		return next(ctx, cmd)
+		return next(ctx, cmds)
 	}})
 
 	require.NoError(t, storage.Add(ctx, sbx))

@@ -57,6 +57,7 @@ func New(tel *telemetry.Client, tlsConfig mtls.ServerConfig, reservations sandbo
 		e2bgrpc.WithStreamInterceptors(protovalidatemw.StreamServerInterceptor(validator)),
 		e2bgrpc.WithMaxMessageSize(maxMessageSize),
 		e2bgrpc.WithWaitForHandlers(),
+		e2bgrpc.WithDebugSuccessLogs(),
 	)
 	reservationpb.RegisterReservationServiceServer(server, reservation.NewServer(reservations, maxWait))
 	statepb.RegisterStateServiceServer(server, state.NewServer(storage, maxWait))

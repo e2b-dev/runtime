@@ -44,6 +44,10 @@ func requireMemberScore(t *testing.T, client redis.UniversalClient, member strin
 func requireMemberAbsent(t *testing.T, client redis.UniversalClient, member string) {
 	t.Helper()
 
+	if _, sandboxID, _, ok := parseExpirationMember(member); ok {
+		err := client.ZScore(t.Context(), ExpirationSetKey(sandboxID), member).Err()
+		require.ErrorIs(t, err, redis.Nil)
+	}
 	err := client.ZScore(t.Context(), globalExpirationSet, member).Err()
 	require.ErrorIs(t, err, redis.Nil)
 }

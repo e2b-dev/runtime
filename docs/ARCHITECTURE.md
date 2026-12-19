@@ -90,7 +90,7 @@ flowchart TB
 | Template manager | `packages/orchestrator` (role) | build nodes | Builds templates from Docker images |
 | Client proxy | `packages/client-proxy` | API nodes | Edge router: sandbox URL → correct node |
 | Envd | `packages/envd` | inside every VM | In-VM agent: process/filesystem API for SDKs |
-| Scheduling API | `packages/scheduling-api` | not deployed yet | gRPC scheduling service; serves the start reservation and sandbox state services on the API's Redis data; the API calls it behind a flag that is off by default |
+| Scheduling API | `packages/scheduling-api` | optional | gRPC scheduling service; serves the start reservation and sandbox state services on the API's Redis data; the API calls it behind a flag that is off by default |
 
 Supporting packages: `packages/shared` (protos, telemetry, storage clients, feature flags),
 `packages/auth` (authentication library), `packages/api/internal/db` (Postgres migrations + sqlc queries),
@@ -115,6 +115,11 @@ image, which E2B Embed runs on port 3001 against the API alone.
   registered before the validator, which rejects undeclared paths.
 - **Auth** (via `packages/auth`): team API keys (`X-API-Key`, `e2b_` prefix), auth-provider JWTs
   (OIDC), and either an admin token or a service JWT verified from the configured admin JWKS.
+  Routes accepting API keys also accept STS project bearer tokens when `PROJECT_TOKEN_BUNDLE_URL`
+  is configured. The API verifies the JWT-SVID against that bundle and `PROJECT_TOKEN_AUDIENCE`
+  and resolves the project from the verified `/wif/{binding}` identity, without `X-Team-ID`.
+  The SPIFFE watcher loads the bundle in the background and follows its refresh hint.
+  Until the first bundle arrives, project tokens cannot authenticate.
   The admin JWKS issuers and audiences come from the JSON `ADMIN_AUTH_PROVIDER_CONFIG` value — the
   same config shape as `AUTH_PROVIDER_CONFIG` — with accepted signing methods derived from each
   JWK's required `alg` metadata. An issuer normally configures at least one accepted audience,
@@ -180,19 +185,73 @@ image, which E2B Embed runs on port 3001 against the API alone.
   default, zero, gives every request its own read with the same store commands as before.
   Only the two list endpoints use the snapshot; the evictor, reconcile, template delete and
   team teardown keep reading the store directly.
+- **Expiration readers**. On Kubernetes, stage `VALKEY_SPLIT_EXPIRATION_READERS=true`
+  on API pods before enabling sharded expiration writes. Check that the local
+  service account can list ready `app.kubernetes.io/name=api` pods in `POD_NAMESPACE`
+  and that the list includes `POD_NAME`. The API rechecks membership every two
+  seconds. A failed list or missing pod restores full scans. Check for fallback
+  warnings and verify the scan load before enabling sharded writes.
+- **Expiration rollback**. Disable `valkey-sharded-expiration-index` on every API and
+  scheduling API replica. Keep binaries that read both index layouts. Wait for all
+  writers to observe the change and finish in-flight writes. An older reader only
+  checks `sandbox:storage:global:expiration`, so it misses sharded deadlines.
+  Before downgrading either service, read `ZCARD` from the primary for each of the
+  64 keys `sandbox:storage:global:expiration:v1:<bits>:members`. Use six binary
+  digits from `000000` through `111111`. Require zero for every key and repeat
+  the check before reverting. A missing reply or an error blocks the downgrade.
+  An empty due scan cannot rule out future deadlines. Never delete buckets to drain them.
+- **Start reservations**. Before serving starts, the API reads the store's
+  persistent reservation ownership marker. An activated store uses execution IDs
+  immediately on restart. A read error stops startup.
+  With no marker the API sends empty IDs while it checks all writers in the
+  namespace over gRPC health. API-only deployments require no live scheduler pods.
+  The first successful check records activation in Redis. Other topologies can
+  activate the same marker after a verified writer upgrade. Two untagged
+  executions can still race before activation.
+  The scheduling service always honors the supplied ID.
+  A finish or release checks the owner in the script that changes the pending
+  start or result. Removing a previous tagged execution cannot cancel a successor.
+  At 90 seconds the reservation stops using capacity and blocking deletion.
+  After another 30 seconds the score and owner become eligible for lazy cleanup.
+  Until removed or replaced, a matching owner can publish a result.
+  After activation, keep owner-aware binaries during rollback. See the
+  rollout instructions in `packages/shared/pkg/sandboxstore/reservations/redis/README.md`.
 - **Sandbox store keys**: a sandbox's record, lock and transition keys are tagged with its
   own sandbox ID, so one team's sandboxes do not share one Redis Cluster slot and thread; the
-  team index and reservations stay under the team tag. Releases before 0.30.0 tagged records
-  with the team ID and read that form only; 0.30.0 and later tag them with the sandbox ID and
-  read that form only, so neither side sees the other's records. A healer re-indexes a running
-  record that lost its index entry, deletes a stale non-running one and drops recordless
-  entries. Upgrading from a release before 0.30.0 is a cold cut: stop every API replica, then
-  start 0.30.0 or later. Sandboxes created before the cut are invisible to the new API, which
-  reports them absent and lets the reconcile kill them as orphans, so end them first or accept
-  their loss; a rolling upgrade that runs replicas from both sides at once is unsupported.
-  Never roll back to a release older than 0.30.0 once sandboxes have been created on 0.30.0 or
-  later, for the same reason in the other direction. The API writes a marker key on start and
-  warns when it was absent, which a single-replica install may ignore.
+  team index and reservations stay under the team tag by default. For high-concurrency teams
+  (`limit >= 1000` or unlimited) opted into LaunchDarkly's `valkey-sharded-team-slots` flag,
+  `Reserve` writes a persistent `sandbox:storage:{teamID}:sharded_used` marker and pins new
+  sandboxes to `"sharded"` in `sandbox:storage:{sandboxID}:slot_mode`, spreading that team's
+  index and reservation keys across 32 CRC16-balanced bucket tags (`teamIndexBucketTagsV1`).
+  Unmarked teams use the exact single-slot limit. Their team list and count
+  queries stay on that slot. Storage writes and repairs may touch other slots.
+  Each sandbox ID must keep the same team throughout its lifecycle.
+- **Team quota and availability**. Marked teams use a 50 ms count cache per
+  replica plus local reservations and in-flight calls. Concurrent replicas can
+  exceed the limit. A remote release or a start counted as both running and
+  pending can also cause an early refusal. Monitor positive excess at refresh
+  with `api.redis.reservations.quota_excess` by `basis` (`running` or `charged`).
+  A failed bucket read can block admission and listing for every marked team,
+  even after rollback. The quota contract and drain checks are in
+  `packages/shared/pkg/sandboxstore/reservations/redis/README.md`.
+- **Team rollback**. Turn the flag off everywhere and keep compatible binaries.
+  New pins use the legacy slot. An existing sharded pin retains its layout even
+  after the team limit drops below 1,000. Before downgrading either service,
+  drain every marked team's sharded index and pending entries across all 32 buckets.
+  Verify no reusable pins remain. A claim can renew a transient pin for 120 seconds,
+  and a running pin has no expiry. The marker persists after drain. Removing it
+  safely requires quiescing the store and restarting replicas with empty caches.
+- **Record compatibility**. Releases
+  before 0.30.0 tagged records with the team ID and read that form only; 0.30.0 and later tag
+  them with the sandbox ID and read that form only, so neither side sees the other's records. A
+  healer re-indexes a running record that lost its index entry, deletes a stale non-running one
+  and drops recordless entries. Upgrading from a release before 0.30.0 is a cold cut: stop every
+  API replica, then start 0.30.0 or later. Sandboxes created before the cut are invisible to the
+  new API, which reports them absent and lets the reconcile kill them as orphans, so end them
+  first or accept their loss; a rolling upgrade that runs replicas from both sides at once is
+  unsupported. Never roll back to a release older than 0.30.0 once sandboxes have been created
+  on 0.30.0 or later, for the same reason in the other direction. The API writes a marker key on
+  start and warns when it was absent, which a single-replica install may ignore.
 - **Workload identity**: sandbox create accepts an optional `iam.tokens` map of caller-named
   workload-token definitions (each an exact `audience` and `tokenType`). A non-empty, validated
   map enables workload identity, whose identity the orchestrator derives from the sandbox's
@@ -721,14 +780,18 @@ Key mechanisms (all under `pkg/sandbox/`):
   (with SNI/Host-inspecting TCP firewall for domain allow/deny lists). Slots are pooled and
   reused; slot indexes are allocated locally against the node's netns state (leftover
   namespaces from a previous run are torn down by startup reclaim).
+  The node prepares 32 new slots and keeps up to 100 returned slots by default.
+  `NETWORK_REUSED_SLOTS_POOL_SIZE` sets the reuse fallback. The fill loop checks
+  `network-new-slots-pool-size` (1–1024) and `network-reused-slots-pool-size` (0–1024)
+  at startup and about every 30 seconds. These bounds apply to flag values, not to a
+  larger configured fallback. Lower limits let queued slots drain through use.
   NFS release removes the old lifecycle's route, closes MOUNT admission and invalidates its
   handles before slot reuse. Physical root-descriptor cleanup runs independently and stays
   tracked by `nfs.retirements.gauge` until it finishes; a stuck backing operation does not
   retain the network slot. Pool shutdown removes retained networks while preserving failed
-  release-notification and teardown errors. It also removes the pooled ones and those still
-  being returned, except that, when startup reclaim is enabled, a reuse pool raised above its
-  default (`NETWORK_REUSED_SLOTS_POOL_SIZE`) stops at the shutdown's teardown deadline and
-  leaves the rest for that reclaim.
+  release-notification and teardown errors. If startup reclaim ran and either pool's
+  limit or queue length exceeds its default, shutdown applies an early deadline to
+  pooled and returning slots. The next start reclaims any slots left at that deadline.
   The `/init` caller supplies NFS exports as `/lifecycle_id/volume_name`; the proxy
   checks the request lifecycle against the current IP route before MOUNT admission.
   This prevents a queued or retried old MOUNT from inheriting a reused IP's owner;
@@ -795,7 +858,10 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
   device (`envd-vsock-device`, on cold boot; snapshots keep it) and `envd-vsock-transport` is on,
   over Firecracker's vsock socket; a failed vsock dial falls back to the slot IP within the request
   deadline (`orchestrator.sandbox.envd.vsock_fallback`; the first fallback of each sandbox is also
-  logged). The health check and the metrics poll give each transport their whole 100 ms, so a call
+  logged). A refused vsock dial (the guest runs, envd does not listen on vsock yet, as on a cold
+  boot) keeps trying vsock every 5 ms while the TCP dial connects, until the request's deadline or
+  another vsock error; vsock is preferred, and only a request that ends up on TCP counts as a
+  fallback. The health check and the metrics poll give each transport their whole 100 ms, so a call
   that tries vsock first waits up to 200 ms. A sandbox whose envd version is below the first with vsock (release 0.14.0, or build
   0.13.202612091420) is not dialed over vsock: the version envd reported, else the envd binary the
   orchestrator installed for this boot by an upgrade, else the template's. A build boots its cached base layer with that layer's envd before replacing it, and a
@@ -860,8 +926,18 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
 ### Client proxy (`packages/client-proxy`)
 
 The stateless edge for all sandbox traffic (port 3002; health on 3003). Terminates
-`https://<port>-<sandboxID>.<domain>` requests (host parsing in `packages/shared/pkg/proxy/host.go`),
-looks the sandbox up in the Redis routing record to find the owning node, and reverse-proxies to
+`https://<port>-<sandboxID>.<domain>` requests (host parsing in `packages/shared/pkg/proxy/host.go`).
+The shared host `sandbox.<domain>` names the sandbox in the `E2b-Sandbox-Id` and
+`E2b-Sandbox-Port` headers instead. So does a project host, `<project>.<domain>`: one label
+directly under a domain the proxy lists, and that label is a public project ID without its `prj_`
+prefix. The host parser reads project hosts only under the domains a proxy passes it
+(`WithProjectHostDomains`), and a listed domain serves project hosts only: every other host under
+it, a `<port>-<sandboxID>` host and the shared host included, is refused. client-proxy is the
+only proxy that passes any: those in `PROJECT_HOST_DOMAINS`, empty by default. It always sends a
+project host on as `<port>-<sandboxID>.<DATA_PLANE_DOMAIN>`, the sandbox's host on its plane, which
+the plane serves, so the proxies behind it never see a project host and the sandbox sees a host its
+links can use. `PROJECT_HOST_DOMAINS` needs `DATA_PLANE_DOMAIN`.
+client-proxy then looks the sandbox up in the Redis routing record to find the owning node, and reverse-proxies to
 that node's orchestrator proxy on :5007 by default. `ORCHESTRATOR_PROXY_PORT` selects a
 different downstream port when the node proxy listens elsewhere. If the sandbox is not in the record (paused), it calls
 the API's `ResumeSandbox` gRPC — paused sandboxes wake transparently on traffic.
@@ -1157,6 +1233,11 @@ by `execution_id` and `lifecycle_id` in a Lua script, so a stale lifecycle never
 record of a newer execution, or of the lifecycle its execution moved to. A record without a
 `lifecycle_id`, written before the field was populated, is owned by its execution alone. On a
 miss client-proxy goes to the auto-resume path (`ResumeSandbox` gRPC to the API).
+A `GET` or `HEAD` of envd's `/health`, or a browser's preflight for one, never resumes: the SDKs
+send it to learn whether the sandbox is running. Its miss sets `route_only` on `ResumeSandbox`, so
+the API routes a sandbox that is running, or that becomes running once a pause or snapshot ends,
+and answers NotFound instead of starting one; a paused sandbox gets the not-found page (502).
+Route-only lookups never share a flight with resumes.
 
 `Publish` is for a lifecycle that must know its record landed, such as a migration target: it
 reads the record back and writes it again when it is missing or another lifecycle's. It is not
@@ -1721,7 +1802,7 @@ packages/
   orchestrator/         Sandbox runtime + template builder (one binary, per-node)
   client-proxy/         Edge router for sandbox traffic
   envd/                 In-VM agent (pkg/version.go is release-please's; see Envd)
-  scheduling-api/       gRPC start reservation and sandbox state services on the API's Redis data (not deployed yet; the API calls it behind a flag, off by default)
+  scheduling-api/       gRPC start reservation and sandbox state services on the API's Redis data (the API calls it behind a flag, off by default)
   shared/               Protos, telemetry, storage clients, proxy engine, feature flags
   auth/                 AuthN library (API keys, JWT/OIDC) used by api
   db/                   Postgres migrations (goose) + queries (sqlc)

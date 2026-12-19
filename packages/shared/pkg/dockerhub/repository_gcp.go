@@ -60,7 +60,7 @@ func (g *GCPRemoteRepository) GetImage(ctx context.Context, tag string, platform
 	}
 
 	remoteOpts := []remote.Option{
-		remote.WithAuth(g.authToken),
+		remote.WithAuth(withPlatformAuth(g.authToken)),
 		remote.WithPlatform(platform),
 		remote.WithContext(ctx),
 	}

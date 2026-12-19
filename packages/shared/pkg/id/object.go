@@ -10,7 +10,9 @@
 package id
 
 import (
+	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/google/uuid"
@@ -24,6 +26,7 @@ const (
 	prefixSeparator = "_"
 
 	projectIDPrefix   = projectPrefix + prefixSeparator
+	projectHostSuffix = ".prj.e2b.dev"
 	workspaceIDPrefix = workspacePrefix + prefixSeparator
 
 	// SecretIDPrefix is reserved for public secret identifiers.
@@ -70,6 +73,16 @@ func (id ProjectID) String() string {
 	return strings.ToLower(publicID.String())
 }
 
+// Label returns the lowercase project ID without its prj_ prefix for use as a DNS label.
+func (id ProjectID) Label() string {
+	return strings.TrimPrefix(id.String(), projectIDPrefix)
+}
+
+// Host returns the canonical project hostname used as the SPIFFE trust domain.
+func (id ProjectID) Host() string {
+	return id.Label() + projectHostSuffix
+}
+
 // String returns the lowercase public workspace ID.
 func (id WorkspaceID) String() string {
 	u := uuid.UUID(id)
@@ -99,6 +112,23 @@ func ParseProjectID(s string) (ProjectID, error) {
 	}
 
 	return ProjectID(uuid.UUID(publicID.UUID())), nil
+}
+
+// ParseProjectLabel parses a lowercase project DNS label without the prj_ prefix.
+func ParseProjectLabel(label string) (ProjectID, error) {
+	return ParseProjectID(projectIDPrefix + label)
+}
+
+// ParseProjectHost accepts a project HTTP host with an optional root dot and port.
+func ParseProjectHost(host string) (ProjectID, error) {
+	hostname := (&url.URL{Host: host}).Hostname()
+	hostname = strings.TrimSuffix(strings.ToLower(hostname), ".")
+	label, ok := strings.CutSuffix(hostname, projectHostSuffix)
+	if !ok {
+		return ProjectID{}, errors.New("invalid project host")
+	}
+
+	return ParseProjectLabel(label)
 }
 
 // ParseWorkspaceID parses a lowercase public workspace ID.

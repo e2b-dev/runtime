@@ -110,12 +110,12 @@ func everyCall() map[string]storeCall {
 			return err
 		},
 		"Reserve": func(ctx context.Context, _ *remote.Storage, r *remote.ReservationStorage) error {
-			_, err := r.Reserve(ctx, teamID, sandboxID, 1)
+			_, err := r.Reserve(ctx, teamID, sandboxID, "exec-1", 1)
 
 			return err
 		},
 		"FinishStart": func(ctx context.Context, _ *remote.Storage, r *remote.ReservationStorage) error {
-			return r.FinishStart(ctx, teamID, sandboxID, []byte("result"))
+			return r.FinishStart(ctx, teamID, sandboxID, "exec-1", []byte("result"))
 		},
 		"WaitForStart": func(ctx context.Context, _ *remote.Storage, r *remote.ReservationStorage) error {
 			_, err := r.WaitForStart(ctx, teamID, sandboxID)
@@ -123,7 +123,7 @@ func everyCall() map[string]storeCall {
 			return err
 		},
 		"Release": func(ctx context.Context, _ *remote.Storage, r *remote.ReservationStorage) error {
-			return r.Release(ctx, teamID, sandboxID)
+			return r.Release(ctx, teamID, sandboxID, "exec-1")
 		},
 		"ClaimKill": func(ctx context.Context, _ *remote.Storage, r *remote.ReservationStorage) error {
 			_, _, err := r.ClaimKill(ctx, teamID, sandboxID)

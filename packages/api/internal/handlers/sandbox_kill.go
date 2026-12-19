@@ -11,7 +11,9 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
-	db "github.com/e2b-dev/infra/packages/api/internal/db/readmodel"
+	snapshotcache "github.com/e2b-dev/infra/packages/api/internal/cache/snapshots"
+	sqlcdb "github.com/e2b-dev/infra/packages/api/internal/db/client"
+	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
@@ -21,23 +23,31 @@ import (
 )
 
 func (a *APIStore) deleteSnapshot(ctx context.Context, sandboxID string, teamID uuid.UUID) error {
-	snapshot, err := a.throttledGetSnapshotBuilds(ctx, teamID, sandboxID)
-	if err != nil {
+	if err := a.snapshotDeleteSem.Acquire(ctx, 1); err != nil {
 		return err
 	}
-
-	aliasKeys, dbErr := a.softDeleteTemplate(ctx, teamID, snapshot.TemplateID)
-	if dbErr != nil {
-		return fmt.Errorf("error deleting template from db: %w", dbErr)
+	templateID, aliasKeys, err := a.softDeleteEnv(ctx, func(txDB *sqlcdb.Client) (string, error) {
+		return txDB.SoftDeleteSnapshot(ctx, queries.SoftDeleteSnapshotParams{
+			TeamID:      teamID,
+			SandboxID:   sandboxID,
+			OnlyExpired: false,
+		})
+	})
+	a.snapshotDeleteSem.Release(1)
+	if err != nil {
+		return fmt.Errorf("error deleting template from db: %w", err)
+	}
+	if templateID == "" {
+		return snapshotcache.ErrSnapshotNotFound
 	}
 
-	a.invalidateDeletedSnapshot(ctx, sandboxID, snapshot.TemplateID, aliasKeys)
+	a.invalidateDeletedSnapshot(ctx, sandboxID, templateID, aliasKeys)
 
 	return nil
 }
 
 func (a *APIStore) invalidateDeletedSnapshot(ctx context.Context, sandboxID, templateID string, aliasKeys []string) {
-	a.templateCache.InvalidateAllTags(context.WithoutCancel(ctx), templateID)
+	a.templateCache.InvalidateSnapshotTemplate(context.WithoutCancel(ctx), templateID)
 	a.templateCache.InvalidateAliasesByTemplateID(context.WithoutCancel(ctx), templateID, aliasKeys)
 	a.snapshotCache.Invalidate(context.WithoutCancel(ctx), sandboxID)
 }
@@ -96,7 +106,7 @@ func (a *APIStore) killSandbox(ctx context.Context, teamID uuid.UUID, sandboxID 
 	deleteSnapshotErr := a.deleteSnapshot(deleteCtx, sandboxID, teamID)
 	cancel()
 	switch {
-	case errors.Is(deleteSnapshotErr, db.ErrSnapshotNotFound):
+	case errors.Is(deleteSnapshotErr, snapshotcache.ErrSnapshotNotFound):
 		// no snapshot found, nothing to do
 	case deleteSnapshotErr != nil:
 		// The snapshot survived, so let resumes through again.
@@ -115,14 +125,4 @@ func (a *APIStore) killSandbox(ctx context.Context, teamID uuid.UUID, sandboxID 
 	}
 
 	return nil
-}
-
-// throttledGetSnapshotBuilds runs GetSnapshotBuilds gated by the snapshot build query semaphore.
-func (a *APIStore) throttledGetSnapshotBuilds(ctx context.Context, teamID uuid.UUID, sandboxID string) (db.SnapshotBuilds, error) {
-	if err := a.snapshotBuildQuerySem.Acquire(ctx, 1); err != nil {
-		return db.SnapshotBuilds{}, err
-	}
-	defer a.snapshotBuildQuerySem.Release(1)
-
-	return db.GetSnapshotBuilds(ctx, a.sqlcDB, teamID, sandboxID)
 }

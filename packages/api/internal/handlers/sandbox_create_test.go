@@ -477,7 +477,7 @@ func TestDBNetworkConfigToAPIHTTPSPorts(t *testing.T) {
 	t.Parallel()
 
 	httpsPorts := []uint32{443, 8443}
-	result := dbNetworkConfigToAPI(&dbtypes.SandboxNetworkConfig{
+	result := mapDBNetworkToSandboxNetworkConfig(&dbtypes.SandboxNetworkConfig{
 		Ingress: &dbtypes.SandboxNetworkIngressConfig{HTTPSPorts: httpsPorts},
 	})
 

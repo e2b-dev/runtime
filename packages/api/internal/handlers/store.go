@@ -122,6 +122,7 @@ type APIStore struct {
 	templateBuildsCache       *templatecache.TemplatesBuildCache
 	snapshotCache             *snapshotcache.SnapshotCache
 	authService               authservice.Service
+	projectTokens             *projectTokenVerifier
 	managementService         *management.Service
 	teamService               *team.Service
 	riverClient               *river.Client[pgx.Tx] // set by NewOutbox
@@ -133,7 +134,7 @@ type APIStore struct {
 	clusters                  *clusters.Pool
 	snapshotUpsertSem         *sharedutils.AdjustableSemaphore
 	sandboxListSem            *sharedutils.AdjustableSemaphore
-	snapshotBuildQuerySem     *sharedutils.AdjustableSemaphore
+	snapshotDeleteSem         *sharedutils.AdjustableSemaphore
 	templateListCapHits       metric.Int64Counter
 
 	// secretsConn and secretsManagement are nil when no secrets store backend
@@ -164,7 +165,7 @@ const (
 	startupStateDraining
 )
 
-func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.UniversalClient, featureFlags *featureflags.Client, config cfg.Config, hops Hops) *APIStore {
+func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.UniversalClient, featureFlags *featureflags.Client, config cfg.Config, hops Hops, enrichEgress orchestrator.EgressEnricher) *APIStore {
 	logger.L().Info(ctx, "Initializing API store and services")
 
 	sqlcDB, err := sqlcdb.NewClient(
@@ -309,7 +310,7 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 		logger.L().Fatal(ctx, "failed to create sandbox list semaphore", zap.Error(err))
 	}
 
-	snapshotBuildQuerySem, err := sharedutils.NewAdjustableSemaphore(dbThrottleLimit(featureFlags.IntFlag(ctx, featureflags.MaxConcurrentSnapshotBuildQueries)))
+	snapshotDeleteSem, err := sharedutils.NewAdjustableSemaphore(dbThrottleLimit(featureFlags.IntFlag(ctx, featureflags.MaxConcurrentSnapshotBuildQueries)))
 	if err != nil {
 		logger.L().Fatal(ctx, "failed to create snapshot build query semaphore", zap.Error(err))
 	}
@@ -323,7 +324,7 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 	}
 	nodeService := newNodeService(schedulingConn, provider)
 
-	orch, err := orchestrator.New(ctx, config, tel, sd.Nodes, provider == cfg.ServiceDiscoveryProviderLocal, posthogClient, redisClient, sqlcDB, clusters, featureFlags, accessTokenGenerator, snapshotCache, snapshotUpsertSem, hops.Analytics, hops.Orchestrator, schedulingConn)
+	orch, err := orchestrator.New(ctx, config, tel, sd.Nodes, provider == cfg.ServiceDiscoveryProviderLocal, posthogClient, redisClient, sqlcDB, clusters, featureFlags, accessTokenGenerator, snapshotCache, snapshotUpsertSem, hops.Analytics, hops.Orchestrator, schedulingConn, enrichEgress)
 	if err != nil {
 		logger.L().Fatal(ctx, "Initializing Orchestrator client", zap.Error(err))
 	}
@@ -343,6 +344,10 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 	authService, err := authservice.NewAuthService(ctx, redisClient, authDB, config.AuthProvider, authClient)
 	if err != nil {
 		logger.L().Fatal(ctx, "Initializing auth service", zap.Error(err))
+	}
+	projectTokens, err := newProjectTokenVerifier(ctx, config.ProjectTokenBundleURL, config.ProjectTokenAudience)
+	if err != nil {
+		logger.L().Fatal(ctx, "Initializing project token verifier", zap.Error(err))
 	}
 	templateCache := templatecache.NewTemplateCache(sqlcDB, redisClient)
 	templateSpawnCounter := utils.NewTemplateSpawnCounter(ctx, time.Minute, sqlcDB)
@@ -387,44 +392,45 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 	}
 
 	a := &APIStore{
-		startupReady:          make(chan struct{}),
-		config:                config,
-		orchestrator:          orch,
-		pauseLimiter:          pauseLimiter,
-		teamSandboxCounter:    sandboxcountscache.NewCountsCache(orch, redisClient),
-		sandboxLifecycles:     clickhouseStore,
-		templateManager:       templateManager,
-		sqlcDB:                sqlcDB,
-		sqlcReadDB:            sqlcReadDB,
-		authDB:                authDB,
-		Telemetry:             tel,
-		posthog:               posthogClient,
-		templateCache:         templateCache,
-		templateBuildsCache:   templateBuildsCache,
-		snapshotCache:         snapshotCache,
-		authService:           authService,
-		managementService:     management.NewService(authDB, sqlcDB, authService, clusterService, tel.MeterProvider),
-		teamService:           team.NewService(sqlcDB, authService, orch, templateManager, banRequestBudget),
-		templateSpawnCounter:  templateSpawnCounter,
-		clickhouseStore:       clickhouseStore,
-		sandboxLogsReader:     sandboxLogsReader,
-		accessTokenGenerator:  accessTokenGenerator,
-		clusters:              clusters,
-		featureFlags:          featureFlags,
-		redisClient:           redisClient,
-		snapshotUpsertSem:     snapshotUpsertSem,
-		sandboxListSem:        sandboxListSem,
-		snapshotBuildQuerySem: snapshotBuildQuerySem,
-		templateListCapHits:   templateListCapHits,
-		secretsConn:           secretsConn,
-		webhooksConn:          webhooksConn,
-		webhookManagement:     webhookManagement,
-		sandboxEvents:         sandboxEvents,
-		secretsManagement:     secretsManagement,
-		clusterServiceConn:    clusterServiceConn,
-		clusterService:        clusterService,
-		schedulingConn:        schedulingConn,
-		nodeService:           nodeService,
+		startupReady:         make(chan struct{}),
+		config:               config,
+		orchestrator:         orch,
+		pauseLimiter:         pauseLimiter,
+		teamSandboxCounter:   sandboxcountscache.NewCountsCache(orch, redisClient),
+		sandboxLifecycles:    clickhouseStore,
+		templateManager:      templateManager,
+		sqlcDB:               sqlcDB,
+		sqlcReadDB:           sqlcReadDB,
+		authDB:               authDB,
+		Telemetry:            tel,
+		posthog:              posthogClient,
+		templateCache:        templateCache,
+		templateBuildsCache:  templateBuildsCache,
+		snapshotCache:        snapshotCache,
+		authService:          authService,
+		projectTokens:        projectTokens,
+		managementService:    management.NewService(authDB, sqlcDB, authService, clusterService, tel.MeterProvider),
+		teamService:          team.NewService(sqlcDB, authService, orch, templateManager, banRequestBudget),
+		templateSpawnCounter: templateSpawnCounter,
+		clickhouseStore:      clickhouseStore,
+		sandboxLogsReader:    sandboxLogsReader,
+		accessTokenGenerator: accessTokenGenerator,
+		clusters:             clusters,
+		featureFlags:         featureFlags,
+		redisClient:          redisClient,
+		snapshotUpsertSem:    snapshotUpsertSem,
+		sandboxListSem:       sandboxListSem,
+		snapshotDeleteSem:    snapshotDeleteSem,
+		templateListCapHits:  templateListCapHits,
+		secretsConn:          secretsConn,
+		webhooksConn:         webhooksConn,
+		webhookManagement:    webhookManagement,
+		sandboxEvents:        sandboxEvents,
+		secretsManagement:    secretsManagement,
+		clusterServiceConn:   clusterServiceConn,
+		clusterService:       clusterService,
+		schedulingConn:       schedulingConn,
+		nodeService:          nodeService,
 	}
 
 	go a.updateDBThrottleLimits(ctx)
@@ -605,7 +611,7 @@ func (a *APIStore) updateDBThrottleLimits(ctx context.Context) {
 		case <-ticker.C:
 			_ = a.snapshotUpsertSem.SetLimit(dbThrottleLimit(a.featureFlags.IntFlag(ctx, featureflags.MaxConcurrentSnapshotUpserts)))
 			_ = a.sandboxListSem.SetLimit(dbThrottleLimit(a.featureFlags.IntFlag(ctx, featureflags.MaxConcurrentSandboxListQueries)))
-			_ = a.snapshotBuildQuerySem.SetLimit(dbThrottleLimit(a.featureFlags.IntFlag(ctx, featureflags.MaxConcurrentSnapshotBuildQueries)))
+			_ = a.snapshotDeleteSem.SetLimit(dbThrottleLimit(a.featureFlags.IntFlag(ctx, featureflags.MaxConcurrentSnapshotBuildQueries)))
 		}
 	}
 }

@@ -16,6 +16,9 @@ import (
 
 const (
 	StorageNameRedis = "redis"
+
+	// Advertise support before activation so writers never wait on each other.
+	ReservationOwnershipHealthService = "sandbox.reservation-ownership.v1"
 )
 
 // Storage is the persistence interface implemented by the redis backend.
@@ -281,19 +284,21 @@ func TransitionOutcomeOf(err error) TransitionOutcome {
 // concurrency limits.
 type ReservationStorage interface {
 	// Reserve returns reserved=true when the caller owns the start and must
-	// end it with FinishStart. reserved=false with a nil error means a start
+	// end it with FinishStart. The execution ID identifies that owner.
+	// reserved=false with a nil error means a start
 	// of the sandbox is already pending; the caller waits with WaitForStart.
 	// Errors: ErrAlreadyExists, *LimitExceededError, ErrSandboxKilled, or a
 	// backend failure.
-	Reserve(ctx context.Context, teamID uuid.UUID, sandboxID string, limit int) (reserved bool, err error)
-	// FinishStart stores result for the waiters, removes the pending start
-	// and wakes the waiters.
-	FinishStart(ctx context.Context, teamID uuid.UUID, sandboxID string, result []byte) error
+	Reserve(ctx context.Context, teamID uuid.UUID, sandboxID, executionID string, limit int) (reserved bool, err error)
+	// FinishStart stores the owner's result and wakes the waiters. A late
+	// completion cannot finish a different execution or replace its result.
+	FinishStart(ctx context.Context, teamID uuid.UUID, sandboxID, executionID string, result []byte) error
 	// WaitForStart waits until no start of the sandbox is pending and returns
 	// the result its FinishStart stored. A start that ended without a result
 	// is an error.
 	WaitForStart(ctx context.Context, teamID uuid.UUID, sandboxID string) (result []byte, err error)
-	Release(ctx context.Context, teamID uuid.UUID, sandboxID string) error
+	// Release removes only this execution's pending start or result.
+	Release(ctx context.Context, teamID uuid.UUID, sandboxID, executionID string) error
 
 	// ClaimKill returns false when a resume is in flight or the sandbox is
 	// running again; the caller must then keep the snapshot.

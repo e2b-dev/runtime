@@ -8,6 +8,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/internal/teamindex"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -57,40 +58,49 @@ func (s *Storage) forEachSandboxBatch(ctx context.Context, fn sandboxBatchFunc) 
 	return skipped, nil
 }
 
-// forEachTeamSandboxBatch pages through one team's sandbox index with SSCAN
-// and feeds fn bounded batches fetched with pipelined GETs.
+// forEachTeamSandboxBatch pages through one team's active sandbox index keys
+// (legacy only for unmarked teams; legacy plus buckets when the persistent
+// sharded_used marker exists) with SSCAN and feeds fn bounded batches.
 func (s *Storage) forEachTeamSandboxBatch(ctx context.Context, teamID string, fn sandboxBatchFunc) error {
-	var cursor uint64
+	keysToScan, err := teamindex.DiscoverActiveIndexKeys(ctx, s.redisClient, teamID)
+	if err != nil {
+		return err
+	}
 
-	for {
-		sandboxIDs, next, err := s.redisClient.SScan(ctx, GetSandboxStorageTeamIndexKey(teamID), cursor, "", sandboxScanBatchSize).Result()
-		if err != nil {
-			return fmt.Errorf("failed to scan team index: %w", err)
-		}
-
-		// SSCAN COUNT is a hint, not a cap: split oversized pages so
-		// the downstream pipelines stay bounded.
-		for start := 0; start < len(sandboxIDs); start += sandboxScanBatchSize {
-			end := min(start+sandboxScanBatchSize, len(sandboxIDs))
-
-			batch, absent, err := s.fetchSandboxBatch(ctx, teamID, sandboxIDs[start:end])
+	for _, indexKey := range keysToScan {
+		var cursor uint64
+		for {
+			sandboxIDs, next, err := s.redisClient.SScan(ctx, indexKey, cursor, "", sandboxScanBatchSize).Result()
 			if err != nil {
-				return err
-			}
-			if len(batch) == 0 && len(absent) == 0 {
-				continue
+				return fmt.Errorf("failed to scan team index: %w", err)
 			}
 
-			if err := fn(teamID, batch, absent); err != nil {
-				return err
-			}
-		}
+			// SSCAN COUNT is a hint, not a cap: split oversized pages so
+			// the downstream pipelines stay bounded.
+			for start := 0; start < len(sandboxIDs); start += sandboxScanBatchSize {
+				end := min(start+sandboxScanBatchSize, len(sandboxIDs))
 
-		cursor = next
-		if cursor == 0 {
-			return nil
+				batch, absent, err := s.fetchSandboxBatch(ctx, teamID, sandboxIDs[start:end])
+				if err != nil {
+					return err
+				}
+				if len(batch) == 0 && len(absent) == 0 {
+					continue
+				}
+
+				if err := fn(teamID, batch, absent); err != nil {
+					return err
+				}
+			}
+
+			cursor = next
+			if cursor == 0 {
+				break
+			}
 		}
 	}
+
+	return nil
 }
 
 // fetchSandboxBatch reads one bounded batch of sandbox records and returns

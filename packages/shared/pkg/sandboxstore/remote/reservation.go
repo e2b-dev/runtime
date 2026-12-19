@@ -21,10 +21,13 @@ func NewReservationStorage(conn grpc.ClientConnInterface) *ReservationStorage {
 	return &ReservationStorage{client: reservationpb.NewReservationServiceClient(conn)}
 }
 
-func (s *ReservationStorage) Reserve(ctx context.Context, teamID uuid.UUID, sandboxID string, limit int) (bool, error) {
+func (s *ReservationStorage) Reserve(ctx context.Context, teamID uuid.UUID, sandboxID, executionID string, limit int) (bool, error) {
 	const method = reservationpb.ReservationService_Reserve_FullMethodName
 	resp, err := unary(ctx, method, s.client.Reserve, reservationpb.ReserveRequest_builder{
-		TeamId: teamID.String(), SandboxId: sandboxID, Limit: int64(limit),
+		TeamId:      teamID.String(),
+		SandboxId:   sandboxID,
+		ExecutionId: executionID,
+		Limit:       int64(limit),
 	}.Build())
 	if err != nil {
 		return false, err
@@ -46,9 +49,12 @@ func (s *ReservationStorage) Reserve(ctx context.Context, teamID uuid.UUID, sand
 	}
 }
 
-func (s *ReservationStorage) FinishStart(ctx context.Context, teamID uuid.UUID, sandboxID string, result []byte) error {
+func (s *ReservationStorage) FinishStart(ctx context.Context, teamID uuid.UUID, sandboxID, executionID string, result []byte) error {
 	_, err := unary(ctx, reservationpb.ReservationService_FinishStart_FullMethodName, s.client.FinishStart, reservationpb.FinishStartRequest_builder{
-		TeamId: teamID.String(), SandboxId: sandboxID, Result: result,
+		TeamId:      teamID.String(),
+		SandboxId:   sandboxID,
+		ExecutionId: executionID,
+		Result:      result,
 	}.Build())
 
 	return err
@@ -82,9 +88,11 @@ func (s *ReservationStorage) WaitForStart(ctx context.Context, teamID uuid.UUID,
 	}
 }
 
-func (s *ReservationStorage) Release(ctx context.Context, teamID uuid.UUID, sandboxID string) error {
+func (s *ReservationStorage) Release(ctx context.Context, teamID uuid.UUID, sandboxID, executionID string) error {
 	_, err := unary(ctx, reservationpb.ReservationService_Release_FullMethodName, s.client.Release, reservationpb.ReleaseRequest_builder{
-		TeamId: teamID.String(), SandboxId: sandboxID,
+		TeamId:      teamID.String(),
+		SandboxId:   sandboxID,
+		ExecutionId: executionID,
 	}.Build())
 
 	return err

@@ -61,7 +61,7 @@ func (respondingService) ResumeSandbox(context.Context, *proxygrpc.SandboxResume
 func TestNewGRPCServerRecoveryHandler(t *testing.T) {
 	logs := captureLogs(t)
 
-	client := serveSandboxService(t, panickingService{}, WithRecoveryHandler(func(any) error {
+	client := serveSandboxService(t, panickingService{}, WithDebugSuccessLogs(), WithRecoveryHandler(func(any) error {
 		return status.Error(codes.Internal, fixedPanicMessage)
 	}))
 
@@ -72,6 +72,7 @@ func TestNewGRPCServerRecoveryHandler(t *testing.T) {
 	require.NotContains(t, err.Error(), panicSentinel)
 	require.NotContains(t, flattenLogs(logs), panicSentinel)
 	require.Len(t, logs.All(), 1)
+	require.Equal(t, zap.ErrorLevel, logs.All()[0].Level)
 	require.Equal(t, codes.Internal.String(), logs.All()[0].ContextMap()["grpc.code"])
 }
 
@@ -85,6 +86,17 @@ func TestNewGRPCServerLogsOneLinePerCallWithoutPayloads(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, logs.All(), 1)
 	require.NotContains(t, flattenLogs(logs), panicSentinel)
+}
+
+//nolint:paralleltest // the middleware logs through the global logger, which this test replaces
+func TestNewGRPCServerWithDebugSuccessLogs(t *testing.T) {
+	logs := captureLogs(t)
+	client := serveSandboxService(t, respondingService{}, WithDebugSuccessLogs())
+
+	_, err := client.ResumeSandbox(t.Context(), &proxygrpc.SandboxResumeRequest{})
+	require.NoError(t, err)
+	require.Empty(t, logs.FilterLevelExact(zap.InfoLevel).All(), "codes.OK must not log at INFO")
+	require.Len(t, logs.FilterLevelExact(zap.DebugLevel).All(), 1, "codes.OK must log at DEBUG")
 }
 
 //nolint:paralleltest // the middleware logs through the global logger, which this test replaces

@@ -39,6 +39,8 @@ SELECT sandbox_id,
 FROM   sandbox_metrics_gauge
 WHERE  sandbox_id IN ?
        AND team_id = ?
+       -- drop the empty workload_type value once older rows are backfilled or past retention
+       AND workload_type IN ('', 'sandbox')
 GROUP  BY sandbox_id,
           team_id; 
 `, telemetry.SandboxCpuTotalGaugeName, telemetry.SandboxCpuUsedGaugeName, telemetry.SandboxRamTotalGaugeName, telemetry.SandboxRamUsedGaugeName, telemetry.SandboxRamCacheGaugeName, telemetry.SandboxDiskTotalGaugeName, telemetry.SandboxDiskUsedGaugeName)
@@ -75,7 +77,9 @@ SELECT Min(timestamp) AS start_time,
        Max(timestamp) AS end_time
 FROM   sandbox_metrics_gauge m
 WHERE  sandbox_id = {sandbox_id:String}
-       AND team_id = {team_id:String};
+       AND team_id = {team_id:String}
+       -- drop the empty workload_type value once older rows are backfilled or past retention
+       AND workload_type IN ('', 'sandbox');
 `
 
 var sandboxMetricsSelectQuery = fmt.Sprintf(`
@@ -90,6 +94,8 @@ SELECT   toStartOfInterval(timestamp, interval {step:UInt32} second) AS ts,
 FROM     sandbox_metrics_gauge s
 WHERE    sandbox_id = {sandbox_id:String}
 AND      team_id = {team_id:String}
+-- drop the empty workload_type value once older rows are backfilled or past retention
+AND      workload_type IN ('', 'sandbox')
 AND      timestamp >= {start_time:DateTime64}
 AND      timestamp <= {end_time:DateTime64}
 GROUP BY ts

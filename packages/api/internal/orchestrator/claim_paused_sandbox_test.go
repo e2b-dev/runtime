@@ -40,7 +40,7 @@ func TestClaimPausedSandbox(t *testing.T) {
 		assert.True(t, claimed)
 		assert.NotEmpty(t, claimID)
 
-		_, _, err = f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, -1)
+		_, _, err = f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, "next-execution", -1)
 		require.ErrorIs(t, err, sandbox.ErrSandboxKilled)
 	})
 
@@ -49,7 +49,7 @@ func TestClaimPausedSandbox(t *testing.T) {
 
 		f := newRefusalFixture(t, true, consts.LocalClusterID, nil)
 		require.NoError(t, f.o.RemoveSandbox(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, killOpts))
-		_, _, err := f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, -1)
+		_, _, err := f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, "next-execution", -1)
 		require.NoError(t, err)
 
 		_, claimed, err := f.o.ClaimPausedSandbox(t.Context(), f.sbx.TeamID, f.sbx.SandboxID)
@@ -68,7 +68,7 @@ func TestClaimPausedSandbox(t *testing.T) {
 		assert.False(t, claimed)
 
 		require.NoError(t, f.o.RemoveSandbox(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, killOpts))
-		_, _, err = f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, -1)
+		_, _, err = f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, "next-execution", -1)
 		require.NoError(t, err, "a refused claim must not block the next resume")
 	})
 }

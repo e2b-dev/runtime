@@ -22,7 +22,8 @@ import (
 )
 
 const (
-	testSandboxID = "test-sandbox-id"
+	testSandboxID   = "test-sandbox-id"
+	testExecutionID = "test-execution-id"
 )
 
 var (
@@ -87,7 +88,7 @@ func TestReservation(t *testing.T) {
 	t.Parallel()
 	storage, _ := setupTestReservationStorage(t)
 
-	reserved, err := storage.Reserve(t.Context(), testTeamID, testSandboxID, 1)
+	reserved, err := storage.Reserve(t.Context(), testTeamID, testSandboxID, testExecutionID, 1)
 	require.NoError(t, err)
 	assert.True(t, reserved)
 }
@@ -97,9 +98,9 @@ func TestReservation_Exceeded(t *testing.T) {
 	storage, _ := setupTestReservationStorage(t)
 
 	teamID := uuid.New()
-	_, err := storage.Reserve(t.Context(), teamID, testSandboxID, 1)
+	_, err := storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 1)
 	require.NoError(t, err)
-	_, err = storage.Reserve(t.Context(), teamID, "sandbox-2", 1)
+	_, err = storage.Reserve(t.Context(), teamID, "sandbox-2", testExecutionID, 1)
 	require.ErrorAs(t, err, new(&sandboxtypes.LimitExceededError{}))
 }
 
@@ -108,10 +109,10 @@ func TestReservation_SameSandbox(t *testing.T) {
 	storage, _ := setupTestReservationStorage(t)
 
 	teamID := uuid.New()
-	_, err := storage.Reserve(t.Context(), teamID, testSandboxID, 1)
+	_, err := storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 1)
 	require.NoError(t, err)
 
-	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, 1)
+	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 1)
 	require.NoError(t, err)
 	assert.False(t, reserved)
 }
@@ -121,12 +122,12 @@ func TestReservation_Release(t *testing.T) {
 	storage, _ := setupTestReservationStorage(t)
 
 	teamID := uuid.New()
-	_, err := storage.Reserve(t.Context(), teamID, testSandboxID, 1)
+	_, err := storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 1)
 	require.NoError(t, err)
-	err = storage.Release(t.Context(), teamID, testSandboxID)
+	err = storage.Release(t.Context(), teamID, testSandboxID, testExecutionID)
 	require.NoError(t, err)
 
-	_, err = storage.Reserve(t.Context(), teamID, testSandboxID, 1)
+	_, err = storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 1)
 	assert.NoError(t, err)
 }
 
@@ -135,10 +136,10 @@ func TestWaitForStart_ReleasedStartIsResultMissing(t *testing.T) {
 	storage, _ := setupTestReservationStorage(t)
 
 	teamID := uuid.New()
-	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, 1)
+	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 1)
 	require.NoError(t, err)
 	require.True(t, reserved)
-	require.NoError(t, storage.Release(t.Context(), teamID, testSandboxID))
+	require.NoError(t, storage.Release(t.Context(), teamID, testSandboxID, testExecutionID))
 
 	_, err = storage.WaitForStart(t.Context(), teamID, testSandboxID)
 	require.Error(t, err)
@@ -153,21 +154,21 @@ func TestReservation_MultipleWaiters(t *testing.T) {
 	storage, _ := setupTestReservationStorage(t)
 
 	teamID := uuid.New()
-	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, 10)
+	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.True(t, reserved)
 
 	// Multiple calls should all join the pending start
-	reserved, err = storage.Reserve(t.Context(), teamID, testSandboxID, 10)
+	reserved, err = storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.False(t, reserved)
 
-	reserved, err = storage.Reserve(t.Context(), teamID, testSandboxID, 10)
+	reserved, err = storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.False(t, reserved)
 
 	// Finish the start operation
-	require.NoError(t, storage.FinishStart(t.Context(), teamID, testSandboxID, testResult))
+	require.NoError(t, storage.FinishStart(t.Context(), teamID, testSandboxID, testExecutionID, testResult))
 
 	// All waiters should get the result
 	result1, err := storage.WaitForStart(t.Context(), teamID, testSandboxID)
@@ -184,18 +185,18 @@ func TestReservation_Remove(t *testing.T) {
 	storage, _ := setupTestReservationStorage(t)
 
 	teamID := uuid.New()
-	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, 1)
+	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 1)
 	require.NoError(t, err)
 	require.True(t, reserved)
 
-	require.NoError(t, storage.FinishStart(t.Context(), teamID, testSandboxID, testResult))
+	require.NoError(t, storage.FinishStart(t.Context(), teamID, testSandboxID, testExecutionID, testResult))
 
 	// Remove the reservation
-	err = storage.Release(t.Context(), teamID, testSandboxID)
+	err = storage.Release(t.Context(), teamID, testSandboxID, testExecutionID)
 	require.NoError(t, err)
 
 	// Should be able to reserve again
-	reserved, err = storage.Reserve(t.Context(), teamID, testSandboxID, 1)
+	reserved, err = storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 1)
 	require.NoError(t, err)
 	require.True(t, reserved)
 }
@@ -210,19 +211,19 @@ func TestReservation_MultipleTeams(t *testing.T) {
 	sandbox2 := "sandbox-2"
 
 	// Reserve for team1
-	_, err := storage.Reserve(t.Context(), team1, sandbox1, 1)
+	_, err := storage.Reserve(t.Context(), team1, sandbox1, testExecutionID, 1)
 	require.NoError(t, err)
 
 	// Should not affect team2's limit
-	_, err = storage.Reserve(t.Context(), team2, sandbox2, 1)
+	_, err = storage.Reserve(t.Context(), team2, sandbox2, testExecutionID, 1)
 	require.NoError(t, err)
 
 	// team1 should be at limit
-	_, err = storage.Reserve(t.Context(), team1, "sandbox-3", 1)
+	_, err = storage.Reserve(t.Context(), team1, "sandbox-3", testExecutionID, 1)
 	require.ErrorAs(t, err, new(&sandboxtypes.LimitExceededError{}))
 
 	// team2 should also be at limit
-	_, err = storage.Reserve(t.Context(), team2, "sandbox-4", 1)
+	_, err = storage.Reserve(t.Context(), team2, "sandbox-4", testExecutionID, 1)
 	require.ErrorAs(t, err, new(&sandboxtypes.LimitExceededError{}))
 }
 
@@ -234,15 +235,15 @@ func TestReservation_FailedStart(t *testing.T) {
 	sbxID := "failed-sandbox"
 
 	// Reserve sandbox
-	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, 10)
+	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.True(t, reserved)
 
 	// Finish with a failure result — this should auto-release
-	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, []byte("start failed")))
+	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testExecutionID, []byte("start failed")))
 
 	// After failed start, should be able to reserve again
-	reserved, err = storage.Reserve(t.Context(), teamID, sbxID, 10)
+	reserved, err = storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.True(t, reserved)
 }
@@ -257,7 +258,7 @@ func TestReservation_FailedStartWithWaiters(t *testing.T) {
 	failure := []byte("start failed")
 
 	// First reservation
-	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, 100)
+	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 100)
 	require.NoError(t, err)
 	require.True(t, reserved)
 
@@ -266,7 +267,7 @@ func TestReservation_FailedStartWithWaiters(t *testing.T) {
 	// Multiple waiters
 	for range numWaiters {
 		wg.Go(func() error {
-			reserved, err := storage.Reserve(t.Context(), teamID, sbxID, 100)
+			reserved, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 100)
 			if err != nil {
 				return err
 			}
@@ -282,7 +283,7 @@ func TestReservation_FailedStartWithWaiters(t *testing.T) {
 	require.NoError(t, err)
 
 	// Finish with a failure result
-	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, failure))
+	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testExecutionID, failure))
 
 	// All waiters should receive the failure result
 	var wg2 sync.WaitGroup
@@ -318,7 +319,7 @@ func TestReservation_ConcurrentReservations(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			sandboxID := fmt.Sprintf("sandbox-%d", idx)
-			_, err := storage.Reserve(t.Context(), teamID, sandboxID, limit)
+			_, err := storage.Reserve(t.Context(), teamID, sandboxID, testExecutionID, limit)
 			if err == nil {
 				successCount.Add(1)
 			} else {
@@ -351,7 +352,7 @@ func TestReservation_ConcurrentSameSandbox(t *testing.T) {
 	// Multiple goroutines try to reserve the same sandbox
 	for range concurrency {
 		wg.Go(func() error {
-			reserved, err := storage.Reserve(t.Context(), teamID, sbxID, 10)
+			reserved, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 			if err != nil {
 				return err
 			}
@@ -383,7 +384,7 @@ func TestReservation_ConcurrentWaitAndFinish(t *testing.T) {
 	numWaiters := 20
 
 	// First goroutine reserves
-	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, 1)
+	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 1)
 	require.NoError(t, err)
 	require.True(t, reserved)
 
@@ -392,7 +393,7 @@ func TestReservation_ConcurrentWaitAndFinish(t *testing.T) {
 	// Multiple waiters
 	for range numWaiters {
 		wg.Go(func() error {
-			reserved, err := storage.Reserve(t.Context(), teamID, sbxID, 1)
+			reserved, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 1)
 			if err != nil {
 				return err
 			}
@@ -408,7 +409,7 @@ func TestReservation_ConcurrentWaitAndFinish(t *testing.T) {
 	require.NoError(t, err)
 
 	// Finish the start operation
-	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testResult))
+	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testExecutionID, testResult))
 
 	// All waiters should receive the result
 	var wg2 sync.WaitGroup
@@ -449,14 +450,14 @@ func TestReservation_RaceConditionStressTest(t *testing.T) {
 			switch idx % 3 {
 			case 0:
 				// Reserve
-				reserved, err := storage.Reserve(t.Context(), teamID, sbxID, limit)
+				reserved, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, limit)
 				if err == nil {
 					operationCount.Add(1)
 					if reserved {
 						// Immediately finish
 						go func() {
 							time.Sleep(time.Millisecond)
-							_ = storage.FinishStart(context.WithoutCancel(t.Context()), teamID, sbxID, testResult)
+							_ = storage.FinishStart(context.WithoutCancel(t.Context()), teamID, sbxID, testExecutionID, testResult)
 						}()
 					}
 				} else {
@@ -467,11 +468,11 @@ func TestReservation_RaceConditionStressTest(t *testing.T) {
 				}
 			case 1:
 				// Remove
-				_ = storage.Release(t.Context(), teamID, sbxID)
+				_ = storage.Release(t.Context(), teamID, sbxID, testExecutionID)
 				operationCount.Add(1)
 			case 2:
 				// Reserve again
-				_, _ = storage.Reserve(t.Context(), teamID, sbxID, limit)
+				_, _ = storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, limit)
 				operationCount.Add(1)
 			}
 		}(i)
@@ -488,18 +489,166 @@ func TestReservation_ResultKeyTTL(t *testing.T) {
 	teamID := uuid.New()
 	sbxID := "ttl-test"
 
-	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, 10)
+	reserved, err := storage.Reserve(t.Context(), teamID, sbxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.True(t, reserved)
 
-	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testResult))
-
-	// Result key should exist with a TTL
-	resultKeyStr := getResultKey(teamID.String(), sbxID)
-	ttl, err := client.TTL(t.Context(), resultKeyStr).Result()
+	owners := getPendingOwnersKey(teamID.String())
+	owner, err := client.HGet(t.Context(), owners, sbxID).Result()
 	require.NoError(t, err)
-	assert.Greater(t, ttl, time.Duration(0))
-	assert.LessOrEqual(t, ttl, resultTTL)
+	assert.Equal(t, testExecutionID, owner)
+	// No second clock can expire the owner while the score is still pending.
+	ttl, err := client.TTL(t.Context(), owners).Result()
+	require.NoError(t, err)
+	assert.Equal(t, time.Duration(-1), ttl)
+
+	require.NoError(t, storage.FinishStart(t.Context(), teamID, sbxID, testExecutionID, testResult))
+	require.ErrorIs(t, client.HGet(t.Context(), owners, sbxID).Err(), goredis.Nil)
+
+	for _, key := range []string{getResultKey(teamID.String(), sbxID), getResultOwnerKey(teamID.String(), sbxID)} {
+		ttl, err = client.TTL(t.Context(), key).Result()
+		require.NoError(t, err)
+		assert.Positive(t, ttl)
+		assert.LessOrEqual(t, ttl, resultTTL)
+	}
+}
+
+// Simulate a clock on which the start is just past its cutoff. No test
+// should have to sleep through StaleTTL to reach this state.
+func ageStart(t *testing.T, storage *ReservationStorage, team uuid.UUID) {
+	t.Helper()
+
+	won, err := storage.Reserve(t.Context(), team, testSandboxID, testExecutionID, 1)
+	require.NoError(t, err)
+	require.True(t, won)
+	require.NoError(t, storage.redisClient.ZAdd(t.Context(), getPendingSetKey(team.String()), goredis.Z{
+		Score: float64(time.Now().Add(-StaleTTL - time.Second).Unix()), Member: testSandboxID,
+	}).Err())
+}
+
+func TestReservation_LateFinish(t *testing.T) {
+	t.Parallel()
+	storage, counter := setupParkingReservationStorage(t)
+	team := uuid.New()
+	ctx := t.Context()
+	ageStart(t, storage, team)
+
+	// The start published its record, but has not sent its result. Both
+	// reserve and kill clean the team while that result is in flight.
+	require.NoError(t, storage.redisClient.SAdd(ctx, getStorageIndexKey(team.String()), testSandboxID).Err())
+	won, err := storage.Reserve(ctx, team, "other", "other-execution", 2)
+	require.NoError(t, err)
+	require.True(t, won, "the expired start must not count against the limit")
+	_, claimed, err := storage.ClaimKill(ctx, team, testSandboxID)
+	require.NoError(t, err)
+	require.False(t, claimed, "the published record still blocks deletion")
+
+	require.NoError(t, storage.Release(ctx, team, testSandboxID, ""))
+	require.NoError(t, storage.FinishStart(ctx, team, testSandboxID, "", []byte("legacy")))
+	waiter := startWaiter(ctx, storage, team, testSandboxID)
+	waitForParkedWaiters(t, counter, 1)
+	require.NoError(t, storage.FinishStart(ctx, team, testSandboxID, testExecutionID, testResult))
+	outcome := requireOutcome(t, waiter)
+	require.NoError(t, outcome.err)
+	assert.Equal(t, testResult, outcome.result)
+}
+
+func TestReservation_StaleStartCanBeReplaced(t *testing.T) {
+	t.Parallel()
+	storage, _ := setupTestReservationStorage(t)
+	team := uuid.New()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ageStart(t, storage, team)
+
+	won, err := storage.Reserve(ctx, team, testSandboxID, "replacement", 1)
+	require.NoError(t, err)
+	require.True(t, won)
+	require.NoError(t, storage.FinishStart(ctx, team, testSandboxID, testExecutionID, []byte("late")))
+	_, claimed, err := storage.ClaimKill(ctx, team, testSandboxID)
+	require.NoError(t, err)
+	require.False(t, claimed)
+
+	require.NoError(t, storage.FinishStart(ctx, team, testSandboxID, "replacement", testResult))
+	got, err := storage.WaitForStart(ctx, team, testSandboxID)
+	require.NoError(t, err)
+	assert.Equal(t, testResult, got)
+}
+
+func TestReservation_ClaimCancelsStaleStart(t *testing.T) {
+	t.Parallel()
+	storage, client := setupTestReservationStorage(t)
+	team := uuid.New()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ageStart(t, storage, team)
+
+	claim, claimed, err := storage.ClaimKill(ctx, team, testSandboxID)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.NoError(t, storage.ReleaseKillClaim(ctx, team, testSandboxID, claim))
+	require.NoError(t, storage.FinishStart(ctx, team, testSandboxID, testExecutionID, testResult))
+	require.ErrorIs(t, client.HGet(ctx, getPendingOwnersKey(team.String()), testSandboxID).Err(), goredis.Nil)
+	_, err = storage.WaitForStart(ctx, team, testSandboxID)
+	require.ErrorAs(t, err, new(*sandboxtypes.StartResultMissingError))
+}
+
+func TestReservation_StaleCompletion(t *testing.T) {
+	t.Parallel()
+	store, _ := setupTestReservationStorage(t)
+	team := uuid.New()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	won, err := store.Reserve(ctx, team, testSandboxID, "first", 1)
+	require.NoError(t, err)
+	require.True(t, won)
+	require.NoError(t, store.Release(ctx, team, testSandboxID, "first"))
+	require.NoError(t, store.FinishStart(ctx, team, testSandboxID, "first", []byte("late")))
+	_, err = store.WaitForStart(ctx, team, testSandboxID)
+	require.ErrorAs(t, err, new(*sandboxtypes.StartResultMissingError))
+
+	won, err = store.Reserve(ctx, team, testSandboxID, "second", 1)
+	require.NoError(t, err)
+	require.True(t, won)
+	won, err = store.Reserve(ctx, team, testSandboxID, "joiner", 1)
+	require.NoError(t, err)
+	require.False(t, won)
+	require.NoError(t, store.FinishStart(ctx, team, testSandboxID, "first", []byte("late")))
+	_, claimed, err := store.ClaimKill(ctx, team, testSandboxID)
+	require.NoError(t, err)
+	require.False(t, claimed)
+
+	require.NoError(t, store.FinishStart(ctx, team, testSandboxID, "second", testResult))
+	require.NoError(t, store.FinishStart(ctx, team, testSandboxID, "second", []byte("duplicate")))
+	require.NoError(t, store.Release(ctx, team, testSandboxID, "first"))
+	got, err := store.WaitForStart(ctx, team, testSandboxID)
+	require.NoError(t, err)
+	assert.Equal(t, testResult, got)
+	require.NoError(t, store.Release(ctx, team, testSandboxID, "second"))
+	_, err = store.WaitForStart(ctx, team, testSandboxID)
+	require.ErrorAs(t, err, new(*sandboxtypes.StartResultMissingError))
+}
+
+func TestReservation_FinishesLegacyStartDuringUpgrade(t *testing.T) {
+	t.Parallel()
+	store, client := setupTestReservationStorage(t)
+	team := uuid.New()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// An old server can admit the next start during a rolling upgrade.
+	// It clears the previous result, but knows nothing of its owner key.
+	won, err := store.Reserve(ctx, team, testSandboxID, testExecutionID, 1)
+	require.NoError(t, err)
+	require.True(t, won)
+	require.NoError(t, store.FinishStart(ctx, team, testSandboxID, testExecutionID, testResult))
+	reserveLegacyStart(t, client, team, time.Now())
+	require.NoError(t, store.Release(ctx, team, testSandboxID, testExecutionID))
+	require.NoError(t, store.FinishStart(ctx, team, testSandboxID, "", testResult))
+	got, err := store.WaitForStart(ctx, team, testSandboxID)
+	require.NoError(t, err)
+	assert.Equal(t, testResult, got)
 }
 
 func TestReservation_StalePendingCleanup(t *testing.T) {
@@ -509,19 +658,19 @@ func TestReservation_StalePendingCleanup(t *testing.T) {
 	teamID := uuid.New()
 	pendingSetKey := getPendingSetKey(teamID.String())
 
-	// Simulate a crashed API instance by manually inserting a stale pending entry
-	// with a timestamp well in the past (3 minutes ago, beyond the 90-second StaleTTL)
-	staleTimestamp := float64(time.Now().Add(-3 * time.Minute).Unix())
-	err := client.ZAdd(t.Context(), pendingSetKey, goredis.Z{
-		Score:  staleTimestamp,
-		Member: "orphaned-sandbox",
-	}).Err()
+	// More than one batch of abandoned starts. Even the first reserve
+	// must see all the free capacity before physical cleanup completes.
+	ctx := t.Context()
+	owners := getPendingOwnersKey(teamID.String())
+	stale := float64(time.Now().Add(-3 * time.Minute).Unix())
+	pipe := client.Pipeline()
+	for i := range 300 {
+		id := fmt.Sprintf("abandoned-%d", i)
+		pipe.ZAdd(ctx, pendingSetKey, goredis.Z{Score: stale, Member: id})
+		pipe.HSet(ctx, owners, id, testExecutionID)
+	}
+	_, err := pipe.Exec(ctx)
 	require.NoError(t, err)
-
-	// Verify it's there
-	count, err := client.ZCard(t.Context(), pendingSetKey).Result()
-	require.NoError(t, err)
-	assert.Equal(t, int64(1), count)
 
 	// Create a new storage instance (simulating a fresh/restarted API)
 	storageInstance := newTestSandboxStorage(t, client)
@@ -529,18 +678,17 @@ func TestReservation_StalePendingCleanup(t *testing.T) {
 	t.Cleanup(func() { storageInstance.Close(context.WithoutCancel(t.Context())) })
 	storage := NewReservationStorage(client, storageInstance.Notifier())
 
-	// Reserve with limit=1 — this should succeed because the stale entry
-	// gets cleaned up by the reserveScript before counting
-	reserved, err := storage.Reserve(t.Context(), teamID, "new-sandbox", 1)
+	reserved, err := storage.Reserve(ctx, teamID, "new-sandbox", testExecutionID, 1)
 	require.NoError(t, err)
 	require.True(t, reserved)
-
-	// The stale entry should be gone
-	count, err = client.ZCard(t.Context(), pendingSetKey).Result()
+	_, claimed, err := storage.ClaimKill(ctx, teamID, "new-sandbox")
 	require.NoError(t, err)
-	assert.Equal(t, int64(1), count) // only the new entry remains
+	require.False(t, claimed)
 
-	// Verify the orphaned sandbox is no longer in the set
-	score := client.ZScore(t.Context(), pendingSetKey, "orphaned-sandbox")
-	assert.ErrorIs(t, score.Err(), goredis.Nil)
+	count, err := client.ZCard(ctx, pendingSetKey).Result()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), count)
+	remaining, err := client.HGetAll(ctx, owners).Result()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"new-sandbox": testExecutionID}, remaining)
 }

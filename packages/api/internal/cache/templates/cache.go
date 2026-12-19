@@ -218,6 +218,13 @@ func (c *TemplateCache) Invalidate(ctx context.Context, templateID string, tag *
 	c.cache.Delete(ctx, cacheKey)
 }
 
+// InvalidateSnapshotTemplate invalidates the default tag and metadata for a
+// snapshot template without scanning the keyspace.
+func (c *TemplateCache) InvalidateSnapshotTemplate(ctx context.Context, templateID string) {
+	c.Invalidate(ctx, templateID, nil)
+	c.metadataCache.Invalidate(ctx, templateID)
+}
+
 // InvalidateAllTags invalidates the cache for the given templateID across all tags
 func (c *TemplateCache) InvalidateAllTags(ctx context.Context, templateID string) []string {
 	pattern := buildCacheKey(templateID, "")

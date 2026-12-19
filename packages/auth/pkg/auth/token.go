@@ -42,6 +42,12 @@ func ParseProviderConfig(value string) (ProviderConfig, error) {
 	return token.ParseProviderConfig(value)
 }
 
+// ValidateKeySetURL applies the issuer URL policy to a signing key endpoint.
+// HTTP is allowed only for localhost and literal loopback addresses.
+func ValidateKeySetURL(rawURL, field string) error {
+	return jwks.ValidateHTTPSURL(rawURL, field)
+}
+
 // NewJWKSVerifier builds a verifier for every issuer in the config, returning
 // nil when it declares none. A nil verifier denies everything.
 func NewJWKSVerifier(ctx context.Context, config ProviderConfig, httpClient *http.Client) (*JWKSVerifier, error) {

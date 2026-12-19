@@ -854,7 +854,8 @@ const (
 	// ApiRedisStorageListGets is the commands one bulk record read issued, by
 	// the sandbox list, the evictor or the node reconcile: one GET per record
 	// on the sandbox-tagged keys.
-	ApiRedisStorageListGets HistogramType = "api.redis_storage.list.gets"
+	ApiRedisStorageListGets        HistogramType = "api.redis_storage.list.gets"
+	ApiRedisReservationQuotaExcess HistogramType = "api.redis.reservations.quota_excess"
 
 	// Firecracker net histograms — per-sandbox distribution per metrics flush, no sandbox_id.
 	// Firecracker serializes SharedIncMetric as per-flush deltas (default flush interval: 60 s).
@@ -1431,6 +1432,7 @@ func GetGaugeInt(meter metric.Meter, name GaugeIntType) (metric.Int64ObservableG
 }
 
 var histogramDesc = map[HistogramType]string{
+	ApiRedisReservationQuotaExcess:          "Positive excess above the team limit at refresh by basis (running index or running plus pending charges)",
 	ApiRedisStoragePublisherPublishDuration: "Duration of a single Redis PUBLISH round-trip from the storage publisher",
 	ApiRedisScriptDuration:                  "Round trip of one Lua script run against the sandbox store, by script",
 	ApiSandboxListAge:                       "Age of a served sandbox list: the store sweep's duration for a read, the wait from the sweep's start for a joined (shared) read, the snapshot's lag for a hit",
@@ -1543,6 +1545,7 @@ var histogramDesc = map[HistogramType]string{
 }
 
 var histogramUnits = map[HistogramType]string{
+	ApiRedisReservationQuotaExcess:          "{sandbox}",
 	ApiRedisStoragePublisherPublishDuration: "ms",
 	ApiRedisScriptDuration:                  "ms",
 	ApiSandboxListAge:                       "ms",

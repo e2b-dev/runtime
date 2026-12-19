@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -649,6 +651,20 @@ var (
 	// once per connection.
 	EgressProxyBufferedCopyFlag = NewBoolFlag("egress-proxy-buffered-copy", false)
 
+	// ValkeyShardedExpirationIndexFlag switches sandbox expiration index writes
+	// from the single legacy global:expiration sorted set to 64 CRC16-balanced
+	// bucket keys. Readers, the healer, and removals always cover both formats
+	// so deployments can roll out readers first (flag off) and roll back safely.
+	// Reverting the flag changes only new writes. Older binaries miss deadlines
+	// until every sharded bucket drains. See the expiration rollback procedure.
+	ValkeyShardedExpirationIndexFlag = NewBoolFlag("valkey-sharded-expiration-index", false)
+
+	// ValkeyShardedTeamSlotsFlag spreads a team's sandbox index and reservation
+	// keys across 32 CRC16-balanced cluster buckets instead of one {teamID} slot.
+	// Target per team with TeamContext; live flips are coordinated per sandbox
+	// via its {sandboxID}:slot_mode pin.
+	ValkeyShardedTeamSlotsFlag = NewBoolFlag("valkey-sharded-team-slots", false)
+
 	// SandboxIamTokensFlag gates the sandbox IAM workload token configuration
 	// (iam.tokens) per team during beta.
 	SandboxIamTokensFlag = NewBoolFlag("enable-sandbox-iam-tokens", env.IsDevelopment())
@@ -768,6 +784,12 @@ func (f IntFlag) String() string {
 
 func (f IntFlag) Fallback() int {
 	return f.fallback
+}
+
+// NetworkSlotPoolFlags keeps per-node fallbacks out of the process-wide offline store.
+func NetworkSlotPoolFlags(newSlots, reusedSlots int) (IntFlag, IntFlag) {
+	return IntFlag{name: "network-new-slots-pool-size", fallback: newSlots},
+		IntFlag{name: "network-reused-slots-pool-size", fallback: reusedSlots}
 }
 
 func NewIntFlag(name string, fallback int) IntFlag {
@@ -993,7 +1015,7 @@ var (
 	MemoryPrefetchCoalesceMaxMB = NewIntFlag("memory-prefetch-coalesce-max-mb", 0)
 
 	// ResumePrefetchSourceFlag selects which trace the resume prefetcher
-	// replays:
+	// replays outside post-copy migration restores:
 	//   "init"     — only the build-time / harvested read-hot init trace
 	//                (meta.Prefetch.Memory), prefaulted. Preserves today's
 	//                behavior, so this is the default and a no-op-equivalent.
@@ -1003,17 +1025,22 @@ var (
 	//   "both"     — init first (prefaulted), then last-cycle (fetch-only) behind
 	//                a barrier, so the large last-cycle fetch stays off the
 	//                resume-critical path.
-	//   "off"      — kill switch, no resume prefetch.
+	//   "off"      — no prefetch on these restores.
 	// Unknown values fall back to "init".
 	ResumePrefetchSourceFlag = NewStringFlag("resume-prefetch-source", "init")
 
 	// ResumeLastCyclePrefetchMaxMiBFlag caps how much of the last-cycle diff a single
-	// resume prefetches, in MiB. -1 (the default, negative = no limit per the
-	// codebase convention) is uncapped; the recorded diff is small by
-	// construction, so this exists to throttle the heavy-churn tail against the
-	// shared object-store pool without a redeploy. A non-negative N keeps the
-	// first N MiB of blocks in offset order and leaves the rest to demand-fault.
+	// ordinary resume prefetches, in MiB. Negative values (default -1) are
+	// uncapped. A non-negative N keeps the first N MiB of blocks in offset order
+	// and leaves the rest to demand-fault, limiting speculative reads from the
+	// shared object-store pool.
 	ResumeLastCyclePrefetchMaxMiBFlag = NewIntFlag("resume-last-cycle-prefetch-max-mib", -1)
+
+	// MigrationCheckpointPrefetchMaxMiBFlag caps fetch-only prefetch of changed
+	// checkpoint pages per post-copy migration restore. Positive values keep the
+	// first N MiB of blocks in offset order. Zero and negative values select init
+	// prefetch alone. The fallback is 250 MiB.
+	MigrationCheckpointPrefetchMaxMiBFlag = NewIntFlag("migration-checkpoint-prefetch-max-mib", 250)
 
 	// PauseResumePrefetchHarvestFlag makes the orchestrator, after a pause
 	// snapshot or an in-place checkpoint is durable, run a throwaway warm resume
@@ -1156,7 +1183,7 @@ var (
 	// 0 or negative keeps pgxpool's default (0, or the value in the DSN).
 	DBMaxConnLifetimeJitterSeconds = NewIntFlag("db-max-conn-lifetime-jitter-seconds", 0)
 
-	// MaxConcurrentSnapshotBuildQueries limits concurrent GetSnapshotBuilds calls (e.g. sandbox delete).
+	// MaxConcurrentSnapshotBuildQueries limits concurrent snapshot deletion DB queries.
 	// 0 or negative disables throttling (unlimited concurrency).
 	MaxConcurrentSnapshotBuildQueries = NewIntFlag("max-concurrent-snapshot-build-queries", 0)
 
@@ -2217,6 +2244,91 @@ func GetExtraCompatibleNodeModels(ctx context.Context, ff *Client, contexts ...l
 	}
 
 	return extra
+}
+
+// AllowSandboxInternalCIDRsListFlag adds CIDRs to the ALLOW_SANDBOX_INTERNAL_CIDRS
+// list, as a JSON array such as ["10.0.0.0/24"]. Every entry must lie inside a
+// private range: RFC 1918 or IPv6 unique-local. A value with any other entry
+// adds nothing. Sandbox targeting uses its key and template-id, and team
+// targeting uses its key. Process contexts, including deployment environment,
+// also apply. Other tenant attributes are unavailable on the Router.
+var AllowSandboxInternalCIDRsListFlag = NewJSONFlag("allow-sandbox-internal-cidrs-list", ldvalue.ArrayOf())
+
+// flagPrivateRanges are the ranges AllowSandboxInternalCIDRsListFlag may open.
+// Link-local, shared address space and loopback stay out. The egress proxy
+// separately blocks metadata endpoints inside IPv6 unique-local space.
+var flagPrivateRanges = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("fc00::/7"),
+}
+
+// malformedInternalCIDRs records the malformed values already logged.
+var malformedInternalCIDRs sync.Map
+
+// AllowSandboxInternalCIDRs returns env, the ALLOW_SANDBOX_INTERNAL_CIDRS list,
+// followed by the CIDRs AllowSandboxInternalCIDRsListFlag adds for contexts. A
+// nil client or a malformed value adds nothing; a malformed value is logged
+// once per distinct value. The result may share env's backing array.
+func AllowSandboxInternalCIDRs(ctx context.Context, ff *Client, env []string, contexts ...ldcontext.Context) []string {
+	if ff == nil {
+		return env
+	}
+
+	// Admission has more tenant attributes than a Router binding. Evaluate only
+	// those both carry, so the same rule grants the same sandbox permissions.
+	contexts = mergeContexts(ctx, ff.allContexts(ctx, contexts)).GetAllIndividualContexts(nil)
+	for i, c := range contexts {
+		switch c.Kind() {
+		case SandboxKind:
+			contexts[i] = ldcontext.NewBuilder(c.Key()).Kind(SandboxKind).
+				SetValue(SandboxTemplateAttribute, c.GetValue(SandboxTemplateAttribute)).Build()
+		case TeamKind:
+			contexts[i] = TeamContext(c.Key())
+		}
+	}
+	ctx = context.WithValue(ctx, ctxKey{}, ldcontext.Context{})
+	value := getFlag(ctx, ff.ld, ff.ld.JSONVariationCtx, AllowSandboxInternalCIDRsListFlag, contexts)
+	extra, err := parsePrivateCIDRs(value.JSONString())
+	if err != nil {
+		if _, dup := malformedInternalCIDRs.LoadOrStore(value.JSONString(), struct{}{}); !dup {
+			logger.L().Warn(ctx, "malformed feature flag value, ignoring",
+				zap.String("flag", AllowSandboxInternalCIDRsListFlag.Key()), zap.String("value", value.JSONString()), zap.Error(err))
+		}
+
+		return env
+	}
+	if len(extra) == 0 {
+		return env
+	}
+
+	return slices.Concat(env, extra)
+}
+
+// parsePrivateCIDRs parses a JSON array of CIDRs that lie inside
+// flagPrivateRanges and returns them masked.
+func parsePrivateCIDRs(value string) ([]string, error) {
+	var entries []string
+	if err := json.Unmarshal([]byte(value), &entries); err != nil {
+		return nil, err
+	}
+
+	cidrs := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		prefix, err := netip.ParsePrefix(entry)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.ContainsFunc(flagPrivateRanges, func(r netip.Prefix) bool {
+			return r.Bits() <= prefix.Bits() && r.Contains(prefix.Addr())
+		}) {
+			return nil, fmt.Errorf("%q is not inside a private range", entry)
+		}
+		cidrs = append(cidrs, prefix.Masked().String())
+	}
+
+	return cidrs, nil
 }
 
 // RemoteClusterConnectionLimits reads RemoteClusterMinConnectionsFlag and

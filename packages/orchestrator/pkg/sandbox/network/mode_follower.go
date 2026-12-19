@@ -29,15 +29,10 @@ const (
 	retryJitter       = 0.5
 )
 
-// NonDNSUDPModeFollower reads the non-DNS UDP mode flag for a pool's slots
-// and keeps the handed-out ones in the mode it serves: every chain build
-// consults the flag, and a change of the flag re-applies it to every slot a
-// tenant holds, evaluated with that tenant's flag contexts, so a flip reaches
-// running sandboxes instead of waiting for their release. A slot whose
-// re-apply failed stays eligible: it is retried with backoff until a retry
-// succeeds or the slot goes back to the pool. Without a flag client every
-// slot builds in off mode and nothing follows.
-type NonDNSUDPModeFollower struct {
+// FirewallPolicyFollower keeps active slots on their tenant's non-DNS UDP
+// mode and internal CIDRs. Failed updates retry with backoff until they
+// succeed or the slot returns to the pool.
+type FirewallPolicyFollower struct {
 	flags *featureflags.Client
 
 	mu        sync.Mutex
@@ -53,8 +48,8 @@ type NonDNSUDPModeFollower struct {
 	retryCapped   bool
 }
 
-func NewNonDNSUDPModeFollower(flags *featureflags.Client) *NonDNSUDPModeFollower {
-	return &NonDNSUDPModeFollower{
+func NewFirewallPolicyFollower(flags *featureflags.Client) *FirewallPolicyFollower {
+	return &FirewallPolicyFollower{
 		flags:     flags,
 		handedOut: make(map[*Slot]struct{}),
 		failed:    make(map[*Slot]struct{}),
@@ -70,20 +65,19 @@ func nominalRetryWait(failedRetries int) time.Duration {
 	return min(retryInitialDelay<<failedRetries, retryMaxDelay)
 }
 
-// Provider is what a slot consults at every chain build; nil without a flag
-// client.
-func (f *NonDNSUDPModeFollower) Provider() NonDNSUDPModeProvider {
-	if f.flags == nil {
-		return nil
-	}
-
-	return func(ctx context.Context) string {
-		return f.flags.StringFlag(ctx, featureflags.SandboxFirewallNonDNSUDPFlag)
+// Configure installs the flag providers a slot uses for every policy update.
+func (f *FirewallPolicyFollower) Configure(slot *Slot) {
+	slot.UseInternalCIDRsFlag(f.flags)
+	slot.UseNonDNSUDPMode(nil)
+	if f.flags != nil {
+		slot.UseNonDNSUDPMode(func(ctx context.Context) string {
+			return f.flags.StringFlag(ctx, featureflags.SandboxFirewallNonDNSUDPFlag)
+		})
 	}
 }
 
 // HandOut records a slot taken for a tenant, followed until TakeBack.
-func (f *NonDNSUDPModeFollower) HandOut(slot *Slot) {
+func (f *FirewallPolicyFollower) HandOut(slot *Slot) {
 	slot.setHandedOut(true)
 
 	f.mu.Lock()
@@ -94,7 +88,7 @@ func (f *NonDNSUDPModeFollower) HandOut(slot *Slot) {
 
 // TakeBack forgets a slot on its way back to the pool, a pending retry
 // included; its release applies the mode the next tenant needs.
-func (f *NonDNSUDPModeFollower) TakeBack(slot *Slot) {
+func (f *FirewallPolicyFollower) TakeBack(slot *Slot) {
 	slot.setHandedOut(false)
 
 	f.mu.Lock()
@@ -104,7 +98,7 @@ func (f *NonDNSUDPModeFollower) TakeBack(slot *Slot) {
 	delete(f.failed, slot)
 }
 
-func (f *NonDNSUDPModeFollower) snapshot() []*Slot {
+func (f *FirewallPolicyFollower) snapshot() []*Slot {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -122,7 +116,7 @@ func slotsOf(set map[*Slot]struct{}) []*Slot {
 
 // Start runs Follow in the background; the returned function stops it and
 // waits until it has finished.
-func (f *NonDNSUDPModeFollower) Start(ctx context.Context) (stop func()) {
+func (f *FirewallPolicyFollower) Start(ctx context.Context) (stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() { f.Follow(ctx) })
@@ -133,18 +127,22 @@ func (f *NonDNSUDPModeFollower) Start(ctx context.Context) (stop func()) {
 	}
 }
 
-// Follow re-applies the mode to the handed-out slots when it starts and on
-// every change of the flag, and retries the slots whose re-apply failed,
+// Follow re-applies policy to the handed-out slots when it starts and on
+// every change of either flag, and retries the slots whose re-apply failed,
 // until ctx ends.
-func (f *NonDNSUDPModeFollower) Follow(ctx context.Context) {
+func (f *FirewallPolicyFollower) Follow(ctx context.Context) {
 	if f.flags == nil {
 		return
 	}
 
-	changes, stop := f.flags.WatchFlag(featureflags.SandboxFirewallNonDNSUDPFlag.Key())
+	modeChanges, stopMode := f.flags.WatchFlag(featureflags.SandboxFirewallNonDNSUDPFlag.Key())
+	cidrChanges, stopCIDRs := f.flags.WatchFlag(featureflags.AllowSandboxInternalCIDRsListFlag.Key())
 	defer func() {
-		stop()
-		for range changes { //nolint:revive // intentional drain
+		stopMode()
+		stopCIDRs()
+		for range modeChanges {
+		}
+		for range cidrChanges {
 		}
 	}()
 
@@ -159,7 +157,7 @@ func (f *NonDNSUDPModeFollower) Follow(ctx context.Context) {
 	}()
 
 	// A change made before the watch began sends no event, so the current
-	// mode is applied once up front.
+	// policy is applied once up front.
 	f.Reapply(ctx)
 	for {
 		if retryTimer != nil {
@@ -174,7 +172,13 @@ func (f *NonDNSUDPModeFollower) Follow(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case _, ok := <-changes:
+		case _, ok := <-modeChanges:
+			if !ok {
+				return
+			}
+
+			f.Reapply(ctx)
+		case _, ok := <-cidrChanges:
 			if !ok {
 				return
 			}
@@ -188,7 +192,7 @@ func (f *NonDNSUDPModeFollower) Follow(ctx context.Context) {
 
 // nextRetry is the wait before the next retry, and whether a slot awaits
 // one; asking advances the schedule.
-func (f *NonDNSUDPModeFollower) nextRetry() (time.Duration, bool) {
+func (f *FirewallPolicyFollower) nextRetry() (time.Duration, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -209,7 +213,7 @@ type walkResult struct {
 	errs     []error
 }
 
-// walk re-applies the mode to the slots, a few at a time, each under its
+// walk re-applies policy to the slots, a few at a time, each under its
 // slot's lock, and dispatches no more once ctx ends. observe, when set, is
 // told every slot's outcome as it lands.
 func walk(ctx context.Context, slots []*Slot, observe func(slot *Slot, rebuilt bool, err error)) walkResult {
@@ -226,7 +230,7 @@ func walk(ctx context.Context, slots []*Slot, observe func(slot *Slot, rebuilt b
 
 		result.examined++
 		group.Go(func() error {
-			rebuilt, err := slot.reapplyNonDNSUDPMode(ctx)
+			rebuilt, err := slot.reapplyPolicy(ctx)
 			if observe != nil {
 				observe(slot, rebuilt, err)
 			}
@@ -251,7 +255,7 @@ func walk(ctx context.Context, slots []*Slot, observe func(slot *Slot, rebuilt b
 
 // keepFailedLocked replaces the retry set with the slots of failed that are
 // still handed out. The caller holds f.mu.
-func (f *NonDNSUDPModeFollower) keepFailedLocked(failed []*Slot) {
+func (f *FirewallPolicyFollower) keepFailedLocked(failed []*Slot) {
 	clear(f.failed)
 	for _, slot := range failed {
 		if _, handedOut := f.handedOut[slot]; handedOut {
@@ -260,13 +264,13 @@ func (f *NonDNSUDPModeFollower) keepFailedLocked(failed []*Slot) {
 	}
 }
 
-// Reapply evaluates the mode for every handed-out slot with its tenant's flag
-// contexts and rebuilds the chains whose mode differs, a few at a time, each
+// Reapply evaluates policy for every handed-out slot with its tenant's flag
+// contexts and rebuilds the chains whose policy differs, a few at a time, each
 // under its slot's lock. One line reports the walk: the slots it examined,
 // which is fewer than the handed-out ones when ctx ends mid-walk, those it
 // rebuilt and those that failed; at debug level when no slot is handed out.
 // The failed slots are kept for a retry, with the backoff started over.
-func (f *NonDNSUDPModeFollower) Reapply(ctx context.Context) {
+func (f *FirewallPolicyFollower) Reapply(ctx context.Context) {
 	slots := f.snapshot()
 	result := walk(ctx, slots, nil)
 
@@ -284,7 +288,7 @@ func (f *NonDNSUDPModeFollower) Reapply(ctx context.Context) {
 	}
 	switch {
 	case len(result.failed) > 0:
-		logger.L().Error(ctx, "re-applied the non-DNS UDP mode to the handed-out slots; some chains were not rebuilt and will be retried",
+		logger.L().Error(ctx, "re-applied firewall policy to the handed-out slots; some chains were not rebuilt and will be retried",
 			append(fields, zap.Error(errors.Join(result.errs...)))...)
 	case len(slots) == 0:
 		logger.L().Debug(ctx, reappliedMessage, fields...)
@@ -293,13 +297,13 @@ func (f *NonDNSUDPModeFollower) Reapply(ctx context.Context) {
 	}
 }
 
-const reappliedMessage = "re-applied the non-DNS UDP mode to the handed-out slots"
+const reappliedMessage = "re-applied firewall policy to the handed-out slots"
 
-// retryFailed re-applies the mode to the slots whose last re-apply failed,
+// retryFailed re-applies policy to the slots whose last re-apply failed,
 // each evaluated afresh against the flag and its installed chain. A slot
 // that succeeds, needs nothing, or was taken back is forgotten; the rest wait
 // for the next retry, twice as long, up to the cap.
-func (f *NonDNSUDPModeFollower) retryFailed(ctx context.Context) {
+func (f *FirewallPolicyFollower) retryFailed(ctx context.Context) {
 	f.mu.Lock()
 	slots := slotsOf(f.failed)
 	f.mu.Unlock()
@@ -312,7 +316,7 @@ func (f *NonDNSUDPModeFollower) retryFailed(ctx context.Context) {
 		case rebuilt:
 			outcome = "rebuilt"
 		}
-		logger.L().Debug(ctx, "retried the non-DNS UDP mode on a slot whose last update failed",
+		logger.L().Debug(ctx, "retried firewall policy on a slot whose last update failed",
 			zap.Int("slot_index", slot.Idx), zap.String("outcome", outcome), zap.Error(err))
 	})
 
@@ -330,6 +334,6 @@ func (f *NonDNSUDPModeFollower) retryFailed(ctx context.Context) {
 	}
 
 	f.retryCapped = true
-	logger.L().Warn(ctx, "the non-DNS UDP mode retries reached their longest wait; some slots still run a chain in another mode",
+	logger.L().Warn(ctx, "firewall policy retries reached their longest wait; some slots still run a chain in another policy",
 		zap.Int("failed", len(f.failed)), zap.Duration("retry_delay", retryMaxDelay), zap.Error(errors.Join(result.errs...)))
 }

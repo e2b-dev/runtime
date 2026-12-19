@@ -140,8 +140,8 @@ func publishedStartError(apiErr *api.APIError, opts createOptions) error {
 
 // reserveStart takes the sandbox's start, or the wait for the start already in
 // flight (or for the sandbox already running) when another request holds it.
-func (o *Orchestrator) reserveStart(ctx context.Context, team *teamtypes.Team, sandboxID string, limit int) (func(sandbox.Sandbox, error), func(context.Context) (sandbox.Sandbox, error), *api.APIError) {
-	finishStart, waitForStart, err := o.sandboxStore.Reserve(ctx, team.Team.ID, sandboxID, limit)
+func (o *Orchestrator) reserveStart(ctx context.Context, team *teamtypes.Team, sandboxID, executionID string, limit int) (func(sandbox.Sandbox, error), func(context.Context) (sandbox.Sandbox, error), *api.APIError) {
+	finishStart, waitForStart, err := o.sandboxStore.Reserve(ctx, team.Team.ID, sandboxID, executionID, limit)
 	if err == nil {
 		return finishStart, waitForStart, nil
 	}

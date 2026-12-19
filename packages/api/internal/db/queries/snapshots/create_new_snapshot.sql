@@ -59,14 +59,26 @@ snapshot as (
     RETURNING env_id as template_id
 ),
 
--- Create a new build for the snapshot, copying CPU info from the source build so
--- a pause keeps the snapshot's CPU compatibility pinned to the original build
--- instead of the node the pause happened to run on. Scalar subqueries are used so
--- the row is always inserted (CPU info is NULL if the source build is missing).
+-- Look up source build once so CPU compatibility and limits stay pinned to the
+-- original build instead of the node the pause ran on. LEFT JOIN keeps the
+-- insert working when the source build row is missing.
 --
 -- build_filesystem_only is the kind this build is taken as. It is separate from
 -- config, whose kind describes the row's previous ready build until this one
 -- finishes.
+source_build as (
+    SELECT
+        eb.cpu_architecture,
+        eb.cpu_family,
+        eb.cpu_model,
+        eb.cpu_model_name,
+        eb.cpu_flags,
+        eb.max_vcpu,
+        eb.max_ram_mb
+    FROM "public"."env_builds" eb
+    WHERE eb.id = @source_build_id
+),
+
 new_build as (
     INSERT INTO "public"."env_builds" (
         env_id,
@@ -91,8 +103,8 @@ new_build as (
         start_memory_mb,
         filesystem_only
     )
-    VALUES (
-        (SELECT template_id FROM snapshot),
+    SELECT
+        snapshot.template_id,
         @team_id,
         @vcpu,
         @ram_mb,
@@ -104,27 +116,27 @@ new_build as (
         @origin_node_id,
         @total_disk_size_mb,
         now(),
-        (SELECT eb.cpu_architecture FROM "public"."env_builds" eb WHERE eb.id = @source_build_id),
-        (SELECT eb.cpu_family FROM "public"."env_builds" eb WHERE eb.id = @source_build_id),
-        (SELECT eb.cpu_model FROM "public"."env_builds" eb WHERE eb.id = @source_build_id),
-        (SELECT eb.cpu_model_name FROM "public"."env_builds" eb WHERE eb.id = @source_build_id),
-        (SELECT eb.cpu_flags FROM "public"."env_builds" eb WHERE eb.id = @source_build_id),
-        (SELECT eb.max_vcpu FROM "public"."env_builds" eb WHERE eb.id = @source_build_id),
+        source_build.cpu_architecture,
+        source_build.cpu_family,
+        source_build.cpu_model,
+        source_build.cpu_model_name,
+        source_build.cpu_flags,
+        source_build.max_vcpu,
         -- A build an older writer made without the maximum falls back to the
         -- snapshot's newest build that has one, so the next pause heals it.
         COALESCE(
-            (SELECT eb.max_ram_mb FROM "public"."env_builds" eb WHERE eb.id = @source_build_id),
+            source_build.max_ram_mb,
             (SELECT eb.max_ram_mb
                FROM "public"."env_builds" eb
-               JOIN "public"."env_build_assignments" eba ON eba.build_id = eb.id
-              WHERE eba.env_id = (SELECT template_id FROM snapshot)
+              WHERE eb.env_id = snapshot.template_id
                 AND eb.max_ram_mb IS NOT NULL
               ORDER BY eb.created_at DESC
               LIMIT 1)
         ),
         sqlc.narg(start_memory_mb),
         @build_filesystem_only
-    )
+    FROM snapshot
+    LEFT JOIN source_build ON TRUE
     RETURNING id as build_id, max_ram_mb
 ),
 

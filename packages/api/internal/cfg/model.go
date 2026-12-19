@@ -120,6 +120,10 @@ type Config struct {
 
 	PosthogAPIKey string `env:"POSTHOG_API_KEY"`
 
+	SplitExpirationReaders bool   `env:"VALKEY_SPLIT_EXPIRATION_READERS"`
+	PodName                string `env:"POD_NAME"`
+	PodNamespace           string `env:"POD_NAMESPACE"`
+
 	RedisURL         string `env:"REDIS_URL"`
 	RedisClusterURL  string `env:"REDIS_CLUSTER_URL"`
 	RedisTLSCABase64 string `env:"REDIS_TLS_CA_BASE64"`
@@ -166,6 +170,9 @@ type Config struct {
 	AuthProvider      sharedauth.ProviderConfig `env:"AUTH_PROVIDER_CONFIG"`
 	AdminAuthProvider sharedauth.ProviderConfig `env:"ADMIN_AUTH_PROVIDER_CONFIG"`
 	TelemetryReaderID string                    `env:"TELEMETRY_READER_ID"`
+
+	ProjectTokenBundleURL string `env:"PROJECT_TOKEN_BUNDLE_URL"`
+	ProjectTokenAudience  string `env:"PROJECT_TOKEN_AUDIENCE"`
 
 	DefaultPersistentVolumeType     string `env:"DEFAULT_PERSISTENT_VOLUME_TYPE"`
 	PlaceholderPersistentVolumeType string `env:"PLACEHOLDER_PERSISTENT_VOLUME_TYPE" envDefault:"__DEFAULT_VOLUME_TYPE__"`

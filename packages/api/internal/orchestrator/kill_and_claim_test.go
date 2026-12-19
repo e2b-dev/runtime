@@ -25,7 +25,7 @@ func TestKillAndClaim_RunningSandboxIsKilledAndClaimed(t *testing.T) {
 	assert.True(t, killed)
 	assert.NotEmpty(t, claimID)
 
-	_, _, err = f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, -1)
+	_, _, err = f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, uuid.NewString(), -1)
 	require.ErrorIs(t, err, sandbox.ErrSandboxKilled, "a resume must not start while the snapshot is deleted")
 }
 
@@ -34,14 +34,14 @@ func TestKillAndClaim_KillsTheSandboxAnInFlightResumeStarts(t *testing.T) {
 
 	f := newRefusalFixture(t, true, consts.LocalClusterID, nil)
 	require.NoError(t, f.o.RemoveSandbox(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, killOpts))
-	finishStart, _, err := f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, -1)
+	resumed := f.sbx
+	resumed.ExecutionID = uuid.NewString()
+	finishStart, _, err := f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, resumed.ExecutionID, -1)
 	require.NoError(t, err)
 	require.NotNil(t, finishStart)
 
 	go func() {
 		time.Sleep(200 * time.Millisecond)
-		resumed := f.sbx
-		resumed.ExecutionID = uuid.NewString()
 		assert.NoError(t, f.o.sandboxStore.Add(context.WithoutCancel(t.Context()), resumed, nil))
 		finishStart(resumed, nil)
 	}()
@@ -60,7 +60,7 @@ func TestKillAndClaim_ResumeThatNeverFinishes(t *testing.T) {
 
 	f := newRefusalFixture(t, true, consts.LocalClusterID, nil)
 	require.NoError(t, f.o.RemoveSandbox(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, killOpts))
-	_, _, err := f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, -1)
+	_, _, err := f.o.sandboxStore.Reserve(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, uuid.NewString(), -1)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)

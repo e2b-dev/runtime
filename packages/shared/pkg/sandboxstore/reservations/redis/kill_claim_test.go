@@ -23,7 +23,7 @@ func TestClaimKill_NoResumeInFlight_ClaimsAndBlocksResume(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, claimed, "kill should be claimed when no resume is in flight")
 
-	_, err = storage.Reserve(t.Context(), teamID, testSandboxID, 10)
+	_, err = storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 10)
 	require.ErrorIs(t, err, sandboxtypes.ErrSandboxKilled)
 }
 
@@ -33,7 +33,7 @@ func TestClaimKill_ResumePending_Refuses(t *testing.T) {
 
 	teamID := uuid.New()
 
-	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, 10)
+	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 10)
 	require.NoError(t, err)
 	require.True(t, reserved, "first reserve should win the reservation")
 
@@ -84,12 +84,12 @@ func TestReleaseKillClaim_UnblocksResume(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, claimed)
 
-	_, err = storage.Reserve(t.Context(), teamID, testSandboxID, 10)
+	_, err = storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 10)
 	require.ErrorIs(t, err, sandboxtypes.ErrSandboxKilled)
 
 	require.NoError(t, storage.ReleaseKillClaim(t.Context(), teamID, testSandboxID, claimID))
 
-	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, 10)
+	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 10)
 	require.NoError(t, err)
 	assert.True(t, reserved)
 }
@@ -110,12 +110,12 @@ func TestReleaseKillClaim_KeepsOverlappingClaim(t *testing.T) {
 
 	require.NoError(t, storage.ReleaseKillClaim(t.Context(), teamID, testSandboxID, firstID))
 
-	_, err = storage.Reserve(t.Context(), teamID, testSandboxID, 10)
+	_, err = storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 10)
 	require.ErrorIs(t, err, sandboxtypes.ErrSandboxKilled, "the second delete's claim must survive the first one's release")
 
 	require.NoError(t, storage.ReleaseKillClaim(t.Context(), teamID, testSandboxID, secondID))
 
-	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, 10)
+	reserved, err := storage.Reserve(t.Context(), teamID, testSandboxID, testExecutionID, 10)
 	require.NoError(t, err)
 	assert.True(t, reserved)
 }
@@ -135,7 +135,7 @@ func TestClaimKill_ConcurrentReserveAndClaim(t *testing.T) {
 
 		done := make(chan struct{}, 2)
 		go func() {
-			r, err := storage.Reserve(t.Context(), teamID, sandboxID, 10)
+			r, err := storage.Reserve(t.Context(), teamID, sandboxID, testExecutionID, 10)
 			if err == nil && r {
 				reserved = true
 			}

@@ -80,9 +80,26 @@ type Store struct {
 	remote    *backends
 	flags     *featureflags.Client
 	callbacks Callbacks
+	ownership func() bool
+}
+
+func (s *Store) reservationOwner(executionID string) string {
+	if s.ownership() {
+		return executionID
+	}
+
+	return ""
 }
 
 type Option func(*Store)
+
+// WithReservationOwnership keeps IDs out of Redis until every writer can
+// protect a tagged start. The switch must only move from false to true.
+func WithReservationOwnership(enabled func() bool) Option {
+	return func(s *Store) {
+		s.ownership = enabled
+	}
+}
 
 func WithRemoteBackend(storage Storage, reservations ReservationStorage, flags *featureflags.Client) Option {
 	return func(s *Store) {
@@ -100,6 +117,7 @@ func NewStore(
 	s := &Store{
 		local:     backends{slug: backendRedis, storage: backend, reservations: reservations},
 		callbacks: callbacks,
+		ownership: func() bool { return false },
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -179,17 +197,15 @@ func (s *Store) Get(ctx context.Context, teamID uuid.UUID, sandboxID string) (Sa
 	return b.storage.Get(bctx, teamID, sandboxID)
 }
 
-// Remove deletes the sandbox's record when it is the expected execution's,
-// or any execution's when none is expected, and releases its reservation. A
-// record another execution took over is left in place with its reservation:
-// the successor's own lifecycle releases it, and a release here would drop
-// a start still pending and the result its waiters read. A held record keeps
-// its reservation too, since it stays in place, as does a record whose lock
-// expired under this call, which may be a successor's by now.
+// Remove deletes the expected execution's record, or any execution's
+// when no ID is supplied. Another start can reserve the ID as soon as
+// the record leaves the team index. Release must name the old execution
+// so that ClaimKill still sees a successor that has not published yet.
 func (s *Store) Remove(ctx context.Context, teamID uuid.UUID, sandboxID, expectedExecutionID string) {
 	bctx, b, span := s.begin(ctx, "remove", teamID, sandboxID)
 	defer span.End()
 
+	owner := s.reservationOwner(expectedExecutionID)
 	err := b.storage.Remove(bctx, teamID, sandboxID, expectedExecutionID)
 	switch {
 	case errors.Is(err, ErrExecutionMismatch):
@@ -208,7 +224,7 @@ func (s *Store) Remove(ctx context.Context, teamID uuid.UUID, sandboxID, expecte
 		logger.L().Error(ctx, "Failed to remove sandbox from storage", zap.Error(err), logger.WithSandboxID(sandboxID))
 	}
 
-	err = b.reservations.Release(bctx, teamID, sandboxID)
+	err = b.reservations.Release(bctx, teamID, sandboxID, owner)
 	if err != nil {
 		logger.L().Error(ctx, "Failed to release reservation", zap.Error(err), logger.WithSandboxID(sandboxID))
 	}
@@ -318,11 +334,12 @@ func (s *Store) RemoveHeldExecution(ctx context.Context, hold Hold) (Sandbox, er
 	bctx, b, span := s.begin(ctx, "remove-held-execution", hold.TeamID, hold.SandboxID)
 	defer span.End()
 
+	owner := s.reservationOwner(hold.ExecutionID)
 	removed, err := b.storage.RemoveHeldExecution(bctx, hold)
 	if err != nil {
 		return Sandbox{}, err
 	}
-	if err := b.reservations.Release(bctx, hold.TeamID, hold.SandboxID); err != nil {
+	if err := b.reservations.Release(bctx, hold.TeamID, hold.SandboxID, owner); err != nil {
 		logger.L().Error(ctx, "Failed to release reservation", zap.Error(err), logger.WithSandboxID(hold.SandboxID))
 	}
 
@@ -440,11 +457,12 @@ func (s *Store) Reconcile(ctx context.Context, sandboxes []NodeSandbox, nodeID s
 // Reserve returns either finishStart, when the caller owns the start, or
 // waitForStart, when the sandbox is already starting or running; callers
 // compare them with nil.
-func (s *Store) Reserve(ctx context.Context, teamID uuid.UUID, sandboxID string, limit int) (finishStart func(Sandbox, error), waitForStart func(ctx context.Context) (Sandbox, error), err error) {
+func (s *Store) Reserve(ctx context.Context, teamID uuid.UUID, sandboxID, executionID string, limit int) (finishStart func(Sandbox, error), waitForStart func(ctx context.Context) (Sandbox, error), err error) {
 	bctx, b, span := s.begin(ctx, "reserve", teamID, sandboxID)
 	defer span.End()
 
-	reserved, err := b.reservations.Reserve(bctx, teamID, sandboxID, limit)
+	owner := s.reservationOwner(executionID)
+	reserved, err := b.reservations.Reserve(bctx, teamID, sandboxID, owner, limit)
 	if err != nil {
 		if errors.Is(err, ErrAlreadyExists) {
 			// Try to get the sandbox from the storage if already exists
@@ -467,10 +485,11 @@ func (s *Store) Reserve(ctx context.Context, teamID uuid.UUID, sandboxID string,
 		}, nil
 	}
 
-	return b.finishStart(ctx, teamID, sandboxID), nil, nil
+	return b.finishStart(ctx, teamID, sandboxID, owner), nil, nil
 }
 
-func (b backends) finishStart(ctx context.Context, teamID uuid.UUID, sandboxID string) func(Sandbox, error) {
+// Capture the ID at Reserve: a failed start has no Sandbox to read it from.
+func (b backends) finishStart(ctx context.Context, teamID uuid.UUID, sandboxID, executionID string) func(Sandbox, error) {
 	return func(sbx Sandbox, startErr error) {
 		bgCtx := context.WithoutCancel(ctx)
 
@@ -482,12 +501,12 @@ func (b backends) finishStart(ctx context.Context, teamID uuid.UUID, sandboxID s
 			)
 
 			// Still try to remove from pending even if encoding fails.
-			_ = b.reservations.Release(bgCtx, teamID, sandboxID)
+			_ = b.reservations.Release(bgCtx, teamID, sandboxID, executionID)
 
 			return
 		}
 
-		if err := b.reservations.FinishStart(bgCtx, teamID, sandboxID, resultData); err != nil {
+		if err := b.reservations.FinishStart(bgCtx, teamID, sandboxID, executionID, resultData); err != nil {
 			logger.L().Error(ctx, "failed to run finishStart script",
 				zap.Error(err),
 				logger.WithSandboxID(sandboxID),

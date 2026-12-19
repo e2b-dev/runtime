@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -140,7 +141,7 @@ func TestStorageLocker_ObtainFallsBackWhenNotificationMissed(t *testing.T) {
 	lockKey := redis_utils.GetLockKey(recordKey("lock-fallback"))
 	routingKey := getLockRoutingKey(lockKey)
 
-	lock, err := locker.Obtain(t.Context(), lockKey, testLockTimeout)
+	_, err := locker.Obtain(t.Context(), lockKey, testLockTimeout)
 	require.NoError(t, err)
 
 	waiterDone := make(chan error, 1)
@@ -156,7 +157,7 @@ func TestStorageLocker_ObtainFallsBackWhenNotificationMissed(t *testing.T) {
 	}()
 
 	waitForLockWaiter(t, subManager, routingKey, waiterDone)
-	require.NoError(t, lock.Lock.Release(context.WithoutCancel(t.Context())))
+	require.NoError(t, locker.redisClient.Del(context.WithoutCancel(t.Context()), lockKey).Err())
 	requireNoErrorFromChannel(t, waiterDone)
 }
 
@@ -174,6 +175,7 @@ func TestStorageLock_ReleaseUsesProvidedContext(t *testing.T) {
 
 	lock, err := locker.Obtain(t.Context(), lockKey, testLockTimeout)
 	require.NoError(t, err)
+	require.NoError(t, locker.redisClient.Set(t.Context(), lockWaiterKey(lockKey), "1", testLockTimeout).Err())
 
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -181,6 +183,66 @@ func TestStorageLock_ReleaseUsesProvidedContext(t *testing.T) {
 	require.ErrorIs(t, lock.Release(canceledCtx), context.Canceled)
 	require.NoError(t, lock.Release(context.WithoutCancel(t.Context())))
 	requirePubSubPayload(t, pubsub, routingKey)
+}
+
+func TestStorageLock_UncontendedReleaseSkipsPublish(t *testing.T) {
+	t.Parallel()
+
+	client := redis_utils.SetupInstance(t)
+	var published int
+	locker := newStorageLocker(client, newSubscriptionManager(client, globalStorageNotifyChannel), notifierFunc(func(string) {
+		published++
+	}))
+	lockKey := redis_utils.GetLockKey(recordKey("lock-uncontended-skip-publish"))
+
+	lock, err := locker.Obtain(t.Context(), lockKey, testLockTimeout)
+	require.NoError(t, err)
+	require.NoError(t, lock.Release(t.Context()))
+	require.Zero(t, published)
+
+	contended, err := locker.Obtain(t.Context(), lockKey, testLockTimeout)
+	require.NoError(t, err)
+	require.NoError(t, client.Set(t.Context(), lockWaiterKey(lockKey), "1", testLockTimeout).Err())
+	require.NoError(t, contended.Release(t.Context()))
+	require.Equal(t, 1, published)
+}
+
+func TestStorageLocker_TimerRetryRearmsWaiterMarker(t *testing.T) {
+	t.Parallel()
+
+	client := redis_utils.SetupInstance(t)
+	var published atomic.Int32
+	subManager := newSubscriptionManager(client, globalStorageNotifyChannel)
+	locker := newStorageLocker(client, subManager, notifierFunc(func(string) {
+		published.Add(1)
+	}))
+	lockKey := redis_utils.GetLockKey(recordKey("lock-timer-rearms-marker"))
+	routingKey := getLockRoutingKey(lockKey)
+
+	holder, err := locker.Obtain(t.Context(), lockKey, testLockTimeout)
+	require.NoError(t, err)
+
+	waiterDone := make(chan error, 1)
+	go func() {
+		l, obtainErr := locker.Obtain(t.Context(), lockKey, testLockTimeout)
+		if obtainErr != nil {
+			waiterDone <- obtainErr
+
+			return
+		}
+		waiterDone <- l.Release(context.WithoutCancel(t.Context()))
+	}()
+
+	waitForLockWaiter(t, subManager, routingKey, waiterDone)
+	require.NoError(t, client.Del(t.Context(), lockWaiterKey(lockKey)).Err())
+
+	require.Eventually(t, func() bool {
+		return client.Exists(t.Context(), lockWaiterKey(lockKey)).Val() == 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, holder.Release(context.WithoutCancel(t.Context())))
+	require.Equal(t, int32(1), published.Load())
+	requireNoErrorFromChannel(t, waiterDone)
 }
 
 func TestStorageLock_ReleaseReturnsErrorWhenLockAlreadyReleased(t *testing.T) {
@@ -585,6 +647,68 @@ func TestStorageLocker_ConcurrentWaitersRemainExclusive(t *testing.T) {
 	}
 }
 
+func TestStorageLocker_ObtainRecoversOwnershipAfterDroppedReply(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	locker, _ := setupTestLocker(t, false)
+	lockKey := redis_utils.GetLockKey(recordKey("lock-dropped-reply-eof"))
+
+	var replayed atomic.Bool
+	var successfulObtains atomic.Int32
+	var mu sync.Mutex
+	var obtainedTokens []string
+
+	recordObtain := func(args []any) {
+		successfulObtains.Add(1)
+		if len(args) > 4 {
+			if tok, ok := args[4].(string); ok {
+				mu.Lock()
+				obtainedTokens = append(obtainedTokens, tok)
+				mu.Unlock()
+			}
+		}
+	}
+
+	locker.redisClient.AddHook(commandHook{
+		single: func(ctx context.Context, cmd goredis.Cmder, next goredis.ProcessHook) error {
+			name := cmd.Name()
+			if (name == "evalsha" || name == "eval") && len(cmd.Args()) > 4 {
+				if key, ok := cmd.Args()[3].(string); ok && strings.HasSuffix(key, lockKey) {
+					err := next(ctx, cmd)
+					if err != nil {
+						return err
+					}
+					recordObtain(cmd.Args())
+					if replayed.CompareAndSwap(false, true) {
+						replayErr := next(ctx, cmd)
+						if replayErr == nil {
+							recordObtain(cmd.Args())
+						}
+
+						return replayErr
+					}
+
+					return nil
+				}
+			}
+
+			return next(ctx, cmd)
+		},
+	})
+
+	lock, err := locker.Obtain(ctx, lockKey, testLockTimeout)
+	require.NoError(t, err)
+	require.True(t, replayed.Load())
+	require.NotEmpty(t, lock.Token())
+	require.Equal(t, int32(2), successfulObtains.Load())
+	mu.Lock()
+	require.Equal(t, []string{lock.Token(), lock.Token()}, obtainedTokens)
+	mu.Unlock()
+	require.NoError(t, lock.Release(context.WithoutCancel(ctx)))
+	require.False(t, lockHeld(t, locker, lockKey))
+}
+
 func TestLockNotificationRetryDelayStaysWithinConfiguredRange(t *testing.T) {
 	t.Parallel()
 
@@ -690,10 +814,7 @@ func newScriptedStorageLockerWithDelay(client lockObtainer, delay func() time.Du
 
 func newScriptedStorageLockerWithManager(client lockObtainer, subManager *subscriptionManager, delay func() time.Duration) *storageLocker {
 	return &storageLocker{
-		client: client,
-		option: &redislock.Options{
-			RetryStrategy: redislock.NoRetry(),
-		},
+		client:                 client,
 		subManager:             subManager,
 		notificationRetryDelay: delay,
 	}
