@@ -3,12 +3,16 @@
 package handler
 
 import (
+	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	rpc "github.com/e2b-dev/infra/packages/envd/internal/services/spec/process"
 )
 
 // TestReapByPidfd_EmitsEndWhenPidfdOpenFails guards against orphaning a
@@ -64,4 +68,61 @@ func TestBeginReaping_ArmsDeadlineForChainedUpgrade(t *testing.T) {
 		"a re-adopted handler with a timeout must report a deadline once reaping begins")
 	d, _ := h.Deadline()
 	assert.WithinDuration(t, time.Now().Add(time.Hour), d, time.Minute)
+}
+
+// TestPumpClosesInheritedFileOnEOF is the fresh-start contract for a
+// re-adopted stream: the reader goroutine closes its own read end when the
+// write end is gone. Leaving it open keeps the inherited fd in envd until
+// the os.File finalizer runs.
+func TestPumpClosesInheritedFileOnEOF(t *testing.T) {
+	t.Parallel()
+
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = r.Close()
+		_ = w.Close()
+	})
+	require.NoError(t, w.Close())
+
+	var n atomic.Int64
+	h := &Handler{}
+	h.pump(r, 32, &n, func(b []byte) *rpc.ProcessEvent_DataEvent {
+		return &rpc.ProcessEvent_DataEvent{Output: &rpc.ProcessEvent_DataEvent_Stdout{Stdout: b}}
+	})
+
+	_, err = r.Stat()
+	require.Error(t, err, "pump left the inherited read end open after EOF")
+}
+
+// TestReapReadoptedClosesStdin closes the write end the fresh-start Wait
+// path releases in closeStdinPipe. The reaper must do that before it
+// publishes the terminal event, so a client that observes the exit cannot
+// still be holding envd's copy of the pipe.
+func TestReapReadoptedClosesStdin(t *testing.T) {
+	t.Parallel()
+
+	logger := zerolog.Nop()
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = r.Close()
+		_ = w.Close()
+	})
+
+	h := Readopt(ReadoptArgs{Pid: 0x7FFFFFFF, Stdin: w}, &logger)
+	endCh, cancel := h.EndEvent.Fork()
+	defer cancel()
+
+	h.BeginReaping()
+
+	select {
+	case _, ok := <-endCh:
+		require.True(t, ok, "EndEvent channel closed without a terminal event")
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "no EndEvent for a re-adopted process that cannot exist")
+	}
+
+	_, err = w.Stat()
+	require.Error(t, err, "reaper left the inherited stdin open after the process ended")
 }

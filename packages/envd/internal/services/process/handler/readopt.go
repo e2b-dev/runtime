@@ -158,6 +158,12 @@ func (p *Handler) BeginReaping() {
 // pump mirrors the New() reader loops: read a chunk, account it, and fan it out
 // to subscribers (dropped if none — same semantics as the live path).
 func (p *Handler) pump(r io.Reader, chunk int, counter *atomic.Int64, mk func([]byte) *rpc.ProcessEvent_DataEvent) {
+	// Fresh-start readers close their own pipe ends. These files were inherited
+	// across execve, so this reader is the owner.
+	if f, ok := r.(*os.File); ok {
+		defer f.Close()
+	}
+
 	buf := make([]byte, chunk)
 	for {
 		n, readErr := r.Read(buf)
@@ -183,6 +189,10 @@ func (p *Handler) pump(r io.Reader, chunk int, counter *atomic.Int64, mk func([]
 // event mirrors Wait's ordering.
 func (p *Handler) reapReadopted() {
 	end := p.waitReadopted()
+
+	// Wait closes the stdin write end before it publishes the exit. The read
+	// ends are closed by pump when those streams finish.
+	p.closeStdinPipe()
 
 	p.EndEvent.Source <- rpc.ProcessEvent_End{End: end}
 	// Retain the terminal event synchronously — before closing the source — so a
