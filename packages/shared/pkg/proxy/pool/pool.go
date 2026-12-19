@@ -39,6 +39,42 @@ func WithTransportWrap(w TransportWrap) Option {
 	}
 }
 
+// WithOutcomeRecorder makes the pool report each request's terminal outcome to r.
+func WithOutcomeRecorder(r OutcomeRecorder) Option {
+	return func(p *ProxyPool) {
+		p.onOutcome = r
+	}
+}
+
+// RequestOutcome names how a proxied request ended. It is reported through the
+// OnOutcome callback so each service can count it on its own meter. The shared
+// proxy stays telemetry-agnostic: it only classifies, the caller counts.
+type RequestOutcome string
+
+const (
+	// OutcomeOK: the upstream answered and the response was forwarded.
+	OutcomeOK RequestOutcome = "ok"
+	// OutcomeRoutingFailed: the request could not be routed to a destination
+	// (no destination resolved, or an input the proxy rejected). Answered 4xx/500.
+	OutcomeRoutingFailed RequestOutcome = "routing_failed"
+	// OutcomeUpstreamUnreachable: the destination resolved but the proxy could
+	// not reach it (dial/transport failure, or a closed sandbox port). Answered 502.
+	OutcomeUpstreamUnreachable RequestOutcome = "upstream_unreachable"
+	// OutcomeClientClosed: the client went away before the proxy answered
+	// (context cancelled, connection reset, EOF). Nobody is left to read a page.
+	OutcomeClientClosed RequestOutcome = "client_closed"
+	// OutcomeSandboxNotFound: no sandbox matched the request.
+	OutcomeSandboxNotFound RequestOutcome = "sandbox_not_found"
+	// OutcomeTooManyConnections: the per-sandbox connection limit shed the request.
+	OutcomeTooManyConnections RequestOutcome = "too_many_connections"
+)
+
+// OutcomeRecorder is the callback the proxy calls once per request with its
+// terminal outcome and the destination node it was routed to (empty when no
+// destination was resolved or the embedder has no node identity). Nil is valid
+// and means "do not record".
+type OutcomeRecorder func(ctx context.Context, outcome RequestOutcome, node string)
+
 type ProxyPool struct {
 	clients               atomic.Int64
 	pool                  *smap.Map[*ProxyClient]
@@ -49,6 +85,7 @@ type ProxyPool struct {
 	currentConnsCounter   atomic.Int64
 	disableKeepAlives     bool
 	transportWrap         TransportWrap
+	onOutcome             OutcomeRecorder
 }
 
 func New(maxClientConns int, maxConnectionAttempts int, idleTimeout time.Duration, disableKeepAlives bool, opts ...Option) *ProxyPool {
@@ -64,6 +101,15 @@ func New(maxClientConns int, maxConnectionAttempts int, idleTimeout time.Duratio
 	}
 
 	return p
+}
+
+// RecordOutcome reports a request outcome (with the destination node, which may
+// be empty) through the configured recorder, if any. Safe to call with a nil
+// recorder.
+func (p *ProxyPool) RecordOutcome(ctx context.Context, outcome RequestOutcome, node string) {
+	if p.onOutcome != nil {
+		p.onOutcome(ctx, outcome, node)
+	}
 }
 
 // NewOwner opens an admission lifetime.
@@ -128,6 +174,7 @@ func (p *ProxyPool) newClient(ctx context.Context, d *Destination, owner *Owner)
 		d.InsecureSkipTLSVerify,
 		d.ConnectionKey,
 		p.transportWrap,
+		p.onOutcome,
 	)
 }
 
