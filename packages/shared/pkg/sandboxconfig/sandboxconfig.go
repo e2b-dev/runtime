@@ -69,6 +69,10 @@ type SandboxVolumeMountConfig struct {
 	Type string `json:"type"`
 	Name string `json:"name"`
 	Path string `json:"path"`
+	// Deny lists the paths, relative to the volume root, the mount does not
+	// expose. It is stored so a resumed sandbox mounts the volume with the
+	// same restrictions.
+	Deny []string `json:"deny,omitempty"`
 }
 
 type SandboxAutoResumePolicy string

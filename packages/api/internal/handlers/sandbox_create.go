@@ -49,6 +49,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	sharedUtils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
+	"github.com/e2b-dev/infra/packages/shared/pkg/volumefilter"
 )
 
 const (
@@ -842,6 +843,11 @@ func convertAPIVolumesToOrchestratorVolumes(ctx context.Context, sqlClient *sqlc
 
 	usedPaths := make(map[string]struct{})
 
+	// The NFS proxy serves a volume by name, so every mount of one volume
+	// must carry the same deny list.
+	denyByName := make(map[string][]string)
+	denyBytes := 0
+
 	for index, v := range volumeMounts {
 		actualVolume, ok := dbVolumesMap[v.Name]
 		if !ok {
@@ -863,11 +869,35 @@ func convertAPIVolumesToOrchestratorVolumes(ctx context.Context, sqlClient *sqlc
 		}
 		usedPaths[v.Path] = struct{}{}
 
+		deny := sharedUtils.DerefOrDefault(v.Deny, nil)
+		if err := volumefilter.Validate(deny); err != nil {
+			invalidVolumeMounts = append(invalidVolumeMounts, InvalidMount{Index: index, Reason: fmt.Sprintf("invalid deny list: %s", err)})
+
+			continue
+		}
+
+		for _, entry := range deny {
+			denyBytes += len(entry)
+		}
+		if denyBytes > volumefilter.MaxBytesPerSandbox {
+			invalidVolumeMounts = append(invalidVolumeMounts, InvalidMount{Index: index, Reason: fmt.Sprintf("deny lists of all mounts exceed %d bytes", volumefilter.MaxBytesPerSandbox)})
+
+			continue
+		}
+
+		if prev, ok := denyByName[v.Name]; ok && !slices.Equal(prev, deny) {
+			invalidVolumeMounts = append(invalidVolumeMounts, InvalidMount{Index: index, Reason: fmt.Sprintf("volume '%s' is mounted more than once with different deny lists", v.Name)})
+
+			continue
+		}
+		denyByName[v.Name] = deny
+
 		results = append(results, &orchestrator.SandboxVolumeMount{
 			Id:   actualVolume.ID.String(),
 			Path: v.Path,
 			Type: actualVolume.VolumeType,
 			Name: actualVolume.Name,
+			Deny: deny,
 		})
 	}
 
