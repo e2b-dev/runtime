@@ -218,6 +218,7 @@ this order; the last applies at any size:
 | NBD devices | `NBDS_MAX`, 64 | a create waits for a device, then fails ([Everyday commands](#everyday-commands)) | `NBDS_MAX` in `.env`, before the module loads |
 | Network slots kept ready | 132 | creating more than about 130 sandboxes within seconds of killing as many slows down | `NETWORK_REUSED_SLOTS_POOL_SIZE` in `.env`; unset, it follows `MAX_SANDBOXES_PER_NODE` |
 | Sandboxes on the node | 200 | the create is retried for 70 seconds, then `503: Failed to place sandbox: not enough capacity` | `MAX_SANDBOXES_PER_NODE` in `.env` |
+| ClickHouse memory | 2 GiB, of which its queries get 80% | the query fails with `Code: 241` and `(total) memory limit exceeded`; ClickHouse keeps running | `CLICKHOUSE_MEM_LIMIT` in `.env`, for example `8g`; `0` removes the limit |
 | Sandboxes starting at once | 3 | the creates past three are retried until one of the three finishes, for up to 70 seconds, then the same 503 | `MAX_STARTING_INSTANCES_PER_NODE` in `.env` |
 
 The JavaScript SDK stops waiting after 60 seconds by default

@@ -5,13 +5,13 @@
 # variable. Without it Compose renders a blank image name or a blank kernel
 # version and only warns, and the operator meets either a confusing "neither
 # an image nor a build context" error or a fetch-artifacts failure after the
-# host has already been mutated. The twelve knobs that are genuinely optional
+# host has already been mutated. The thirteen knobs that are genuinely optional
 # and are absent from .env (TEAM_API_KEY, ADMIN_TOKEN,
 # SANDBOX_ACCESS_TOKEN_HASH_SEED, E2B_DASHBOARD_HOST,
 # E2B_OTEL_COLLECTOR_GRPC_ENDPOINT, MAX_SANDBOXES_PER_NODE,
 # MAX_STARTING_INSTANCES_PER_NODE and NETWORK_REUSED_SLOTS_POOL_SIZE only as
 # commented lines) keep the ${VAR:-...} form: HUGEPAGES, NBDS_MAX,
-# PF_MIN_FREE_GIB, FORCE_REBUILD, E2B_DASHBOARD_HOST,
+# PF_MIN_FREE_GIB, FORCE_REBUILD, CLICKHOUSE_MEM_LIMIT, E2B_DASHBOARD_HOST,
 # E2B_OTEL_COLLECTOR_GRPC_ENDPOINT and the three node limits carry a working
 # default (the endpoint an empty one, which exports no telemetry, and the
 # limits one that keeps the orchestrator's own), while TEAM_API_KEY,
@@ -77,6 +77,9 @@ services:
     logging: *logging
     image: clickhouse/clickhouse-server:25.8.30.16
     restart: unless-stopped
+    # ClickHouse caps itself at 80% of the memory it sees: without a limit, that
+    # is the whole host. 0 removes the limit.
+    mem_limit: ${CLICKHOUSE_MEM_LIMIT:-2G}
     environment:
       # No CLICKHOUSE_DB: for it the image first runs a loopback-only server to
       # create the database, which a probe cannot tell from the real server,
