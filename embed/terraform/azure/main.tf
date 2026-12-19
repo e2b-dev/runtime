@@ -72,8 +72,10 @@ locals {
     dashboard_host                 = azurerm_public_ip.this.ip_address
     # The built-in collector listens on 127.0.0.1:4317, so turning it on
     # points the services there unless an endpoint of the operator's own wins.
-    otel_endpoint    = var.otel_collector_grpc_endpoint != "" ? var.otel_collector_grpc_endpoint : (var.otel_collector ? "127.0.0.1:4317" : "")
-    compose_profiles = var.otel_collector ? "otel" : ""
+    otel_endpoint            = var.otel_collector_grpc_endpoint != "" ? var.otel_collector_grpc_endpoint : (var.otel_collector ? "127.0.0.1:4317" : "")
+    compose_profiles         = var.otel_collector ? "otel" : ""
+    azure_files_nfs_source   = var.enable_azure_files_volumes ? "${azurerm_storage_account.volumes[0].primary_file_host}:/${azurerm_storage_account.volumes[0].name}/${azurerm_storage_share.volumes[0].name}" : ""
+    volume_token_signing_key = var.enable_azure_files_volumes ? random_bytes.volume_token_signing_key[0].base64 : ""
   })
 }
 

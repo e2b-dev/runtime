@@ -1660,3 +1660,27 @@ render_azure_template() {
            --command-id RunShellScript --scripts 'tail -n 1 /var/log/cloud-init-output.log') \
        "$BATS_TEST_TMPDIR/run-command"
 }
+
+# Optional Azure Files NFS 4.1 persistent volumes default to off so existing
+# installs keep their exact footprint. When enabled, access is locked to the
+# module's dedicated subnet over the Microsoft.Storage service endpoint, and
+# startup.sh.tftpl writes compose.override.yaml mode 0600 rather than mutating
+# the shared .env block.
+@test "azure: optional Azure Files persistent volumes are disabled by default and subnet-restricted" {
+  local var
+  for var in enable_azure_files_volumes azure_files_quota_gb; do
+    grep -qx "variable \"$var\" {" variables.tf || { echo "variables.tf has no $var"; return 1; }
+    grep -qF "| \`$var\` |" README.md || { echo "the README's variables table has no $var"; return 1; }
+  done
+  tr -s ' ' < variables.tf | grep -qF 'default = false'
+  tr -s ' ' < network.tf | grep -qF 'service_endpoints = ["Microsoft.Storage"]'
+  squeezed="$(tr -s ' ' < volumes.tf)"
+  local setting
+  for setting in 'account_kind = "FileStorage"' 'account_tier = "Premium"' \
+                 'enabled_protocol = "NFS"' 'default_action = "Deny"' \
+                 'virtual_network_subnet_ids = [azurerm_subnet.this.id]'; do
+    grep -qF "$setting" <<<"$squeezed" || { echo "volumes.tf has no $setting"; return 1; }
+  done
+  grep -qF 'PERSISTENT_VOLUME_MOUNTS: "azurefiles:/mnt/azurefiles-e2b"' startup.sh.tftpl
+  grep -qF 'chmod 0600 /opt/e2b/compose.override.yaml' startup.sh.tftpl
+}
