@@ -39,4 +39,4 @@ JOIN public.env_builds eb ON eb.id = eba.build_id
 WHERE eba.env_id = sqlc.arg(template_id)::text
   AND eba.tag = sqlc.arg(tag)::text
   AND eba.created_at IS NOT NULL
-ORDER BY eba.created_at DESC;
+ORDER BY eba.created_at DESC, eba.build_id DESC;

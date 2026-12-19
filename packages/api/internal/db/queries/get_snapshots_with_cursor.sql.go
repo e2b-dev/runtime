@@ -44,7 +44,7 @@ JOIN LATERAL (
         eba.env_id = s.env_id
         AND eba.tag = 'default'
         AND eb.status_group = 'ready'
-    ORDER BY eba.created_at DESC
+    ORDER BY eba.created_at DESC, eba.build_id DESC
     LIMIT 1
 ) eb ON TRUE
 WHERE
@@ -174,7 +174,7 @@ JOIN LATERAL (
         eba.env_id = s.env_id
         AND eba.tag = 'default'
         AND eb.status_group = 'ready'
-    ORDER BY eba.created_at DESC
+    ORDER BY eba.created_at DESC, eba.build_id DESC
     LIMIT 1
 ) eb ON TRUE
 WHERE
@@ -307,7 +307,7 @@ JOIN LATERAL (
         eba.env_id = s.env_id
         AND eba.tag = 'default'
         AND eb.status_group = 'ready'
-    ORDER BY eba.created_at DESC
+    ORDER BY eba.created_at DESC, eba.build_id DESC
     LIMIT 1
 ) eb ON TRUE
 WHERE
@@ -438,7 +438,7 @@ JOIN LATERAL (
         eba.env_id = s.env_id
         AND eba.tag = 'default'
         AND eb.status_group = 'ready'
-    ORDER BY eba.created_at DESC
+    ORDER BY eba.created_at DESC, eba.build_id DESC
     LIMIT 1
 ) eb ON TRUE
 WHERE

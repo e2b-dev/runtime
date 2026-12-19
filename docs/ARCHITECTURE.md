@@ -1501,11 +1501,18 @@ sequenceDiagram
   `snapshot_filesystem_only_unsupported_node`, the placement feature floor
   `filesystem-only-checkpoint`; a checkpoint cannot move to another node, so the options are a
   full snapshot or a pause and resume). The request is never downgraded to a memory snapshot.
-  The snapshot row records the kind only once the build is ready, and the pause and fork paths
-  keep the same rule, so a refused or failed request leaves the previous build resumed as what
-  it is. Each snapshot build also records its own kind (`env_builds.filesystem_only`) when it is
-  created. A sandbox created from a snapshot template reads that, because the source's row
-  follows its later snapshots, and placement holds such a cold boot to the
+  Pause, snapshot and fork publish the sandbox's resume settings and the captured kind in
+  the same database statement that marks the build ready. The API first locks the source
+  template in the same transaction as publication. If an admin restore commits while the
+  capture waits, publication sees the newer assignment and keeps the restored kind and
+  settings. Publication, resume and sandbox listings break assignment time ties by choosing
+  the higher build ID. If the commit reply is lost, the API checks that build on the primary
+  before retrying. It invalidates the cached resume point even if it cannot confirm the commit.
+  During capture and after a node refusal or failure, resume still sees the previous ready
+  build with its own settings.
+  Each snapshot build also records its own kind (`env_builds.filesystem_only`). A sandbox
+  created from a snapshot template reads that, because the source's row follows its later
+  snapshots, and placement holds such a cold boot to the
   `fs-only-resume-cpu-model` CPU model as it does a filesystem-only resume.
 - **Explicit filesystem-only resume**: `memory: false` on resume/connect demands a cold boot
   (`RebootSandbox`) even when the snapshot includes memory, as a self-serve rescue when the

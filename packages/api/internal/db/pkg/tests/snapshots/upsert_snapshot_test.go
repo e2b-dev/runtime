@@ -15,6 +15,22 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 )
 
+func finishSnapshotBuild(t *testing.T, db *testutils.Database, row queries.UpsertSnapshotRow, params queries.UpsertSnapshotParams) {
+	t.Helper()
+
+	require.NoError(t, db.SqlcClient.PublishSnapshotBuild(t.Context(), queries.FinishSnapshotBuildParams{
+		BuildID:             row.BuildID,
+		SandboxID:           params.SandboxID,
+		Metadata:            params.Metadata,
+		StartedAt:           params.StartedAt,
+		AllowInternetAccess: params.AllowInternetAccess,
+		OriginNodeID:        params.OriginNodeID,
+		AutoPause:           params.AutoPause,
+		Config:              params.Config,
+		FilesystemOnly:      params.BuildFilesystemOnly,
+	}))
+}
+
 func TestUpsertSnapshot_NewSnapshot(t *testing.T) {
 	t.Parallel()
 	// Setup test database with migrations
@@ -152,6 +168,7 @@ func TestUpsertSnapshot_ExistingSnapshot(t *testing.T) {
 	// Create the initial snapshot
 	initialResult, err := client.SqlcClient.UpsertSnapshot(ctx, initialParams)
 	require.NoError(t, err, "Failed to create initial snapshot")
+	finishSnapshotBuild(t, client, initialResult, initialParams)
 	initialBuildID := initialResult.BuildID
 	initialTemplateID := initialResult.TemplateID
 
@@ -211,34 +228,29 @@ func TestUpsertSnapshot_ExistingSnapshot(t *testing.T) {
 	updatedResult, err := client.SqlcClient.UpsertSnapshot(ctx, updatedParams)
 	require.NoError(t, err, "Failed to update existing snapshot")
 
-	// Verify the key behavior of upserting an existing snapshot:
-	// 1. TemplateID should remain the same (from the first insert)
 	assert.Equal(t, initialTemplateID, updatedResult.TemplateID,
 		"TemplateID should remain the same as the initial snapshot when upserting")
 
-	// 2. BuildID should be different (a new build is created each time)
 	assert.NotEqual(t, initialBuildID, updatedResult.BuildID,
 		"BuildID should be different - a new build is created on each upsert")
 
-	// 3. The new BuildID should be valid
 	assert.NotEqual(t, uuid.Nil, updatedResult.BuildID,
 		"New BuildID should not be nil")
 
-	// 4. Verify metadata was updated correctly
+	assert.Equal(t, initialStoredMetadata, testutils.GetSnapshotMetadata(t, ctx, client, sandboxID))
+	finishSnapshotBuild(t, client, updatedResult, updatedParams)
 	updatedStoredMetadata := testutils.GetSnapshotMetadata(t, ctx, client, sandboxID)
 	assert.Equal(t, updatedParams.Metadata, updatedStoredMetadata, "Updated metadata should match")
 	assert.Equal(t, "updated_value", updatedStoredMetadata["key"], "Updated metadata key should have new value")
 	assert.Equal(t, "new_value", updatedStoredMetadata["new_key"], "New metadata key should be present")
 	assert.NotEqual(t, initialStoredMetadata, updatedStoredMetadata, "Updated metadata should be different from initial")
 
-	// 5. Verify the second build and its assignment were created
 	assert.True(t, testutils.GetEnvBuildByID(t, ctx, client, updatedResult.BuildID), "Second build should exist")
 	secondAssignment := testutils.GetBuildAssignmentByBuildID(t, ctx, client, updatedResult.BuildID)
 	require.NotNil(t, secondAssignment, "Second build assignment should exist")
 	assert.Equal(t, initialTemplateID, secondAssignment.EnvID, "Second assignment env_id should match original template")
 	assert.Equal(t, "default", secondAssignment.Tag, "Second assignment tag should be 'default'")
 
-	// 6. Verify we now have 2 build assignments for the same env_id
 	allAssignments := testutils.GetBuildAssignments(t, ctx, client, initialTemplateID)
 	assert.GreaterOrEqual(t, len(allAssignments), 2, "Should have at least 2 build assignments after second upsert")
 
@@ -276,7 +288,8 @@ func TestUpsertSnapshot_ExistingSnapshot(t *testing.T) {
 	assert.NotEqual(t, initialBuildID, thirdResult.BuildID,
 		"BuildID should be different from the first upsert")
 
-	// Verify metadata was updated again
+	assert.Equal(t, updatedStoredMetadata, testutils.GetSnapshotMetadata(t, ctx, client, sandboxID))
+	finishSnapshotBuild(t, client, thirdResult, thirdParams)
 	thirdStoredMetadata := testutils.GetSnapshotMetadata(t, ctx, client, sandboxID)
 	assert.Equal(t, thirdParams.Metadata, thirdStoredMetadata, "Third metadata should match")
 	assert.Equal(t, "third_value", thirdStoredMetadata["key"], "Third metadata key should have latest value")
