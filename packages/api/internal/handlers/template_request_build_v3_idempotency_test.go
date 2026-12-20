@@ -41,6 +41,7 @@ const v3TemplatesAdminToken = "v3-templates-admin-token"
 
 type v3TemplatesIdempotencyOptions struct {
 	routeDisabled bool
+	defaultMaxCPU *int
 	// injectTeam skips credential checks and serves every request as one team
 	// whose limits the test can change; otherwise API keys and admin tokens
 	// are checked by the production authenticators.
@@ -64,8 +65,16 @@ func newV3TemplatesIdempotency(t *testing.T, opts v3TemplatesIdempotencyOptions)
 		cacheRedis = redisutils.SetupInstance(t)
 	}
 	source := ldtestdata.DataSource()
+	if opts.defaultMaxCPU != nil {
+		source.Update(source.Flag(featureflags.ResizableTemplatesFlag.Key()).ValueForAll(ldvalue.Bool(true)))
+		source.Update(source.Flag(featureflags.ResizableTemplateDefaultMaxCpuFlag.Key()).ValueForAll(ldvalue.Int(*opts.defaultMaxCPU)))
+	}
 	if !opts.routeDisabled {
-		source.Update(source.Flag(featureflags.APIIdempotencyRoutes.Key()).ValueForAll(ldvalue.CopyArbitraryValue(map[string]bool{"POST /v3/templates": true})))
+		source.Update(source.Flag(featureflags.APIIdempotencyRoutes.Key()).ValueForAll(ldvalue.CopyArbitraryValue(map[string]bool{
+			"POST /v3/templates":                    true,
+			buildStartV2Route:                       true,
+			"POST /unstable/admin/templates/builds": true,
+		})))
 	}
 	flags, err := featureflags.NewClientWithDatasource(source)
 	require.NoError(t, err)

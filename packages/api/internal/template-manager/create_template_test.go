@@ -16,7 +16,7 @@ import (
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 )
 
-func TestSetTemplateSource_FromTemplateUsesResolvedBuild(t *testing.T) {
+func TestApplyBuildSource_FromTemplateUsesResolvedBuild(t *testing.T) {
 	t.Parallel()
 
 	db := testutils.SetupDatabase(t)
@@ -44,7 +44,7 @@ func TestSetTemplateSource_FromTemplateUsesResolvedBuild(t *testing.T) {
 	fromTemplate := id.WithTag(id.WithNamespace(teamSlug, "base-template"), "v1")
 	template := &templatemanagergrpc.TemplateConfig{}
 
-	err := setTemplateSource(ctx, tm, teamID, teamSlug, template, nil, &fromTemplate)
+	err := applyBuildSource(ctx, tm, teamID, teamSlug, template, TemplateParentSource{Alias: fromTemplate})
 	require.NoError(t, err)
 
 	require.NotNil(t, template.GetFromTemplate())
@@ -52,7 +52,7 @@ func TestSetTemplateSource_FromTemplateUsesResolvedBuild(t *testing.T) {
 	assert.Equal(t, buildID.String(), template.GetFromTemplate().GetBuildID())
 }
 
-func TestSetTemplateSource_FromTemplateMissingBuildReturnsNotFound(t *testing.T) {
+func TestApplyBuildSource_FromTemplateMissingBuildReturnsNotFound(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -131,7 +131,7 @@ func TestSetTemplateSource_FromTemplateMissingBuildReturnsNotFound(t *testing.T)
 			fromTemplate := id.WithTag(id.WithNamespace(ownerTeamSlug, "base-template-missing"), "v2")
 			template := &templatemanagergrpc.TemplateConfig{}
 
-			err := setTemplateSource(ctx, tm, requesterTeamID, requesterTeamSlug, template, nil, &fromTemplate)
+			err := applyBuildSource(ctx, tm, requesterTeamID, requesterTeamSlug, template, TemplateParentSource{Alias: fromTemplate})
 			require.Error(t, err)
 
 			var fromTemplateErr *FromTemplateError
@@ -155,22 +155,91 @@ func setTemplatePublic(t *testing.T, db *testutils.Database, templateID string, 
 	require.NoError(t, err)
 }
 
-func TestSetTemplateSource_WithoutSourceIsRejected(t *testing.T) {
+func TestApplyBuildSource_OCICannotSelectManagedImages(t *testing.T) {
 	t.Parallel()
 
-	// The V1 path sent an empty fromImage and let the builder find the base itself.
-	emptyImage := ""
-	emptyTemplate := ""
+	tagged := "test-disk:" + uuid.NewString()
+	for _, image := range []string{tagged, "e2b://" + tagged} {
+		template := &templatemanagergrpc.TemplateConfig{}
+		require.NoError(t, applyBuildSource(t.Context(), nil, uuid.Nil, "team", template, OCIImageSource{Image: image}))
+		require.Equal(t, image, template.GetFromImage())
+		require.Empty(t, template.GetManagedImage())
+	}
+}
+
+func TestApplyBuildSource_ManagedImageConstraints(t *testing.T) {
+	t.Parallel()
+
+	revision := uuid.New()
+	outputID := uuid.New()
+
+	t.Run("sets managed image without recipe fields", func(t *testing.T) {
+		t.Parallel()
+		template := &templatemanagergrpc.TemplateConfig{BuildID: outputID.String()}
+		require.NoError(t, applyBuildSource(t.Context(), nil, uuid.Nil, "team", template, ManagedImageSource{Name: "test-disk", Revision: revision}))
+		assert.Equal(t, "e2b://test-disk:"+revision.String(), template.GetManagedImage())
+		assert.Empty(t, template.GetFromImage())
+		assert.Nil(t, template.GetFromTemplate())
+		assert.Empty(t, template.GetSteps())
+		assert.Empty(t, template.GetStartCommand())
+		assert.Empty(t, template.GetReadyCommand())
+		assert.Nil(t, template.GetFromImageRegistry())
+	})
+
+	t.Run("rejects invalid and resizable inputs", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name     string
+			template *templatemanagergrpc.TemplateConfig
+			source   ManagedImageSource
+		}{
+			{
+				name:     "empty source name",
+				template: &templatemanagergrpc.TemplateConfig{BuildID: outputID.String()},
+				source:   ManagedImageSource{Revision: revision},
+			},
+			{
+				name:     "nil revision",
+				template: &templatemanagergrpc.TemplateConfig{BuildID: outputID.String()},
+				source:   ManagedImageSource{Name: "test-disk"},
+			},
+			{
+				name:     "revision matches output build ID",
+				template: &templatemanagergrpc.TemplateConfig{BuildID: revision.String()},
+				source:   ManagedImageSource{Name: "test-disk", Revision: revision},
+			},
+			{
+				name:     "max vcpu set",
+				template: &templatemanagergrpc.TemplateConfig{BuildID: outputID.String(), MaxVCpuCount: new(int32(4))},
+				source:   ManagedImageSource{Name: "test-disk", Revision: revision},
+			},
+			{
+				name:     "max memory set",
+				template: &templatemanagergrpc.TemplateConfig{BuildID: outputID.String(), MaxMemoryMB: new(int32(4096))},
+				source:   ManagedImageSource{Name: "test-disk", Revision: revision},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				require.Error(t, applyBuildSource(t.Context(), nil, uuid.Nil, "team", tc.template, tc.source))
+				assert.Nil(t, tc.template.GetSource())
+			})
+		}
+	})
+}
+
+func TestApplyBuildSource_WithoutSourceIsRejected(t *testing.T) {
+	t.Parallel()
 
 	tests := []struct {
-		name         string
-		fromImage    *string
-		fromTemplate *string
+		name   string
+		source BuildSource
 	}{
-		{name: "neither source"},
-		{name: "empty fromImage", fromImage: &emptyImage},
-		{name: "empty fromTemplate", fromTemplate: &emptyTemplate},
-		{name: "both empty", fromImage: &emptyImage, fromTemplate: &emptyTemplate},
+		{name: "nil source", source: nil},
+		{name: "empty OCI image", source: OCIImageSource{}},
+		{name: "empty parent template", source: TemplateParentSource{}},
 	}
 
 	for _, tt := range tests {
@@ -178,7 +247,7 @@ func TestSetTemplateSource_WithoutSourceIsRejected(t *testing.T) {
 			t.Parallel()
 
 			template := &templatemanagergrpc.TemplateConfig{}
-			err := setTemplateSource(t.Context(), nil, uuid.Nil, "team", template, tt.fromImage, tt.fromTemplate)
+			err := applyBuildSource(t.Context(), nil, uuid.Nil, "team", template, tt.source)
 
 			require.EqualError(t, err, "must specify either fromImage or fromTemplate")
 			assert.Nil(t, template.GetSource())

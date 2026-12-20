@@ -117,6 +117,7 @@ type APIStore struct {
 	teamSandboxCounter                 teamRunningSandboxCounter
 	sandboxLifecycles                  sandboxLifecycleReader
 	templateManager                    *template_manager.TemplateManager
+	ManagedImageSources                []string
 	sqlcDB                             *sqlcdb.Client
 	sqlcReadDB                         *sqlcdb.Client
 	authDB                             *authdb.Client

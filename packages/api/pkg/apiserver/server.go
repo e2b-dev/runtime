@@ -121,6 +121,8 @@ type Options struct {
 	// after the api's gRPC listeners stopped taking requests, nil for
 	// nothing. An error fails the start.
 	Runtime func(ctx context.Context, rt Runtime) (func(context.Context) error, error)
+	// ManagedImageSources lists builder sources available to admin builds. Empty disables all.
+	ManagedImageSources []string
 	// EnrichSandboxEgress can replace the egress and IAM sent at sandbox start.
 	// Network updates use only the resulting egress.
 	EnrichSandboxEgress func(ctx context.Context, sbx *SandboxEgress)
@@ -558,6 +560,7 @@ func run(opts Options) int {
 	//  (use the outer context rather than the signal handling
 	//   context so it doesn't exit first.)
 	apiStore := handlers.NewAPIStore(ctx, tel, redisClient, featureFlags, config, tlsConfig.hops, opts.EnrichSandboxEgress)
+	apiStore.ManagedImageSources = opts.ManagedImageSources
 	cleanupFns = append(cleanupFns, apiStore.Close)
 
 	apiStore.SetAPIKeyEventProducer(opts.APIKeyEventProducer)

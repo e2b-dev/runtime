@@ -12,14 +12,28 @@ import (
 	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	"github.com/e2b-dev/infra/packages/api/internal/template"
+	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
+	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/templates"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
+
+type teamTemplateRegistration struct {
+	Name          string
+	Tags          []string
+	CpuCount      *int32
+	MaxCpuCount   *int32
+	MemoryMB      *int32
+	MaxMemoryMB   *int32
+	MinFreeDiskMb *int32
+	FixedSize     bool
+	RequireLocal  bool
+}
 
 // PostV3Templates triggers a new template build
 func (a *APIStore) PostV3Templates(c *gin.Context, _ api.PostV3TemplatesParams) {
@@ -73,18 +87,47 @@ func requestTemplateBuild(ctx context.Context, c *gin.Context, a *APIStore, body
 		return nil, &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Name is required", Retryable: apierrors.NoRetry}
 	}
 
-	identifier, tag, err := id.ParseName(input)
+	registered, identifier, apiErr := a.registerTeamTemplate(ctx, team, teamTemplateRegistration{
+		Name:          input,
+		Tags:          utils.DerefOrDefault(body.Tags, nil),
+		CpuCount:      body.CpuCount,
+		MaxCpuCount:   body.MaxCpuCount,
+		MemoryMB:      body.MemoryMB,
+		MaxMemoryMB:   body.MaxMemoryMB,
+		MinFreeDiskMb: body.MinFreeDiskMb,
+	})
+	if apiErr != nil {
+		return nil, apiErr
+	}
+
+	posthogCtx, span := tracer.Start(ctx, "posthog-analytics")
+	defer span.End()
+	properties := a.posthog.GetPackageToPosthogProperties(&c.Request.Header)
+	a.posthog.IdentifyAnalyticsTeam(posthogCtx, team.ID.String(), team.Name)
+	a.posthog.CreateAnalyticsTeamEvent(posthogCtx, team.ID.String(), "submitted environment build request", properties.
+		Set("environment", registered.TemplateID).
+		Set("build_id", registered.BuildID).
+		Set("alias", identifier).
+		Set("tags", registered.Tags),
+	)
+	span.End()
+
+	return templateRequestResponseV3(registered), nil
+}
+
+func (a *APIStore) registerTeamTemplate(ctx context.Context, team *authtypes.Team, req teamTemplateRegistration) (*template.RegisterBuildResponse, string, *api.APIError) {
+	identifier, tag, err := id.ParseName(req.Name)
 	if err != nil {
 		telemetry.ReportError(ctx, "invalid name", err)
 
-		return nil, &api.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Invalid name: %s", err), Err: err, Retryable: apierrors.NoRetry}
+		return nil, "", &api.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Invalid name: %s", err), Err: err, Retryable: apierrors.NoRetry}
 	}
 
 	if err := id.ValidateNamespaceMatchesTeam(identifier, team.Slug); err != nil {
-		return nil, &api.APIError{Code: http.StatusBadRequest, ClientMsg: err.Error(), Err: err, Retryable: apierrors.NoRetry}
+		return nil, "", &api.APIError{Code: http.StatusBadRequest, ClientMsg: err.Error(), Err: err, Retryable: apierrors.NoRetry}
 	}
 
-	allTags := utils.DerefOrDefault(body.Tags, nil)
+	allTags := req.Tags
 	if tag != nil {
 		allTags = append([]string{*tag}, allTags...)
 	}
@@ -93,14 +136,14 @@ func requestTemplateBuild(ctx context.Context, c *gin.Context, a *APIStore, body
 	if err != nil {
 		telemetry.ReportErrorByCode(ctx, http.StatusBadRequest, "invalid tag", err)
 
-		return nil, &api.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Invalid tag: %s", err), Err: err, Retryable: apierrors.NoRetry}
+		return nil, "", &api.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Invalid tag: %s", err), Err: err, Retryable: apierrors.NoRetry}
 	}
 
 	currentCluster, err := a.sqlcDB.GetTeamClusterForTemplateBuild(ctx, team.ID)
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error when getting team cluster", err)
 
-		return nil, &api.APIError{
+		return nil, "", &api.APIError{
 			Code:      http.StatusInternalServerError,
 			ClientMsg: "Error when checking the team's cluster",
 			Err:       err,
@@ -108,6 +151,15 @@ func requestTemplateBuild(ctx context.Context, c *gin.Context, a *APIStore, body
 		}
 	}
 	clusterID := clusters.WithClusterFallback(currentCluster)
+	if req.RequireLocal && clusterID != consts.LocalClusterID {
+		return nil, "", &api.APIError{
+			Code:      http.StatusForbidden,
+			ClientMsg: "Managed image unavailable for this project",
+			Err:       errors.New("team does not use the local cluster"),
+			Retryable: apierrors.NoRetry,
+		}
+	}
+
 	findTemplateCtx, span := tracer.Start(ctx, "find-template-alias")
 	defer span.End()
 	templateID := id.Generate()
@@ -133,7 +185,7 @@ func requestTemplateBuild(ctx context.Context, c *gin.Context, a *APIStore, body
 		apiErr := templatecache.ErrorToAPIError(err, identifier)
 		telemetry.ReportCriticalError(findTemplateCtx, "error when getting template alias", apiErr.Err)
 
-		return nil, apiErr
+		return nil, "", apiErr
 	}
 	span.End()
 
@@ -151,49 +203,42 @@ func requestTemplateBuild(ctx context.Context, c *gin.Context, a *APIStore, body
 		Team:               team,
 		Alias:              &identifier,
 		Tags:               tags,
-		CpuCount:           body.CpuCount,
-		MaxCpuCount:        body.MaxCpuCount,
-		MaxMemoryMB:        body.MaxMemoryMB,
-		MemoryMB:           body.MemoryMB,
-		MinFreeDiskMb:      body.MinFreeDiskMb,
+		CpuCount:           req.CpuCount,
+		MaxCpuCount:        req.MaxCpuCount,
+		MaxMemoryMB:        req.MaxMemoryMB,
+		MemoryMB:           req.MemoryMB,
+		FixedSize:          req.FixedSize,
+		MinFreeDiskMb:      req.MinFreeDiskMb,
 		Version:            templates.TemplateV2LatestVersion,
 		KernelVersion:      kernelVersion,
 		FirecrackerVersion: firecrackerVersion,
 	}
 
-	template, apiError := template.RegisterBuild(ctx, a.templateCache, a.sqlcDB, a.featureFlags, buildReq)
+	registered, apiError := template.RegisterBuild(ctx, a.templateCache, a.sqlcDB, a.featureFlags, buildReq)
 	if apiError != nil {
 		if replacesTemplateID != "" {
 			a.templateCache.InvalidateAlias(context.WithoutCancel(ctx), &team.Slug, id.ExtractAlias(identifier))
 		}
 		telemetry.ReportErrorByCode(ctx, apiError.Code, "error when requesting template build", apiError.Err, telemetry.WithTemplateID(templateID))
 
-		return nil, apiError
+		return nil, "", apiError
 	}
 
 	// Invalidate aliases to prevent stale NotFound entries
-	for _, alias := range template.Aliases {
+	for _, alias := range registered.Aliases {
 		a.templateCache.InvalidateAlias(context.WithoutCancel(ctx), &team.Slug, alias)
 	}
 
-	posthogCtx, span := tracer.Start(ctx, "posthog-analytics")
-	defer span.End()
-	properties := a.posthog.GetPackageToPosthogProperties(&c.Request.Header)
-	a.posthog.IdentifyAnalyticsTeam(posthogCtx, team.ID.String(), team.Name)
-	a.posthog.CreateAnalyticsTeamEvent(posthogCtx, team.ID.String(), "submitted environment build request", properties.
-		Set("environment", template.TemplateID).
-		Set("build_id", template.BuildID).
-		Set("alias", identifier).
-		Set("tags", tags),
-	)
-	span.End()
+	return registered, identifier, nil
+}
 
+func templateRequestResponseV3(registered *template.RegisterBuildResponse) *api.TemplateRequestResponseV3 {
 	return &api.TemplateRequestResponseV3{
-		TemplateID: template.TemplateID,
-		BuildID:    template.BuildID,
-		Aliases:    template.Aliases,
-		Names:      template.Names,
-		Tags:       template.Tags,
-		Public:     template.Public,
-	}, nil
+		TemplateID: registered.TemplateID,
+		BuildID:    registered.BuildID,
+		Aliases:    registered.Aliases,
+		Names:      registered.Names,
+		Tags:       registered.Tags,
+		Public:     registered.Public,
+	}
 }

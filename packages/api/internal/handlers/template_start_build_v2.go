@@ -41,9 +41,23 @@ const (
 )
 
 type dockerfileStore struct {
-	FromImage    *string             `json:"from_image"`
-	FromTemplate *string             `json:"from_template"`
-	Steps        *[]api.TemplateStep `json:"steps"`
+	FromImage    *string             `json:"from_image,omitempty"`
+	FromTemplate *string             `json:"from_template,omitempty"`
+	ManagedImage string              `json:"managed_image,omitempty"`
+	Steps        *[]api.TemplateStep `json:"steps,omitempty"`
+}
+
+func dockerfileStoreFor(source templatemanager.BuildSource) (dockerfileStore, *string, *string) {
+	switch src := source.(type) {
+	case templatemanager.OCIImageSource:
+		return dockerfileStore{FromImage: new(src.Image), Steps: src.Steps}, src.StartCmd, src.ReadyCmd
+	case templatemanager.TemplateParentSource:
+		return dockerfileStore{FromTemplate: new(src.Alias), Steps: src.Steps}, src.StartCmd, src.ReadyCmd
+	case templatemanager.ManagedImageSource:
+		return dockerfileStore{ManagedImage: src.Ref()}, nil, nil
+	default:
+		return dockerfileStore{}, nil, nil
+	}
 }
 
 // CheckAndCancelConcurrentBuilds checks for concurrent builds and cancels them if found.
@@ -124,8 +138,16 @@ func (a *APIStore) startTemplateBuildV2(c *gin.Context, templateID api.TemplateI
 		return &api.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Invalid build ID: %s", buildID), Err: err, Retryable: apierrors.NoRetry}
 	}
 
-	if apiErr := checkTemplateBuildSource(ctx, templateID, body); apiErr != nil {
+	source, apiErr := parseTemplateBuildSourceV2(ctx, templateID, body)
+	if apiErr != nil {
 		return apiErr
+	}
+
+	version, err := userAgentToTemplateVersion(ctx, logger.L().With(logger.WithTemplateID(templateID), logger.WithBuildID(buildID)), c.Request.UserAgent())
+	if err != nil {
+		telemetry.ReportErrorByCode(ctx, http.StatusBadRequest, "error when parsing user agent", err, telemetry.WithTemplateID(templateID))
+
+		return &api.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Error when parsing user agent: %s", err), Err: err, Retryable: apierrors.NoRetry}
 	}
 
 	telemetry.ReportEvent(ctx, "started environment build")
@@ -163,7 +185,15 @@ func (a *APIStore) startTemplateBuildV2(c *gin.Context, templateID api.TemplateI
 		return &api.APIError{Code: http.StatusForbidden, ClientMsg: "User does not have access to the template", Err: errors.New("team does not own the template"), Retryable: apierrors.NoRetry}
 	}
 
-	if apiErr := a.startTemplateBuild(ctx, team, templateID, templateBuildDB.ActiveEnv.ClusterID, templateBuildDB.EnvBuild, body, c.Request.UserAgent()); apiErr != nil {
+	startTime := time.Now()
+	_, apiErr = a.startTemplateBuild(ctx, team, templateID, templateBuildDB.ActiveEnv.ClusterID, templateBuildDB.EnvBuild, source, version)
+	a.posthog.CreateAnalyticsTeamEvent(ctx, team.ID.String(), "built environment", posthog.NewProperties().
+		Set("environment", templateID).
+		Set("build_id", buildID).
+		Set("duration", time.Since(startTime).String()).
+		Set("success", apiErr == nil),
+	)
+	if apiErr != nil {
 		return apiErr
 	}
 
@@ -172,13 +202,30 @@ func (a *APIStore) startTemplateBuildV2(c *gin.Context, templateID api.TemplateI
 	return nil
 }
 
-// checkTemplateBuildSource refuses a build start that names neither or both of
+// parseTemplateBuildSourceV2 refuses a build start that names neither or both of
 // an image and a template to build from.
-func checkTemplateBuildSource(ctx context.Context, templateID string, body api.TemplateBuildStartV2) *api.APIError {
+func parseTemplateBuildSourceV2(ctx context.Context, templateID string, body api.TemplateBuildStartV2) (templatemanager.BuildSource, *api.APIError) {
 	hasImage := body.FromImage != nil && *body.FromImage != ""
 	hasTemplate := body.FromTemplate != nil && *body.FromTemplate != ""
-	if hasImage != hasTemplate {
-		return nil
+	switch {
+	case hasImage && !hasTemplate:
+		return templatemanager.OCIImageSource{
+			Image:         *body.FromImage,
+			ImageRegistry: body.FromImageRegistry,
+			Steps:         body.Steps,
+			StartCmd:      body.StartCmd,
+			ReadyCmd:      body.ReadyCmd,
+			Force:         body.Force,
+		}, nil
+	case !hasImage && hasTemplate:
+		return templatemanager.TemplateParentSource{
+			Alias:         *body.FromTemplate,
+			ImageRegistry: body.FromImageRegistry,
+			Steps:         body.Steps,
+			StartCmd:      body.StartCmd,
+			ReadyCmd:      body.ReadyCmd,
+			Force:         body.Force,
+		}, nil
 	}
 
 	message := "must specify either fromImage or fromTemplate"
@@ -188,12 +235,13 @@ func checkTemplateBuildSource(ctx context.Context, templateID string, body api.T
 
 	telemetry.ReportErrorByCode(ctx, http.StatusBadRequest, "template build source rejected", errors.New(message), telemetry.WithTemplateID(templateID))
 
-	return &api.APIError{Code: http.StatusBadRequest, ClientMsg: message, Err: errors.New(message), Retryable: apierrors.NoRetry}
+	return nil, &api.APIError{Code: http.StatusBadRequest, ClientMsg: message, Err: errors.New(message), Retryable: apierrors.NoRetry}
 }
 
 // startTemplateBuild cancels the template's other running builds and starts
 // the team's waiting build of the template on a builder in its cluster.
-func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team, templateID string, templateClusterID *uuid.UUID, build queries.EnvBuild, body api.TemplateBuildStartV2, userAgent string) *api.APIError {
+// The boolean reports whether dispatch to the builder was attempted.
+func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team, templateID string, templateClusterID *uuid.UUID, build queries.EnvBuild, source templatemanager.BuildSource, templateVersion string) (bool, *api.APIError) {
 	buildUUID := build.ID
 	buildID := buildUUID.String()
 
@@ -201,7 +249,7 @@ func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team,
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error when getting team cluster", err)
 
-		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error when checking the team's cluster", Err: err, Retryable: apierrors.CanRetry}
+		return false, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error when checking the team's cluster", Err: err, Retryable: apierrors.CanRetry}
 	}
 	clusterID := clusters.WithClusterFallback(templateClusterID)
 	if clusterID != clusters.WithClusterFallback(currentCluster) {
@@ -209,7 +257,7 @@ func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team,
 		telemetry.ReportErrorByCode(ctx, apiErr.Code, "template build start cluster mismatch", apiErr.Err, telemetry.WithTemplateID(templateID))
 		apiErr.Retryable = apierrors.NoRetry
 
-		return apiErr
+		return false, apiErr
 	}
 
 	telemetry.SetAttributes(ctx,
@@ -228,35 +276,23 @@ func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team,
 		retryableBeforeDispatch = apierrors.NoRetry
 	}
 	if err != nil {
-		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error during template build request", Err: err, Retryable: retryableBeforeDispatch}
+		return false, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error during template build request", Err: err, Retryable: retryableBeforeDispatch}
 	}
-
-	startTime := time.Now()
 
 	// only waiting builds can be triggered
 	if build.StatusGroup != types.BuildStatusGroupPending {
 		err := fmt.Errorf("build is not in waiting state - current state: %s", build.StatusGroup)
 		telemetry.ReportErrorByCode(ctx, http.StatusBadRequest, "build is not in waiting state", err, telemetry.WithTemplateID(templateID))
 
-		return &api.APIError{Code: http.StatusBadRequest, ClientMsg: "build is not in waiting state", Err: err, Retryable: apierrors.NoRetry}
+		return false, &api.APIError{Code: http.StatusBadRequest, ClientMsg: "build is not in waiting state", Err: err, Retryable: apierrors.NoRetry}
 	}
 
-	stepsMarshalled, err := json.Marshal(dockerfileStore{
-		FromImage:    body.FromImage,
-		FromTemplate: body.FromTemplate,
-		Steps:        body.Steps,
-	})
+	storedDockerfile, startCmd, readyCmd := dockerfileStoreFor(source)
+	stepsMarshalled, err := json.Marshal(storedDockerfile)
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error when processing steps", err, telemetry.WithTemplateID(templateID))
 
-		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when processing steps: %s", err), Err: err, Retryable: apierrors.NoRetry}
-	}
-
-	version, err := userAgentToTemplateVersion(ctx, logger.L().With(logger.WithTemplateID(templateID), logger.WithBuildID(buildID)), userAgent)
-	if err != nil {
-		telemetry.ReportErrorByCode(ctx, http.StatusBadRequest, "error when parsing user agent", err, telemetry.WithTemplateID(templateID))
-
-		return &api.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Error when parsing user agent: %s", err), Err: err, Retryable: apierrors.NoRetry}
+		return false, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when processing steps: %s", err), Err: err, Retryable: apierrors.NoRetry}
 	}
 
 	minVersion := builderMinVersion(build)
@@ -278,18 +314,18 @@ func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team,
 			)
 			telemetry.ReportErrorByCode(ctx, http.StatusServiceUnavailable, "no template builder at the required version", err, telemetry.WithTemplateID(templateID), telemetry.WithBuildID(buildID))
 
-			return &api.APIError{Code: http.StatusServiceUnavailable, ClientMsg: "No template builder supports resizable templates yet", Err: err, Retryable: retryableBeforeDispatch}
+			return false, &api.APIError{Code: http.StatusServiceUnavailable, ClientMsg: "No template builder supports resizable templates yet", Err: err, Retryable: retryableBeforeDispatch}
 		}
 
 		telemetry.ReportCriticalError(ctx, "error when getting available build client", err, telemetry.WithTemplateID(templateID))
 
-		return &api.APIError{Code: http.StatusServiceUnavailable, ClientMsg: "Error when getting available build client", Err: err, Retryable: retryableBeforeDispatch}
+		return false, &api.APIError{Code: http.StatusServiceUnavailable, ClientMsg: "Error when getting available build client", Err: err, Retryable: retryableBeforeDispatch}
 	}
 
 	machineInfo := builderNode.GetMachineInfo()
 	err = a.sqlcDB.UpdateTemplateBuild(ctx, queries.UpdateTemplateBuildParams{
-		StartCmd:        body.StartCmd,
-		ReadyCmd:        body.ReadyCmd,
+		StartCmd:        startCmd,
+		ReadyCmd:        readyCmd,
 		Dockerfile:      new(string(stepsMarshalled)),
 		ClusterNodeID:   new(builderNode.NodeID),
 		CpuArchitecture: new(machineInfo.CPUArchitecture),
@@ -302,50 +338,35 @@ func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team,
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error when updating build", err)
 
-		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when updating build: %s", err), Err: err, Retryable: apierrors.NoRetry}
+		return false, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when updating build: %s", err), Err: err, Retryable: apierrors.NoRetry}
 	}
 
 	// Call the Template Manager to build the environment
-	err = a.templateManager.CreateTemplate(
-		ctx,
-		team.ID,
-		team.Slug,
-		templateID,
-		buildUUID,
-		build.KernelVersion,
-		build.FirecrackerVersion,
-		body.StartCmd,
-		build.Vcpu,
-		team.Limits.DiskMb,   // Build-time working space available before customer steps run.
-		build.FreeDiskSizeMb, // Customer's free-space target after customer steps run.
-		build.RamMb,
-		build.MaxVcpu,
-		build.MaxRamMb,
-		body.ReadyCmd,
-		body.FromImage,
-		body.FromTemplate,
-		body.FromImageRegistry,
-		body.Force,
-		body.Steps,
-		clusterID,
-		builderNode.NodeID,
-		version,
-	)
-
-	a.posthog.CreateAnalyticsTeamEvent(ctx, team.ID.String(), "built environment", posthog.NewProperties().
-		Set("environment", templateID).
-		Set("build_id", buildID).
-		Set("duration", time.Since(startTime).String()).
-		Set("success", err == nil),
-	)
-
+	dispatched, err := a.templateManager.CreateTemplate(ctx, templatemanager.CreateTemplateInput{
+		TeamID:             team.ID,
+		TeamSlug:           team.Slug,
+		TemplateID:         templateID,
+		BuildID:            buildUUID,
+		KernelVersion:      build.KernelVersion,
+		FirecrackerVersion: build.FirecrackerVersion,
+		VCpuCount:          build.Vcpu,
+		DiskSizeMB:         team.Limits.DiskMb,   // Build-time working space available before customer steps run.
+		FreeDiskSizeMB:     build.FreeDiskSizeMb, // Customer's free-space target after customer steps run.
+		MemoryMB:           build.RamMb,
+		MaxVCpuCount:       build.MaxVcpu,
+		MaxMemoryMB:        build.MaxRamMb,
+		Source:             source,
+		ClusterID:          clusterID,
+		NodeID:             builderNode.NodeID,
+		Version:            templateVersion,
+	})
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "build failed", err, telemetry.WithTemplateID(templateID))
 
-		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when starting template build: %s", err), Err: err, Retryable: apierrors.NoRetry}
+		return dispatched, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when starting template build: %s", err), Err: err, Retryable: apierrors.NoRetry}
 	}
 
-	return nil
+	return dispatched, nil
 }
 
 // builderMinVersion is the oldest builder allowed to run the build. A builder

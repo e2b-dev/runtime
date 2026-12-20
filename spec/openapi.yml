@@ -2593,6 +2593,30 @@ components:
         error:
           type: string
 
+    AdminTemplateBuildRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - managedImage
+      properties:
+        name:
+          type: string
+          maxLength: 128
+          description: Name of the template. Can include a tag with colon separator (e.g. "my-template" or "my-template:v1").
+        tags:
+          type: array
+          description: Tags to assign to the template build.
+          items:
+            type: string
+        cpuCount:
+          $ref: "#/components/schemas/CPUCount"
+        memoryMB:
+          $ref: "#/components/schemas/MemoryMB"
+        managedImage:
+          type: string
+          description: Immutable image reference in the form `e2b://<source>:<revision-uuid>`.
+
     AdminTemplateTeam:
       required:
         - id
@@ -9287,6 +9311,106 @@ paths:
           $ref: "#/components/responses/500"
         "503":
           $ref: "#/components/responses/503"
+
+  /unstable/admin/templates/builds:
+    post:
+      summary: Create and start a template build from a managed image
+      description: Registers a fixed-size build (ignoring inherited project CPU defaults) and starts it from an immutable managed image in the hosted project selected by X-Team-ID.
+      tags: [admin]
+      security:
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+        - AdminJWTAuth: []
+          AdminTeamAuth: []
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminTemplateBuildRequest"
+      responses:
+        "202":
+          description: The build has started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TemplateRequestResponseV3"
+        "400":
+          description: Bad request
+          headers:
+            Should-Retry:
+              $ref: "#/components/headers/ShouldRetry"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Authentication error
+          headers:
+            Should-Retry:
+              $ref: "#/components/headers/ShouldRetry"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Forbidden
+          headers:
+            Should-Retry:
+              $ref: "#/components/headers/ShouldRetry"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Not found
+          headers:
+            Should-Retry:
+              $ref: "#/components/headers/ShouldRetry"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Conflict or Idempotency-Key conflict
+          headers:
+            Should-Retry:
+              $ref: "#/components/headers/ShouldRetry"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: The outcome of the original request is unknown
+          headers:
+            Should-Retry:
+              $ref: "#/components/headers/ShouldRetry"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/429"
+        "500":
+          description: Server error
+          headers:
+            Should-Retry:
+              $ref: "#/components/headers/ShouldRetry"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: Service unavailable
+          headers:
+            Should-Retry:
+              $ref: "#/components/headers/ShouldRetry"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /unstable/admin/templates/aliases:
     post:

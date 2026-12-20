@@ -104,7 +104,8 @@ func (s TemplateBuildsService) StartBuild(ctx context.Context, teamID uuid.UUID,
 	ctx, cancel := requestContext(ctx)
 	defer cancel()
 	body := startBuildBody(req)
-	if apiErr := checkTemplateBuildSource(ctx, templateID, body); apiErr != nil {
+	source, apiErr := parseTemplateBuildSourceV2(ctx, templateID, body)
+	if apiErr != nil {
 		return asError(ctx, apiErr)
 	}
 	ctx, team, apiErr := s.loadUnblockedTeam(ctx, teamID)
@@ -116,7 +117,9 @@ func (s TemplateBuildsService) StartBuild(ctx context.Context, teamID uuid.UUID,
 		return asError(ctx, apiErr)
 	}
 
-	return asError(ctx, s.store.startTemplateBuild(ctx, team, templateID, row.ActiveEnv.ClusterID, row.EnvBuild, body, ""))
+	_, apiErr = s.store.startTemplateBuild(ctx, team, templateID, row.ActiveEnv.ClusterID, row.EnvBuild, source, templates.TemplateV2LatestVersion)
+
+	return asError(ctx, apiErr)
 }
 
 func (s TemplateBuildsService) GetBuildStatus(ctx context.Context, teamID uuid.UUID, templateID string, buildID uuid.UUID) (templatebuilds.BuildStatus, error) {

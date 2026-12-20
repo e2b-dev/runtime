@@ -1659,6 +1659,15 @@ build it stops watching stays in progress for another instance to record. Whiche
 records a build ready invalidates its template's cached tag lookups, which still name the previous
 ready build.
 
+For a managed image, `POST /unstable/admin/templates/builds` registers a fixed-size build and
+starts it in one call with `{"name":"...","managedImage":"e2b://<source>:<revision-uuid>"}`. The
+route requires an admin token or service JWT and `X-Team-ID` for a hosted project on the local
+cluster. Only sources in `apiserver.Options.ManagedImageSources` are enabled; the list defaults
+to empty. Registration skips max CPU and memory resolution, including inherited project defaults,
+and returns the same `templateID` and `buildID` payload as `POST /v3/templates`. Both routes
+share the build dispatch pipeline, while only the admin route sets the `managedImage` RPC field;
+`fromImage` on the v2 endpoint always selects the OCI path.
+
 A template a build creates is private to its team unless the api runs with
 `TEMPLATES_DEFAULT_PUBLIC=true`; then it is public, so any team on the same cluster can start it by
 template ID or `<team-slug>/<alias>`. A rebuild keeps the visibility the template already has.

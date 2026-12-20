@@ -1105,6 +1105,24 @@ type AdminTemplateAliasResolveResponse struct {
 	Results []AdminTemplateAliasResolution `json:"results"`
 }
 
+// AdminTemplateBuildRequest defines model for AdminTemplateBuildRequest.
+type AdminTemplateBuildRequest struct {
+	// CpuCount CPU cores for the sandbox
+	CpuCount *CPUCount `json:"cpuCount,omitempty"`
+
+	// ManagedImage Immutable image reference in the form `e2b://<source>:<revision-uuid>`.
+	ManagedImage string `json:"managedImage"`
+
+	// MemoryMB Memory for the sandbox in MiB
+	MemoryMB *MemoryMB `json:"memoryMB,omitempty"`
+
+	// Name Name of the template. Can include a tag with colon separator (e.g. "my-template" or "my-template:v1").
+	Name string `json:"name"`
+
+	// Tags Tags to assign to the template build.
+	Tags *[]string `json:"tags,omitempty"`
+}
+
 // AdminTemplateLookup defines model for AdminTemplateLookup.
 type AdminTemplateLookup struct {
 	// Aliases The template's aliases, those without a namespace first, then by namespace and alias
@@ -3985,6 +4003,26 @@ type GetUnstableAdminSandboxesSandboxIDBuildsParams struct {
 	Offset *int32 `form:"offset,omitempty" json:"offset,omitempty"`
 }
 
+// PostUnstableAdminTemplatesBuildsParams defines parameters for PostUnstableAdminTemplatesBuilds.
+type PostUnstableAdminTemplatesBuildsParams struct {
+	// IdempotencyKey Optional team-scoped key for retrying the request. Use 1 to 255 lowercase ASCII letters,
+	// digits, or hyphens (a-z, 0-9, -), such as a lowercase UUID. The HTTP method, path, query,
+	// and request content identify the request. When idempotency is enabled, a matching retry of
+	// a completed request replays its status and body, including the IDs of any resources it
+	// created, without repeating the operation. A failure explicitly classified as safe to retry
+	// (Should-Retry: true) permits a fresh attempt with the same key and request. Only one
+	// attempt can run at a time. A different request returns 409 with error_code
+	// idempotency_request_mismatch. A matching request whose original has no recorded response
+	// yet and is within its expected response window returns 409 with error_code
+	// idempotency_in_progress. A matching request whose original has no recorded response and
+	// whose expected response deadline has passed or is unknown returns 422 with error_code
+	// idempotency_outcome_unknown. These conflicts and unknown outcomes do not execute the
+	// request again. If the key's record is unavailable or idempotency is misconfigured, the
+	// request returns 503; Should-Retry tells whether to retry with the same key. After the
+	// retention period expires, the key can start a new operation.
+	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
+}
+
 // GetUnstableAdminTemplatesLookupParams defines parameters for GetUnstableAdminTemplatesLookup.
 type GetUnstableAdminTemplatesLookupParams struct {
 	// Query Build ID, template ID, or template name
@@ -4239,6 +4277,9 @@ type PostUnstableAdminTemplatesAliasesJSONRequestBody = AdminTemplateAliasCreate
 
 // PostUnstableAdminTemplatesAliasesResolveJSONRequestBody defines body for PostUnstableAdminTemplatesAliasesResolve for application/json ContentType.
 type PostUnstableAdminTemplatesAliasesResolveJSONRequestBody = AdminTemplateAliasResolveRequest
+
+// PostUnstableAdminTemplatesBuildsJSONRequestBody defines body for PostUnstableAdminTemplatesBuilds for application/json ContentType.
+type PostUnstableAdminTemplatesBuildsJSONRequestBody = AdminTemplateBuildRequest
 
 // PostUnstableAdminTemplatesDefaultsJSONRequestBody defines body for PostUnstableAdminTemplatesDefaults for application/json ContentType.
 type PostUnstableAdminTemplatesDefaultsJSONRequestBody = AdminDefaultTemplateCreateRequest
@@ -5894,6 +5935,24 @@ type ClientInterface interface {
 	//
 	// Corresponds with DELETE /unstable/admin/templates/aliases/{aliasID} (the `DeleteUnstableAdminTemplatesAliasesAliasID` operationId).
 	DeleteUnstableAdminTemplatesAliasesAliasID(ctx context.Context, aliasID AliasID, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// PostUnstableAdminTemplatesBuildsWithBody Create and start a template build from a managed image
+	//
+	// Registers a fixed-size build (ignoring inherited project CPU defaults) and starts it from an immutable managed image in the hosted project selected by X-Team-ID.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /unstable/admin/templates/builds (the `PostUnstableAdminTemplatesBuilds` operationId).
+	PostUnstableAdminTemplatesBuildsWithBody(ctx context.Context, params *PostUnstableAdminTemplatesBuildsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// PostUnstableAdminTemplatesBuilds Create and start a template build from a managed image
+	//
+	// Registers a fixed-size build (ignoring inherited project CPU defaults) and starts it from an immutable managed image in the hosted project selected by X-Team-ID.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /unstable/admin/templates/builds (the `PostUnstableAdminTemplatesBuilds` operationId).
+	PostUnstableAdminTemplatesBuilds(ctx context.Context, params *PostUnstableAdminTemplatesBuildsParams, body PostUnstableAdminTemplatesBuildsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// PostUnstableAdminTemplatesDefaultsWithBody Add a default template as admin
 	//
@@ -8514,6 +8573,44 @@ func (c *Client) PostUnstableAdminTemplatesAliasesResolve(ctx context.Context, b
 // Corresponds with DELETE /unstable/admin/templates/aliases/{aliasID} (the `DeleteUnstableAdminTemplatesAliasesAliasID` operationId).
 func (c *Client) DeleteUnstableAdminTemplatesAliasesAliasID(ctx context.Context, aliasID AliasID, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewDeleteUnstableAdminTemplatesAliasesAliasIDRequest(c.Server, aliasID)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// PostUnstableAdminTemplatesBuildsWithBody Create and start a template build from a managed image
+//
+// Registers a fixed-size build (ignoring inherited project CPU defaults) and starts it from an immutable managed image in the hosted project selected by X-Team-ID.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /unstable/admin/templates/builds (the `PostUnstableAdminTemplatesBuilds` operationId).
+func (c *Client) PostUnstableAdminTemplatesBuildsWithBody(ctx context.Context, params *PostUnstableAdminTemplatesBuildsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewPostUnstableAdminTemplatesBuildsRequestWithBody(c.Server, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// PostUnstableAdminTemplatesBuilds Create and start a template build from a managed image
+//
+// Registers a fixed-size build (ignoring inherited project CPU defaults) and starts it from an immutable managed image in the hosted project selected by X-Team-ID.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /unstable/admin/templates/builds (the `PostUnstableAdminTemplatesBuilds` operationId).
+func (c *Client) PostUnstableAdminTemplatesBuilds(ctx context.Context, params *PostUnstableAdminTemplatesBuildsParams, body PostUnstableAdminTemplatesBuildsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewPostUnstableAdminTemplatesBuildsRequest(c.Server, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -14194,6 +14291,61 @@ func NewDeleteUnstableAdminTemplatesAliasesAliasIDRequest(server string, aliasID
 	return req, nil
 }
 
+// NewPostUnstableAdminTemplatesBuildsRequest calls the generic PostUnstableAdminTemplatesBuilds builder with application/json body
+func NewPostUnstableAdminTemplatesBuildsRequest(server string, params *PostUnstableAdminTemplatesBuildsParams, body PostUnstableAdminTemplatesBuildsJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewPostUnstableAdminTemplatesBuildsRequestWithBody(server, params, "application/json", bodyReader)
+}
+
+// NewPostUnstableAdminTemplatesBuildsRequestWithBody constructs an http.Request for the PostUnstableAdminTemplatesBuilds method, with any body, and a specified content type
+func NewPostUnstableAdminTemplatesBuildsRequestWithBody(server string, params *PostUnstableAdminTemplatesBuildsParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/unstable/admin/templates/builds"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		if params.IdempotencyKey != nil {
+			var headerParam0 string
+
+			headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", *params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("Idempotency-Key", headerParam0)
+		}
+
+	}
+
+	return req, nil
+}
+
 // NewPostUnstableAdminTemplatesDefaultsRequest calls the generic PostUnstableAdminTemplatesDefaults builder with application/json body
 func NewPostUnstableAdminTemplatesDefaultsRequest(server string, body PostUnstableAdminTemplatesDefaultsJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -17275,6 +17427,24 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with DELETE /unstable/admin/templates/aliases/{aliasID} (the `DeleteUnstableAdminTemplatesAliasesAliasID` operationId).
 	DeleteUnstableAdminTemplatesAliasesAliasIDWithResponse(ctx context.Context, aliasID AliasID, reqEditors ...RequestEditorFn) (*DeleteUnstableAdminTemplatesAliasesAliasIDResponse, error)
+
+	// PostUnstableAdminTemplatesBuildsWithBodyWithResponse Create and start a template build from a managed image
+	//
+	// Registers a fixed-size build (ignoring inherited project CPU defaults) and starts it from an immutable managed image in the hosted project selected by X-Team-ID.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /unstable/admin/templates/builds (the `PostUnstableAdminTemplatesBuilds` operationId).
+	PostUnstableAdminTemplatesBuildsWithBodyWithResponse(ctx context.Context, params *PostUnstableAdminTemplatesBuildsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*PostUnstableAdminTemplatesBuildsResponse, error)
+
+	// PostUnstableAdminTemplatesBuildsWithResponse Create and start a template build from a managed image
+	//
+	// Registers a fixed-size build (ignoring inherited project CPU defaults) and starts it from an immutable managed image in the hosted project selected by X-Team-ID.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /unstable/admin/templates/builds (the `PostUnstableAdminTemplatesBuilds` operationId).
+	PostUnstableAdminTemplatesBuildsWithResponse(ctx context.Context, params *PostUnstableAdminTemplatesBuildsParams, body PostUnstableAdminTemplatesBuildsJSONRequestBody, reqEditors ...RequestEditorFn) (*PostUnstableAdminTemplatesBuildsResponse, error)
 
 	// PostUnstableAdminTemplatesDefaultsWithBodyWithResponse Add a default template as admin
 	//
@@ -25326,6 +25496,173 @@ func (r DeleteUnstableAdminTemplatesAliasesAliasIDResponse) ContentType() string
 	return ""
 }
 
+// PostUnstableAdminTemplatesBuildsResponse400Headers the declared response headers of an HTTP 400 response for PostUnstableAdminTemplatesBuilds
+type PostUnstableAdminTemplatesBuildsResponse400Headers struct {
+	ShouldRetry *bool
+}
+
+// PostUnstableAdminTemplatesBuildsResponse401Headers the declared response headers of an HTTP 401 response for PostUnstableAdminTemplatesBuilds
+type PostUnstableAdminTemplatesBuildsResponse401Headers struct {
+	ShouldRetry *bool
+}
+
+// PostUnstableAdminTemplatesBuildsResponse403Headers the declared response headers of an HTTP 403 response for PostUnstableAdminTemplatesBuilds
+type PostUnstableAdminTemplatesBuildsResponse403Headers struct {
+	ShouldRetry *bool
+}
+
+// PostUnstableAdminTemplatesBuildsResponse404Headers the declared response headers of an HTTP 404 response for PostUnstableAdminTemplatesBuilds
+type PostUnstableAdminTemplatesBuildsResponse404Headers struct {
+	ShouldRetry *bool
+}
+
+// PostUnstableAdminTemplatesBuildsResponse409Headers the declared response headers of an HTTP 409 response for PostUnstableAdminTemplatesBuilds
+type PostUnstableAdminTemplatesBuildsResponse409Headers struct {
+	ShouldRetry *bool
+}
+
+// PostUnstableAdminTemplatesBuildsResponse422Headers the declared response headers of an HTTP 422 response for PostUnstableAdminTemplatesBuilds
+type PostUnstableAdminTemplatesBuildsResponse422Headers struct {
+	ShouldRetry *bool
+}
+
+// PostUnstableAdminTemplatesBuildsResponse429Headers the declared response headers of an HTTP 429 response for PostUnstableAdminTemplatesBuilds
+type PostUnstableAdminTemplatesBuildsResponse429Headers struct {
+	RetryAfter *int
+}
+
+// PostUnstableAdminTemplatesBuildsResponse500Headers the declared response headers of an HTTP 500 response for PostUnstableAdminTemplatesBuilds
+type PostUnstableAdminTemplatesBuildsResponse500Headers struct {
+	ShouldRetry *bool
+}
+
+// PostUnstableAdminTemplatesBuildsResponse503Headers the declared response headers of an HTTP 503 response for PostUnstableAdminTemplatesBuilds
+type PostUnstableAdminTemplatesBuildsResponse503Headers struct {
+	ShouldRetry *bool
+}
+
+type PostUnstableAdminTemplatesBuildsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON202 the response for an HTTP 202 `application/json` response
+	JSON202 *TemplateRequestResponseV3
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *Error
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Error
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Error
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *Error
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Error
+	// JSON422 the response for an HTTP 422 `application/json` response
+	JSON422 *Error
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *N429
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *Error
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *Error
+	// Headers400 the parsed response headers for an HTTP 400 response
+	Headers400 *PostUnstableAdminTemplatesBuildsResponse400Headers
+	// Headers401 the parsed response headers for an HTTP 401 response
+	Headers401 *PostUnstableAdminTemplatesBuildsResponse401Headers
+	// Headers403 the parsed response headers for an HTTP 403 response
+	Headers403 *PostUnstableAdminTemplatesBuildsResponse403Headers
+	// Headers404 the parsed response headers for an HTTP 404 response
+	Headers404 *PostUnstableAdminTemplatesBuildsResponse404Headers
+	// Headers409 the parsed response headers for an HTTP 409 response
+	Headers409 *PostUnstableAdminTemplatesBuildsResponse409Headers
+	// Headers422 the parsed response headers for an HTTP 422 response
+	Headers422 *PostUnstableAdminTemplatesBuildsResponse422Headers
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *PostUnstableAdminTemplatesBuildsResponse429Headers
+	// Headers500 the parsed response headers for an HTTP 500 response
+	Headers500 *PostUnstableAdminTemplatesBuildsResponse500Headers
+	// Headers503 the parsed response headers for an HTTP 503 response
+	Headers503 *PostUnstableAdminTemplatesBuildsResponse503Headers
+}
+
+// GetJSON202 returns the response for an HTTP 202 `application/json` response
+func (r PostUnstableAdminTemplatesBuildsResponse) GetJSON202() *TemplateRequestResponseV3 {
+	return r.JSON202
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r PostUnstableAdminTemplatesBuildsResponse) GetJSON400() *Error {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r PostUnstableAdminTemplatesBuildsResponse) GetJSON401() *Error {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r PostUnstableAdminTemplatesBuildsResponse) GetJSON403() *Error {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r PostUnstableAdminTemplatesBuildsResponse) GetJSON404() *Error {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r PostUnstableAdminTemplatesBuildsResponse) GetJSON409() *Error {
+	return r.JSON409
+}
+
+// GetJSON422 returns the response for an HTTP 422 `application/json` response
+func (r PostUnstableAdminTemplatesBuildsResponse) GetJSON422() *Error {
+	return r.JSON422
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r PostUnstableAdminTemplatesBuildsResponse) GetJSON429() *N429 {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r PostUnstableAdminTemplatesBuildsResponse) GetJSON500() *Error {
+	return r.JSON500
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r PostUnstableAdminTemplatesBuildsResponse) GetJSON503() *Error {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r PostUnstableAdminTemplatesBuildsResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r PostUnstableAdminTemplatesBuildsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r PostUnstableAdminTemplatesBuildsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r PostUnstableAdminTemplatesBuildsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type PostUnstableAdminTemplatesDefaultsResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -30359,6 +30696,36 @@ func (c *ClientWithResponses) DeleteUnstableAdminTemplatesAliasesAliasIDWithResp
 		return nil, err
 	}
 	return ParseDeleteUnstableAdminTemplatesAliasesAliasIDResponse(rsp)
+}
+
+// PostUnstableAdminTemplatesBuildsWithBodyWithResponse Create and start a template build from a managed image
+//
+// Registers a fixed-size build (ignoring inherited project CPU defaults) and starts it from an immutable managed image in the hosted project selected by X-Team-ID.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /unstable/admin/templates/builds (the `PostUnstableAdminTemplatesBuilds` operationId).
+func (c *ClientWithResponses) PostUnstableAdminTemplatesBuildsWithBodyWithResponse(ctx context.Context, params *PostUnstableAdminTemplatesBuildsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*PostUnstableAdminTemplatesBuildsResponse, error) {
+	rsp, err := c.PostUnstableAdminTemplatesBuildsWithBody(ctx, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePostUnstableAdminTemplatesBuildsResponse(rsp)
+}
+
+// PostUnstableAdminTemplatesBuildsWithResponse Create and start a template build from a managed image
+//
+// Registers a fixed-size build (ignoring inherited project CPU defaults) and starts it from an immutable managed image in the hosted project selected by X-Team-ID.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /unstable/admin/templates/builds (the `PostUnstableAdminTemplatesBuilds` operationId).
+func (c *ClientWithResponses) PostUnstableAdminTemplatesBuildsWithResponse(ctx context.Context, params *PostUnstableAdminTemplatesBuildsParams, body PostUnstableAdminTemplatesBuildsJSONRequestBody, reqEditors ...RequestEditorFn) (*PostUnstableAdminTemplatesBuildsResponse, error) {
+	rsp, err := c.PostUnstableAdminTemplatesBuilds(ctx, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePostUnstableAdminTemplatesBuildsResponse(rsp)
 }
 
 // PostUnstableAdminTemplatesDefaultsWithBodyWithResponse Add a default template as admin
@@ -37955,6 +38322,188 @@ func ParseDeleteUnstableAdminTemplatesAliasesAliasIDResponse(rsp *http.Response)
 		}
 		response.JSON500 = &dest
 
+	}
+
+	return response, nil
+}
+
+// ParsePostUnstableAdminTemplatesBuildsResponse parses an HTTP response from a PostUnstableAdminTemplatesBuildsWithResponse call
+func ParsePostUnstableAdminTemplatesBuildsResponse(rsp *http.Response) (*PostUnstableAdminTemplatesBuildsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &PostUnstableAdminTemplatesBuildsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 202:
+		var dest TemplateRequestResponseV3
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON202 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest Error
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Error
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Error
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest Error
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Error
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest Error
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest N429
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest Error
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Error
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 400:
+		var headers PostUnstableAdminTemplatesBuildsResponse400Headers
+		if values := rsp.Header.Values("Should-Retry"); len(values) > 0 {
+			var value bool
+			if err := runtime.BindStyledParameterWithOptions("simple", "Should-Retry", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "boolean", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.ShouldRetry = &value
+		}
+		response.Headers400 = &headers
+	case rsp.StatusCode == 401:
+		var headers PostUnstableAdminTemplatesBuildsResponse401Headers
+		if values := rsp.Header.Values("Should-Retry"); len(values) > 0 {
+			var value bool
+			if err := runtime.BindStyledParameterWithOptions("simple", "Should-Retry", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "boolean", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.ShouldRetry = &value
+		}
+		response.Headers401 = &headers
+	case rsp.StatusCode == 403:
+		var headers PostUnstableAdminTemplatesBuildsResponse403Headers
+		if values := rsp.Header.Values("Should-Retry"); len(values) > 0 {
+			var value bool
+			if err := runtime.BindStyledParameterWithOptions("simple", "Should-Retry", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "boolean", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.ShouldRetry = &value
+		}
+		response.Headers403 = &headers
+	case rsp.StatusCode == 404:
+		var headers PostUnstableAdminTemplatesBuildsResponse404Headers
+		if values := rsp.Header.Values("Should-Retry"); len(values) > 0 {
+			var value bool
+			if err := runtime.BindStyledParameterWithOptions("simple", "Should-Retry", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "boolean", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.ShouldRetry = &value
+		}
+		response.Headers404 = &headers
+	case rsp.StatusCode == 409:
+		var headers PostUnstableAdminTemplatesBuildsResponse409Headers
+		if values := rsp.Header.Values("Should-Retry"); len(values) > 0 {
+			var value bool
+			if err := runtime.BindStyledParameterWithOptions("simple", "Should-Retry", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "boolean", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.ShouldRetry = &value
+		}
+		response.Headers409 = &headers
+	case rsp.StatusCode == 422:
+		var headers PostUnstableAdminTemplatesBuildsResponse422Headers
+		if values := rsp.Header.Values("Should-Retry"); len(values) > 0 {
+			var value bool
+			if err := runtime.BindStyledParameterWithOptions("simple", "Should-Retry", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "boolean", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.ShouldRetry = &value
+		}
+		response.Headers422 = &headers
+	case rsp.StatusCode == 429:
+		var headers PostUnstableAdminTemplatesBuildsResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers429 = &headers
+	case rsp.StatusCode == 500:
+		var headers PostUnstableAdminTemplatesBuildsResponse500Headers
+		if values := rsp.Header.Values("Should-Retry"); len(values) > 0 {
+			var value bool
+			if err := runtime.BindStyledParameterWithOptions("simple", "Should-Retry", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "boolean", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.ShouldRetry = &value
+		}
+		response.Headers500 = &headers
+	case rsp.StatusCode == 503:
+		var headers PostUnstableAdminTemplatesBuildsResponse503Headers
+		if values := rsp.Header.Values("Should-Retry"); len(values) > 0 {
+			var value bool
+			if err := runtime.BindStyledParameterWithOptions("simple", "Should-Retry", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "boolean", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.ShouldRetry = &value
+		}
+		response.Headers503 = &headers
 	}
 
 	return response, nil

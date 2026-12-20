@@ -70,7 +70,9 @@ type RegisterBuildData struct {
 	MaxCpuCount        *int32
 	MaxMemoryMB        *int32
 	MemoryMB           *int32
-	Version            string
+	// FixedSize skips max CPU and memory resolution, including inherited project defaults.
+	FixedSize bool
+	Version   string
 
 	// The requested minimum free space after build steps, or nil for the team's default.
 	// Zero disables requested growth and reaches the row as zero.
@@ -237,34 +239,40 @@ func registerBuild(
 		return nil, apiError
 	}
 
-	maxVcpu, apiError := resolveMaxVcpu(ctx, featureFlags, data.Team.Limits, data.Team.ID, cpuCount, data.MaxCpuCount)
-	logger.L().Info(ctx, "template build max cpu resolved",
-		logger.WithTeamID(data.Team.ID.String()),
-		logger.WithTemplateID(data.TemplateID),
-		logger.WithBuildID(buildID.String()),
-		zap.Int64("cpu_count", cpuCount),
-		zap.Int64("max_cpu_count", utils.DerefOrDefault(maxVcpu.value, 0)),
-		zap.String("source", maxVcpu.source),
-		zap.String("outcome", maxVcpu.outcome),
-		zap.Int("default_max_cpu_flag", maxVcpu.flagValue),
-		zap.Int64("team_max_vcpu", data.Team.Limits.MaxVcpu),
+	var (
+		maxVcpu  maxVcpuResolution
+		maxRAMMB *int64
 	)
-	if apiError != nil {
-		return nil, apiError
-	}
-
-	maxRAMMB, apiError := resolveMaxMemory(ctx, featureFlags, data.Team, data.TemplateID, ramMB, data.MaxMemoryMB)
-	if apiError != nil {
-		logger.L().Info(ctx, "template build max memory rejected",
+	if !data.FixedSize {
+		maxVcpu, apiError = resolveMaxVcpu(ctx, featureFlags, data.Team.Limits, data.Team.ID, cpuCount, data.MaxCpuCount)
+		logger.L().Info(ctx, "template build max cpu resolved",
 			logger.WithTeamID(data.Team.ID.String()),
 			logger.WithTemplateID(data.TemplateID),
 			logger.WithBuildID(buildID.String()),
-			zap.Int64("memory_mb", ramMB),
-			zap.Int32p("max_memory_mb", data.MaxMemoryMB),
-			zap.Error(apiError.Err),
+			zap.Int64("cpu_count", cpuCount),
+			zap.Int64("max_cpu_count", utils.DerefOrDefault(maxVcpu.value, 0)),
+			zap.String("source", maxVcpu.source),
+			zap.String("outcome", maxVcpu.outcome),
+			zap.Int("default_max_cpu_flag", maxVcpu.flagValue),
+			zap.Int64("team_max_vcpu", data.Team.Limits.MaxVcpu),
 		)
+		if apiError != nil {
+			return nil, apiError
+		}
 
-		return nil, apiError
+		maxRAMMB, apiError = resolveMaxMemory(ctx, featureFlags, data.Team, data.TemplateID, ramMB, data.MaxMemoryMB)
+		if apiError != nil {
+			logger.L().Info(ctx, "template build max memory rejected",
+				logger.WithTeamID(data.Team.ID.String()),
+				logger.WithTemplateID(data.TemplateID),
+				logger.WithBuildID(buildID.String()),
+				zap.Int64("memory_mb", ramMB),
+				zap.Int32p("max_memory_mb", data.MaxMemoryMB),
+				zap.Error(apiError.Err),
+			)
+
+			return nil, apiError
+		}
 	}
 
 	// Start a transaction to prevent partial updates

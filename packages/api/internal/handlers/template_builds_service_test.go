@@ -40,15 +40,31 @@ const buildFilesHash = "0123456789abcdef0123456789abcdef0123456789abcdef01234567
 type buildServiceClient struct {
 	templatemanagergrpc.TemplateServiceClient
 
-	mu      sync.Mutex
-	creates []*templatemanagergrpc.TemplateCreateRequest
-	uploads []*templatemanagergrpc.InitLayerFileUploadRequest
+	mu       sync.Mutex
+	creates  []*templatemanagergrpc.TemplateCreateRequest
+	deletes  []*templatemanagergrpc.TemplateBuildDeleteRequest
+	uploads  []*templatemanagergrpc.InitLayerFileUploadRequest
+	onCreate func(context.Context, *templatemanagergrpc.TemplateCreateRequest) error
 }
 
-func (c *buildServiceClient) TemplateCreate(_ context.Context, in *templatemanagergrpc.TemplateCreateRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+func (c *buildServiceClient) TemplateCreate(ctx context.Context, in *templatemanagergrpc.TemplateCreateRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+	c.mu.Lock()
+	c.creates = append(c.creates, in)
+	onCreate := c.onCreate
+	c.mu.Unlock()
+	if onCreate != nil {
+		if err := onCreate(ctx, in); err != nil {
+			return nil, err
+		}
+	}
+
+	return &emptypb.Empty{}, nil
+}
+
+func (c *buildServiceClient) TemplateBuildDelete(_ context.Context, in *templatemanagergrpc.TemplateBuildDeleteRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.creates = append(c.creates, in)
+	c.deletes = append(c.deletes, in)
 
 	return &emptypb.Empty{}, nil
 }
@@ -77,6 +93,13 @@ func (c *buildServiceClient) createRequests() []*templatemanagergrpc.TemplateCre
 	defer c.mu.Unlock()
 
 	return c.creates
+}
+
+func (c *buildServiceClient) deleteRequests() []*templatemanagergrpc.TemplateBuildDeleteRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.deletes
 }
 
 func (c *buildServiceClient) uploadRequests() []*templatemanagergrpc.InitLayerFileUploadRequest {
