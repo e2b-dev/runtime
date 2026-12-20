@@ -10,11 +10,30 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
+	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/ginutils"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
+
+// timeoutOrchestrator is the slice of *orchestrator.Orchestrator the timeout
+// handler consumes — an interface so the 404 branch (an already-expired
+// sandbox is expected, not an error) is testable without a real orchestrator.
+type timeoutOrchestrator interface {
+	KeepAliveFor(ctx context.Context, teamID uuid.UUID, sandboxID string, duration time.Duration, allowShorter bool) (*sandbox.Sandbox, *api.APIError)
+}
+
+// timeoutBackend returns the timeout handler's orchestrator slice, overridable
+// in tests via timeoutBackendOverride.
+func (a *APIStore) timeoutBackend() timeoutOrchestrator {
+	if a.timeoutBackendOverride != nil {
+		return a.timeoutBackendOverride
+	}
+
+	return a.orchestrator
+}
 
 func (a *APIStore) PostSandboxesSandboxIDTimeout(
 	c *gin.Context,
@@ -61,9 +80,18 @@ func (a *APIStore) setSandboxTimeout(ctx context.Context, teamID uuid.UUID, sand
 
 	telemetry.SetAttributes(ctx, telemetry.WithSandboxID(sandboxID))
 
-	sbx, apiErr := a.orchestrator.KeepAliveFor(ctx, teamID, sandboxID, timeout, true)
+	sbx, apiErr := a.timeoutBackend().KeepAliveFor(ctx, teamID, sandboxID, timeout, true)
 	if apiErr != nil {
-		telemetry.ReportError(ctx, "error when setting timeout", apiErr.Err)
+		// A 404 is expected: SDK cleanup calls race the sandbox's own expiry,
+		// so the client cannot always know it is already gone. Log it at INFO
+		// without a stack trace instead of ReportError (WARN + span error),
+		// which would bury real failures. Every other status still flows
+		// through ReportError, so real 5xx failures stay visible.
+		if apiErr.Code == http.StatusNotFound {
+			logger.L().Info(ctx, "sandbox not found for timeout update", logger.WithSandboxID(sandboxID))
+		} else {
+			telemetry.ReportError(ctx, "error when setting timeout", apiErr.Err)
+		}
 
 		return time.Time{}, apiErr
 	}
