@@ -120,6 +120,11 @@ message SandboxVolumeMount {
   string path = 2;
   string type = 3;
   string name = 4;
+  // Paths relative to the volume root that this mount does not expose. An
+  // entry hides that path and everything below it. Empty means the whole
+  // volume is exposed. Every mount of one volume in a sandbox carries the
+  // same list.
+  repeated string deny = 5;
 }
 
 message SandboxNetworkConfig {

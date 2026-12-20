@@ -132,6 +132,10 @@ type IAMToken struct {
 type VolumeMount struct {
 	Name string
 	Path string
+	// Deny lists paths relative to the volume root the mount does not
+	// expose. Left out of the JSON form when empty, so the idempotency
+	// fingerprint of a request without it is unchanged.
+	Deny []string `json:",omitempty"`
 }
 
 // Sandbox is a created, read or resumed sandbox, as GET /sandboxes/{sandboxID}

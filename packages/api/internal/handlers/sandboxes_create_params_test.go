@@ -49,7 +49,7 @@ func TestMapCreateParamsMatchesTheRESTBody(t *testing.T) {
 				AutoResume:          new(true),
 				PausedRetention:     new(2 * time.Hour),
 				IAMTokens:           map[string]sandboxes.IAMToken{"gcp": {Audience: "aud", TokenType: "JWT-SVID"}},
-				VolumeMounts:        []sandboxes.VolumeMount{{Name: "data", Path: "/data"}},
+				VolumeMounts:        []sandboxes.VolumeMount{{Name: "data", Path: "/data", Deny: []string{"private"}}},
 				Network: &sandboxes.Network{
 					AllowOut:   []string{"example.com"},
 					DenyOut:    []string{"0.0.0.0/0"},
@@ -79,7 +79,7 @@ func TestMapCreateParamsMatchesTheRESTBody(t *testing.T) {
 				AutoResume:             &api.SandboxAutoResumeConfig{Enabled: true},
 				PausedRetentionSeconds: new(int64(7200)),
 				Iam:                    &api.SandboxIam{Tokens: &api.SandboxIamTokens{"gcp": {Audience: "aud", TokenType: "JWT-SVID"}}},
-				VolumeMounts:           &[]api.SandboxVolumeMount{{Name: "data", Path: "/data"}},
+				VolumeMounts:           &[]api.SandboxVolumeMount{{Name: "data", Path: "/data", Deny: &[]string{"private"}}},
 				Network: &api.SandboxNetworkConfig{
 					AllowPublicTraffic: new(false),
 					AllowOut:           &[]string{"example.com"},

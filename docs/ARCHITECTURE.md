@@ -802,6 +802,12 @@ Key mechanisms (all under `pkg/sandbox/`):
   Changing the target alone does not migrate a carried same-lifecycle mount.
   The target producer and validator change together in the node's orchestrator;
   rollback to the old export format requires a matching remount/new lifecycle.
+  A volume mount may carry a `deny` list (paths relative to the volume root). MOUNT wraps
+  the chrooted volume in a filter (`nfsproxy/chroot/filter.go`) below the mount cache: a
+  denied path, or one a symlink resolves to, is not found, listings omit it, and creating,
+  removing or renaming it is refused, as is creating symlinks. The list is validated at
+  sandbox create, stored with the sandbox and its snapshot, and resent on resume; a list
+  that does not parse fails the mount instead of exposing the whole volume.
   Lifecycle IDs are fresh random UUIDs at create/resume and appear in mount targets
   and logs. They identify stale requests, not a secret credential or new auth policy.
 - **Sandbox proxy** (:5007, `pkg/proxy/`): reverse-proxies incoming traffic from client-proxy to
