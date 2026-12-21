@@ -582,6 +582,7 @@ const (
 
 	OrchestratorBlockCachePunchDuration HistogramType = "orchestrator.block.cache.punch.duration"
 	OrchestratorBlockCacheCloseDuration HistogramType = "orchestrator.block.cache.close.duration"
+	OrchestratorUploadFrameBudgetWait   HistogramType = "orchestrator.storage.upload.frames.wait"
 
 	OrchestratorPrefetchBufferWaitDuration HistogramType = "orchestrator.sandbox.uffd.prefetch.buffers.wait_duration"
 
@@ -1453,6 +1454,7 @@ var histogramDesc = map[HistogramType]string{
 	NetworkSlotReturnDurationName:                     "Network slot return attempt duration, by network_version, phase (total including reuse delay or cleanup after it), and result (success, shutdown, retained, error)",
 	OrchestratorBlockCachePunchDuration:               "Time inside one block cache hole punch, by source (zero_run|zeroes_request|fold|export|grow) and result (removed: MADV_REMOVE; zeroed: refused, the time includes zero-filling the range)",
 	OrchestratorBlockCacheCloseDuration:               "Time of each step of closing a block cache, by op (lease_wait: waiting for a busy mapping; unmap: munmap of the cache mapping; remove: deleting its file) and result (ok|error)",
+	OrchestratorUploadFrameBudgetWait:                 "Time blocked waiting for compressed frame memory, by owner (upload or cache)",
 	OrchestratorPrefetchBufferWaitDuration:            "Time spent waiting for a prefetch buffer, by mode and result (acquired: got a buffer; timeout: the context deadline passed first; cancelled: the context was cancelled first)",
 	NetworkEgressRetirementDurationName:               "Time waiting for execution-owned egress flows to close before other network release subscribers, by result (success, timeout, error)",
 	BuildDurationHistogramName:                        "Time taken to build a template",
@@ -1567,6 +1569,7 @@ var histogramUnits = map[HistogramType]string{
 	NetworkSlotReturnDurationName:                     "ms",
 	OrchestratorBlockCachePunchDuration:               "ms",
 	OrchestratorBlockCacheCloseDuration:               "ms",
+	OrchestratorUploadFrameBudgetWait:                 "ms",
 	OrchestratorPrefetchBufferWaitDuration:            "s",
 	NetworkEgressRetirementDurationName:               "ms",
 	BuildDurationHistogramName:                        "ms",

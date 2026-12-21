@@ -208,7 +208,7 @@ func (o *fsObject) storeFileCompressed(ctx context.Context, localPath string, cf
 	uploader := &fsPartUploader{fullPath: o.path}
 
 	const noConcurrencyForMemUploader = 1
-	ft, checksum, err := compressStream(ctx, file, cfg, uploader, noConcurrencyForMemUploader, sink)
+	ft, checksum, err := compressStream(ctx, uploadFile{file, fi}, cfg, uploader, noConcurrencyForMemUploader, sink)
 	if err != nil {
 		return nil, [32]byte{}, err
 	}

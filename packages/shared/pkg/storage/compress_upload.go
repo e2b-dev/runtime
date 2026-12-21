@@ -74,7 +74,12 @@ func storeFileCompressed(ctx context.Context, localPath string, cfg CompressConf
 		return nil, [32]byte{}, fmt.Errorf("failed to create multipart uploader: %w", err)
 	}
 
-	return compressStream(ctx, file, cfg, uploader, maxUploadConcurrency, putOpts.FrameSink)
+	return compressStream(ctx, uploadFile{file, fi}, cfg, uploader, maxUploadConcurrency, putOpts.FrameSink)
+}
+
+type uploadFile struct {
+	io.Reader
+	os.FileInfo
 }
 
 type memPartUploader struct {
@@ -175,6 +180,42 @@ type part struct {
 	frames         []*frame
 	compressedSize atomic.Int64
 	compress       *errgroup.Group
+	reserved       int64
+}
+
+// A discarded part may still have workers producing frames against its reservation.
+func (p *part) discard() {
+	if p.reserved != 0 {
+		_ = p.compress.Wait()
+		uploadFrameBudget.release(p.chargedBytes())
+	}
+}
+
+// Call after all workers have finished charging their frames.
+func (p *part) chargedBytes() int64 {
+	if p.reserved == 0 {
+		return 0
+	}
+
+	return max(p.reserved, p.compressedSize.Load())
+}
+
+func (p *part) recordFrame(ctx context.Context, size int64) {
+	total := p.compressedSize.Add(size)
+	if p.reserved == 0 || total <= p.reserved {
+		return
+	}
+
+	// The file may have grown since Stat. Waiting for more space while
+	// holding a partial part could deadlock every encoder. Charge only this
+	// frame's excess and let subsequent admissions wait instead.
+	excess := total - p.reserved
+	overage := min(excess, size)
+	uploadFrameBudget.used.Add(overage)
+	if excess <= size {
+		uploadReservationExceeded.Add(ctx, 1)
+	}
+	uploadReservationExceededBytes.Add(ctx, overage)
 }
 
 func newPart(index int, parentCtx context.Context, workers int) (*part, context.Context) {
@@ -205,7 +246,7 @@ func (p *part) addFrame(ctx context.Context, buf inputBuf, n int, pool *sync.Poo
 		}
 		pool.Put(c)
 		frameInPart.compressed = out
-		p.compressedSize.Add(int64(len(out)))
+		p.recordFrame(ctx, int64(len(out)))
 		held.add(ctx, int64(cap(out)))
 
 		return nil
@@ -243,21 +284,38 @@ func compressStream(ctx context.Context, in io.Reader, cfg CompressConfig, uploa
 	work, workCtx := errgroup.WithContext(ctx)
 	work.SetLimit(maxUploadConcurrency + 1)
 
+	var reservation int64
+	if uploadFrameBudget.limit.Load() != 0 {
+		reservation = uploadReservation(in, cfg, compressors)
+	}
+	budgeted := reservation != 0 || (sink != nil && cacheFrameBudget.limit.Load() != 0)
+	// FrameSink cannot return an error, and an uploader can report the same
+	// deadline before the reader does. Capture the wait before cleanup frees bytes.
+	var budgetFailure atomic.Pointer[frameBudgetFailure]
+	if reservation != 0 || sink != nil {
+		workCtx = context.WithValue(workCtx, frameBudgetFailureKey{}, &budgetFailure)
+	}
+
 	// Start the read loop.
 	q := make(chan *part, 2)
 	hasher := sha256.New()
 	work.Go(func() error {
 		defer close(q)
 
-		return readLoop(workCtx, in, cfg, hasher, q, compressors, held)
+		return readLoop(workCtx, in, cfg, hasher, q, compressors, held, reservation)
 	})
 
-	frameSizes, loopErr := uploadLoop(ctx, workCtx, cancel, q, work, uploader, sink, held)
+	frameSizes, err := uploadLoop(ctx, workCtx, cancel, q, work, uploader, sink, held)
+	failure := budgetFailure.Load()
+	if err == nil && (budgeted || failure != nil) {
+		err = ctx.Err()
+	}
+	if err != nil {
+		if failure != nil && failure.waited && errors.Is(err, ctx.Err()) {
+			err = fmt.Errorf("wait for %s frame budget (limit: %d bytes, in use: %d bytes, requested: %d bytes): %w",
+				failure.owner, failure.limit, failure.used, failure.requested, err)
+		}
 
-	// Wait for all in-flight uploads before the deferred uploader.Close().
-	workErr := work.Wait()
-
-	if err := errors.Join(loopErr, workErr); err != nil {
 		return nil, [32]byte{}, err
 	}
 
@@ -284,7 +342,17 @@ func uploadLoop(ctx, uploadCtx context.Context, cancel context.CancelFunc, q <-c
 	var cOffset int64
 	var loopErr error
 	for p := range q {
-		if err := p.compress.Wait(); err != nil {
+		err := p.compress.Wait()
+		charged := p.chargedBytes()
+		if uploadCtx.Err() != nil && ctx.Err() == nil {
+			// Only the work group failed. Returning a worker's cancellation
+			// alongside that failure would suppress retries.
+			uploadFrameBudget.release(charged)
+
+			break
+		}
+		if err != nil {
+			uploadFrameBudget.release(charged)
 			loopErr = fmt.Errorf("compress frames: %w", err)
 			cancel()
 
@@ -297,33 +365,53 @@ func uploadLoop(ctx, uploadCtx context.Context, cancel context.CancelFunc, q <-c
 			heldBytes += int64(cap(f.compressed))
 			frameSizes = append(frameSizes, FrameSize{U: int32(f.uncompressedSize), C: int32(len(f.compressed))})
 			compressed = append(compressed, f.compressed)
-			if sink != nil {
-				sink(ctx, cOffset, f.compressed)
+		}
+
+		// Cache admission and upload slots can both block. Keep only the
+		// actual frame buffers charged until the upload finishes.
+		reserved := min(charged, heldBytes)
+		uploadFrameBudget.release(charged - reserved)
+		if sink != nil {
+			for _, data := range compressed {
+				sink(uploadCtx, cOffset, data)
+				cOffset += int64(len(data))
 			}
-			cOffset += int64(len(f.compressed))
 		}
 
 		pi := p.index
 		work.Go(func() error {
+			defer uploadFrameBudget.release(reserved)
 			defer held.add(ctx, -heldBytes)
 
 			return uploader.UploadPart(uploadCtx, pi, compressed...)
 		})
 	}
 
-	// Drain q so the read loop can exit and close it. The caller joins uploads
-	// before the deferred uploader.Close().
-	for range q { //nolint:revive // intentional drain
+	// Drain q so the read loop can exit and close it.
+	for p := range q {
+		p.discard()
 	}
 
-	return frameSizes, loopErr
+	// Join uploads before Close. When compression failed, cancellation of the
+	// reader or an uploader is a consequence, not a reason to suppress retries.
+	workErr := work.Wait()
+	if loopErr != nil && errors.Is(workErr, context.Canceled) {
+		return nil, loopErr
+	}
+
+	return frameSizes, errors.Join(loopErr, workErr)
 }
 
-func readLoop(ctx context.Context, in io.Reader, cfg CompressConfig, hasher io.Writer, q chan<- *part, compressors *sync.Pool, held *heldFrames) error {
+func readLoop(ctx context.Context, in io.Reader, cfg CompressConfig, hasher io.Writer, q chan<- *part, compressors *sync.Pool, held *heldFrames, reservation int64) error {
 	frameSize := cfg.FrameSize()
 	minPartSize := cfg.MinPartSize()
 	workers := max(cfg.FrameEncodeWorkers, 1)
 	p, compressCtx := newPart(1, ctx, workers)
+	defer func() {
+		if p != nil {
+			p.discard()
+		}
+	}()
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -342,6 +430,14 @@ func readLoop(ctx context.Context, in io.Reader, cfg CompressConfig, hasher io.W
 		}
 
 		if n > 0 {
+			if len(p.frames) == 0 && reservation != 0 {
+				p.reserved, err = uploadFrameBudget.reserve(ctx, reservation)
+				if err != nil {
+					buf.Free()
+
+					return err
+				}
+			}
 			hasher.Write(data[:n])
 			p.addFrame(compressCtx, buf, n, compressors, held)
 		} else {
@@ -352,6 +448,7 @@ func readLoop(ctx context.Context, in io.Reader, cfg CompressConfig, hasher io.W
 			if len(p.frames) > 0 {
 				select {
 				case q <- p:
+					p = nil
 				case <-ctx.Done():
 					return ctx.Err()
 				}

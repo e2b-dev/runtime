@@ -322,6 +322,42 @@ func RecordReadBlobDecompress(ctx context.Context, dur time.Duration, bytes int6
 
 var meter = otel.Meter("github.com/e2b-dev/infra/packages/shared/pkg/storage")
 
+var frameBudgetWait = utils.Must(telemetry.GetFloatHistogram(meter, telemetry.OrchestratorUploadFrameBudgetWait))
+
+var frameBudgetAttempts = utils.Must(meter.Int64Counter(
+	"orchestrator.storage.upload.frames.reservation_attempts",
+	metric.WithDescription("Completed frame budget requests, including immediate grants and cancelled waits, by owner (upload or cache)"),
+	metric.WithUnit("{request}"),
+))
+
+var _ = utils.Must(meter.Int64ObservableGauge(
+	"orchestrator.storage.upload.frames.reserved",
+	metric.WithDescription("Bytes charged to each frame budget, including unused upload reservations, by owner (upload or cache)"),
+	metric.WithUnit("By"),
+	metric.WithInt64Callback(func(_ context.Context, observer metric.Int64Observer) error {
+		for _, b := range []*frameBudget{uploadFrameBudget, cacheFrameBudget} {
+			used := b.used.Load()
+			if used != 0 || b.limit.Load() != 0 {
+				observer.Observe(used, b.attrs)
+			}
+		}
+
+		return nil
+	}),
+))
+
+var uploadReservationExceeded = utils.Must(meter.Int64Counter(
+	"orchestrator.storage.upload.frames.reservation_exceeded",
+	metric.WithDescription("Upload parts that exceeded their compressed frame reservation"),
+	metric.WithUnit("{part}"),
+))
+
+var uploadReservationExceededBytes = utils.Must(meter.Int64Counter(
+	"orchestrator.storage.upload.frames.reservation_exceeded_bytes",
+	metric.WithDescription("Compressed frame bytes charged above upload part reservations"),
+	metric.WithUnit("By"),
+))
+
 // uploadFramesHeld counts the memory compressed frames occupy, by capacity,
 // from compression until their part is uploaded. See heldFrames.
 var uploadFramesHeld = utils.Must(meter.Int64UpDownCounter(

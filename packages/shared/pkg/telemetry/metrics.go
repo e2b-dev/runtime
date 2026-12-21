@@ -118,7 +118,8 @@ func newMeterProvider(metricsExporter sdkmetric.Exporter, metricExportPeriod tim
 	// Export these as explicit histograms so collectors can forward them to
 	// Prometheus without adding them to an exponential-conversion allowlist.
 	for _, name := range []HistogramType{
-		NetworkSlotReturnDurationName, NetworkEgressRetirementDurationName, OrchestratorBlockCacheCloseDuration,
+		NetworkSlotReturnDurationName, NetworkEgressRetirementDurationName,
+		OrchestratorBlockCacheCloseDuration, OrchestratorUploadFrameBudgetWait,
 	} {
 		opts = append(opts, sdkmetric.WithView(sdkmetric.NewView(
 			sdkmetric.Instrument{Name: string(name), Kind: sdkmetric.InstrumentKindHistogram},

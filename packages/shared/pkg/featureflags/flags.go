@@ -2074,6 +2074,10 @@ func GetTrackedTemplatesSet(ctx context.Context, ff *Client) map[string]struct{}
 	return result
 }
 
+// UploadFrameBudgetFlag limits compressed frames per process, e.g.
+// {"uploadMiB": 256, "cacheMiB": 32}. Each limit is unlimited when absent or zero.
+var UploadFrameBudgetFlag = NewJSONFlag("upload-frame-budget", ldvalue.Null())
+
 // CompressConfigFlag controls compression during template builds.
 // When compressBuilds is true, builds upload exclusively compressed data
 // (no uncompressed fallback). When false, exclusively uncompressed with V3

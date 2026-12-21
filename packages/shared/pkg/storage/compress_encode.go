@@ -20,13 +20,24 @@ import (
 // frame, however small its output.
 type compressor interface {
 	compress(src []byte) ([]byte, error)
+	maxEncodedSize(n int) int
 }
+
+const lz4BlockSize = lz4.Block4Mb
 
 // lz4Compressor wraps a pooled lz4.Writer. The writer is reused via Reset
 // between frames to avoid re-allocating internal hash tables (~64KB).
 type lz4Compressor struct {
 	w       *lz4.Writer
 	scratch bytes.Buffer
+}
+
+func (*lz4Compressor) maxEncodedSize(n int) int {
+	// Incompressible blocks are stored raw. The frame has a 7-byte header
+	// and 4-byte end mark, plus a length and checksum per block.
+	blocks := 1 + (n-1)/int(lz4BlockSize)
+
+	return n + 11 + 8*blocks
 }
 
 func (c *lz4Compressor) compress(src []byte) ([]byte, error) {
@@ -49,6 +60,10 @@ func (c *lz4Compressor) compress(src []byte) ([]byte, error) {
 type zstdCompressor struct {
 	enc     *zstd.Encoder
 	scratch []byte
+}
+
+func (z *zstdCompressor) maxEncodedSize(n int) int {
+	return z.enc.MaxEncodedSize(n)
 }
 
 func (z *zstdCompressor) compress(src []byte) ([]byte, error) { //nolint:unparam // satisfies compressor interface
@@ -146,7 +161,7 @@ func newCompressorPool(cfg CompressConfig) (*sync.Pool, error) {
 		}
 	case CompressionLZ4:
 		lz4Opts := []lz4.Option{
-			lz4.BlockSizeOption(lz4.Block4Mb),
+			lz4.BlockSizeOption(lz4BlockSize),
 			lz4.BlockChecksumOption(true),
 			lz4.ChecksumOption(false),
 			lz4.ConcurrencyOption(1),

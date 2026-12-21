@@ -25,7 +25,9 @@ func TestExplicitHistogramViewsExport(t *testing.T) {
 		require.NoError(t, err)
 		histogram.Record(t.Context(), 60_001)
 	}
-	for _, name := range []HistogramType{OrchestratorBlockCachePunchDuration, OrchestratorBlockCacheCloseDuration} {
+	for _, name := range []HistogramType{
+		OrchestratorBlockCachePunchDuration, OrchestratorBlockCacheCloseDuration, OrchestratorUploadFrameBudgetWait,
+	} {
 		histogram, err := GetFloatHistogram(meter, name)
 		require.NoError(t, err)
 		histogram.Record(t.Context(), 60_001)
@@ -34,8 +36,9 @@ func TestExplicitHistogramViewsExport(t *testing.T) {
 	var collected metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(t.Context(), &collected))
 	require.Len(t, collected.ScopeMetrics, 1)
-	require.Len(t, collected.ScopeMetrics[0].Metrics, 4)
+	require.Len(t, collected.ScopeMetrics[0].Metrics, 5)
 	for _, m := range collected.ScopeMetrics[0].Metrics {
+		assert.Equal(t, "ms", m.Unit, m.Name)
 		var sum float64
 		var bounds []float64
 		switch data := m.Data.(type) {

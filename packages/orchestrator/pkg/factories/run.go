@@ -793,6 +793,12 @@ func run(config cfg.Config, opts Options) (success bool) {
 		logger.L().Fatal(ctx, "failed to create limiter", zap.Error(err))
 	}
 	closers = append(closers, closer{"limiter", limiter.Close})
+	stopFrameBudget := storage.WatchUploadFrameBudget(ctx, featureFlags)
+	closers = append(closers, closer{"upload frame budget", func(context.Context) error {
+		stopFrameBudget()
+
+		return nil
+	}})
 
 	templateSpec, err := cfg.TemplateStorage()
 	if err != nil {

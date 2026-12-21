@@ -231,8 +231,16 @@ func (c *cachedSeekable) frameSink(ctx context.Context, ct CompressionType) Fram
 			return
 		}
 
+		reserved, err := cacheFrameBudget.reserve(ctx, int64(cap(data)))
+		if err != nil {
+			<-sem
+
+			return
+		}
+
 		c.goCtx(ctx, func(ctx context.Context) {
 			defer func() { <-sem }()
+			defer cacheFrameBudget.release(reserved)
 
 			framePath := makeFrameFilename(c.path, Range{Offset: cOffset, Length: len(data)})
 			start := time.Now()
