@@ -2123,6 +2123,7 @@ func sandboxFlagContexts(sbx *sandbox.Sandbox) []ldcontext.Context {
 			SetString(featureflags.SandboxKernelVersionAttribute, sbx.Config.FirecrackerConfig.KernelVersion).
 			SetString(featureflags.SandboxFirecrackerVersionAttribute, sbx.Config.FirecrackerConfig.FirecrackerVersion).
 			SetString(featureflags.SandboxEnvdVersionAttribute, sbx.Config.Envd.Version).
+			SetString(featureflags.SandboxExecutionIDAttribute, sbx.Runtime.ExecutionID).
 			Build(),
 		featureflags.TeamContext(sbx.Runtime.TeamID),
 	}
@@ -2139,6 +2140,7 @@ func startFlagContexts(api *orchestrator.SandboxConfig) []ldcontext.Context {
 			SetString(featureflags.SandboxKernelVersionAttribute, api.GetKernelVersion()).
 			SetString(featureflags.SandboxFirecrackerVersionAttribute, api.GetFirecrackerVersion()).
 			SetString(featureflags.SandboxEnvdVersionAttribute, api.GetEnvdVersion()).
+			SetString(featureflags.SandboxExecutionIDAttribute, api.GetExecutionId()).
 			Build(),
 		ldcontext.NewBuilder(api.GetTeamId()).
 			Kind(featureflags.TeamKind).

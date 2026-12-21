@@ -36,6 +36,9 @@ const (
 	SandboxKernelVersionAttribute      string         = "kernel-version"
 	SandboxFirecrackerVersionAttribute string         = "firecracker-version"
 	SandboxEnvdVersionAttribute        string         = "envd-version"
+	// SandboxExecutionIDAttribute is new on every start and resume, so a rollout
+	// bucketed by it re-rolls per resume instead of keeping a sandbox in one bucket.
+	SandboxExecutionIDAttribute string = "execution-id"
 	// SandboxTypeAttribute distinguishes "sandbox" from "build" runs.
 	SandboxTypeAttribute string = "sandbox-type"
 

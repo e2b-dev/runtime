@@ -49,7 +49,7 @@ func TestSandboxFlagContexts(t *testing.T) {
 
 	td := ldtestdata.DataSource()
 	td.Update(td.Flag(flagContextProbe.Key()).
-		Variations(ldvalue.String("default"), ldvalue.String("team"), ldvalue.String("sandbox"), ldvalue.String("envd")).
+		Variations(ldvalue.String("default"), ldvalue.String("team"), ldvalue.String("sandbox"), ldvalue.String("envd"), ldvalue.String("execution")).
 		FallthroughVariationIndex(0).
 		VariationIndexForKey(featureflags.TeamKind, "team-targeted", 1).
 		VariationIndexForKey(featureflags.SandboxKind, "sbx-targeted", 2).
@@ -57,7 +57,9 @@ func TestSandboxFlagContexts(t *testing.T) {
 		AndMatchContext(featureflags.SandboxKind, featureflags.SandboxTemplateAttribute, ldvalue.String("tmpl-attr")).
 		AndMatchContext(featureflags.SandboxKind, featureflags.SandboxKernelVersionAttribute, ldvalue.String("vmlinux-6.1")).
 		AndMatchContext(featureflags.SandboxKind, featureflags.SandboxFirecrackerVersionAttribute, ldvalue.String("v1.14.1")).
-		ThenReturnIndex(3))
+		ThenReturnIndex(3).
+		IfMatchContext(featureflags.SandboxKind, featureflags.SandboxExecutionIDAttribute, ldvalue.String("exec-targeted")).
+		ThenReturnIndex(4))
 	ff, err := featureflags.NewClientWithDatasource(td)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ff.Close(context.WithoutCancel(t.Context())) })
@@ -69,6 +71,9 @@ func TestSandboxFlagContexts(t *testing.T) {
 	attrSbx := flagContextSandbox("sbx-attr", "team-other")
 	attrSbx.Runtime.TemplateID = "tmpl-attr"
 
+	execSbx := flagContextSandbox("sbx-plain", "team-other")
+	execSbx.Runtime.ExecutionID = "exec-targeted"
+
 	for name, tc := range map[string]struct {
 		sbx  *sandbox.Sandbox
 		want string
@@ -77,6 +82,7 @@ func TestSandboxFlagContexts(t *testing.T) {
 		"other team falls through":        {flagContextSandbox("sbx-plain", "team-other"), "default"},
 		"sandbox target still matches":    {flagContextSandbox("sbx-targeted", "team-other"), "sandbox"},
 		"sandbox attributes still match":  {attrSbx, "envd"},
+		"execution id matches":            {execSbx, "execution"},
 		"empty team keeps sandbox target": {flagContextSandbox("sbx-targeted", ""), "sandbox"},
 		"empty team falls through":        {flagContextSandbox("sbx-plain", ""), "default"},
 	} {
@@ -86,6 +92,32 @@ func TestSandboxFlagContexts(t *testing.T) {
 			assert.Equal(t, tc.want, eval(tc.sbx))
 		})
 	}
+}
+
+// TestStartFlagContexts evaluates a real flag through the contexts a start
+// attaches: the execution ID, new on every start and resume, must reach the
+// sandbox context so a rollout can be bucketed by it.
+func TestStartFlagContexts(t *testing.T) {
+	t.Parallel()
+
+	td := ldtestdata.DataSource()
+	td.Update(td.Flag(flagContextProbe.Key()).
+		Variations(ldvalue.String("default"), ldvalue.String("execution")).
+		FallthroughVariationIndex(0).
+		IfMatchContext(featureflags.SandboxKind, featureflags.SandboxExecutionIDAttribute, ldvalue.String("exec-targeted")).
+		ThenReturnIndex(1))
+	ff, err := featureflags.NewClientWithDatasource(td)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ff.Close(context.WithoutCancel(t.Context())) })
+
+	eval := func(executionID string) string {
+		api := &orchestrator.SandboxConfig{SandboxId: "sbx-start", TeamId: "team-start", ExecutionId: executionID}
+
+		return ff.StringFlag(featureflags.AddToContext(t.Context(), startFlagContexts(api)...), flagContextProbe)
+	}
+
+	assert.Equal(t, "execution", eval("exec-targeted"))
+	assert.Equal(t, "default", eval("exec-other"), "a later resume of the same sandbox gets its own execution ID")
 }
 
 // teamRefusesAdmissionServer returns a server whose snapshot-admission
