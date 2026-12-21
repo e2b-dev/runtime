@@ -5,8 +5,13 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +26,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/cgroup"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/guest"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
@@ -334,7 +340,14 @@ func planeFactory(t *testing.T, plane DataPlane) *Factory {
 
 func planeFactoryOn(t *testing.T, plane DataPlane, slots network.PoolInterface) *Factory {
 	t.Helper()
-	flags, err := featureflags.NewClientWithDatasource(ldtestdata.DataSource())
+
+	return planeFactoryWith(t, plane, slots, ldtestdata.DataSource())
+}
+
+// planeFactoryWith is planeFactoryOn with the flags the source serves.
+func planeFactoryWith(t *testing.T, plane DataPlane, slots network.PoolInterface, source *ldtestdata.TestDataSource) *Factory {
+	t.Helper()
+	flags, err := featureflags.NewClientWithDatasource(source)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = flags.Close(t.Context()) })
 
@@ -748,4 +761,122 @@ func TestResumeSandboxOnTheInProcessPlaneReturnsWithoutWaitingForItsDevices(t *t
 	case <-time.After(5 * time.Second):
 		require.Fail(t, "the resume on the in-process plane waited for a constructor that was still running")
 	}
+}
+
+// A resume tells the plane whether the VMM restores the guest's memory onto
+// a memfd, before the plane takes the sandbox: a plane whose handler needs
+// the memfd has to know. A Firecracker before the memfd backend, or a guest
+// profile that restores through userfaultfd alone, has none; a fresh start
+// restores no memory at all.
+func TestTheDataPlaneRequestSaysWhetherTheGuestHasAMemfd(t *testing.T) {
+	t.Parallel()
+	const withMemfd, before = "v1.14.0", "v1.12.0"
+	require.True(t, fc.FCSupportsMemfd(withMemfd))
+	require.False(t, fc.FCSupportsMemfd(before))
+
+	for _, tc := range []struct {
+		name    string
+		version string
+		guest   guest.Profile
+		flagOff bool
+		create  bool
+		want    bool
+	}{
+		{name: "a resume on a Firecracker with the memfd backend", version: withMemfd, want: true},
+		{name: "a resume on a Firecracker before it", version: before},
+		{name: "a resume of a guest whose profile restores without a memfd", version: withMemfd, guest: firmwareProfile{}},
+		{name: "a resume with the memfd flag off", version: withMemfd, flagOff: true},
+		{name: "a fresh start restores no memory", version: withMemfd, create: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// The plane refuses the sandbox: the request is all the test
+			// needs, and nothing is built after it.
+			refused := errors.New("no capacity for this sandbox")
+			plane := &testPlane{log: &eventLog{}, forErr: refused}
+			runtime := sandboxtypes.RuntimeMetadata{SandboxID: uuid.NewString(), ExecutionID: uuid.NewString()}
+			config := NewConfig(Config{Vcpu: 1, FirecrackerConfig: fc.Config{KernelVersion: "vmlinux-6.1", FirecrackerVersion: tc.version, Guest: tc.guest}})
+			source := ldtestdata.DataSource()
+			if tc.flagOff {
+				source.Update(source.Flag(featureflags.UseMemFdFlag.Key()).VariationForAll(false))
+			}
+			factory := planeFactoryWith(t, plane, slotPool{}, source)
+			var err error
+			if tc.create {
+				_, err = factory.CreateSandbox(t.Context(), config, runtime, newPlaneTemplate(nil), time.Minute, "", fc.ProcessOptions{}, nil)
+			} else {
+				_, err = factory.ResumeSandbox(t.Context(), newPlaneTemplate(nil), config, runtime, time.Time{}, time.Time{}, nil)
+			}
+			require.ErrorIs(t, err, refused)
+			assert.Equal(t, tc.want, plane.req.GuestMemfd)
+		})
+	}
+}
+
+type resumeObserver struct {
+	uffd.MemoryBackend
+
+	events *[]string
+}
+
+func (o *resumeObserver) GuestResuming() { *o.events = append(*o.events, "notice") }
+
+// A backend that keeps a conclusion from the pause is told before the VM
+// runs again in place, not after; one that keeps none is left alone, and
+// the resume's error is the caller's either way.
+func TestAResumeInPlaceTellsTheMemoryBackendFirst(t *testing.T) {
+	t.Parallel()
+	var events []string
+	failed := errors.New("the VMM did not resume")
+	resume := func(err error) func(context.Context) error {
+		return func(context.Context) error {
+			events = append(events, "resume")
+
+			return err
+		}
+	}
+
+	observer := &resumeObserver{MemoryBackend: uffd.NewNoopMemory(0, 4096), events: &events}
+	require.NoError(t, resumeInPlaceAfterNotice(t.Context(), observer, resume(nil)))
+	assert.Equal(t, []string{"notice", "resume"}, events)
+
+	events = nil
+	require.ErrorIs(t, resumeInPlaceAfterNotice(t.Context(), observer, resume(failed)), failed)
+	assert.Equal(t, []string{"notice", "resume"}, events, "told even when the resume then fails")
+
+	events = nil
+	require.NoError(t, resumeInPlaceAfterNotice(t.Context(), uffd.NewNoopMemory(0, 4096), resume(nil)))
+	assert.Equal(t, []string{"resume"}, events)
+}
+
+// The notice is only worth something if no resume in place skips it. Every
+// call of the process's ResumeInPlace in this package's own code is the one
+// inside Sandbox.resumeInPlace; a new site has to go through that method.
+func TestEveryResumeInPlaceGoesThroughTheNotice(t *testing.T) {
+	t.Parallel()
+	files, err := filepath.Glob("*.go")
+	require.NoError(t, err)
+	var sites []string
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		require.NoError(t, err)
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "ResumeInPlace" {
+					sites = append(sites, fn.Name.Name)
+				}
+
+				return true
+			})
+		}
+	}
+	assert.Equal(t, []string{"resumeInPlace"}, sites, "the functions that name the process's ResumeInPlace")
 }

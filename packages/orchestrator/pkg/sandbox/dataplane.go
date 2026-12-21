@@ -70,6 +70,13 @@ type SandboxDataPlaneRequest struct {
 	// attributes), so a plane's flag reads see the targeting the
 	// in-process ones do.
 	FlagContext ldcontext.Context
+	// GuestMemfd says whether the VMM restores the guest's memory onto a
+	// memfd that it hands to the memory handler. It is false on a start
+	// that restores no memory, and on a resume whose guest profile,
+	// Firecracker version or flags leave the memory to userfaultfd alone.
+	// A plane whose handler needs the memfd reads it before it takes the
+	// sandbox.
+	GuestMemfd bool
 }
 
 // SandboxDataPlane is the data plane of one sandbox.

@@ -2133,6 +2133,13 @@ func (f *Factory) ResumeSandbox(
 	// template rootfs is handed over as a getter so a data plane that does
 	// not serve the disk never waits for it here, ahead of the memory and
 	// network work below.
+	// A profile can restore through the userfaultfd backend alone: the version
+	// gate would switch memfd and synchronous write-protect on for any current
+	// Firecracker. Decided before the data plane is asked, which may need to
+	// know whether its memory handler gets a memfd.
+	restore := config.GuestProfile().Restore()
+	useMemfd := !restore.NoMemfd && fc.FCSupportsMemfd(config.FirecrackerConfig.FirecrackerVersion) &&
+		f.featureFlags.BoolFlag(ctx, featureflags.UseMemFdFlag, sandboxLDContext(runtime, config))
 	sandboxPlane, err := f.dataPlane.ForSandbox(ctx, SandboxDataPlaneRequest{
 		SandboxID:       runtime.SandboxID,
 		UffdSocketPath:  fcUffdPath,
@@ -2141,6 +2148,7 @@ func (f *Factory) ResumeSandbox(
 		Logger:          sbxLogger,
 		Files:           sandboxFiles,
 		FlagContext:     sandboxLDContext(runtime, config),
+		GuestMemfd:      useMemfd,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("data plane for sandbox: %w", err)
@@ -2669,13 +2677,6 @@ func (f *Factory) ResumeSandbox(
 	}
 	span.SetAttributes(attribute.String("sandbox.balloon_mode", sbx.BalloonMode()))
 
-	// A profile can restore through the userfaultfd backend alone: the version
-	// gate would switch memfd and synchronous write-protect on for any current
-	// Firecracker.
-	restore := config.GuestProfile().Restore()
-	useMemfd := !restore.NoMemfd && fc.FCSupportsMemfd(config.FirecrackerConfig.FirecrackerVersion) &&
-		f.featureFlags.BoolFlag(ctx, featureflags.UseMemFdFlag, sandboxLDContext(runtime, config))
-
 	// Synchronous WP fault delivery (vs the kernel's in-place WP_ASYNC clears).
 	// The serve loop resolves WP faults in both modes (inert under WP_ASYNC).
 	// The operator must only enable the flag where the deployed FC accepts
@@ -2906,6 +2907,28 @@ func (f *Factory) ResumeSandbox(
 	return sbx, nil
 }
 
+// resumeInPlace runs the vCPUs of the paused VM again. A memory backend
+// that keeps a conclusion from the pause, such as its memory being frozen
+// after the dirty readout, is told first: the guest is about to fault and
+// free again.
+//
+// Every resume in place goes through here: it is the only caller of the
+// process's ResumeInPlace in this package, which a test holds it to.
+func (s *Sandbox) resumeInPlace(ctx context.Context) error {
+	return resumeInPlaceAfterNotice(ctx, s.Resources.memory, s.process.ResumeInPlace)
+}
+
+// resumeInPlaceAfterNotice tells the backend, if it asks to be told, and
+// then resumes: in that order, so the backend never holds its conclusion
+// while the guest already runs.
+func resumeInPlaceAfterNotice(ctx context.Context, backend uffd.MemoryBackend, resume func(context.Context) error) error {
+	if observer, ok := backend.(uffd.GuestResumeObserver); ok {
+		observer.GuestResuming()
+	}
+
+	return resume(ctx)
+}
+
 // ResumeVM runs the vCPUs of a sandbox restored with WithVMPaused, sets its
 // MMDS metadata and waits for its envd, as an ordinary resume does. The caller
 // then registers it live and starts its health checks, as after
@@ -2931,7 +2954,7 @@ func (f *Factory) ResumeVM(ctx context.Context, sbx *Sandbox) error {
 	}
 	resumeCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), until)
 	defer cancel()
-	err := sbx.process.ResumeInPlace(resumeCtx)
+	err := sbx.resumeInPlace(resumeCtx)
 	if err != nil {
 		return fmt.Errorf("failed to resume the restored VM: %w", err)
 	}
@@ -3584,7 +3607,7 @@ func (s *Sandbox) Pause(
 			// bound (nothing in the FC client stack sets one): without it
 			// a wedged FC API socket would hang this cleanup forever.
 			resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inPlaceStateFlipTimeout)
-			err := s.process.ResumeInPlace(resumeCtx)
+			err := s.resumeInPlace(resumeCtx)
 			cancel()
 			if err != nil {
 				restartChecksOnError = false
@@ -3787,7 +3810,7 @@ func (s *Sandbox) Pause(
 		// checkpoint guard, with a frozen VM nothing reaps. On timeout the
 		// ErrSandboxLost branch below tears the sandbox down instead.
 		resumeCtx, cancelResume := context.WithTimeout(context.WithoutCancel(ctx), inPlaceStateFlipTimeout)
-		err := s.process.ResumeInPlace(resumeCtx)
+		err := s.resumeInPlace(resumeCtx)
 		cancelResume()
 		if err != nil {
 			// Final resume failed -> VM stuck paused and unrecoverable. Tear it

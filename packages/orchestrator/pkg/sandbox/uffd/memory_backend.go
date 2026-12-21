@@ -117,6 +117,16 @@ type MemoryFrozenWaiter interface {
 	WaitMemoryFrozen(ctx context.Context) error
 }
 
+// GuestResumeObserver is implemented by a backend that keeps a conclusion
+// from a pause which a resume of the same VM undoes: a MemoryFrozenWaiter's
+// memory is frozen after the pause's readout only until the guest runs
+// again, as it does after a snapshot taken in place or a pause that failed.
+type GuestResumeObserver interface {
+	// GuestResuming is called before the paused VM's vCPUs run again in
+	// place.
+	GuestResuming()
+}
+
 // MappingPrefaulter is a memory backend that installs a resume's prefetch
 // mapping itself, from the cache files it already holds, instead of the
 // sandbox prefaulting it one page at a time: a handler in another process
