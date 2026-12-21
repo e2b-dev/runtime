@@ -54,7 +54,10 @@ func (s IdentityService) ResolveUser(ctx context.Context, token, teamID string) 
 		return identity.User{}, apiErr
 	}
 
-	return identity.User{ID: userID, Team: identityTeam(team), ReadOnly: team.ReadOnly()}, nil
+	return identity.User{
+		ID: userID, Team: identityTeam(team),
+		ReadOnly: team.ReadOnly(), Owner: team.Role == types.TeamRoleOwner,
+	}, nil
 }
 
 func identityTeam(team *types.Team) identity.Team {

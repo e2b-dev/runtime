@@ -43,4 +43,5 @@ type User struct {
 	Team Team
 	// ReadOnly is set when the user's role on the team may only read.
 	ReadOnly bool
+	Owner    bool
 }

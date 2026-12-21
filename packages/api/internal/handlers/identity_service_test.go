@@ -114,6 +114,13 @@ func TestIdentityServiceResolveUserResolvesTheTokensUserInTheTeam(t *testing.T) 
 	require.Equal(t, identity.User{ID: userID, Team: identity.Team{ID: teamID}, ReadOnly: true}, user)
 	require.Equal(t, userID, lookups.gotUserID)
 	require.Equal(t, teamID.String(), lookups.gotTeamID)
+
+	for role, owner := range map[string]bool{types.TeamRoleOwner: true, types.TeamRoleMember: false, "": false, "unknown": false} {
+		lookups.team.Role = role
+		resolved, err := NewIdentityService(&APIStore{authService: lookups}).ResolveUser(t.Context(), "token", teamID.String())
+		require.NoError(t, err)
+		assert.Equal(t, owner, resolved.Owner, "role %q", role)
+	}
 }
 
 func TestIdentityServiceResolveUserStopsAtARejectedToken(t *testing.T) {
