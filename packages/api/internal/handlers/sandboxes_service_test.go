@@ -344,11 +344,41 @@ func TestSandboxesPause(t *testing.T) {
 		var opts sandbox.RemoveOpts
 		f.api.pauseBackendOverride = pauseBackendStub{opts: &opts}
 
-		require.NoError(t, NewSandboxesService(f.api).Pause(t.Context(), f.teamID, "i"+id.Generate()))
+		require.NoError(t, NewSandboxesService(f.api).Pause(t.Context(), f.teamID, "i"+id.Generate(), sandboxes.PauseRequest{}))
 		assert.Equal(t, sandbox.StateActionPause, opts.Action)
 		assert.True(t, opts.WaitForLifecycleHold)
 		assert.False(t, opts.FilesystemOnly)
 		assert.False(t, opts.RequireEnvdHealthy)
+	})
+
+	t.Run("the request asks the node for what the REST body asks", func(t *testing.T) {
+		t.Parallel()
+
+		for body, req := range map[string]sandboxes.PauseRequest{
+			`{"memory": false}`:                              {FilesystemOnly: true},
+			`{"requireHealthyGuest": true}`:                  {RequireHealthyGuest: true},
+			`{"memory": false, "requireHealthyGuest": true}`: {FilesystemOnly: true, RequireHealthyGuest: true},
+		} {
+			f := newKillFixture(t)
+			var opts sandbox.RemoveOpts
+			f.api.pauseBackendOverride = pauseBackendStub{opts: &opts}
+
+			require.NoError(t, NewSandboxesService(f.api).Pause(t.Context(), f.teamID, "i"+id.Generate(), req), body)
+			_, restOpts, _ := postPauseWithBody(t, nil, body)
+			restOpts.ExpectExecutionID = opts.ExpectExecutionID
+			assert.Equal(t, restOpts, opts, body)
+		}
+	})
+
+	t.Run("a strict pause of an unresponsive guest is refused as REST refuses it", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		f.api.pauseBackendOverride = pauseBackendStub{err: orchestrator.PauseRefusedEnvdUnresponsiveError{}}
+
+		err := NewSandboxesService(f.api).Pause(t.Context(), f.teamID, testPauseSandboxID, sandboxes.PauseRequest{RequireHealthyGuest: true})
+		recorder, _, _ := postPauseWithBody(t, orchestrator.PauseRefusedEnvdUnresponsiveError{}, `{"requireHealthyGuest": true}`)
+		requireAPIError(t, err, recorder.Code, errorMessage(t, recorder))
 	})
 
 	t.Run("a paused sandbox is a conflict", func(t *testing.T) {
@@ -357,7 +387,7 @@ func TestSandboxesPause(t *testing.T) {
 		f := newKillFixture(t)
 		sandboxID := f.pausedWithExpiry(t, time.Hour)
 
-		requireAPIError(t, NewSandboxesService(f.api).Pause(t.Context(), f.teamID, sandboxID), http.StatusConflict, "Error pausing sandbox - sandbox '"+sandboxID+"' is already paused")
+		requireAPIError(t, NewSandboxesService(f.api).Pause(t.Context(), f.teamID, sandboxID, sandboxes.PauseRequest{}), http.StatusConflict, "Error pausing sandbox - sandbox '"+sandboxID+"' is already paused")
 	})
 
 	t.Run("a rate limit that targets the team applies", func(t *testing.T) {
@@ -378,11 +408,11 @@ func TestSandboxesPause(t *testing.T) {
 		sandboxID := "i" + id.Generate()
 
 		f.api.pauseBackendOverride = runningExecution("first")
-		require.NoError(t, NewSandboxesService(f.api).Pause(t.Context(), otherTeamID, sandboxID))
-		require.NoError(t, NewSandboxesService(f.api).Pause(t.Context(), f.teamID, sandboxID))
+		require.NoError(t, NewSandboxesService(f.api).Pause(t.Context(), otherTeamID, sandboxID, sandboxes.PauseRequest{}))
+		require.NoError(t, NewSandboxesService(f.api).Pause(t.Context(), f.teamID, sandboxID, sandboxes.PauseRequest{}))
 		f.api.pauseBackendOverride = runningExecution("second")
-		require.NoError(t, NewSandboxesService(f.api).Pause(t.Context(), otherTeamID, sandboxID))
-		err = NewSandboxesService(f.api).Pause(t.Context(), f.teamID, sandboxID)
+		require.NoError(t, NewSandboxesService(f.api).Pause(t.Context(), otherTeamID, sandboxID, sandboxes.PauseRequest{}))
+		err = NewSandboxesService(f.api).Pause(t.Context(), f.teamID, sandboxID, sandboxes.PauseRequest{})
 		apiErr, ok := errors.AsType[*api.APIError](err)
 		require.True(t, ok, "%T: %v", err, err)
 		assert.Equal(t, http.StatusTooManyRequests, apiErr.Code)
@@ -1121,7 +1151,7 @@ func TestSandboxesTeam(t *testing.T) {
 					return err
 				}},
 				{http.MethodPost, "/sandboxes/:sandboxID/pause", "/sandboxes/" + running + "/pause", func() error {
-					return service.Pause(t.Context(), f.teamID, running)
+					return service.Pause(t.Context(), f.teamID, running, sandboxes.PauseRequest{})
 				}},
 				{http.MethodPost, "/sandboxes/:sandboxID/refreshes", "/sandboxes/" + running + "/refreshes", func() error {
 					_, err := service.Refresh(t.Context(), f.teamID, running, new(time.Hour))

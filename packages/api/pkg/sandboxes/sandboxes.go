@@ -39,7 +39,9 @@ type Service interface {
 	// List answers the page the REST API's GET /v2/sandboxes answers.
 	List(ctx context.Context, teamID uuid.UUID, req ListRequest) (ListPage, error)
 	Kill(ctx context.Context, teamID uuid.UUID, sandboxID string) error
-	Pause(ctx context.Context, teamID uuid.UUID, sandboxID string) error
+	// Pause pauses a running sandbox as POST /sandboxes/{sandboxID}/pause does
+	// with the body req stands for.
+	Pause(ctx context.Context, teamID uuid.UUID, sandboxID string, req PauseRequest) error
 	// Resume resumes a paused sandbox; a zero timeout is the REST default.
 	Resume(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (Sandbox, error)
 	// SetTimeout, Refresh, UpdateNetwork and SetPausedRetention take a
@@ -141,6 +143,17 @@ type EgressProxyTLS struct {
 	Enabled    bool
 	ServerName *string
 	CACert     *string
+}
+
+// PauseRequest is the REST API's pause body. Its zero value is the default
+// pause: a memory snapshot that proceeds past a guest agent that does not
+// answer.
+type PauseRequest struct {
+	// FilesystemOnly takes a filesystem-only snapshot, as memory: false does.
+	FilesystemOnly bool
+	// RequireHealthyGuest refuses the pause while the guest agent does not
+	// answer, as requireHealthyGuest: true does.
+	RequireHealthyGuest bool
 }
 
 // NetworkUpdate is the REST API's network update body. A nil field is one the

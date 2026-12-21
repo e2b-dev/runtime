@@ -208,7 +208,7 @@ func (s SandboxesService) Kill(ctx context.Context, teamID uuid.UUID, sandboxID 
 	return asError(ctx, s.store.killSandbox(ctx, teamID, sandboxID))
 }
 
-func (s SandboxesService) Pause(ctx context.Context, teamID uuid.UUID, sandboxID string) error {
+func (s SandboxesService) Pause(ctx context.Context, teamID uuid.UUID, sandboxID string, req sandboxes.PauseRequest) error {
 	ctx, cancel := requestContext(ctx)
 	defer cancel()
 	ctx, team, apiErr := s.loadTeam(ctx, teamID)
@@ -219,7 +219,10 @@ func (s SandboxesService) Pause(ctx context.Context, teamID uuid.UUID, sandboxID
 		return asError(ctx, apiErr)
 	}
 
-	return asError(ctx, s.store.pauseSandbox(ctx, teamID, sandboxID, pauseOptions{}))
+	return asError(ctx, s.store.pauseSandbox(ctx, teamID, sandboxID, pauseOptions{
+		filesystemOnly:     req.FilesystemOnly,
+		requireEnvdHealthy: req.RequireHealthyGuest,
+	}))
 }
 
 func (s SandboxesService) Resume(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (sandboxes.Sandbox, error) {
