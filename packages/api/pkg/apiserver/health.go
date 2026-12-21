@@ -6,6 +6,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 )
 
 // internalReadinessService is the health service a readiness-balanced client
@@ -29,6 +31,7 @@ func registerInternalHealth(server *grpc.Server) *internalHealthServer {
 		stopWatches: stopWatches,
 	}
 	h.server.SetServingStatus(internalReadinessService, healthv1.HealthCheckResponse_NOT_SERVING)
+	h.server.SetServingStatus(sandboxtypes.ReservationOwnershipHealthService, healthv1.HealthCheckResponse_NOT_SERVING)
 	healthv1.RegisterHealthServer(server, h)
 
 	return h
@@ -37,6 +40,7 @@ func registerInternalHealth(server *grpc.Server) *internalHealthServer {
 // SetReady has no effect after Shutdown.
 func (h *internalHealthServer) SetReady() {
 	h.server.SetServingStatus(internalReadinessService, healthv1.HealthCheckResponse_SERVING)
+	h.server.SetServingStatus(sandboxtypes.ReservationOwnershipHealthService, healthv1.HealthCheckResponse_SERVING)
 }
 
 // Shutdown turns every service NOT_SERVING for good. Open Watch streams stay

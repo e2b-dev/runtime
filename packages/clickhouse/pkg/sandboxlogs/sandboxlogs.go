@@ -128,6 +128,8 @@ func (r *Reader) QuerySandboxLogs(ctx context.Context, teamID uuid.UUID, sandbox
 	filters := []string{
 		"team_id = {team_id:String}",
 		"sandbox_id = {sandbox_id:String}",
+		// Drop the empty workload_type value once older rows are backfilled or past retention.
+		"workload_type IN ('', 'sandbox')",
 		"timestamp >= fromUnixTimestamp64Nano({start:Int64})",
 		"timestamp <= fromUnixTimestamp64Nano({end:Int64})",
 		"category != 'metrics'",

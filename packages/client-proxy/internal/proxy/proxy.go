@@ -22,6 +22,7 @@ import (
 	proxygrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/proxy"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	reverseproxy "github.com/e2b-dev/infra/packages/shared/pkg/proxy"
+	"github.com/e2b-dev/infra/packages/shared/pkg/proxy/cors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/proxy/pool"
 	catalog "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-catalog"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -80,7 +81,31 @@ func routeHost(route *catalog.SandboxInfo, orchestratorProxyPort uint16) (string
 	return net.JoinHostPort(nodeIP, strconv.Itoa(int(orchestratorProxyPort))), nil
 }
 
-func clientProxyMaskRequestHost(ctx context.Context, featureFlags *featureflags.Client, host string, sandboxID string, port uint64) *string {
+// projectHosts is how client-proxy serves project hosts: the domains they are
+// under, and the domain this plane serves sandbox hosts under.
+type projectHosts struct {
+	domains         []string
+	dataPlaneDomain string
+}
+
+// clientProxyTarget reads a request's sandbox and port. It also reads the
+// project hosts under p.domains from the routing headers.
+func clientProxyTarget(p projectHosts) func(*http.Request) (string, uint64, error) {
+	return reverseproxy.GetTargetFromRequest(reverseproxy.WithProjectHostDomains(p.domains...))
+}
+
+func clientProxyMaskRequestHost(ctx context.Context, featureFlags *featureflags.Client, host string, sandboxID string, port uint64, p projectHosts) *string {
+	// The orchestrator proxy and the Router parse the Host again and cannot
+	// read a project host, so a project host is always rewritten, whatever the
+	// flag says. The rewrite uses this plane's domain because the sandbox sees
+	// this Host: <port>-<id>.<data plane domain> is a name the plane serves,
+	// while no <port>-<id> name under a project host domain is.
+	if _, ok := reverseproxy.ProjectHostDomain(host, p.domains); ok {
+		orchestratorHost := fmt.Sprintf("%d-%s.%s", port, sandboxID, p.dataPlaneDomain)
+
+		return &orchestratorHost
+	}
+
 	domain, sharedHost := reverseproxy.SandboxSharedHostDomain(host)
 	if !sharedHost || featureFlags.BoolFlag(ctx, featureflags.OrchAcceptsCombinedHostFlag) {
 		return nil
@@ -89,6 +114,23 @@ func clientProxyMaskRequestHost(ctx context.Context, featureFlags *featureflags.
 	orchestratorHost := fmt.Sprintf("%d-%s.%s", port, sandboxID, domain)
 
 	return &orchestratorHost
+}
+
+// isEnvdHealthCheck reports a request for envd's /health, or a browser's
+// preflight for one. The SDKs send it to learn whether the sandbox is
+// running, so it must not resume a paused sandbox: the check would make its
+// own answer true.
+func isEnvdHealthCheck(r *http.Request, port uint64) bool {
+	if port != uint64(consts.DefaultEnvdServerPort) || r.URL.Path != "/health" {
+		return false
+	}
+
+	method := r.Method
+	if cors.IsPreflight(r) {
+		method = r.Header.Get("Access-Control-Request-Method")
+	}
+
+	return method == http.MethodGet || method == http.MethodHead
 }
 
 // catalogResolution returns the sandbox's route: the routing record on a
@@ -196,7 +238,8 @@ const RouterConnectionKey = "client-proxy-router"
 type Option func(*options)
 
 type options struct {
-	routerHop func(*http.Transport) *http.Transport
+	routerHop    func(*http.Transport) *http.Transport
+	projectHosts projectHosts
 }
 
 // WithRouterHop builds the transport of full-router traffic through wrap,
@@ -204,6 +247,17 @@ type options struct {
 func WithRouterHop(wrap func(base *http.Transport) *http.Transport) Option {
 	return func(o *options) {
 		o.routerHop = wrap
+	}
+}
+
+// WithProjectHosts serves the project hosts under domains,
+// <project>.<domain>, which name the sandbox in the routing headers, and
+// sends each on as <port>-<sandbox ID>.<dataPlaneDomain>, the sandbox's host
+// on this plane. Without it, client-proxy serves none. cfg.Parse refuses
+// domains without a data plane domain.
+func WithProjectHosts(domains []string, dataPlaneDomain string) Option {
+	return func(o *options) {
+		o.projectHosts = projectHosts{domains: domains, dataPlaneDomain: strings.TrimSuffix(strings.TrimSpace(dataPlaneDomain), ".")}
 	}
 }
 
@@ -249,7 +303,7 @@ func NewClientProxy(meterProvider metric.MeterProvider, serviceName string, port
 		}))
 	}
 
-	getTargetFromRequest := reverseproxy.GetTargetFromRequest()
+	getTargetFromRequest := clientProxyTarget(o.projectHosts)
 	forwardedHostDomains = normalizeForwardedHostDomains(forwardedHostDomains)
 	proxy := reverseproxy.New(
 		port,
@@ -268,8 +322,13 @@ func NewClientProxy(meterProvider metric.MeterProvider, serviceName string, port
 
 			trafficAccessToken := r.Header.Get(proxygrpc.MetadataTrafficAccessToken)
 			envdAccessToken := r.Header.Get(proxygrpc.MetadataEnvdHTTPAccessToken)
+			routeOnly := isEnvdHealthCheck(r, port)
+			resolveCtx := ctx
+			if routeOnly {
+				resolveCtx = withRouteOnly(ctx)
+			}
 			var host string
-			route, err := catalogResolution(ctx, sandboxId, port, trafficAccessToken, envdAccessToken, sandboxes, resumer)
+			route, err := catalogResolution(resolveCtx, sandboxId, port, trafficAccessToken, envdAccessToken, sandboxes, resumer)
 			if err == nil {
 				host, err = routeHost(route, orchestratorProxyPort)
 			}
@@ -314,11 +373,12 @@ func NewClientProxy(meterProvider metric.MeterProvider, serviceName string, port
 					l.Warn(ctx, "sandbox route unavailable", zap.Error(err))
 
 					return nil, reverseproxy.NewErrSandboxNotFound(sandboxId, reverseproxy.PresenceHeld)
-				case errors.Is(err, ErrNodeNotFound) && resumer != nil:
+				case errors.Is(err, ErrNodeNotFound) && resumer != nil && !routeOnly:
 					return nil, reverseproxy.NewErrSandboxNotFound(sandboxId, reverseproxy.PresenceAbsent)
 				case errors.Is(err, ErrNodeNotFound):
-					// Without a resumer a catalog miss says nothing about
-					// a paused sandbox.
+					// Without a resumer, or after a lookup that would not
+					// resume, a catalog miss says nothing about a paused
+					// sandbox.
 					return nil, reverseproxy.NewErrSandboxNotFound(sandboxId, reverseproxy.PresenceUnknown)
 				default:
 					l.Warn(ctx, "failed to resolve node ip with Redis resolution", zap.Error(err))
@@ -357,6 +417,7 @@ func NewClientProxy(meterProvider metric.MeterProvider, serviceName string, port
 					r.Host,
 					sandboxId,
 					port,
+					o.projectHosts,
 				),
 			}, nil
 		},

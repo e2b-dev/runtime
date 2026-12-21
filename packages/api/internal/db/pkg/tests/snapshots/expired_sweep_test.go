@@ -13,7 +13,6 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
-	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 )
 
 // snapshotExpiringIn pauses a sandbox with a TTL and sets its expiry to in
@@ -156,49 +155,4 @@ func TestListExpiredPausedSnapshots_UsesTheExpiresAtIndex(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Contains(t, strings.Join(explaining.plan, "\n"), "Index Scan using idx_snapshots_expires_at on snapshots")
-}
-
-func TestSoftDeleteExpiredSnapshot(t *testing.T) {
-	t.Parallel()
-	db := testutils.SetupDatabase(t)
-	teamID := testutils.CreateTestTeam(t, db)
-	baseTemplateID := testutils.CreateTestTemplate(t, db, teamID)
-
-	t.Run("an expired snapshot is soft-deleted and stamped", func(t *testing.T) {
-		t.Parallel()
-
-		sandboxID, envID := snapshotExpiringIn(t, db, teamID, baseTemplateID, -time.Minute)
-		deletedID, err := db.SqlcClient.SoftDeleteExpiredSnapshot(t.Context(), queries.SoftDeleteExpiredSnapshotParams{TeamID: teamID, SandboxID: sandboxID})
-		require.NoError(t, err)
-		assert.Equal(t, envID, deletedID)
-		assert.Equal(t, "stamped", testutils.SnapshotEnvStamp(t, t.Context(), db, sandboxID))
-	})
-
-	t.Run("a snapshot whose clock restarted is left alone", func(t *testing.T) {
-		t.Parallel()
-
-		sandboxID, _ := snapshotExpiringIn(t, db, teamID, baseTemplateID, time.Hour)
-		_, err := db.SqlcClient.SoftDeleteExpiredSnapshot(t.Context(), queries.SoftDeleteExpiredSnapshotParams{TeamID: teamID, SandboxID: sandboxID})
-		require.True(t, dberrors.IsNotFoundError(err), "got %v", err)
-		assert.Equal(t, "live", testutils.SnapshotEnvStamp(t, t.Context(), db, sandboxID))
-	})
-
-	t.Run("a snapshot without a TTL is left alone", func(t *testing.T) {
-		t.Parallel()
-
-		sandboxID := "sandbox-" + uuid.NewString()
-		upsertSnapshotWithTTL(t, db, teamID, baseTemplateID, sandboxID, nil)
-		_, err := db.SqlcClient.SoftDeleteExpiredSnapshot(t.Context(), queries.SoftDeleteExpiredSnapshotParams{TeamID: teamID, SandboxID: sandboxID})
-		require.True(t, dberrors.IsNotFoundError(err), "got %v", err)
-		assert.Equal(t, "live", testutils.SnapshotEnvStamp(t, t.Context(), db, sandboxID))
-	})
-
-	t.Run("another team's snapshot is left alone", func(t *testing.T) {
-		t.Parallel()
-
-		sandboxID, _ := snapshotExpiringIn(t, db, teamID, baseTemplateID, -time.Minute)
-		_, err := db.SqlcClient.SoftDeleteExpiredSnapshot(t.Context(), queries.SoftDeleteExpiredSnapshotParams{TeamID: testutils.CreateTestTeam(t, db), SandboxID: sandboxID})
-		require.True(t, dberrors.IsNotFoundError(err), "got %v", err)
-		assert.Equal(t, "live", testutils.SnapshotEnvStamp(t, t.Context(), db, sandboxID))
-	})
 }

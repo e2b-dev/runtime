@@ -152,3 +152,19 @@ variable "azure_files_quota_gb" {
     error_message = "azure_files_quota_gb must be a whole number between 100 and 102400 GiB (Premium Azure Files share quota limits)."
   }
 }
+
+variable "usage_report" {
+  description = "Required: true or false. true lets the install send E2B one small usage report a day, counts and the machine's size, listed field by field in the reference guide's Usage report section. false sends nothing. Reaches the instance's .env at first boot as E2B_USAGE_REPORT."
+  type        = bool
+}
+
+variable "usage_report_org_domain" {
+  description = "Optional domain of your organisation, sent with the usage report when usage_report is true (E2B_USAGE_ORG_DOMAIN in .env)."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.usage_report_org_domain == "" || can(regex("^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$", var.usage_report_org_domain))
+    error_message = "usage_report_org_domain must be empty or a domain name."
+  }
+}

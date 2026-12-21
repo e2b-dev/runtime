@@ -16,13 +16,18 @@ package build
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jellydator/ttlcache/v3"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
@@ -294,6 +299,221 @@ func TestDiffStoreDelayEvictionAbort(t *testing.T) {
 	})
 }
 
+// fakeHolder stands in for a page server's plane: asked to release a build,
+// it drops its pin unless told to refuse, and records what it was asked.
+type fakeHolder struct {
+	store  *DiffStore
+	refuse bool
+	// cannot makes CanRelease say no: the holder knows it would refuse.
+	cannot bool
+	mu     sync.Mutex
+	asked  []DiffStoreKey
+}
+
+func (h *fakeHolder) ReleaseBuild(_ context.Context, key DiffStoreKey) error {
+	h.mu.Lock()
+	h.asked = append(h.asked, key)
+	h.mu.Unlock()
+	if h.refuse {
+		return errors.New("still exporting")
+	}
+	h.store.Unpin(key, h)
+
+	return nil
+}
+
+// stuckHolder never answers on its own: it returns when the store's bound
+// on the call ends its context.
+type stuckHolder struct {
+	asked atomic.Int32
+}
+
+func (h *stuckHolder) ReleaseBuild(ctx context.Context, _ DiffStoreKey) error {
+	h.asked.Add(1)
+	<-ctx.Done()
+
+	return ctx.Err()
+}
+
+// A holder that sits on its answer is cut off by the store's bound on the
+// call, and holders that all do so by the round's budget: the build stays,
+// and the eviction goroutine is back for its next round instead of waiting
+// on another process for good.
+func TestDiffStoreBoundsTheHoldersAnswers(t *testing.T) {
+	t.Parallel()
+
+	c, err := cfg.Parse()
+	require.NoError(t, err)
+	cachePath := t.TempDir()
+	store, err := NewDiffStore(c, flagsWithMaxBuildCachePercentage(t, 100), cachePath, 60*time.Second, 4*time.Second)
+	require.NoError(t, err)
+	store.holderTimeout = 50 * time.Millisecond
+	store.releaseBudget = 120 * time.Millisecond
+
+	holder := &stuckHolder{}
+	var keys []DiffStoreKey
+	for i := range 8 {
+		diff := newRootFSDiff(t, cachePath, "pressure-stuck-"+strconv.Itoa(i))
+		store.Add(diff)
+		store.Pin(diff.CacheKey(), holder)
+		keys = append(keys, diff.CacheKey())
+	}
+
+	started := time.Now()
+	require.False(t, store.releasePinned(t.Context()), "nothing was released")
+	took := time.Since(started)
+	require.Less(t, took, 2*time.Second, "eight stuck holders did not cost eight unbounded waits")
+	asked := holder.asked.Load()
+	require.Positive(t, asked)
+	require.Less(t, asked, int32(len(keys)), "the round's budget ended before every candidate was asked")
+	for _, key := range keys {
+		require.True(t, store.isPinned(key))
+		require.False(t, store.isBeingDeleted(key))
+	}
+}
+
+func (h *fakeHolder) CanRelease(DiffStoreKey) bool { return !h.cannot }
+
+func (*stuckHolder) CanRelease(DiffStoreKey) bool { return true }
+
+func (h *fakeHolder) askedKeys() []DiffStoreKey {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return slices.Clone(h.asked)
+}
+
+// With nothing unpinned left, disk-pressure eviction asks the oldest pinned
+// build's holder to let go and evicts it once it has; a holder that refuses
+// keeps its build and the next-oldest is tried; a build two holders pin goes
+// only when both have let go; a pin taken without a holder is never asked.
+func TestDiffStoreReleasesPinnedBuildsUnderPressure(t *testing.T) {
+	t.Parallel()
+
+	c, err := cfg.Parse()
+	require.NoError(t, err)
+	flags := flagsWithMaxBuildCachePercentage(t, 100)
+
+	t.Run("one holder lets go", func(t *testing.T) {
+		t.Parallel()
+		cachePath := t.TempDir()
+		store, err := NewDiffStore(c, flags, cachePath, 60*time.Second, 4*time.Second)
+		require.NoError(t, err)
+
+		diff := newRootFSDiff(t, cachePath, "pressure-one")
+		store.Add(diff)
+		holder := &fakeHolder{store: store}
+		store.Pin(diff.CacheKey(), holder)
+
+		ok, err := store.deleteOldestFromCache(t.Context())
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, []DiffStoreKey{diff.CacheKey()}, holder.askedKeys())
+		require.False(t, store.isPinned(diff.CacheKey()))
+		require.True(t, store.isBeingDeleted(diff.CacheKey()))
+	})
+
+	t.Run("a holder that refuses keeps its build and the next is tried", func(t *testing.T) {
+		t.Parallel()
+		cachePath := t.TempDir()
+		store, err := NewDiffStore(c, flags, cachePath, 60*time.Second, 4*time.Second)
+		require.NoError(t, err)
+
+		oldest := newRootFSDiff(t, cachePath, "pressure-refused")
+		store.Add(oldest)
+		newer := newRootFSDiff(t, cachePath, "pressure-next")
+		store.Add(newer)
+		refusing := &fakeHolder{store: store, refuse: true}
+		store.Pin(oldest.CacheKey(), refusing)
+		willing := &fakeHolder{store: store}
+		store.Pin(newer.CacheKey(), willing)
+
+		ok, err := store.deleteOldestFromCache(t.Context())
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, []DiffStoreKey{oldest.CacheKey()}, refusing.askedKeys())
+		require.True(t, store.isPinned(oldest.CacheKey()), "a refusal keeps the build")
+		require.False(t, store.isBeingDeleted(oldest.CacheKey()))
+		require.Equal(t, []DiffStoreKey{newer.CacheKey()}, willing.askedKeys())
+		require.True(t, store.isBeingDeleted(newer.CacheKey()))
+	})
+
+	t.Run("two holders, evicted only when both let go", func(t *testing.T) {
+		t.Parallel()
+		cachePath := t.TempDir()
+		store, err := NewDiffStore(c, flags, cachePath, 60*time.Second, 4*time.Second)
+		require.NoError(t, err)
+
+		diff := newRootFSDiff(t, cachePath, "pressure-two")
+		store.Add(diff)
+		first := &fakeHolder{store: store}
+		second := &fakeHolder{store: store, refuse: true}
+		store.Pin(diff.CacheKey(), first)
+		store.Pin(diff.CacheKey(), second)
+
+		ok, err := store.deleteOldestFromCache(t.Context())
+		require.NoError(t, err)
+		require.False(t, ok)
+		require.True(t, store.isPinned(diff.CacheKey()), "the second holder still pins it")
+		require.False(t, store.isBeingDeleted(diff.CacheKey()))
+
+		second.refuse = false
+		ok, err = store.deleteOldestFromCache(t.Context())
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.False(t, store.isPinned(diff.CacheKey()))
+		require.True(t, store.isBeingDeleted(diff.CacheKey()))
+	})
+
+	t.Run("nobody is asked while one holder knows it would refuse", func(t *testing.T) {
+		t.Parallel()
+		cachePath := t.TempDir()
+		store, err := NewDiffStore(c, flags, cachePath, 60*time.Second, 4*time.Second)
+		require.NoError(t, err)
+
+		diff := newRootFSDiff(t, cachePath, "pressure-cannot")
+		store.Add(diff)
+		willing := &fakeHolder{store: store}
+		busy := &fakeHolder{store: store, cannot: true}
+		store.Pin(diff.CacheKey(), willing)
+		store.Pin(diff.CacheKey(), busy)
+
+		ok, err := store.deleteOldestFromCache(t.Context())
+		require.NoError(t, err)
+		require.False(t, ok)
+		require.Empty(t, willing.askedKeys(), "the willing holder was not asked to let go of a build that stays")
+		require.Empty(t, busy.askedKeys())
+		holders, _ := store.holdersOf(diff.CacheKey())
+		require.Len(t, holders, 2, "both still hold it")
+
+		busy.cannot = false
+		ok, err = store.deleteOldestFromCache(t.Context())
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.False(t, store.isPinned(diff.CacheKey()))
+	})
+
+	t.Run("a pin without a holder is never asked", func(t *testing.T) {
+		t.Parallel()
+		cachePath := t.TempDir()
+		store, err := NewDiffStore(c, flags, cachePath, 60*time.Second, 4*time.Second)
+		require.NoError(t, err)
+
+		diff := newRootFSDiff(t, cachePath, "pressure-fixed")
+		store.Add(diff)
+		holder := &fakeHolder{store: store}
+		store.Pin(diff.CacheKey(), nil)
+		store.Pin(diff.CacheKey(), holder)
+
+		ok, err := store.deleteOldestFromCache(t.Context())
+		require.NoError(t, err)
+		require.False(t, ok)
+		require.Empty(t, holder.askedKeys())
+		require.True(t, store.isPinned(diff.CacheKey()))
+		require.False(t, store.isBeingDeleted(diff.CacheKey()))
+	})
+}
+
 // A pinned entry must be skipped by disk-pressure eviction (the next-oldest is
 // chosen instead), and become eligible again once unpinned.
 func TestDiffStorePinnedSkippedByEviction(t *testing.T) {
@@ -312,17 +532,107 @@ func TestDiffStorePinnedSkippedByEviction(t *testing.T) {
 	store.Add(newer)
 
 	// Pin the oldest → eviction skips it and schedules the next-oldest.
-	store.Pin(oldest.CacheKey())
+	store.Pin(oldest.CacheKey(), nil)
 	_, err = store.deleteOldestFromCache(t.Context())
 	require.NoError(t, err)
 	assert.False(t, store.isBeingDeleted(oldest.CacheKey()))
 	assert.True(t, store.isBeingDeleted(newer.CacheKey()))
 
 	// Unpin → the oldest is eligible again.
-	store.Unpin(oldest.CacheKey())
+	store.Unpin(oldest.CacheKey(), nil)
 	_, err = store.deleteOldestFromCache(t.Context())
 	require.NoError(t, err)
 	assert.True(t, store.isBeingDeleted(oldest.CacheKey()))
+}
+
+// keepHolder is a holder for the pins of the expiry tests: a pin taken for
+// it is one a page server would hold. It is never asked to release.
+type keepHolder struct{ _ byte }
+
+// ReleaseBuild refuses: any error keeps the build, and no test asks.
+func (*keepHolder) ReleaseBuild(context.Context, DiffStoreKey) error {
+	return context.Canceled
+}
+
+func (*keepHolder) CanRelease(DiffStoreKey) bool { return false }
+
+// An entry a holder pins does not expire, and pins count: a build two
+// holders pinned stays until both released it, and expires on the TTL after
+// that. A pin without a holder does not hold off expiry: its entry expires
+// on the TTL while still pinned, which is what ends a provisional dedup that
+// never settles.
+func TestDiffStorePinHoldsOffExpiryAndCounts(t *testing.T) {
+	t.Parallel()
+	cachePath := t.TempDir()
+
+	c, err := cfg.Parse()
+	require.NoError(t, err)
+	flags := flagsWithMaxBuildCachePercentage(t, 100)
+
+	synctest.Test(t, func(t *testing.T) {
+		ttl := 1 * time.Second
+		store, err := NewDiffStore(c, flags, cachePath, ttl, 60*time.Second)
+		require.NoError(t, err)
+		store.Start(t.Context())
+		t.Cleanup(store.Close)
+
+		diff := newRootFSDiff(t, cachePath, "pin-ttl")
+		store.Add(diff)
+		key := diff.CacheKey()
+		first, second := &keepHolder{}, &keepHolder{}
+		store.Pin(key, first)
+		store.Pin(key, second)
+		// A pin without a holder beside them changes nothing while they hold.
+		store.Pin(key, nil)
+
+		time.Sleep(ttl + time.Second)
+		assert.True(t, store.Has(diff), "an entry a holder pins does not expire")
+
+		store.Unpin(key, first)
+		time.Sleep(ttl + time.Second)
+		assert.True(t, store.Has(diff), "one holder of two still pins it")
+
+		store.Unpin(key, second)
+		assert.True(t, store.isPinned(key), "the pin without a holder is still there")
+		time.Sleep(ttl + time.Second)
+		assert.False(t, store.Has(diff), "with no holder left it expires on the TTL, pinned or not")
+		store.Unpin(key, nil)
+
+		alone := newRootFSDiff(t, cachePath, "pin-ttl-no-holder")
+		store.Add(alone)
+		store.Pin(alone.CacheKey(), nil)
+		time.Sleep(ttl + time.Second)
+		assert.False(t, store.Has(alone), "a pin without a holder never held off expiry")
+		store.Unpin(alone.CacheKey(), nil)
+	})
+}
+
+// A key a holder pinned before it is cached does not expire once it is.
+func TestDiffStorePinBeforeInsertHoldsOffExpiry(t *testing.T) {
+	t.Parallel()
+	cachePath := t.TempDir()
+
+	c, err := cfg.Parse()
+	require.NoError(t, err)
+	flags := flagsWithMaxBuildCachePercentage(t, 100)
+
+	synctest.Test(t, func(t *testing.T) {
+		ttl := 1 * time.Second
+		store, err := NewDiffStore(c, flags, cachePath, ttl, 60*time.Second)
+		require.NoError(t, err)
+		store.Start(t.Context())
+		t.Cleanup(store.Close)
+
+		diff := newRootFSDiff(t, cachePath, "pin-first")
+		holder := &keepHolder{}
+		store.Pin(diff.CacheKey(), holder)
+		store.Add(diff)
+		time.Sleep(ttl + time.Second)
+		assert.True(t, store.Has(diff))
+		store.Unpin(diff.CacheKey(), holder)
+		time.Sleep(ttl + time.Second)
+		assert.False(t, store.Has(diff))
+	})
 }
 
 // A Pin that lands after a delete was already scheduled (the Add→Pin window, or
@@ -348,7 +658,7 @@ func TestDiffStorePinnedSurvivesScheduledDelete(t *testing.T) {
 		// Delete scheduled first (as disk pressure would), then the Pin lands.
 		store.scheduleDelete(t.Context(), diff.CacheKey(), 1024)
 		require.True(t, store.isBeingDeleted(diff.CacheKey()))
-		store.Pin(diff.CacheKey())
+		store.Pin(diff.CacheKey(), nil)
 
 		// After the delay elapses the fire-time isPinned re-check must have skipped
 		// the eviction: the entry is still cached and no longer marked for deletion.
@@ -358,7 +668,7 @@ func TestDiffStorePinnedSurvivesScheduledDelete(t *testing.T) {
 		assert.True(t, found, "pinned entry must survive the scheduled delete")
 
 		// Unpin → a freshly scheduled delete now evicts it.
-		store.Unpin(diff.CacheKey())
+		store.Unpin(diff.CacheKey(), nil)
 		store.scheduleDelete(t.Context(), diff.CacheKey(), 1024)
 		time.Sleep(delay + time.Millisecond)
 		_, found = store.Lookup(diff.CacheKey())
@@ -772,4 +1082,47 @@ func TestDiffStoreEvictionSkipsUnsealedDeferredDiff(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, ok)
 	assert.True(t, store.isBeingDeleted(deferred.CacheKey()), "sealed deferred diff must be evictable")
+}
+
+// The refresh of the entries holders pin keeps the order they were used in:
+// the store picks the least recently used pinned build to ask for, and a
+// refresh in any other order would make whichever entry it touched first
+// look like the oldest.
+func TestDiffStoreTouchKeepsTheOrderOfUse(t *testing.T) {
+	t.Parallel()
+
+	c, err := cfg.Parse()
+	require.NoError(t, err)
+	cachePath := t.TempDir()
+	store, err := NewDiffStore(c, flagsWithMaxBuildCachePercentage(t, 100), cachePath, 60*time.Second, 4*time.Second)
+	require.NoError(t, err)
+
+	holder := &keepHolder{}
+	var keys []DiffStoreKey
+	for i := range 6 {
+		diff := newRootFSDiff(t, cachePath, "touch-order-"+string(rune('a'+i)))
+		store.Add(diff)
+		store.Pin(diff.CacheKey(), holder)
+		keys = append(keys, diff.CacheKey())
+	}
+	// Use the first two again: they are the most recent now.
+	store.cache.Get(keys[0])
+	store.cache.Get(keys[1])
+	want := []DiffStoreKey{keys[2], keys[3], keys[4], keys[5], keys[0], keys[1]}
+
+	order := func() []DiffStoreKey {
+		var got []DiffStoreKey
+		store.cache.RangeBackwards(func(item *ttlcache.Item[DiffStoreKey, Diff]) bool {
+			got = append(got, item.Key())
+
+			return true
+		})
+
+		return got
+	}
+	require.Equal(t, want, order(), "least recently used first, before any refresh")
+	for range 3 {
+		store.touchHeld(t.Context())
+		require.Equal(t, want, order(), "a refresh leaves the order as it was")
+	}
 }

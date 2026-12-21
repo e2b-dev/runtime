@@ -63,6 +63,11 @@ func newServiceTLS(proc *mtls.Process, c cfg.TLSConfig, analyticsHop bool) (serv
 	if s.hops.Webhooks, err = hop("webhooks", webhooksHopFlag, c.Webhooks); err != nil {
 		return serviceTLS{}, err
 	}
+	// The trust binding backend requires mutual TLS from the start, so its
+	// mode comes from the environment alone, with no flag to roll it out.
+	if s.hops.TrustBindings, err = hop("trust_bindings", "", c.TrustBindings); err != nil {
+		return serviceTLS{}, err
+	}
 	// Built only when the collector is dialled through the hop.
 	if analyticsHop {
 		if s.hops.Analytics, err = hop("analytics", analyticsHopFlag, c.Analytics); err != nil {

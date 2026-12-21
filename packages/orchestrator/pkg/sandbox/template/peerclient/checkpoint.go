@@ -40,6 +40,12 @@ var (
 	errCheckpointOverrun     = errors.New("the peer sent more than the range asked")
 	errCheckpointWrite       = errors.New("a migration checkpoint is never written through its peer")
 
+	checkpointRestoreAttempts = utils.Must(meter.Int64Counter("orchestrator.migration.checkpoint.restore_attempts",
+		metric.WithDescription("Post-copy restores that reached device setup, including those with no pages to prefetch")))
+	checkpointDemandWait = utils.Must(meter.Float64Histogram("orchestrator.migration.checkpoint.demand_wait",
+		metric.WithDescription("Time a demand read waited for an uncached memory range of a post-copy checkpoint"),
+		metric.WithUnit("ms"),
+		metric.WithExplicitBucketBoundaries(0.1, 0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000)))
 	checkpointReadBytes = utils.Must(meter.Int64Counter("orchestrator.migration.checkpoint.read_bytes",
 		metric.WithDescription("Bytes of migration checkpoint payloads read from the source peer"),
 		metric.WithUnit("By")))
@@ -138,6 +144,7 @@ type CheckpointProvider struct {
 	// hugepageMemfile says the checkpoint's memfile is backed by hugepages,
 	// which the chunker fetches a page at a time.
 	hugepageMemfile bool
+	prefetchSource  attribute.KeyValue
 }
 
 // NewCheckpointProvider reads buildID, a migration checkpoint, from the peer
@@ -152,6 +159,13 @@ func NewCheckpointProvider(owner context.Context, base storage.StorageProvider, 
 // an unpaced background read of it asks for a whole page in one stream. Call
 // before publishing the provider to any readers.
 func (p *CheckpointProvider) UseHugepageMemfile() { p.hugepageMemfile = true }
+
+// BeginRestore records the selected policy before any payload reads start.
+// It applies to demand, prefetch and full-copy reads even if no mapping exists.
+func (p *CheckpointProvider) BeginRestore(ctx context.Context, source string) {
+	p.prefetchSource = attribute.String("prefetch_source", source)
+	checkpointRestoreAttempts.Add(ctx, 1, metric.WithAttributes(p.prefetchSource))
+}
 
 func (p *CheckpointProvider) OpenBlob(ctx context.Context, path string) (storage.Blob, error) {
 	buildID, name := storage.SplitPath(path)
@@ -270,6 +284,10 @@ type checkpointSeekable struct {
 }
 
 func (*checkpointSeekable) IsPeerRouted() {}
+
+func (s *checkpointSeekable) RecordDemandWait(ctx context.Context, wait time.Duration) {
+	checkpointDemandWait.Record(ctx, float64(wait)/float64(time.Millisecond), metric.WithAttributes(s.provider.prefetchSource))
+}
 
 func (s *checkpointSeekable) Size(ctx context.Context) (size int64, err error) {
 	start := time.Now()
@@ -427,7 +445,11 @@ func (r *checkpointRangeReader) open(ctx context.Context) error {
 			r.cancelOne()
 		}
 		r.stream, r.cancelOne, r.segmentEnd = stream, cancel, end
-		attrs := metric.WithAttributes(attribute.String(storage.AttrFileType, r.seekable.name), attribute.Bool("background", background))
+		attrs := metric.WithAttributes(
+			attribute.String(storage.AttrFileType, r.seekable.name),
+			attribute.Bool("background", background),
+			r.seekable.provider.prefetchSource,
+		)
 		r.count = func(n int) { checkpointReadBytes.Add(ctx, int64(n), attrs) }
 		r.promoted = nil
 		if page && background {

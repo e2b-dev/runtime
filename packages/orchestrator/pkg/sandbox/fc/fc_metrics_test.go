@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -152,4 +153,28 @@ func TestMetricsReaderSumsNetBytes(t *testing.T) {
 	rx, tx := p.NetBytes()
 	assert.Equal(t, uint64(1500), rx)
 	assert.Equal(t, uint64(27), tx)
+}
+
+func TestMetricsReaderGrowsPastDefaultLineLimit(t *testing.T) {
+	t.Parallel()
+
+	// Use a file so a reader that stops at the default 64 KiB limit cannot
+	// leave the test blocked writing the rest of the line to a FIFO.
+	p := &Process{
+		reaped:      make(chan struct{}),
+		metricsDone: make(chan struct{}),
+		files:       &storage.SandboxFiles{SandboxID: "test"},
+		metricsPath: filepath.Join(t.TempDir(), "metrics"),
+	}
+	large := strings.Repeat(" ", 128<<10) + `{"net":{"rx_bytes_count":42}}`
+	next := `{"net":{"tx_bytes_count":7}}`
+	require.NoError(t, os.WriteFile(p.metricsPath, []byte(large+"\n"+next+"\n"), 0o600))
+
+	p.startMetricsFIFOReader(t.Context())
+	close(p.reaped)
+	<-p.metricsDone
+
+	rx, tx := p.NetBytes()
+	assert.Equal(t, uint64(42), rx)
+	assert.Equal(t, uint64(7), tx)
 }

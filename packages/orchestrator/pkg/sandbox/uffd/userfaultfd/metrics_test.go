@@ -30,7 +30,7 @@ func BenchmarkBuildServeNewAttrs(b *testing.B) {
 }
 
 // TestServeMetric exercises the serve-stats recording exactly as the Serve
-// worker does — serveTimer.Begin() + RecordRaw(ctx, bytes, serveAttrs[mode][bucket][class][result])
+// worker does — serveTimer.Begin() + RecordRaw(ctx, bytes, serveAttrs[handler][mode][bucket][class][result])
 // — and asserts the resulting orchestrator.sandbox.uffd.serve datapoints carry
 // the right page_class / result attributes, fault counts and faulted bytes.
 //
@@ -146,21 +146,24 @@ func TestDroppedFaultsOnlyCount(t *testing.T) {
 
 	ctx := t.Context()
 	pageSize := int64(header.PageSize)
-	serveTimer.Begin().RecordRaw(ctx, pageSize, serveAttrs[BalloonModeUnknown][genBucket0][pageClassNew][faultResultInstalled])
+	serveTimer.Begin().RecordRaw(ctx, pageSize, serveAttrs[handlerInProcess][BalloonModeUnknown][genBucket0][pageClassNew][faultResultInstalled])
 
 	var u Userfaultfd
 	for range 63 {
 		u.recordDropped(ctx, pageClassNew, faultResultDeduped)
 	}
 	u.recordDropped(ctx, pageClassResident, faultResultPresent)
+	// The option the serve path picks for a class other than new is the
+	// in-process handler's too.
+	serveTimer.Begin().RecordRaw(ctx, 0, u.serveOption(pageClassZero, faultResultInstalled, storage.UnknownSource))
 
 	var rm metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(ctx, &rm))
 
 	histogramCounts, bytesSum := collectTriplet(t, rm, serveMetricName)
-	assert.Equal(t, map[string]int64{key("new", "installed"): 1}, histogramCounts,
+	assert.Equal(t, map[string]int64{key("new", "installed"): 1, key("zero", "installed"): 1}, histogramCounts,
 		"dropped faults must not dilute latency histograms")
-	assert.Equal(t, map[string]int64{key("new", "installed"): pageSize}, bytesSum,
+	assert.Equal(t, map[string]int64{key("new", "installed"): pageSize, key("zero", "installed"): 0}, bytesSum,
 		"dropped faults install no bytes")
 
 	counts := map[string]int64{}
@@ -172,6 +175,11 @@ func TestDroppedFaultsOnlyCount(t *testing.T) {
 			}
 			for _, dp := range data.DataPoints {
 				counts[attrKey(t, dp.Attributes)] += dp.Value
+				// Every point this handler records says so: the label is
+				// what tells it from an external handler's replayed ones.
+				handler, ok := dp.Attributes.Value("handler")
+				require.True(t, ok, "datapoint missing the handler attribute")
+				assert.Equal(t, "in-process", handler.AsString(), attrKey(t, dp.Attributes))
 			}
 		}
 	}
@@ -179,13 +187,14 @@ func TestDroppedFaultsOnlyCount(t *testing.T) {
 		key("new", "installed"):    1,
 		key("new", "deduped"):      63,
 		key("resident", "present"): 1,
+		key("zero", "installed"):   1,
 	}, counts, "served and dropped faults share the attempt counter")
 	assert.Equal(t, int64(63), u.ServeStats().Deduped)
 	assert.Equal(t, int64(1), u.ServeStats().Pages)
 }
 
 // TestPrefaultMetric exercises the prefault recording exactly as Prefault does
-// — prefaultTimer.Begin() + RecordRaw(ctx, bytes, prefaultAttrs[result]) — and
+// — prefaultTimer.Begin() + RecordRaw(ctx, bytes, prefaultAttrs[handler][result]) — and
 // asserts the orchestrator.sandbox.uffd.prefault datapoints carry the right
 // result attribute, attempt counts and installed bytes. Like TestServeMetric,
 // the full Prefault path needs a real userfaultfd (root-only, forked harness),
@@ -213,7 +222,7 @@ func TestPrefaultMetric(t *testing.T) {
 	record := func(result faultResult, bytes int64, n int) {
 		for range n {
 			sw := prefaultTimer.Begin()
-			sw.RecordRaw(ctx, bytes, prefaultAttrs[genBucket0][result])
+			sw.RecordRaw(ctx, bytes, prefaultAttrs[handlerInProcess][genBucket0][result])
 		}
 	}
 	record(faultResultInstalled, pageSize, 3)
@@ -368,7 +377,7 @@ func TestServeMetric_GenerationBucket(t *testing.T) {
 	record := func(bucket generationBucket, n int) {
 		for range n {
 			sw := serveTimer.Begin()
-			sw.RecordRaw(ctx, int64(header.PageSize), serveAttrs[BalloonModeUnknown][bucket][pageClassNew][faultResultInstalled])
+			sw.RecordRaw(ctx, int64(header.PageSize), serveAttrs[handlerInProcess][BalloonModeUnknown][bucket][pageClassNew][faultResultInstalled])
 		}
 	}
 	record(genBucket0, 1)

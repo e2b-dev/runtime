@@ -376,7 +376,7 @@ func credentialRoute(port uint64, trafficAccessToken string, envdAccessToken str
 // Callers that differ in port or in either token run their own resume and
 // receive the route answered for their own credentials; only identical
 // credentials on the same port share a flight and its route.
-func TestResumeFlights_DifferentPortOrCredentialsDoNotShare(t *testing.T) {
+func TestResumeFlights_DifferentPortCredentialsOrRouteOnlyDoNotShare(t *testing.T) {
 	t.Parallel()
 
 	metrics := newMetricReader(t)
@@ -384,20 +384,27 @@ func TestResumeFlights_DifferentPortOrCredentialsDoNotShare(t *testing.T) {
 	flights := newTestResumeFlights(t, metrics, resumer)
 
 	callers := []struct {
-		port    uint64
-		traffic string
-		envd    string
+		port      uint64
+		traffic   string
+		envd      string
+		routeOnly bool
 	}{
 		{port: 8000, traffic: "token", envd: ""},
 		{port: 49983, traffic: "token", envd: ""},
 		{port: 8000, traffic: "other", envd: ""},
 		{port: 8000, traffic: "token", envd: "envd"},
 		{port: 8000, traffic: "token", envd: ""},
+		// A route-only lookup would answer the resume's callers NotFound.
+		{port: 8000, traffic: "token", envd: "", routeOnly: true},
 	}
 
 	results := make([]<-chan resumeResult, 0, len(callers))
 	for _, c := range callers {
-		ctx := newAwaitingContext(t.Context())
+		parent := t.Context()
+		if c.routeOnly {
+			parent = withRouteOnly(parent)
+		}
+		ctx := newAwaitingContext(parent)
 		results = append(results, resumeInBackgroundWith(flights, ctx, c.port, c.traffic, c.envd))
 		<-ctx.awaiting
 	}
@@ -412,7 +419,7 @@ func TestResumeFlights_DifferentPortOrCredentialsDoNotShare(t *testing.T) {
 	}
 	require.Same(t, routes[0], routes[4], "identical credentials share the flight's route")
 
-	require.EqualValues(t, 4, resumer.calls.Load())
-	require.EqualValues(t, 4, metrics.flightCount(t, resumeFlightRoleLeader, resumeFlightResultServed))
+	require.EqualValues(t, 5, resumer.calls.Load())
+	require.EqualValues(t, 5, metrics.flightCount(t, resumeFlightRoleLeader, resumeFlightResultServed))
 	require.EqualValues(t, 1, metrics.flightCount(t, resumeFlightRoleJoiner, resumeFlightResultServed))
 }

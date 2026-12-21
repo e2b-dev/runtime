@@ -10,6 +10,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
@@ -46,6 +47,7 @@ type serverOptions struct {
 	maxConnectionAgeGrace       time.Duration
 	maxConnectionAgeSet         bool
 	waitForHandlers             bool
+	debugSuccessLogs            bool
 }
 
 // connectionAge returns the age and grace to apply: the explicit values when
@@ -101,6 +103,12 @@ func WithWaitForHandlers() ServerOption {
 	return func(o *serverOptions) { o.waitForHandlers = true }
 }
 
+// WithDebugSuccessLogs lowers successful (codes.OK) RPC finish logs from INFO
+// to DEBUG while keeping error status codes at their default levels.
+func WithDebugSuccessLogs() ServerOption {
+	return func(o *serverOptions) { o.debugSuccessLogs = true }
+}
+
 // WithUnaryDeadline bounds unary requests while preserving an earlier caller deadline.
 func WithUnaryDeadline(timeout time.Duration) ServerOption {
 	return func(o *serverOptions) {
@@ -134,18 +142,29 @@ func NewGRPCServer(tel *telemetry.Client, opts ...ServerOption) *grpc.Server {
 		o(&cfg)
 	}
 
+	codeToLevel := logging.DefaultServerCodeToLevel
+	if cfg.debugSuccessLogs {
+		codeToLevel = func(c codes.Code) logging.Level {
+			if c == codes.OK {
+				return logging.LevelDebug
+			}
+
+			return logging.DefaultServerCodeToLevel(c)
+		}
+	}
+
 	callEvents := []logging.LoggableEvent{logging.StartCall, logging.FinishCall}
 	logOpts := []logging.Option{
 		// One line per call: FinishCall carries the method, status code and duration.
 		logging.WithLogOnEvents(logging.FinishCall),
-		logging.WithLevels(logging.DefaultServerCodeToLevel),
+		logging.WithLevels(codeToLevel),
 	}
 	// A stream logs a payload event per message, so one call carrying
 	// thousands of messages writes thousands of lines, enough to flood the
 	// node's log pipeline. Streams log their start and finish only.
 	streamLogOpts := []logging.Option{
 		logging.WithLogOnEvents(callEvents...),
-		logging.WithLevels(logging.DefaultServerCodeToLevel),
+		logging.WithLevels(codeToLevel),
 	}
 
 	ignoredLoggingRoutes := logger.WithoutRoutes(

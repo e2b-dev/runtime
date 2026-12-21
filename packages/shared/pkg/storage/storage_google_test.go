@@ -11,8 +11,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"net/http"
 	"testing"
+	"testing/iotest"
 
 	gcs "cloud.google.com/go/storage"
 	"github.com/stretchr/testify/require"
@@ -89,6 +91,28 @@ func startFakeGCSBackend(t *testing.T) *gcpStorage {
 		client: client,
 		bucket: client.Bucket(bucketName),
 	}
+}
+
+func TestGCSCreateFrom(t *testing.T) {
+	t.Parallel()
+	store := startFakeGCSBackend(t)
+	obj, err := store.OpenBlob(t.Context(), "object")
+	require.NoError(t, err)
+	dst, ok := obj.(CreateOnlyBlob)
+	require.True(t, ok)
+	meta := ObjectMetadata{"source-generation": "42"}
+	interrupted := io.MultiReader(bytes.NewBufferString("part"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	require.ErrorIs(t, dst.CreateFrom(t.Context(), interrupted, meta), io.ErrUnexpectedEOF)
+	_, err = dst.Metadata(t.Context())
+	require.ErrorIs(t, err, ErrObjectNotExist)
+	require.NoError(t, dst.CreateFrom(t.Context(), bytes.NewBufferString("original"), meta))
+	require.Error(t, dst.CreateFrom(t.Context(), bytes.NewBufferString("replacement"), nil))
+	got, err := GetBlob(t.Context(), obj)
+	require.NoError(t, err)
+	require.Equal(t, "original", string(got))
+	gotMeta, err := dst.Metadata(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, meta, gotMeta)
 }
 
 // TestGCSObjectReadPath covers the gcpObject side against fake-gcs-server:

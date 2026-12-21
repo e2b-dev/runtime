@@ -82,6 +82,8 @@ func TestDisableLegacyTeamMutationsFlagFallback(t *testing.T) {
 	})
 
 	assert.False(t, client.BoolFlag(t.Context(), DisableLegacyTeamMutationsFlag))
+	assert.False(t, client.BoolFlag(t.Context(), ValkeyShardedExpirationIndexFlag))
+	assert.False(t, client.BoolFlag(t.Context(), ValkeyShardedTeamSlotsFlag))
 }
 
 // Guards the default map shipped in this package: every entry's key must be
@@ -323,6 +325,69 @@ func TestGetExtraCompatibleNodeModels(t *testing.T) {
 	}
 }
 
+func TestAllowSandboxInternalCIDRs(t *testing.T) {
+	t.Parallel()
+
+	env := []string{"10.1.0.0/16"}
+	tests := []struct {
+		name     string
+		value    ldvalue.Value
+		expected []string
+	}{
+		{"default adds nothing", ldvalue.ArrayOf(), env},
+		{"private CIDRs follow env, masked", ldvalue.FromJSONMarshal([]string{"10.20.0.5/24", "fd00::1/64"}), []string{"10.1.0.0/16", "10.20.0.0/24", "fd00::/64"}},
+		{"a public entry adds nothing", ldvalue.FromJSONMarshal([]string{"10.20.0.0/24", "8.8.8.0/24"}), env},
+		{"a prefix wider than a private range adds nothing", ldvalue.FromJSONMarshal([]string{"10.0.0.0/7"}), env},
+		{"link-local adds nothing", ldvalue.FromJSONMarshal([]string{"169.254.169.254/32"}), env},
+		{"shared address space adds nothing", ldvalue.FromJSONMarshal([]string{"100.64.0.0/10"}), env},
+		{"loopback adds nothing", ldvalue.FromJSONMarshal([]string{"127.0.0.1/32"}), env},
+		{"an address without a prefix adds nothing", ldvalue.FromJSONMarshal([]string{"10.20.0.5"}), env},
+		{"a non-array value adds nothing", ldvalue.String("10.20.0.0/24"), env},
+		{"a non-string entry adds nothing", ldvalue.ArrayOf(ldvalue.Int(1)), env},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			td := ldtestdata.DataSource()
+			td.Update(td.Flag(AllowSandboxInternalCIDRsListFlag.Key()).ValueForAll(tt.value))
+
+			client, err := NewClientWithDatasource(td)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, client.Close(context.WithoutCancel(t.Context())))
+			})
+
+			assert.Equal(t, tt.expected, AllowSandboxInternalCIDRs(t.Context(), client, env))
+		})
+	}
+
+	t.Run("targets a team", func(t *testing.T) {
+		t.Parallel()
+
+		td := ldtestdata.DataSource()
+		td.Update(td.Flag(AllowSandboxInternalCIDRsListFlag.Key()).
+			Variations(ldvalue.ArrayOf(), ldvalue.FromJSONMarshal([]string{"10.20.0.5/32"})).FallthroughVariationIndex(0).
+			IfMatchContext(TeamKind, "key", ldvalue.String("team-a")).ThenReturnIndex(1))
+
+		client, err := NewClientWithDatasource(td)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, client.Close(context.WithoutCancel(t.Context())))
+		})
+
+		assert.Equal(t, []string{"10.1.0.0/16", "10.20.0.5/32"}, AllowSandboxInternalCIDRs(t.Context(), client, env, TeamContext("team-a")))
+		assert.Equal(t, env, AllowSandboxInternalCIDRs(t.Context(), client, env, TeamContext("team-b")))
+		assert.Equal(t, env, AllowSandboxInternalCIDRs(t.Context(), client, env))
+	})
+
+	t.Run("no client adds nothing", func(t *testing.T) {
+		t.Parallel()
+		assert.Equal(t, env, AllowSandboxInternalCIDRs(t.Context(), nil, env))
+	})
+}
+
 // A malformed value is logged once per distinct value, not on every
 // create, and reads as empty.
 //
@@ -523,4 +588,54 @@ func TestResolveFirecrackerVersion_OverriddenLineServesNewRelease(t *testing.T) 
 	assert.Equal(t, "v1.14-0.3.1", ResolveFirecrackerVersion(t.Context(), client, "v1.14-0.2.0"))
 	assert.Equal(t, "v1.14-0.3.1", ResolveFirecrackerVersion(t.Context(), client, "v1.14-0.3.1"))
 	assert.Equal(t, "v1.14.1_431f1fc", ResolveFirecrackerVersion(t.Context(), client, "v1.14.1_431f1fc"))
+}
+
+func TestAllowSandboxInternalCIDRsUsesSharedTenantContexts(t *testing.T) {
+	t.Parallel()
+	td := ldtestdata.DataSource()
+	flag := AllowSandboxInternalCIDRsListFlag.Key()
+	grant := ldvalue.FromJSONMarshal([]string{"10.20.0.5/32"})
+	client, err := NewClientWithDatasource(td)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close(context.WithoutCancel(t.Context()))) })
+	client.deploymentEnvironment = "test"
+	client.RegisterContextProvider(func(context.Context) ldcontext.Context {
+		return ldcontext.NewBuilder("sandbox").Kind(SandboxKind).SetString(SandboxEnvdVersionAttribute, "envd").Build()
+	})
+	admission := AddToContext(t.Context(),
+		ldcontext.NewBuilder("sandbox").Kind(SandboxKind).
+			SetString(SandboxTemplateAttribute, "template").
+			SetString(SandboxKernelVersionAttribute, "kernel").
+			SetString(SandboxFirecrackerVersionAttribute, "firecracker").
+			SetString(SandboxEnvdVersionAttribute, "envd").Build(),
+		TeamContextWithName("team", "name"))
+	router := []ldcontext.Context{
+		ldcontext.NewBuilder("sandbox").Kind(SandboxKind).SetString(SandboxTemplateAttribute, "template").Build(),
+		TeamContext("team"),
+	}
+	td.Update(td.Flag(flag).Variations(ldvalue.ArrayOf(), grant).FallthroughVariationIndex(0).
+		IfMatchContext(SandboxKind, "key", ldvalue.String("sandbox")).
+		AndMatchContext(SandboxKind, SandboxTemplateAttribute, ldvalue.String("template")).
+		AndMatchContext(TeamKind, "key", ldvalue.String("team")).
+		AndMatchContext(DeploymentEnvironmentKind, "key", ldvalue.String("test")).ThenReturnIndex(1))
+	want := []string{"10.20.0.5/32"}
+	assert.Equal(t, want, AllowSandboxInternalCIDRs(admission, client, nil))
+	assert.Equal(t, want, AllowSandboxInternalCIDRs(t.Context(), client, nil, router...))
+	assert.Empty(t, AllowSandboxInternalCIDRs(admission, client, nil, TeamContext("another-team")))
+
+	for _, rule := range []struct {
+		kind      ldcontext.Kind
+		attribute string
+		value     string
+	}{
+		{SandboxKind, SandboxKernelVersionAttribute, "kernel"},
+		{SandboxKind, SandboxFirecrackerVersionAttribute, "firecracker"},
+		{SandboxKind, SandboxEnvdVersionAttribute, "envd"},
+		{TeamKind, "name", "name"},
+	} {
+		td.Update(td.Flag(flag).Variations(ldvalue.ArrayOf(), grant).FallthroughVariationIndex(0).ClearRules().
+			IfMatchContext(rule.kind, rule.attribute, ldvalue.String(rule.value)).ThenReturnIndex(1))
+		assert.Empty(t, AllowSandboxInternalCIDRs(admission, client, nil), rule.attribute)
+		assert.Empty(t, AllowSandboxInternalCIDRs(t.Context(), client, nil, router...), rule.attribute)
+	}
 }

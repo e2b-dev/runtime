@@ -28,11 +28,12 @@ func TestOpenFrozenDiffFailsOnNBDWriteback(t *testing.T) {
 	t.Parallel()
 
 	failure := errors.New("writeback failed")
-	provider := &NBDProvider{
+	attachment := &NBDAttachment{
 		mnt:   nbdFlushMount{flush: func() error { return failure }},
 		ready: utils.NewSetOnce[string](),
 	}
-	require.NoError(t, provider.ready.SetValue("test"))
+	require.NoError(t, attachment.ready.SetValue("test"))
+	provider := &NBDProvider{AttachedDisk: &AttachedDisk{attachment: attachment}}
 	source, meta, err := provider.OpenFrozenDiff(t.Context())
 	require.ErrorIs(t, err, failure)
 	require.Nil(t, source)
@@ -53,16 +54,16 @@ func TestOpenFrozenDiffIncludesWritesFlushedByNBD(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, overlay.Close()) })
 
 	written := bytes.Repeat([]byte{0x2c}, bs)
-	provider := &NBDProvider{
+	attachment := &NBDAttachment{
 		mnt: nbdFlushMount{flush: func() error {
 			_, err := overlay.WriteAt(written, bs)
 
 			return err
 		}},
-		overlay: overlay,
-		ready:   utils.NewSetOnce[string](),
+		ready: utils.NewSetOnce[string](),
 	}
-	require.NoError(t, provider.ready.SetValue("test"))
+	require.NoError(t, attachment.ready.SetValue("test"))
+	provider := &NBDProvider{AttachedDisk: &AttachedDisk{attachment: attachment}, overlay: overlay}
 	source, meta, err := provider.OpenFrozenDiff(t.Context())
 	require.NoError(t, err)
 	require.NotNil(t, source)

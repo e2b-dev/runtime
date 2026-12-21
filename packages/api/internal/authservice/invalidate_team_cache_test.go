@@ -11,6 +11,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/cache"
+	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 )
 
 type staticAuthStore struct {
@@ -65,4 +66,25 @@ func TestInvalidateTeamCacheReportsAFailedEviction(t *testing.T) {
 	err := service.InvalidateTeamCache(t.Context(), uuid.New())
 	require.ErrorContains(t, err, "failed to evict team cache entries")
 	require.ErrorContains(t, err, "hash-1", "the sweep continues past the first failure")
+}
+
+func TestTryInvalidateProjectAuthCacheRespectsContextDeadline(t *testing.T) {
+	t.Parallel()
+
+	redisClient := redis_utils.SetupInstance(t)
+	service := &AuthService{teamCache: newAuthCache(redisClient)}
+	teamID := uuid.New()
+
+	lockKey := redis_utils.GetLockKey(service.teamCache.cache.RedisKey(teamCacheKey(teamID)))
+	require.NoError(t, redisClient.Set(t.Context(), lockKey, "held", 20*time.Second).Err())
+
+	evictCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := service.TryInvalidateProjectAuthCache(evictCtx, teamID, []uuid.UUID{uuid.New()}, []string{"hash-1"})
+	elapsed := time.Since(start)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, elapsed, time.Second)
 }

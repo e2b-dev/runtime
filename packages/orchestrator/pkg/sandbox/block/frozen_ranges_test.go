@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -146,7 +147,15 @@ func TestFrozenOverlayMatchesPackedExport(t *testing.T) {
 
 			files, err := os.ReadDir(filepath.Dir(cache.filePath))
 			require.NoError(t, err)
-			require.Len(t, files, 1, "direct serving must not create a packed copy")
+			// The cache file and its presence bitmap, nothing else: direct
+			// serving must not create a packed copy.
+			var names []string
+			for _, f := range files {
+				if !strings.HasSuffix(f.Name(), PresenceFileSuffix) {
+					names = append(names, f.Name())
+				}
+			}
+			require.Len(t, names, 1, "direct serving must not create a packed copy")
 			require.NoError(t, overlay.Close())
 
 			if !tc.dirty {

@@ -327,25 +327,34 @@ func (c *Client) IntFlag(ctx context.Context, flag IntFlag, contexts ...ldcontex
 // IntFlagWithError uses the fallback only when no flag value is available.
 // Invalid values and other evaluation failures are returned as errors.
 func (c *Client) IntFlagWithError(ctx context.Context, flag IntFlag, contexts ...ldcontext.Context) (int, error) {
+	value, _, err := c.IntFlagWithSource(ctx, flag, contexts...)
+
+	return value, err
+}
+
+// IntFlagWithSource also reports whether LaunchDarkly supplied the value,
+// even when it equals the fallback. Missing and not-yet-ready flags return
+// the fallback with served=false and no error.
+func (c *Client) IntFlagWithSource(ctx context.Context, flag IntFlag, contexts ...ldcontext.Context) (value int, served bool, err error) {
 	if c.ld == nil {
-		return flag.Fallback(), nil
+		return flag.Fallback(), false, nil
 	}
 	value, detail, err := c.ld.IntVariationDetailCtx(ctx, flag.Key(), mergeContexts(ctx, c.allContexts(ctx, contexts)), flag.Fallback())
 	switch detail.Reason.GetErrorKind() {
 	case ldreason.EvalErrorFlagNotFound, ldreason.EvalErrorClientNotReady:
-		return flag.Fallback(), nil
+		return flag.Fallback(), false, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("evaluate integer flag %q: %w", flag.Key(), err)
+		return 0, false, fmt.Errorf("evaluate integer flag %q: %w", flag.Key(), err)
 	}
 	if detail.Reason.GetKind() == ldreason.EvalReasonError {
-		return 0, fmt.Errorf("evaluate integer flag %q: %s", flag.Key(), detail.Reason.GetErrorKind())
+		return 0, false, fmt.Errorf("evaluate integer flag %q: %s", flag.Key(), detail.Reason.GetErrorKind())
 	}
 	if !detail.Value.IsInt() {
-		return 0, fmt.Errorf("flag %q must be an integer", flag.Key())
+		return 0, false, fmt.Errorf("flag %q must be an integer", flag.Key())
 	}
 
-	return value, nil
+	return value, true, nil
 }
 
 // IntFlagOverride returns the flag's value and whether LaunchDarkly served it.

@@ -88,7 +88,9 @@ type Prefetcher struct {
 	Prefault bool
 	// RestorePaused identifies prefetch for a VM restored without running its guest.
 	RestorePaused bool
-	featureFlags  *featureflags.Client
+	// PostCopySource is the assigned policy for a post-copy restore, empty otherwise.
+	PostCopySource string
+	featureFlags   *featureflags.Client
 }
 
 func New(
@@ -165,7 +167,14 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 	if p.Prefault {
 		modeAttr = modePrefaultAttr
 	}
-	restoreMode := metric.WithAttributes(attribute.Bool("restore_paused", p.RestorePaused))
+	restoreAttrs := []attribute.KeyValue{
+		attribute.Bool("restore_paused", p.RestorePaused),
+		attribute.Bool("post_copy", p.PostCopySource != ""),
+	}
+	if p.PostCopySource != "" {
+		restoreAttrs = append(restoreAttrs, attribute.String("prefetch_source", p.PostCopySource))
+	}
+	restoreMode := metric.WithAttributes(restoreAttrs...)
 	mappingBlocksHistogram.Record(ctx, int64(totalPages), modeAttr, restoreMode)
 
 	span.SetAttributes(

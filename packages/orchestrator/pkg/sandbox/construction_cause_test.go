@@ -217,9 +217,7 @@ func TestFactoryConstructorsRunTheNetworkAssignHook(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, nil, 0o755))
 	}
-	flags, err := featureflags.NewClientWithDatasource(ldtestdata.DataSource())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
+	flags := constructionFlags(t)
 	hookFailure := errors.New("the network could not be completed")
 	devices := startedDevicePool(t)
 	rebootEnd := time.Now().Add(42 * time.Minute)
@@ -298,6 +296,19 @@ func TestFactoryConstructorsRunTheNetworkAssignHook(t *testing.T) {
 	}
 }
 
+// These fixtures have no filesystem for the recovery tool to check.
+func constructionFlags(t *testing.T) *featureflags.Client {
+	t.Helper()
+
+	td := ldtestdata.DataSource()
+	td.Update(td.Flag(featureflags.PrebootFsRecoveryFlag.Key()).VariationForAll(false))
+	flags, err := featureflags.NewClientWithDatasource(td)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
+
+	return flags
+}
+
 // A reboot in place hands the next lifecycle the overlay with the envd an
 // offline upgrade installed on it and the start time of the execution it
 // continues, so its network admission reads that version and not the
@@ -314,9 +325,7 @@ func TestStartInPlaceHandsOverTheDiskVersionAndTheExecutionStart(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, nil, 0o755))
 	}
-	flags, err := featureflags.NewClientWithDatasource(ldtestdata.DataSource())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
+	flags := constructionFlags(t)
 
 	from := testMapSandbox(t, "upgraded-offline")
 	from.Config = NewConfig(Config{Vcpu: 1, RamMB: 1, Network: &orchestrator.SandboxNetworkConfig{}, FirecrackerConfig: versions, Envd: EnvdMetadata{Version: "0.9.0"}})
@@ -376,9 +385,7 @@ func TestStartInPlaceHandsOverTheDataPlaneWithTheDisk(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, nil, 0o755))
 	}
-	flags, err := featureflags.NewClientWithDatasource(ldtestdata.DataSource())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
+	flags := constructionFlags(t)
 
 	from := testMapSandbox(t, "served-by-a-plane")
 	from.Config = NewConfig(Config{Vcpu: 1, RamMB: 1, Network: &orchestrator.SandboxNetworkConfig{}, FirecrackerConfig: versions, Envd: EnvdMetadata{Version: "0.9.0"}})
@@ -433,9 +440,7 @@ func TestStartInPlaceFailsWhenTheDataPlaneWasAlreadyClosed(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, nil, 0o755))
 	}
-	flags, err := featureflags.NewClientWithDatasource(ldtestdata.DataSource())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = flags.Close(context.WithoutCancel(t.Context())) })
+	flags := constructionFlags(t)
 
 	from := testMapSandbox(t, "served-by-a-closed-plane")
 	from.Config = NewConfig(Config{Vcpu: 1, RamMB: 1, Network: &orchestrator.SandboxNetworkConfig{}, FirecrackerConfig: versions, Envd: EnvdMetadata{Version: "0.9.0"}})

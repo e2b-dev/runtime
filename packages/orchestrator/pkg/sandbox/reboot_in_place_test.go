@@ -185,6 +185,28 @@ func (f *rebootFixture) releases() [2]int32 {
 	return [2]int32{f.slotReleases.Load(), f.rootfsReleases.Load()}
 }
 
+func TestRebootInPlaceWaitsForPostCopyPrefetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newRebootFixture(t, time.Now().Add(time.Hour), bootReady)
+		release := make(chan struct{})
+		f.old.stopPostCopyPrefetch = func() { <-release }
+		done := make(chan GuestRebootResult, 1)
+		go func() {
+			done <- f.factory.RebootInPlace(t.Context(), f.old)
+		}()
+
+		synctest.Wait()
+		assert.Zero(t, f.boots.Load(), "a successor must not take the template while the old prefetch uses it")
+		close(release)
+
+		res := <-done
+		require.NoError(t, res.Err)
+		require.NotNil(t, res.Sandbox)
+		require.NoError(t, f.old.Close(t.Context()))
+		require.NoError(t, res.Sandbox.Close(t.Context()))
+	})
+}
+
 func TestRebootInPlace(t *testing.T) {
 	inAnHour := time.Now().Add(time.Hour)
 

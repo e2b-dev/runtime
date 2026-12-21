@@ -37,7 +37,7 @@ func (a *APIStore) ManagementUpsertProjectLimits(c *gin.Context, projectID uuid.
 		return
 	}
 
-	maxFreeDiskSizeMB, err := maxFreeDiskSize(body)
+	projection, err := projectLimitsProjection(projectID, body)
 	if err != nil {
 		telemetry.ReportErrorByCode(ctx, http.StatusBadRequest, "upsert project limits failed", err, attrs...)
 		a.sendAPIStoreError(c, http.StatusBadRequest, err.Error())
@@ -45,7 +45,22 @@ func (a *APIStore) ManagementUpsertProjectLimits(c *gin.Context, projectID uuid.
 		return
 	}
 
-	if err := a.managementService.ApplyProjectLimits(ctx, management.ProjectLimitsProjection{
+	if err := a.managementService.ApplyProjectLimits(ctx, projection); err != nil {
+		a.sendProjectLimitsError(c, err, attrs...)
+
+		return
+	}
+
+	c.Status(http.StatusNoContent)
+}
+
+func projectLimitsProjection(projectID uuid.UUID, body api.ManagementProjectLimits) (management.ProjectLimitsProjection, error) {
+	maxFreeDiskSizeMB, err := maxFreeDiskSize(body)
+	if err != nil {
+		return management.ProjectLimitsProjection{}, err
+	}
+
+	return management.ProjectLimitsProjection{
 		ProjectID:                projectID,
 		Revision:                 body.Revision,
 		DecidedAt:                utils.DerefOrDefault(body.DecidedAt, time.Time{}),
@@ -61,13 +76,7 @@ func (a *APIStore) ManagementUpsertProjectLimits(c *gin.Context, projectID uuid.
 		APITeamRPSList:           body.ApiTeamRpsList,
 		APITeamRPSDelete:         body.ApiTeamRpsDelete,
 		MaxSecrets:               int64(body.MaxSecrets),
-	}); err != nil {
-		a.sendProjectLimitsError(c, err, attrs...)
-
-		return
-	}
-
-	c.Status(http.StatusNoContent)
+	}, nil
 }
 
 // One ceiling under two names, so a caller may send either. Sending both is what

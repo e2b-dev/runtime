@@ -173,6 +173,8 @@ type createSandboxParams struct {
 
 	// defaultTimeout applies when the body omits timeout.
 	defaultTimeout time.Duration
+	// Only a fork carries settings from the running sandbox at checkpoint time.
+	fork *apiorch.ForkConfig
 	// pausedTTL comes from the v2 body only, as only the v2 request carries it.
 	pausedTTL *time.Duration
 	request   requestHooks
@@ -207,7 +209,11 @@ func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, 
 
 // startNewSandbox is createSandbox answering with the started sandbox's record.
 func (a *APIStore) startNewSandbox(ctx context.Context, teamInfo *typesteam.Team, p createSandboxParams) (*sandbox.Sandbox, *api.APIError) {
-	ctx = apiorch.WithMemoryRoute(ctx, apiorch.MemoryRouteCreate)
+	route := apiorch.MemoryRouteCreate
+	if p.fork != nil {
+		route = apiorch.MemoryRouteFork
+	}
+	ctx = apiorch.WithMemoryRoute(ctx, route)
 	body := p.NewSandbox
 	defaultTimeout := p.defaultTimeout
 	if defaultTimeout == 0 {
@@ -412,9 +418,21 @@ func (a *APIStore) startNewSandbox(ctx context.Context, teamInfo *typesteam.Team
 		return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "failed to convert volume mounts", Retryable: apierrors.CanRetry}
 	}
 
+	// Forks keep the already resolved settings, including nil values. Applying
+	// today's project defaults could change who can reach the child.
+	if source := p.fork; source != nil {
+		metadata = source.Metadata
+		allowInternetAccess = source.AllowInternetAccess
+		network = source.Network
+		autoPause = source.AutoPause
+		autoPauseFilesystemOnly = source.AutoPauseFilesystemOnly
+		autoResume = source.AutoResume
+		p.pausedTTL = source.PausedTTL
+		sbxVolumeMounts = convertDatabaseMountsToOrchestratorMounts(source.VolumeMounts)
+		iamCfg = source.Iam
+	}
+
 	getSandboxData := func(_ context.Context) (apiorch.SandboxMetadata, *api.APIError) {
-		// The data can't be influenced by action on the same sandbox as other operations,
-		// so it's safe to reuse the data
 		return apiorch.SandboxMetadata{
 			Metadata:                metadata,
 			EnvVars:                 envVars,

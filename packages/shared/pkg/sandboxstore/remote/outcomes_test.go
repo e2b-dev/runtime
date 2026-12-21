@@ -384,7 +384,7 @@ func TestReserveOutcomes(t *testing.T) {
 			t.Parallel()
 
 			_, r := newStores(dial(t, respond(reservationpb.ReserveResponse_builder{Outcome: outcome}.Build(), nil)))
-			reserved, err := r.Reserve(callContext(t), teamID, sandboxID, 3)
+			reserved, err := r.Reserve(callContext(t), teamID, sandboxID, "exec-1", 3)
 			assert.Equal(t, tt.reserved, reserved)
 			tt.check(t, err)
 		})

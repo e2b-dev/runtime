@@ -32,6 +32,7 @@ type fakeSandboxServer struct {
 	err  error
 
 	gotSandboxID string
+	gotRouteOnly bool
 	gotMetadata  metadata.MD
 	calls        atomic.Int32
 }
@@ -39,6 +40,7 @@ type fakeSandboxServer struct {
 func (f *fakeSandboxServer) ResumeSandbox(ctx context.Context, req *proxygrpc.SandboxResumeRequest) (*proxygrpc.SandboxResumeResponse, error) {
 	f.calls.Add(1)
 	f.gotSandboxID = req.GetSandboxId()
+	f.gotRouteOnly = req.GetRouteOnly()
 	if md, ok := metadata.FromIncomingContext(ctx); ok {
 		f.gotMetadata = md
 	}
@@ -144,9 +146,28 @@ func TestGRPCPausedSandboxResumer_ResumeSendsMetadataAndReturnsRoute(t *testing.
 	}}, route)
 	require.EqualValues(t, 1, srv.calls.Load())
 	require.Equal(t, "sbx-123", srv.gotSandboxID)
+	require.False(t, srv.gotRouteOnly)
 	require.Equal(t, []string{"49983"}, srv.gotMetadata.Get(proxygrpc.MetadataSandboxRequestPort))
 	require.Equal(t, []string{"traffic-token"}, srv.gotMetadata.Get(proxygrpc.MetadataTrafficAccessToken))
 	require.Equal(t, []string{"envd-token"}, srv.gotMetadata.Get(proxygrpc.MetadataEnvdAccessToken))
+}
+
+// A route-only lookup reaches the API as one, so it cannot start the sandbox.
+func TestGRPCPausedSandboxResumer_ResumeSendsRouteOnly(t *testing.T) {
+	t.Parallel()
+
+	srv := &fakeSandboxServer{resp: &proxygrpc.SandboxResumeResponse{OrchestratorIp: "10.0.0.5"}}
+	conn := startFakeServer(t, srv)
+
+	r := &grpcPausedSandboxResumer{
+		conn:   conn,
+		client: proxygrpc.NewSandboxServiceClient(conn),
+		auth:   noopGrpcResumeAuth{},
+	}
+
+	_, err := r.Resume(withRouteOnly(t.Context()), "sbx-123", 49983, "", "")
+	require.NoError(t, err)
+	assert.True(t, srv.gotRouteOnly)
 }
 
 func TestGRPCPausedSandboxResumer_ResumeOmitsEmptyTokens(t *testing.T) {

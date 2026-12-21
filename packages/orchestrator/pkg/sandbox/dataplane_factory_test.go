@@ -541,6 +541,59 @@ func TestCreateSandboxServesTheDiskThroughTheDataPlane(t *testing.T) {
 	}
 }
 
+// A fresh start and a resume both hand the plane the sandbox's flag context:
+// the sandbox kind keyed by the sandbox id, with the attributes the
+// in-process flag reads target by, so a plane that reads flags sees the
+// same rules.
+func TestTheDataPlaneRequestCarriesTheSandboxFlagContext(t *testing.T) {
+	t.Parallel()
+	config := func() *Config {
+		return NewConfig(Config{
+			Vcpu:              1,
+			FirecrackerConfig: fc.Config{KernelVersion: "vmlinux-6.1", FirecrackerVersion: "v1.12.0"},
+			Envd:              EnvdMetadata{Version: "0.3.4"},
+		})
+	}
+	starts := map[string]func(t *testing.T, plane DataPlane, runtime sandboxtypes.RuntimeMetadata) error{
+		"create": func(t *testing.T, plane DataPlane, runtime sandboxtypes.RuntimeMetadata) error {
+			t.Helper()
+			_, err := planeFactory(t, plane).CreateSandbox(t.Context(), config(), runtime, newPlaneTemplate(nil), time.Minute, "", fc.ProcessOptions{}, nil)
+
+			return err
+		},
+		"resume": func(t *testing.T, plane DataPlane, runtime sandboxtypes.RuntimeMetadata) error {
+			t.Helper()
+			_, err := planeFactory(t, plane).ResumeSandbox(t.Context(), newPlaneTemplate(nil), config(), runtime, time.Time{}, time.Time{}, nil)
+
+			return err
+		},
+	}
+	for name, start := range starts {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// The plane refuses the sandbox: the request is all the test
+			// needs, and nothing is built after it.
+			refused := errors.New("no capacity for this sandbox")
+			plane := &testPlane{log: &eventLog{}, forErr: refused}
+			runtime := sandboxtypes.RuntimeMetadata{SandboxID: uuid.NewString(), ExecutionID: uuid.NewString(), TemplateID: "tmpl-1"}
+
+			require.ErrorIs(t, start(t, plane, runtime), refused)
+			got := plane.req.FlagContext
+			require.True(t, got.IsDefined())
+			assert.Equal(t, featureflags.SandboxKind, got.Kind())
+			assert.Equal(t, runtime.SandboxID, got.Key())
+			for attribute, want := range map[string]string{
+				featureflags.SandboxTemplateAttribute:           "tmpl-1",
+				featureflags.SandboxKernelVersionAttribute:      "vmlinux-6.1",
+				featureflags.SandboxFirecrackerVersionAttribute: "v1.12.0",
+				featureflags.SandboxEnvdVersionAttribute:        "0.3.4",
+			} {
+				assert.Equal(t, want, got.GetValue(attribute).StringValue(), attribute)
+			}
+		})
+	}
+}
+
 // A resume that fails on its network slot returns while the device
 // constructors are still running. With constructors that ignore their
 // cancelled context, the plane's Close waits for them: both devices are

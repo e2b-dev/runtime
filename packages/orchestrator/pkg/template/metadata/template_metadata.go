@@ -119,6 +119,7 @@ type TemplateMetadata struct {
 	BuildID            string `json:"build_id"`
 	KernelVersion      string `json:"kernel_version"`
 	FirecrackerVersion string `json:"firecracker_version"`
+	EnvdVersion        string `json:"envd_version,omitempty"`
 }
 
 // MemoryPrefetchMapping stores block offsets that should be prefetched when starting a sandbox.
@@ -646,6 +647,10 @@ func FromFile(path string) (Template, error) {
 	return fromFile(path, claimedGuest)
 }
 
+func FromBytes(data []byte) (Template, error) {
+	return decode(data, claimedGuest)
+}
+
 // FromFileAnyGuest reads a metadata file without checking that a registered
 // guest profile claims its guest OS, for a tool that copies a build whatever its guest.
 func FromFileAnyGuest(path string) (Template, error) {
@@ -695,12 +700,7 @@ func fromTemplate(ctx context.Context, s storage.StorageProvider, paths storage.
 		return Template{}, fmt.Errorf("error reading template metadata from object: %w", err)
 	}
 
-	templateMetadata, err := deserializeWith(bytes.NewReader(data), guests)
-	if err != nil {
-		return Template{}, err
-	}
-
-	return templateMetadata, nil
+	return decode(data, guests)
 }
 
 // guestCheck is whether a reader refuses a guest OS that no registered profile claims.
@@ -722,8 +722,12 @@ func deserializeWith(reader io.Reader, guests guestCheck) (Template, error) {
 		return Template{}, fmt.Errorf("error reading template metadata: %w", err)
 	}
 
+	return decode(data, guests)
+}
+
+func decode(data []byte, guests guestCheck) (Template, error) {
 	var v Version
-	err = json.Unmarshal(data, &v)
+	err := json.Unmarshal(data, &v)
 	if err != nil {
 		return Template{}, fmt.Errorf("error unmarshaling template version: %w", err)
 	}

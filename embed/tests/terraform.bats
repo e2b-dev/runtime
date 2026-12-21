@@ -32,13 +32,13 @@ setup() {
   cd "$BATS_TEST_DIRNAME/../terraform/$dir" || return 1
 }
 
-# The three secrets reach the instance in its .env, and the startup script's
+# The secrets reach the instance in its .env, and the startup script's
 # output is the serial console and the cloud's log service, both readable
 # with far less than the access the state file needs. `compose config`
 # renders the interpolated file, a shell's xtrace traces every assignment
 # however it is turned on (set -x, set -eux, set -o xtrace, sh -x), a verbose
 # curl prints the headers it sends, the AWS session token among them, and a
-# plain cat of the .env prints all three, so none of them may appear either.
+# plain cat of the .env prints them all, so none of these may appear either.
 secret_printing='docker compose logs|docker compose config|set[[:space:]]+-[A-Za-z]*x|set[[:space:]]+-o[[:space:]]+xtrace|sh[[:space:]]+-[A-Za-z]*x|curl[^|]*[[:space:]](-[A-Za-z]*v|--verbose|--trace)|cat[[:space:]]+\.env'
 check_no_secret_printing() {
   # The pattern catches each form it is there for, so a clean scan below is
@@ -53,7 +53,7 @@ check_no_secret_printing() {
   [ "$status" -eq 1 ] || { echo "the startup script prints what it must not: $output"; return 1; }
 }
 
-# The startup script deletes seven keys from the shipped .env and appends its
+# The startup script deletes thirteen keys from the shipped .env and appends its
 # own, which is what puts a Terraform install on the secrets in its state and
 # the sizing and telemetry its variables ask for. compose.yaml reads each of
 # them but one as ${KEY:-...}, so renaming one there and not here would
@@ -120,24 +120,37 @@ check_collector_vars() {
   grep -qx '        endpoint: 127.0.0.1:4317' ../../compose/config/otel/otel-collector.yaml
 }
 
-# The services take host:port and nothing else, and the value lands unquoted
-# in the instance's .env at first boot, so the variable refuses anything else
-# at plan time rather than after a replace. Checked with the rule's own
-# regex, which ERE reads the way Terraform's RE2 does.
-check_endpoint_regex() {
-  re="$(sed -n 's/.*can(regex("\(.*\)", var\.otel_collector_grpc_endpoint)).*/\1/p' variables.tf |
+# check_regex <variable> <accepted value>... -- <refused value>...: what the
+# variable's validation rule takes, which is the empty value and then only
+# what its regex matches. Checked with the rule's own regex, which ERE reads
+# the way Terraform's RE2 does. Each value is matched whole, as Terraform
+# matches it: grep reads lines, and would take a value that ends in a newline
+# for the line before it.
+check_regex() {
+  local var=$1 re value want=accepts got
+  shift
+  re="$(sed -n "s/.*can(regex(\"\(.*\)\", var\.$var)).*/\1/p" variables.tf |
     sed 's/\\\\/\\/g')"
   # A pattern that stopped matching would pass the refusals vacuously.
   [ -n "$re" ]
-  grep -qF 'condition     = var.otel_collector_grpc_endpoint == "" ||' variables.tf
-  for ok in collector:4317 10.0.0.5:4317 '[::1]:4317' 127.0.0.1:4317; do
-    grep -qE "$re" <<<"$ok" || { echo "refuses $ok"; return 1; }
+  grep -qF "condition     = var.$var == \"\" ||" variables.tf
+  for value; do
+    if [ "$value" = -- ]; then
+      want=refuses
+      continue
+    fi
+    if [[ $value =~ $re ]]; then got=accepts; else got=refuses; fi
+    [ "$got" = "$want" ] || { printf '%s %q\n' "$got" "$value"; return 1; }
   done
+}
+
+# The services take host:port and nothing else, and the value lands unquoted
+# in the instance's .env at first boot, so the variable refuses anything else
+# at plan time rather than after a replace.
+check_endpoint_regex() {
   # shellcheck disable=SC2016  # a literal $(...), which the heredoc would run
-  for bad in http://collector:4317 collector collector:4317/ 'a b:1' '$(id):1'; do
-    run grep -qE "$re" <<<"$bad"
-    [ "$status" -eq 1 ] || { echo "accepts $bad"; return 1; }
-  done
+  check_regex otel_collector_grpc_endpoint collector:4317 10.0.0.5:4317 '[::1]:4317' 127.0.0.1:4317 -- \
+    http://collector:4317 collector collector:4317/ 'a b:1' '$(id):1'
 }
 
 # The comment at the top of firewall.tf is the whole reasoning for the one rule
@@ -195,6 +208,19 @@ check_firewall_header() {
 
 @test "gcp: the endpoint variable takes host:port and refuses a URL" {
   check_endpoint_regex
+}
+
+# The domain lands unquoted in a heredoc of a script that runs as root on the
+# instance. So the rule takes the characters of a domain name and no other:
+# the shell would expand `$` and a backtick there, a newline could end the
+# heredoc, and a quote, a space or `;` has no place in the .env line. The
+# modules declare the variable the same ("modules: the variables every module
+# takes are declared the same"), so the rule is read from one of them.
+@test "gcp: usage_report_org_domain takes a domain name and no character a shell acts on" {
+  # shellcheck disable=SC2016  # a literal $, which the heredoc would expand
+  check_regex usage_report_org_domain example.com a.b-c.example -- \
+    'exa mple.com' 'exa$mple.com' 'exa"mple.com' "exa'mple.com" 'exa;mple.com' 'exa`mple.com' \
+    $'example.com\n' -example.com example.com- .example.com example.com.
 }
 
 @test "gcp: the firewall header names the ports the clients rule opens" {
@@ -536,7 +562,8 @@ variable_block() {
 # the same validation, so an install moves between them unchanged.
 @test "modules: the variables every module takes are declared the same" {
   local var cloud block first
-  for var in compose_base_url team_api_key hugepages otel_collector_grpc_endpoint otel_collector; do
+  for var in compose_base_url team_api_key hugepages otel_collector_grpc_endpoint otel_collector \
+             usage_report usage_report_org_domain; do
     first=""
     for cloud in gcp aws azure; do
       block="$(variable_block "$cloud/variables.tf" "$var")"
@@ -550,6 +577,26 @@ variable_block() {
         return 1
       }
     done
+  done
+}
+
+# Whether an install reports is the operator's to say: with no default, a call
+# that leaves usage_report out fails the plan rather than deciding for them.
+# The install's ID and its secret are kept in state, so a replaced instance,
+# which starts from an empty disk, reports as the same install.
+@test "modules: usage_report has no default, and the ID and the secret come from state" {
+  local cloud block
+  for cloud in gcp aws azure; do
+    block="$(variable_block "$cloud/variables.tf" usage_report)"; [ -n "$block" ]
+    run grep -c '^  default' <<<"$block"; [ "$output" = 0 ]
+    # shellcheck disable=SC2016  # the ${...} is the template's
+    grep -qxF 'E2B_USAGE_REPORT=${usage_report}' "$cloud/startup.sh.tftpl"
+    tr -s ' ' < "$cloud/main.tf" | grep -qF 'usage_install_id = random_bytes.usage_install_id.hex'
+    tr -s ' ' < "$cloud/main.tf" | grep -qF 'usage_secret = random_bytes.usage_secret.hex'
+    tr -s ' ' < "$cloud/main.tf" | grep -qF "usage_cloud = \"$cloud\""
+    # shellcheck disable=SC2016  # the backticks are the table's
+    grep -qF '| `usage_report` | required |' "$cloud/README.md"
+    grep -qE '^ +usage_report += ' "$cloud/examples/basic/main.tf"
   done
 }
 
@@ -915,7 +962,7 @@ lt_block() {
 
 # The launch-time public address carries the first boot's downloads and its
 # AssociateAddress call until the Elastic IP replaces it, and the root volume,
-# which holds the .env and its three secrets, is encrypted.
+# which holds the .env and its secrets, is encrypted.
 @test "aws: the instance launches with a public address and an encrypted root volume" {
   lt="$(lt_block)"
   [ -n "$lt" ]

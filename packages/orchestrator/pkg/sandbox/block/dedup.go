@@ -54,6 +54,7 @@ type DedupBudget struct {
 	MaxPagesPerPromotedFrame       int
 	BlockFaultPct                  int
 	FetchRunWindowPages            int
+	ReuseBuildHandles              bool
 }
 
 // DedupOptions is how a memfile diff is deduplicated against its parent.
@@ -117,6 +118,87 @@ func dedupCompare(
 
 	baseHeader := base.Header()
 	peeker, _ := base.(CachePeeker)
+	var sessionProvider SliceSessionProvider
+	if budget.ReuseBuildHandles && blockSize > header.PageSize {
+		sessionProvider, _ = base.(SliceSessionProvider)
+	}
+
+	telemetry.SetAttributes(ctx, attribute.Bool("dedup.reuse_build_handles", sessionProvider != nil))
+	var stats *SliceSessionStats
+	if sessionProvider != nil {
+		stats = &SliceSessionStats{}
+		defer func() {
+			telemetry.SetAttributes(ctx,
+				attribute.Int64("dedup.build_store_lookups", stats.StoreLookups),
+				attribute.Int64("dedup.reused_build_reads", stats.ReusedReads),
+				attribute.Int64("dedup.unleased_build_copies", stats.UnleasedCopies),
+				attribute.Int64("dedup.build_read_retries", stats.ReadRetries),
+			)
+		}()
+	}
+
+	compareBlock := func(absOff int64, srcBuf []byte) error {
+		basePages := Slicer(base)
+		if sessionProvider != nil {
+			session := sessionProvider.BeginSliceSession(stats)
+			defer session.Release()
+			basePages = session
+		}
+
+		for i := int64(0); i < blockSize; i += header.PageSize {
+			srcPage := srcBuf[i : i+header.PageSize]
+			pageOff := absOff + i
+			pageIdx := uint32(pageOff / header.PageSize)
+
+			if header.IsZero(srcPage) {
+				plan.pageEmpty.Add(pageIdx)
+
+				continue
+			}
+
+			var mapped header.BuildMap
+			hasMapping := false
+			if baseHeader != nil {
+				if m, mErr := baseHeader.GetShiftedMapping(ctx, pageOff); mErr == nil {
+					mapped, hasMapping = m, true
+				}
+			}
+			if hasMapping && mapped.BuildId == uuid.Nil && int64(mapped.Length) >= header.PageSize {
+				plan.pageDirty.Add(pageIdx) // unbacked parent hole: store as current
+
+				continue
+			}
+			if bestEffort && peeker != nil && !peeker.IsCached(ctx, pageOff, header.PageSize) {
+				plan.pageDirty.Add(pageIdx) // uncached parent page: store as current
+
+				continue
+			}
+
+			basePage, sErr := basePages.Slice(ctx, pageOff, header.PageSize)
+			if sErr != nil {
+				return fmt.Errorf("slice base at %d: %w", pageOff, sErr)
+			}
+			if !bytes.Equal(srcPage, basePage) {
+				plan.pageDirty.Add(pageIdx)
+
+				continue
+			}
+
+			key := parentFetchKey(baseHeader, mapped, hasMapping, pageOff, windowBytes)
+			bm, exists := parentByKey[key]
+			if !exists {
+				if trackParentPages {
+					bm = roaring.New()
+				}
+				parentByKey[key] = bm
+			}
+			if bm != nil {
+				bm.Add(pageIdx)
+			}
+		}
+
+		return nil
+	}
 
 	for r := range BitsetRanges(dirty, blockSize) {
 		plan.exportedSize += r.Size
@@ -132,56 +214,8 @@ func dedupCompare(
 				return nil, err
 			}
 
-			for i := int64(0); i < blockSize; i += header.PageSize {
-				srcPage := srcBuf[i : i+header.PageSize]
-				pageOff := absOff + i
-				pageIdx := uint32(pageOff / header.PageSize)
-
-				if header.IsZero(srcPage) {
-					plan.pageEmpty.Add(pageIdx)
-
-					continue
-				}
-
-				var mapped header.BuildMap
-				hasMapping := false
-				if baseHeader != nil {
-					if m, mErr := baseHeader.GetShiftedMapping(ctx, pageOff); mErr == nil {
-						mapped, hasMapping = m, true
-					}
-				}
-				if hasMapping && mapped.BuildId == uuid.Nil && int64(mapped.Length) >= header.PageSize {
-					plan.pageDirty.Add(pageIdx) // unbacked parent hole: store as current
-
-					continue
-				}
-				if bestEffort && peeker != nil && !peeker.IsCached(ctx, pageOff, header.PageSize) {
-					plan.pageDirty.Add(pageIdx) // uncached parent page: store as current
-
-					continue
-				}
-
-				basePage, sErr := base.Slice(ctx, pageOff, header.PageSize)
-				if sErr != nil {
-					return nil, fmt.Errorf("slice base at %d: %w", pageOff, sErr)
-				}
-				if !bytes.Equal(srcPage, basePage) {
-					plan.pageDirty.Add(pageIdx)
-
-					continue
-				}
-
-				key := parentFetchKey(baseHeader, mapped, hasMapping, pageOff, windowBytes)
-				bm, exists := parentByKey[key]
-				if !exists {
-					if trackParentPages {
-						bm = roaring.New()
-					}
-					parentByKey[key] = bm
-				}
-				if bm != nil {
-					bm.Add(pageIdx)
-				}
+			if err := compareBlock(absOff, srcBuf); err != nil {
+				return nil, err
 			}
 		}
 	}

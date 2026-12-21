@@ -61,12 +61,14 @@ type Config struct {
 }
 
 type Dependencies struct {
-	Webhooks    webhooksgrpc.WebhookManagementServiceClient
-	Pool        *pgxpool.Pool
-	Sandboxes   teamSandboxes
-	Containment teamContainer
-	TeamCache   teamCache
-	Teams       *authdb.Client
+	Configure        func(*river.Workers, map[string]river.QueueConfig) error
+	Webhooks         webhooksgrpc.WebhookManagementServiceClient
+	Pool             *pgxpool.Pool
+	Sandboxes        teamSandboxes
+	Containment      teamContainer
+	TeamCache        teamCache
+	ProjectAuthCache ProjectAuthCache
+	Teams            *authdb.Client
 	// PausedExpiry, when set, schedules the expiry sweep, which FeatureFlags
 	// gate per team.
 	PausedExpiry pausedSandboxExpirer
@@ -94,10 +96,17 @@ func New(deps Dependencies) (*River, error) {
 	if deps.Webhooks != nil {
 		queues[outbox.WebhookRetirementQueue] = river.QueueConfig{MaxWorkers: 1}
 	}
+	if deps.ProjectAuthCache != nil {
+		queues[outbox.ProjectAuthEvictionQueue] = river.QueueConfig{MaxWorkers: deps.Config.MaxWorkers}
+	}
 	river.AddWorker(workers, &teamResourcesTeardownWorker{
 		sandboxes: deps.Sandboxes,
 		teams:     deps.Teams,
 		steps:     steps.Job(outbox.TeardownTeamResources{}.Kind()),
+	})
+	river.AddWorker(workers, &evictDeletedProjectAuthCacheWorker{
+		cache: deps.ProjectAuthCache,
+		steps: steps.Job(outbox.EvictDeletedProjectAuthCache{}.Kind()),
 	})
 	river.AddWorker(workers, &bannedTeamContainmentWorker{
 		teams:     deps.Teams,
@@ -107,7 +116,12 @@ func New(deps Dependencies) (*River, error) {
 		steps:     steps.Job(outbox.ContainBannedTeam{}.Kind()),
 	})
 
-	kinds := []string{outbox.TeardownTeamResources{}.Kind(), outbox.RetireProjectWebhooks{}.Kind(), outbox.ContainBannedTeam{}.Kind()}
+	kinds := []string{
+		outbox.TeardownTeamResources{}.Kind(),
+		outbox.EvictDeletedProjectAuthCache{}.Kind(),
+		outbox.RetireProjectWebhooks{}.Kind(),
+		outbox.ContainBannedTeam{}.Kind(),
+	}
 	var periodic []*river.PeriodicJob
 	if deps.PausedExpiry != nil {
 		meter := deps.Telemetry.MeterProvider.Meter("github.com/e2b-dev/infra/packages/api/internal/outbox")
@@ -134,6 +148,11 @@ func New(deps Dependencies) (*River, error) {
 		periodic = append(periodic, expirePausedSandboxes(deps.Config.PausedExpiryInterval))
 	}
 
+	if deps.Configure != nil {
+		if err := deps.Configure(workers, queues); err != nil {
+			return nil, fmt.Errorf("configure outbox: %w", err)
+		}
+	}
 	stopAfter := deps.Config.SoftStopTimeout
 	if stopAfter <= 0 {
 		stopAfter = softStopTimeout

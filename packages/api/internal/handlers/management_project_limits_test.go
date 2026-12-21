@@ -245,6 +245,36 @@ func TestUpsertProjectLimitsRejectsAMalformedBody(t *testing.T) {
 	}
 }
 
+func TestUpsertProjectLimitsAcceptsZeroConcurrency(t *testing.T) {
+	t.Parallel()
+
+	db := testutils.SetupDatabase(t)
+	teamID := testutils.CreateTestTeam(t, db)
+	store, auth := newManagementStore(t, db)
+
+	body := strings.Replace(validLimitsBody, `"concurrent_sandboxes": 40,`, `"concurrent_sandboxes": 0,`, 1)
+	recorder := callUpsertProjectLimits(t, store, teamID, body)
+	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
+
+	row, err := db.AuthDB.GetTeamByTeamID(t.Context(), teamID)
+	require.NoError(t, err)
+	assert.EqualValues(t, 0, row.ConcurrentSandboxes)
+	require.Equal(t, []uuid.UUID{teamID}, *auth.invalidatedTeamIDs)
+}
+
+func TestUpsertProjectLimitsRejectsNegativeConcurrency(t *testing.T) {
+	t.Parallel()
+
+	db := testutils.SetupDatabase(t)
+	teamID := testutils.CreateTestTeam(t, db)
+	store, auth := newManagementStore(t, db)
+
+	body := strings.Replace(validLimitsBody, `"concurrent_sandboxes": 40,`, `"concurrent_sandboxes": -1,`, 1)
+	recorder := callUpsertProjectLimits(t, store, teamID, body)
+	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	require.Empty(t, *auth.invalidatedTeamIDs)
+}
+
 func callUpsertProjectLimits(t *testing.T, store *APIStore, teamID uuid.UUID, body string) *httptest.ResponseRecorder {
 	t.Helper()
 

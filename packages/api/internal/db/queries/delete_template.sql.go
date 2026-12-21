@@ -23,6 +23,29 @@ func (q *Queries) DeleteActiveTemplateBuilds(ctx context.Context, templateID str
 	return err
 }
 
+const isDeletedTeamTemplate = `-- name: IsDeletedTeamTemplate :one
+SELECT EXISTS (
+    SELECT 1
+    FROM public.envs AS e
+    WHERE e.id = $1
+      AND e.team_id = $2
+      AND e.source = 'template'
+      AND e.deleted_at IS NOT NULL
+)::boolean AS deleted
+`
+
+type IsDeletedTeamTemplateParams struct {
+	TemplateID string
+	TeamID     uuid.UUID
+}
+
+func (q *Queries) IsDeletedTeamTemplate(ctx context.Context, arg IsDeletedTeamTemplateParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isDeletedTeamTemplate, arg.TemplateID, arg.TeamID)
+	var deleted bool
+	err := row.Scan(&deleted)
+	return deleted, err
+}
+
 const releaseTemplateAliases = `-- name: ReleaseTemplateAliases :many
 DELETE FROM public.env_aliases
 WHERE env_id = $1

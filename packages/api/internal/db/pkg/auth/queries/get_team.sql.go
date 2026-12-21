@@ -13,7 +13,7 @@ import (
 )
 
 const getTeamByAPIKey = `-- name: GetTeamByAPIKey :one
-SELECT t.id, t.created_at, t.is_blocked, t.name, t.email, t.is_banned, t.blocked_reason,
+SELECT tak.id AS api_key_id, t.id, t.created_at, t.is_blocked, t.name, t.email, t.is_banned, t.blocked_reason,
     t.cluster_id, t.sandbox_scheduling_labels, t.sso_organization_id, t.sso_auto_join,
     t.deleted_at, t.slug,
     ps.sandbox_default_allow_public_traffic,
@@ -40,6 +40,7 @@ WHERE tak.api_key_hash = $1
 `
 
 type GetTeamByAPIKeyRow struct {
+	ApiKeyID                           uuid.UUID
 	ID                                 uuid.UUID
 	CreatedAt                          time.Time
 	IsBlocked                          bool
@@ -79,6 +80,7 @@ func (q *Queries) GetTeamByAPIKey(ctx context.Context, apiKeyHash string) (GetTe
 	row := q.db.QueryRow(ctx, getTeamByAPIKey, apiKeyHash)
 	var i GetTeamByAPIKeyRow
 	err := row.Scan(
+		&i.ApiKeyID,
 		&i.ID,
 		&i.CreatedAt,
 		&i.IsBlocked,

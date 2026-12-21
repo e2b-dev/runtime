@@ -4,24 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/e2b-dev/infra/packages/api/internal/api"
 	sqlcdb "github.com/e2b-dev/infra/packages/api/internal/db/client"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	sharedutils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -853,15 +851,12 @@ func pagePausedSandboxes(
 		assert.Nil(t, walkedTo)
 		pageLimits = append(pageLimits, recorder.take())
 
-		response := httptest.NewRecorder()
-		ginCtx, _ := gin.CreateTestContext(response)
-		page = pageSandboxes(ginCtx, pagination, page, order, walkedTo)
+		page, next := pageSandboxes(pagination, page, order, walkedTo)
 
 		for _, sbx := range page {
 			listed = append(listed, sbx.SandboxID)
 		}
 
-		next := response.Header().Get("X-Next-Token")
 		if next == "" {
 			return listed, pageLimits
 		}
@@ -892,7 +887,7 @@ func TestPageSandboxes_ContinuesAfterAnEarlyStop(t *testing.T) {
 			at := func(n int) time.Time { return base.Add(time.Duration(n) * step) }
 			sandbox := func(id string, n int) utils.PaginatedSandbox {
 				return utils.PaginatedSandbox{
-					ListedSandbox:       api.ListedSandbox{SandboxID: id},
+					Sandbox:             sandboxes.Sandbox{SandboxID: id},
 					PaginationTimestamp: at(n),
 				}
 			}
@@ -906,19 +901,17 @@ func TestPageSandboxes_ContinuesAfterAnEarlyStop(t *testing.T) {
 			)
 			require.NoError(t, err)
 
-			response := httptest.NewRecorder()
-			ginCtx, _ := gin.CreateTestContext(response)
-			page := pageSandboxes(ginCtx, pagination, merged, dir.order, walkedTo)
+			page, next := pageSandboxes(pagination, merged, dir.order, walkedTo)
 
 			assert.Equal(t, []string{"paused", "live-before"}, sharedutils.Map(page, func(s utils.PaginatedSandbox) string { return s.SandboxID }))
 
-			cursorTime, cursorID, _, err := utils.ParseCursor(response.Header().Get("X-Next-Token"))
+			cursorTime, cursorID, _, err := utils.ParseCursor(next)
 			require.NoError(t, err)
 			assert.True(t, walkedTo.Time.Equal(cursorTime))
 			assert.Equal(t, walkedTo.ID, cursorID)
 
-			next := utils.FilterBasedOnCursor(merged, cursorTime, cursorID, dir.order)
-			assert.Equal(t, []string{"live-past"}, sharedutils.Map(next, func(s utils.PaginatedSandbox) string { return s.SandboxID }))
+			rest := utils.FilterBasedOnCursor(merged, cursorTime, cursorID, dir.order)
+			assert.Equal(t, []string{"live-past"}, sharedutils.Map(rest, func(s utils.PaginatedSandbox) string { return s.SandboxID }))
 		})
 	}
 }

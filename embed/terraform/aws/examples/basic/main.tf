@@ -5,6 +5,7 @@ provider "aws" {
 module "e2b" {
   source       = "../.."
   client_cidrs = ["203.0.113.0/24"]
+  usage_report = true # or false: the daily usage report, see Usage report
 }
 
 output "api_url" { value = module.e2b.api_url }

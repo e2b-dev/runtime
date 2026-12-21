@@ -255,7 +255,7 @@ func TestParseSandboxListStartedAfter(t *testing.T) {
 		})
 		require.Len(t, listed, 1)
 
-		bound := parseSandboxListStartedAfter(&listed[0].StartedAt)
+		bound := parseSandboxListStartedAfter(&listed[0].StartTime)
 
 		// The in-memory filter keeps it...
 		kept := utils.FilterSandboxesOnStartedAtAndTemplate(listed, bound, nil)
@@ -328,7 +328,7 @@ func TestInstanceInfoToPaginatedSandboxes_PaginationTimestampPrecision(t *testin
 
 	require.Len(t, sandboxes, 1)
 
-	assert.Equal(t, start, sandboxes[0].StartedAt, "public StartedAt must keep full precision")
+	assert.Equal(t, start, sandboxes[0].StartTime, "public StartTime must keep full precision")
 	assert.Equal(t, start.Truncate(time.Microsecond), sandboxes[0].PaginationTimestamp,
 		"pagination key must be microsecond-aligned")
 	assert.Zero(t, sandboxes[0].PaginationTimestamp.Nanosecond()%1000,
@@ -344,11 +344,11 @@ func TestListedSandboxes_PausedTTL(t *testing.T) {
 	t.Run("running and pausing sandboxes carry the TTL but no expiry yet", func(t *testing.T) {
 		t.Parallel()
 
-		listed := instanceInfoToPaginatedSandboxes([]sandbox.Sandbox{
+		listed := mapPaginatedSandboxesToListedSandboxes(instanceInfoToPaginatedSandboxes([]sandbox.Sandbox{
 			{SandboxID: "running", State: sandbox.StateRunning, PausedTTL: &ttl},
 			{SandboxID: "pausing", State: sandbox.StatePausing, PausedTTL: &ttl},
 			{SandboxID: "nottl", State: sandbox.StateRunning},
-		})
+		}))
 		require.Len(t, listed, 3)
 
 		for _, sbx := range listed[:2] {
@@ -362,11 +362,11 @@ func TestListedSandboxes_PausedTTL(t *testing.T) {
 	t.Run("paused sandboxes carry the stored TTL and expiry", func(t *testing.T) {
 		t.Parallel()
 
-		listed := snapshotsToPaginatedSandboxes(t.Context(), []queries.GetSnapshotsWithCursorRow{
+		listed := mapPaginatedSandboxesToListedSandboxes(snapshotsToPaginatedSandboxes(t.Context(), []queries.GetSnapshotsWithCursorRow{
 			{Snapshot: queries.Snapshot{SandboxID: "ttl", Config: &dbtypes.PausedSandboxConfig{PausedTTL: new(int64(7200))}, ExpiresAt: &expiresAt}},
 			{Snapshot: queries.Snapshot{SandboxID: "nottl", Config: &dbtypes.PausedSandboxConfig{}}},
 			{Snapshot: queries.Snapshot{SandboxID: "legacy"}},
-		})
+		}))
 		require.Len(t, listed, 3)
 
 		assert.Equal(t, new(int64(7200)), listed[0].PausedRetentionSeconds)

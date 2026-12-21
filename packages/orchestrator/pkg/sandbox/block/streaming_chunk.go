@@ -210,12 +210,17 @@ func (c *Chunker) getOrCreateSession(ctx context.Context, off, length int64, ups
 	return s, false
 }
 
+type demandWaitRecorder interface {
+	RecordDemandWait(ctx context.Context, wait time.Duration)
+}
+
 // fetch ensures the chunk for [off, off+length) is fetched and waits
 // for every block the range spans (a span can cross block boundaries
 // after dedup; waiting only on the start block leaves the tail unfetched).
 func (c *Chunker) fetch(ctx context.Context, off, length int64, upstream storage.RangeOpener, ft *storage.FrameTable) (storage.Source, error) {
 	start := time.Now()
 	src, speculativeFailed, err := c.fetchOnce(ctx, off, length, upstream, ft, false)
+	waited := src != storage.SourceMmap
 	if speculativeFailed && ctx.Err() == nil {
 		// Another reader may have started this fetch long before a demand
 		// arrived. If that fetch fails, retry with the demand's remaining
@@ -223,6 +228,14 @@ func (c *Chunker) fetch(ctx context.Context, off, length int64, upstream storage
 		retryCtx, cancel := context.WithDeadline(ctx, start.Add(c.fetchTimeout))
 		defer cancel()
 		src, _, err = c.fetchOnce(retryCtx, off, length, upstream, ft, true)
+	}
+
+	// Time the caller, including a demand that joins a background fetch.
+	// A range already in the mmap when the caller joined needed no wait.
+	if c.nodeLocal && waited && c.objType == storage.MemfileObjectType && !storage.IsBackgroundRead(ctx) {
+		if recorder, ok := upstream.(demandWaitRecorder); ok {
+			recorder.RecordDemandWait(ctx, time.Since(start))
+		}
 	}
 
 	return src, err
@@ -528,10 +541,15 @@ func (c *Chunker) Close() error {
 	return c.cache.Close()
 }
 
+// PresenceFile is the cache's bitmap of readable blocks.
+func (c *Chunker) PresenceFile() string { return c.cache.PresenceFile() }
+
 // IsCached reports whether [off, off+length) is fully present in the local
-// mmap cache (no remote fetch needed). Used by best-effort dedup.
-func (c *Chunker) IsCached(_ context.Context, off, length int64) bool {
-	return c.cache.isCached(off, length)
+// mmap cache (no remote fetch needed). Used by best-effort dedup and by the
+// layout's presence probe; the cache's own answer, so a cache opened over a
+// finished file is present throughout.
+func (c *Chunker) IsCached(ctx context.Context, off, length int64) bool {
+	return c.cache.IsCached(ctx, off, length)
 }
 
 func (c *Chunker) Size() int64 {
@@ -541,3 +559,5 @@ func (c *Chunker) Size() int64 {
 func (c *Chunker) FileSize(ctx context.Context) (int64, error) {
 	return c.cache.FileSize(ctx)
 }
+
+func (c *Chunker) TryBorrow() MappingLease { return c.cache.TryBorrow() }

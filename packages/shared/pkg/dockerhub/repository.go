@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	containerregistry "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
@@ -84,6 +87,45 @@ func GetRemoteRepository(ctx context.Context, opts ...Option) (RemoteRepository,
 	}
 
 	return nil, fmt.Errorf("unknown dockerhub remote repository provider: %s", provider)
+}
+
+// wrapPullError marks a response with one of the deniedStatuses from the
+// configured repository as a failure of the platform's credentials, not of the
+// user's image reference.
+func wrapPullError(err error, deniedStatuses ...int) error {
+	if registryErr, ok := errors.AsType[*transport.Error](err); ok && slices.Contains(deniedStatuses, registryErr.StatusCode) {
+		return fmt.Errorf("%w: %w", ErrRepositoryAccessDenied, err)
+	}
+
+	return fmt.Errorf("error pulling image: %w", err)
+}
+
+// platformAuthenticator marks a failed token request as a failure of the
+// platform's credentials, unless the pull was canceled first.
+type platformAuthenticator struct {
+	auth authn.Authenticator
+}
+
+func withPlatformAuth(auth authn.Authenticator) authn.Authenticator {
+	// The registry client treats authn.Anonymous by identity.
+	if auth == authn.Anonymous {
+		return auth
+	}
+
+	return &platformAuthenticator{auth: auth}
+}
+
+func (a *platformAuthenticator) Authorization() (*authn.AuthConfig, error) {
+	return a.AuthorizationContext(context.Background())
+}
+
+func (a *platformAuthenticator) AuthorizationContext(ctx context.Context) (*authn.AuthConfig, error) {
+	cfg, err := authn.Authorization(ctx, a.auth)
+	if err != nil && ctx.Err() == nil {
+		return nil, fmt.Errorf("%w: %w", ErrRepositoryAccessDenied, err)
+	}
+
+	return cfg, err
 }
 
 func removeRegistryFromTag(tag string) (string, error) {

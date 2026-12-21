@@ -226,6 +226,36 @@ func (c *capturingSandboxUpdateClient) Update(_ context.Context, req *orchestrat
 	return &emptypb.Empty{}, c.err
 }
 
+func TestUpdateSandboxNetworkConfig_EnrichedDomainsOnlyReachTheNode(t *testing.T) {
+	t.Parallel()
+
+	sbx := sandbox.Sandbox{SandboxID: "sbx-dns", TeamID: uuid.New(), NodeID: "node", State: sandbox.StateRunning}
+	storage := &updateRejectionStorage{sbx: sbx}
+	o := &Orchestrator{
+		sandboxStore: sandbox.NewStore(storage, nil, sandbox.Callbacks{}),
+		nodes:        smap.New[*nodemanager.Node](),
+		enrichEgress: func(_ context.Context, cfg *SandboxEgress) {
+			if cfg.TeamID == sbx.TeamID && cfg.SandboxID == sbx.SandboxID {
+				cfg.Egress = proto.CloneOf(cfg.Egress)
+				cfg.Egress.AllowedDomains = []string{"api.example.com"}
+			}
+		},
+	}
+	client := &capturingSandboxUpdateClient{}
+	node := nodemanager.NewTestNode(sbx.NodeID, api.NodeStatusReady, 0, 2)
+	node.ClusterID = sbx.ClusterID
+	node.SetSandboxClient(client)
+	o.registerNode(node)
+
+	apiErr := o.UpdateSandboxNetworkConfig(t.Context(), sbx.TeamID, sbx.SandboxID, nil, nil, nil, new(false), &[]string{"1.1.1.1"}, nil)
+	require.Nil(t, apiErr)
+	egress := client.req.GetEgress()
+	assert.Equal(t, []string{"api.example.com"}, egress.GetAllowedDomains())
+	assert.Equal(t, []string{"1.1.1.1/32"}, egress.GetAllowedCidrs())
+	assert.Equal(t, []string{sandbox_network.AllInternetTrafficCIDR}, egress.GetDeniedCidrs())
+	assert.Empty(t, storage.sbx.Network.Egress.AllowedAddresses)
+}
+
 // An update replaces dnsServers like every other egress field: leaving it out
 // resets it to the default, which allows the default nameserver.
 func TestUpdateSandboxNetworkConfig_DnsServers(t *testing.T) {

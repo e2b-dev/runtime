@@ -3,6 +3,7 @@ package kube
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"go.opentelemetry.io/otel"
 	corev1 "k8s.io/api/core/v1"
@@ -37,6 +38,7 @@ type k8sDiscovery struct {
 	// pod IP. One lister, two wirings.
 	port        uint16
 	preferPodIP bool
+	readyOnly   bool
 }
 
 // NewPods creates a Kubernetes-backed servicediscovery.Discoverer.
@@ -51,6 +53,11 @@ func NewPods(client kubernetes.Interface, namespace, labelSelector string) servi
 	}
 }
 
+// NewReadyPods selects only serving, non-terminating replicas for work distribution.
+func NewReadyPods(client kubernetes.Interface, namespace, labelSelector string) *k8sDiscovery {
+	return &k8sDiscovery{client: client, namespace: namespace, labelSelector: labelSelector, preferPodIP: true, readyOnly: true}
+}
+
 // NewPodsOnPort is NewPods for a consumer that carries its own port
 // and, unless preferHostIP, addresses pods by their pod IP.
 func NewPodsOnPort(client kubernetes.Interface, namespace, labelSelector string, port uint16, preferHostIP bool) servicediscovery.Discoverer {
@@ -61,6 +68,14 @@ func NewPodsOnPort(client kubernetes.Interface, namespace, labelSelector string,
 		port:          port,
 		preferPodIP:   !preferHostIP,
 	}
+}
+
+// A terminating pod can keep its Ready condition until the process exits.
+func IsReadyPod(p *corev1.Pod) bool {
+	return p.Status.Phase == corev1.PodRunning && p.DeletionTimestamp == nil &&
+		slices.ContainsFunc(p.Status.Conditions, func(c corev1.PodCondition) bool {
+			return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
+		})
 }
 
 func (d *k8sDiscovery) ListInstances(ctx context.Context) ([]servicediscovery.Instance, error) {
@@ -76,7 +91,11 @@ func (d *k8sDiscovery) ListInstances(ctx context.Context) ([]servicediscovery.In
 
 	out := make([]servicediscovery.Instance, 0, len(pods.Items))
 	for _, p := range pods.Items {
-		if p.Status.Phase != corev1.PodRunning {
+		if d.readyOnly {
+			if !IsReadyPod(&p) {
+				continue
+			}
+		} else if p.Status.Phase != corev1.PodRunning {
 			continue
 		}
 

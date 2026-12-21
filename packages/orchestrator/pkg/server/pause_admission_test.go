@@ -113,6 +113,7 @@ func admissionFlagClient(t *testing.T, graceMs *int) *featureflags.Client {
 	t.Helper()
 
 	td := ldtestdata.DataSource()
+	td.Update(td.Flag(featureflags.FilesystemOnlyCheckpointFlag.Key()).VariationForAll(false))
 	if graceMs != nil {
 		td.Update(td.Flag(featureflags.PauseAdmissionGraceMs.Key()).ValueForAll(ldvalue.Int(*graceMs)))
 	}

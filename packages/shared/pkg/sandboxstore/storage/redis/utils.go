@@ -7,16 +7,17 @@ import (
 	"github.com/google/uuid"
 
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/internal/teamindex"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 )
 
 const (
-	sandboxKeyPrefix    = "sandbox:storage"
-	transitionKeyPrefix = "transition"
-	lockKeyPrefix       = "lock"
-	notifySuffix        = "notify"
-	indexKey            = "index"
-	recordSuffix        = "record"
+	sandboxKeyPrefix        = teamindex.SandboxKeyPrefix
+	transitionKeyPrefix     = "transition"
+	lockKeyPrefix           = "lock"
+	notifySuffix            = "notify"
+	recordSuffix            = "record"
+	globalExpirationBuckets = 64
 )
 
 var (
@@ -25,14 +26,41 @@ var (
 	// payload so one connection per API pod is sufficient.
 	globalStorageNotifyChannel = redis_utils.CreateKey(sandboxKeyPrefix, notifySuffix)
 
-	globalTeamsSet      = redis_utils.CreateKey(sandboxKeyPrefix, "global:teams")
-	globalExpirationSet = redis_utils.CreateKey(sandboxKeyPrefix, "global:expiration")
+	globalTeamsSet             = redis_utils.CreateKey(sandboxKeyPrefix, "global:teams")
+	globalExpirationSet        = redis_utils.CreateKey(sandboxKeyPrefix, "global:expiration")
+	globalExpirationBucketKeys = buildExpirationBucketKeys()
+	allExpirationSetKeys       = buildAllExpirationSetKeys()
 
 	// SchemeMarkerKey holds the oldest release that may run against the
 	// store's keys; Start writes it when absent, and warns, since a release
 	// older than the scheme kills sandbox-form records' sandboxes as orphans.
 	SchemeMarkerKey = redis_utils.CreateKey(sandboxKeyPrefix, "scheme", "min-release")
+
+	// The storage scheme predates execution ownership and cannot certify the writer upgrade.
+	ReservationOwnershipKey = redis_utils.CreateKey(sandboxKeyPrefix, "scheme", "reservation-ownership", "v1")
 )
+
+func buildExpirationBucketKeys() [globalExpirationBuckets]string {
+	var keys [globalExpirationBuckets]string
+	for i := range globalExpirationBuckets {
+		keys[i] = fmt.Sprintf("%s:v1:%06b:members", globalExpirationSet, i)
+	}
+
+	return keys
+}
+
+func buildAllExpirationSetKeys() []string {
+	keys := make([]string, 0, globalExpirationBuckets+1)
+	keys = append(keys, globalExpirationSet)
+	keys = append(keys, globalExpirationBucketKeys[:]...)
+
+	return keys
+}
+
+// ExpirationSetKey returns the sharded expiration index key for sandboxID.
+func ExpirationSetKey(sandboxID string) string {
+	return globalExpirationBucketKeys[int(redis_utils.HashSlot(sandboxID))%globalExpirationBuckets]
+}
 
 // SchemeMinRelease is the release Start records under SchemeMarkerKey.
 const SchemeMinRelease = "r1"
@@ -73,11 +101,6 @@ func parseExpirationMember(member string) (teamID, sandboxID, executionID string
 	return parts[0], parts[1], parts[2], true
 }
 
-// GetTeamPrefix returns the storage team prefix for external packages (e.g. reservations).
-func GetTeamPrefix(teamID string) string {
-	return redis_utils.CreateKey(sandboxKeyPrefix, redis_utils.SameSlot(teamID))
-}
-
 // goneKeyFor names the gone set beside a record key, in the record's slot.
 func goneKeyFor(recordKey string) string {
 	return redis_utils.CreateKey(recordKey, "gone")
@@ -85,7 +108,7 @@ func goneKeyFor(recordKey string) string {
 
 // GetSandboxStorageTeamIndexKey returns the storage team index key for external packages (e.g. reservations).
 func GetSandboxStorageTeamIndexKey(teamID string) string {
-	return redis_utils.CreateKey(GetTeamPrefix(teamID), indexKey)
+	return teamindex.LegacyPrefix(teamID).IndexKey()
 }
 
 // validID reports whether id can be a hash tag: an empty tag makes Redis
@@ -142,4 +165,12 @@ func transitionRoutingKey(resultKey string) string {
 
 func getLockRoutingKey(lockKey string) string {
 	return redis_utils.CreateKey(lockKeyPrefix, lockKey, notifySuffix)
+}
+
+func lockWaiterKey(lockKey string) string {
+	return redis_utils.CreateKey(lockKey, "waiters")
+}
+
+func transitionWaiterKey(resultKey string) string {
+	return redis_utils.CreateKey(resultKey, "waiters")
 }

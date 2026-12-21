@@ -1,24 +1,80 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"io"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 )
+
+func TestAzureCreateFrom(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, operation string
+		size            int
+	}{
+		{"single", "", 32},
+		{"multiblock", "blocklist", azureUploadBlockSize + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var commits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if r.URL.Query().Get("comp") == "block" {
+					w.WriteHeader(http.StatusCreated)
+
+					return
+				}
+				assert.Equal(t, "/custom-container/object", r.URL.Path)
+				assert.Equal(t, tc.operation, r.URL.Query().Get("comp"))
+				assert.Equal(t, "*", r.Header.Get("If-None-Match"))
+				assert.Equal(t, "42", r.Header.Get("X-Ms-Meta-Source__generation"))
+				if commits.Add(1) > 1 {
+					w.Header().Set("X-Ms-Error-Code", "ConditionNotMet")
+					w.WriteHeader(http.StatusPreconditionFailed)
+
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+			}))
+			defer server.Close()
+			client, err := container.NewClientWithNoCredential(server.URL+"/custom-container", nil)
+			require.NoError(t, err)
+			store := &azureStorage{container: client}
+			obj, err := store.OpenBlob(t.Context(), "object")
+			require.NoError(t, err)
+			dst, ok := obj.(CreateOnlyBlob)
+			require.True(t, ok)
+			data := make([]byte, tc.size)
+			meta := ObjectMetadata{"source-generation": "42"}
+			interrupted := io.MultiReader(bytes.NewReader(data), iotest.ErrReader(io.ErrUnexpectedEOF))
+			require.ErrorIs(t, dst.CreateFrom(t.Context(), interrupted, meta), io.ErrUnexpectedEOF)
+			require.Zero(t, commits.Load())
+			require.NoError(t, dst.CreateFrom(t.Context(), bytes.NewReader(data), meta))
+			require.Error(t, dst.CreateFrom(t.Context(), bytes.NewReader(data), meta))
+			require.Equal(t, int32(2), commits.Load())
+		})
+	}
+}
 
 func TestAzureMetadataRoundTrip(t *testing.T) {
 	t.Parallel()

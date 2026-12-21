@@ -56,7 +56,7 @@ func (a *APIStore) ExpirePausedSandbox(ctx context.Context, teamID uuid.UUID, sa
 	}
 
 	templateID, aliasKeys, err := a.softDeleteEnv(deleteCtx, func(txDB *sqlcdb.Client) (string, error) {
-		return txDB.SoftDeleteExpiredSnapshot(deleteCtx, queries.SoftDeleteExpiredSnapshotParams{TeamID: teamID, SandboxID: sandboxID})
+		return txDB.SoftDeleteSnapshot(deleteCtx, queries.SoftDeleteSnapshotParams{TeamID: teamID, SandboxID: sandboxID, OnlyExpired: true})
 	})
 	if err != nil || templateID == "" {
 		// The snapshot survived, so let resumes through again.

@@ -276,6 +276,7 @@ func TestPool_GetMakesProgressWithOnlyNewSlot(t *testing.T) { //nolint:parallelt
 	require.Same(t, newSlot, got)
 	assert.Empty(t, pool.newSlots)
 	assert.Empty(t, pool.reusedSlots)
+	require.Len(t, pool.sizes.taken, 1, "Get must wake the fill loop")
 }
 
 func TestPool_GetReturnsErrClosedWhenNewSlotsAreClosed(t *testing.T) {
@@ -412,6 +413,8 @@ func TestPool_CloseWinsFinalClaimAndJoinsCleanup(t *testing.T) { //nolint:parall
 			return nil
 		}
 		pool := NewPool(NewSlotsPoolSize, 0, storage, returned.config)
+		// Unbuffered, so the send below completes only once the waiting Get has the slot.
+		pool.reusedSlots = make(chan *Slot)
 
 		getDone := make(chan poolGetResult, 1)
 		go func() {

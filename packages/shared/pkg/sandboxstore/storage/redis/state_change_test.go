@@ -1165,7 +1165,9 @@ func TestCallback_PublishesNotification(t *testing.T) {
 	transitionID, err := client.Get(ctx, transitionKey).Result()
 	require.NoError(t, err)
 
-	expectedRoutingKey := transitionRoutingKey(transitionResultKeyFor(sbx.SandboxID, transitionID))
+	resultKey := transitionResultKeyFor(sbx.SandboxID, transitionID)
+	expectedRoutingKey := transitionRoutingKey(resultKey)
+	require.NoError(t, client.Set(ctx, transitionWaiterKey(resultKey), "1", transitionKeyTTL).Err())
 
 	// Complete the transition
 	callback(ctx, nil)
@@ -1181,6 +1183,26 @@ func TestCallback_PublishesNotification(t *testing.T) {
 			return
 		}
 	}
+}
+
+func TestCallback_SkipsNotificationWithoutWaiter(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	storage := newTestStorage(t, redis_utils.SetupInstance(t))
+
+	sbx := createTestSandbox("callback-skips-unmarked")
+	require.NoError(t, storage.Add(ctx, sbx))
+
+	transition, alreadyDone, callback, err := storage.startRemovingWithFinish(ctx, sbx.TeamID, sbx.SandboxID, sandboxtypes.RemoveOpts{Action: sandboxtypes.StateActionPause})
+	require.NoError(t, err)
+	require.False(t, alreadyDone)
+	require.NotEmpty(t, transition.ID)
+	require.NotNil(t, callback)
+
+	callback(ctx, nil)
+
+	assert.Empty(t, storage.publisher.queue)
 }
 
 // TestStartRemoving_PauseThenKill_PubSubFastWake verifies that the PubSub path

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -150,6 +151,12 @@ func (d *Storage) IsCached(ctx context.Context, off, length int64) bool {
 	return d.source.IsCached(ctx, off, length)
 }
 
+var _ block.SliceSessionProvider = (*Storage)(nil)
+
+func (d *Storage) BeginSliceSession(stats *block.SliceSessionStats) block.SliceSession {
+	return d.source.BeginSliceSession(stats)
+}
+
 func (d *Storage) PageResident(ctx context.Context, off int64) (resident, known bool) {
 	return d.source.PageResident(ctx, off)
 }
@@ -192,4 +199,27 @@ func (d *Storage) DurableHeaderNow() (*header.Header, bool) {
 
 func (d *Storage) Close() error {
 	return d.source.CloseNodeLocalDiff()
+}
+
+// Layout and EnsureRange expose the underlying file's cache layout to an
+// external page server. See build.File.Layout.
+func (d *Storage) Layout(ctx context.Context, holder build.PinHolder) (build.Layout, *build.LayoutLease, error) {
+	return d.source.Layout(ctx, holder)
+}
+
+func (d *Storage) LayoutSource(ctx context.Context, buildID uuid.UUID, holder build.PinHolder) (build.LayoutSource, *build.LayoutLease, error) {
+	return d.source.LayoutSource(ctx, buildID, holder)
+}
+
+func (d *Storage) EnsureRange(ctx context.Context, buildID uuid.UUID, off, length int64) error {
+	return d.source.EnsureRange(ctx, buildID, off, length)
+}
+
+func (d *Storage) ServeFile(ctx context.Context, buildID uuid.UUID) (*os.File, error) {
+	return d.source.ServeFile(ctx, buildID)
+}
+
+// HeaderChanged closes at the next header swap; see build.File.HeaderChanged.
+func (d *Storage) HeaderChanged() <-chan struct{} {
+	return d.source.HeaderChanged()
 }

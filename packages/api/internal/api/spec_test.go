@@ -19,6 +19,31 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/ginutils"
 )
 
+func TestProjectTokensHaveAPIKeyAccess(t *testing.T) {
+	t.Parallel()
+
+	spec, err := GetSpec()
+	require.NoError(t, err)
+	for path, item := range spec.Paths.Map() {
+		for method, op := range item.Operations() {
+			if op.Security == nil {
+				continue
+			}
+			var apiKey, projectToken bool
+			for _, requirement := range *op.Security {
+				if _, ok := requirement["ApiKeyAuth"]; ok {
+					apiKey = true
+				}
+				if _, ok := requirement["ProjectTokenAuth"]; ok {
+					require.Len(t, requirement, 1, "%s %s", method, path)
+					projectToken = true
+				}
+			}
+			assert.Equal(t, apiKey, projectToken, "%s %s", method, path)
+		}
+	}
+}
+
 func TestTemplateRegistrationConflictContract(t *testing.T) {
 	t.Parallel()
 
@@ -328,7 +353,7 @@ func TestDefaultTemplatesRoute(t *testing.T) {
 		}
 		requirements = append(requirements, schemes)
 	}
-	require.ElementsMatch(t, [][]string{{"ApiKeyAuth"}, {"AuthProviderBearerAuth"}, {"AdminApiKeyAuth"}, {"AdminJWTAuth"}}, requirements)
+	require.ElementsMatch(t, [][]string{{"ApiKeyAuth"}, {"ProjectTokenAuth"}, {"AuthProviderBearerAuth"}, {"AdminApiKeyAuth"}, {"AdminJWTAuth"}}, requirements)
 
 	var matched []string
 	r := gin.New()

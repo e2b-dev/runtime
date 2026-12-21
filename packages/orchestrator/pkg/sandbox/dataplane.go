@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
+
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
@@ -62,6 +64,12 @@ type SandboxDataPlaneRequest struct {
 	CacheDir string
 	Logger   logger.Logger
 	Files    *storage.SandboxFiles
+	// FlagContext is the sandbox's flag context, the same one the
+	// in-process flag reads use (sandbox kind, keyed by the sandbox id,
+	// with the template, kernel, Firecracker, envd and sandbox type
+	// attributes), so a plane's flag reads see the targeting the
+	// in-process ones do.
+	FlagContext ldcontext.Context
 }
 
 // SandboxDataPlane is the data plane of one sandbox.

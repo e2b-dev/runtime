@@ -2,6 +2,8 @@ package cfg
 
 import (
 	"errors"
+	"slices"
+	"strings"
 
 	"github.com/caarlos0/env/v11"
 
@@ -34,6 +36,17 @@ type Config struct {
 	// name the sandbox in X-Forwarded-Host; empty ignores the header.
 	ForwardedHostDomains []string `env:"FORWARDED_HOST_DOMAINS"`
 
+	// ProjectHostDomains are the domains whose project hosts,
+	// <project>.<domain>, name the sandbox in the routing headers; empty, the
+	// default, serves none. Setting them needs DataPlaneDomain.
+	ProjectHostDomains []string `env:"PROJECT_HOST_DOMAINS"`
+
+	// DataPlaneDomain is the domain this plane serves sandbox hosts under,
+	// <port>-<sandbox ID>.<domain>: its data_plane_domain in the proxies'
+	// plane list. A project host goes on to the next hop as the sandbox's host
+	// under it.
+	DataPlaneDomain string `env:"DATA_PLANE_DOMAIN"`
+
 	// TLS is the mutual TLS settings of the client hops.
 	TLS TLSConfig
 }
@@ -45,6 +58,13 @@ func Parse() (Config, error) {
 	}
 	if config.OrchestratorProxyPort == 0 {
 		return Config{}, errors.New("ORCHESTRATOR_PROXY_PORT must be greater than zero")
+	}
+	config.DataPlaneDomain = strings.TrimSuffix(strings.TrimSpace(config.DataPlaneDomain), ".")
+	servesProjectHosts := slices.ContainsFunc(config.ProjectHostDomains, func(domain string) bool {
+		return strings.TrimSuffix(strings.TrimSpace(domain), ".") != ""
+	})
+	if servesProjectHosts && config.DataPlaneDomain == "" {
+		return Config{}, errors.New("PROJECT_HOST_DOMAINS needs DATA_PLANE_DOMAIN")
 	}
 
 	return config, nil

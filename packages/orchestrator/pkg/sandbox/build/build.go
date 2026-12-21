@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -53,6 +54,8 @@ var (
 		"Bytes read"))
 )
 
+const buildCacheSize = 16
+
 type File struct {
 	header atomic.Pointer[header.Header]
 	// durable, when set, is the future for the header this file will eventually
@@ -72,6 +75,16 @@ type File struct {
 	metrics          blockmetrics.Metrics
 
 	okAttrs metric.MeasurementOption
+
+	// changed is closed and replaced on every header swap; HeaderChanged
+	// hands out the current one so a watcher learns of the next swap.
+	changedMu sync.Mutex
+	changed   chan struct{}
+
+	// layoutBuilds are the builds a Layout of this file has named, each with
+	// the header that named it; see chainBuild.
+	layoutMu     sync.Mutex
+	layoutBuilds map[uuid.UUID]*header.Header
 }
 
 func NewFile(
@@ -102,6 +115,28 @@ func (b *File) Header() *header.Header {
 
 func (b *File) SwapHeader(h *header.Header) {
 	b.header.Store(h)
+	b.notifyHeaderChanged()
+}
+
+// HeaderChanged returns a channel that closes at the next header swap. Take
+// it before reading Header() to never miss a swap in between.
+func (b *File) HeaderChanged() <-chan struct{} {
+	b.changedMu.Lock()
+	defer b.changedMu.Unlock()
+	if b.changed == nil {
+		b.changed = make(chan struct{})
+	}
+
+	return b.changed
+}
+
+func (b *File) notifyHeaderChanged() {
+	b.changedMu.Lock()
+	defer b.changedMu.Unlock()
+	if b.changed != nil {
+		close(b.changed)
+	}
+	b.changed = make(chan struct{})
 }
 
 // SwapHeaderIfCurrent atomically replaces the header with next only if it is
@@ -110,7 +145,12 @@ func (b *File) SwapHeader(h *header.Header) {
 // another writer (e.g. Upload.publish finalizing the build, which swaps
 // unconditionally) with the older, still-incomplete deduped header.
 func (b *File) SwapHeaderIfCurrent(old, next *header.Header) bool {
-	return b.header.CompareAndSwap(old, next)
+	swapped := b.header.CompareAndSwap(old, next)
+	if swapped {
+		b.notifyHeaderChanged()
+	}
+
+	return swapped
 }
 
 // SetDurableHeader records the future for the durable header this file will
@@ -172,6 +212,14 @@ func (b *File) DurableHeaderNow() (*header.Header, bool) {
 	}
 }
 
+// Keep optional counters on the read, not the shared File. A fallback can
+// resolve several builds or retry a lookup after eviction.
+type fileRead struct {
+	*File
+
+	stats *block.SliceSessionStats
+}
+
 // ReadAt times file.read_at around readAt; Slice composes via readAt directly to
 // avoid double counting.
 func (b *File) ReadAt(ctx context.Context, p []byte, off int64) (n int, err error) {
@@ -181,7 +229,7 @@ func (b *File) ReadAt(ctx context.Context, p []byte, off int64) (n int, err erro
 		ctx, cancel = context.WithTimeout(ctx, block.NodeLocalReadTimeout)
 		defer cancel()
 	}
-	n, err = b.readAt(ctx, p, off)
+	n, err = (fileRead{File: b}).readAt(ctx, p, off)
 	// io.EOF is a normal short-read outcome (io.ReaderAt), not an I/O error.
 	if err != nil && !errors.Is(err, io.EOF) {
 		fileReadAtTimer.Record(ctx, time.Since(start), int64(n), metric.WithAttributes(
@@ -198,7 +246,7 @@ func (b *File) ReadAt(ctx context.Context, p []byte, off int64) (n int, err erro
 
 // readAt fills p from the mapped build segments, optionally in parallel.
 // Cache eviction or a peer transition re-resolves and retries.
-func (b *File) readAt(ctx context.Context, p []byte, off int64) (int, error) {
+func (b fileRead) readAt(ctx context.Context, p []byte, off int64) (int, error) {
 	maxParallel := b.store.flags.IntFlag(ctx, featureflags.MaxParallelBuildReadSegments)
 
 	for {
@@ -320,9 +368,8 @@ func (b *File) readSegment(ctx context.Context, p []byte, s readSegment) error {
 // distinctBuilds counts the distinct builds the segments reference; it
 // saturates at buildCacheSize when a single read crosses more builds than the
 // per-read cache holds (already deep in the "very fragmented" regime).
-func (b *File) planRead(ctx context.Context, h *header.Header, p []byte, off int64) (segments []readSegment, n int, distinctBuilds int, err error) {
+func (b fileRead) planRead(ctx context.Context, h *header.Header, p []byte, off int64) (segments []readSegment, n int, distinctBuilds int, err error) {
 	// Per-read Diff cache: avoids the DiffStore TTL cache mutex on every mapping.
-	const buildCacheSize = 16
 	var (
 		underlyingIDs   [buildCacheSize]uuid.UUID
 		underlyingDiffs [buildCacheSize]Diff
@@ -367,7 +414,7 @@ func (b *File) planRead(ctx context.Context, h *header.Header, p []byte, off int
 	return segments, n, len(cacheIDs), nil
 }
 
-func (b *File) cachedBuild(ctx context.Context, buildID uuid.UUID, ids *[]uuid.UUID, diffs *[]Diff) (Diff, error) {
+func (b fileRead) cachedBuild(ctx context.Context, buildID uuid.UUID, ids *[]uuid.UUID, diffs *[]Diff) (Diff, error) {
 	for i, id := range *ids {
 		if id == buildID {
 			return (*diffs)[i], nil
@@ -389,6 +436,10 @@ func (b *File) cachedBuild(ctx context.Context, buildID uuid.UUID, ids *[]uuid.U
 // Slice returns [off, off+length). Zero-copy when the range fits in a
 // single mapping; otherwise composes via ReadAt.
 func (b *File) Slice(ctx context.Context, off, length int64) ([]byte, error) {
+	return fileRead{File: b}.slice(ctx, off, length)
+}
+
+func (b fileRead) slice(ctx context.Context, off, length int64) ([]byte, error) {
 	if b.NodeLocalDiffPending() {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, block.NodeLocalReadTimeout)
@@ -570,8 +621,15 @@ func (b *File) nodeLocalDiff(buildID uuid.UUID) Diff {
 // createDiff on miss. The singleflight inside GetOrCreate ensures createDiff
 // runs at most once per key across concurrent callers.
 func (b *File) getBuild(ctx context.Context, buildID uuid.UUID) (Diff, error) {
+	return fileRead{File: b}.getBuild(ctx, buildID)
+}
+
+func (b fileRead) getBuild(ctx context.Context, buildID uuid.UUID) (Diff, error) {
 	if diff := b.nodeLocalDiff(buildID); diff != nil {
 		return diff, nil
+	}
+	if b.stats != nil {
+		b.stats.StoreLookups++
 	}
 	key := GetDiffStoreKey(buildID.String(), b.fileType)
 

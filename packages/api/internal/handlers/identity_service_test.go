@@ -7,12 +7,14 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/api/internal/authservice"
 	"github.com/e2b-dev/infra/packages/api/pkg/identity"
 	"github.com/e2b-dev/infra/packages/auth/pkg/teamdata"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
+	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 )
 
 type identityLookups struct {
@@ -31,6 +33,12 @@ func (s *identityLookups) LookupAPIKey(context.Context, string) (*types.Team, *a
 	return s.team, s.teamErr
 }
 
+func (s *identityLookups) GetTeamByID(_ context.Context, teamID uuid.UUID) (*types.Team, error) {
+	s.gotTeamID = teamID.String()
+
+	return s.team, nil
+}
+
 func (s *identityLookups) LookupAuthProviderUser(context.Context, string) (uuid.UUID, *authservice.APIError) {
 	return s.userID, s.userErr
 }
@@ -45,12 +53,13 @@ func TestIdentityServiceResolveAPIKeyReportsTheBlockedState(t *testing.T) {
 	t.Parallel()
 
 	teamID := uuid.New()
+	keyID := uuid.New()
 	reason := "unpaid invoice"
-	lookups := &identityLookups{team: &types.Team{Team: &teamdata.Team{ID: teamID, IsBlocked: true, BlockedReason: &reason}}}
+	lookups := &identityLookups{team: &types.Team{APIKeyID: keyID, Team: &teamdata.Team{ID: teamID, IsBlocked: true, BlockedReason: &reason}}}
 
 	team, err := NewIdentityService(&APIStore{authService: lookups}).ResolveAPIKey(t.Context(), "e2b_key")
 	require.NoError(t, err)
-	require.Equal(t, identity.Team{ID: teamID, Blocked: true, BlockedReason: reason}, team)
+	require.Equal(t, identity.Team{ID: teamID, APIKeyID: keyID, Blocked: true, BlockedReason: reason}, team)
 }
 
 func TestIdentityServiceResolveAPIKeyKeepsTheRESTError(t *testing.T) {
@@ -61,6 +70,34 @@ func TestIdentityServiceResolveAPIKeyKeepsTheRESTError(t *testing.T) {
 
 	_, err := NewIdentityService(&APIStore{authService: lookups}).ResolveAPIKey(t.Context(), "e2b_key")
 	require.ErrorIs(t, err, refused)
+}
+
+func TestIdentityServiceResolveTeam(t *testing.T) {
+	t.Parallel()
+
+	teamID := uuid.New()
+	reason := "unpaid invoice"
+	localCluster := consts.LocalClusterID
+	remoteCluster := uuid.New()
+	for name, tc := range map[string]struct {
+		clusterID *uuid.UUID
+		want      identity.Team
+	}{
+		"active":               {want: identity.Team{ID: teamID}},
+		"blocked":              {want: identity.Team{ID: teamID, Blocked: true, BlockedReason: reason}},
+		"in the local cluster": {clusterID: &localCluster, want: identity.Team{ID: teamID}},
+		"in a remote cluster":  {clusterID: &remoteCluster, want: identity.Team{ID: teamID, RemoteCluster: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			lookups := &identityLookups{team: &types.Team{Team: &teamdata.Team{ID: teamID, IsBlocked: tc.want.Blocked, BlockedReason: &reason, ClusterID: tc.clusterID}}}
+			team, err := NewIdentityService(&APIStore{authService: lookups}).ResolveTeam(t.Context(), teamID)
+			require.NoError(t, err)
+			assert.Equal(t, teamID.String(), lookups.gotTeamID)
+			assert.Equal(t, tc.want, team)
+		})
+	}
 }
 
 func TestIdentityServiceResolveUserResolvesTheTokensUserInTheTeam(t *testing.T) {

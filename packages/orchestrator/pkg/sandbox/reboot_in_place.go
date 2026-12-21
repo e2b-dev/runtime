@@ -147,6 +147,11 @@ func (f *Factory) RebootInPlace(ctx context.Context, old *Sandbox) (res GuestReb
 		}
 	}()
 
+	// The successor may release the checkpoint before old's cleanup runs.
+	if old.stopPostCopyPrefetch != nil {
+		old.stopPostCopyPrefetch()
+	}
+
 	// Read once the sandbox has left the live map: an Update moving the end
 	// time now waits for the boot, so it cannot change under the admission.
 	res = f.bootAgain(bootCtx, old, old.GetEndAt())

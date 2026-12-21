@@ -24,6 +24,7 @@ import (
 	protovalidatemw "github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/protovalidate"
 	middleware "github.com/oapi-codegen/gin-middleware"
 	"github.com/redis/go-redis/v9"
+	"github.com/riverqueue/river"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
@@ -38,9 +39,12 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/ratelimit"
 	"github.com/e2b-dev/infra/packages/api/internal/oauth"
+	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
+	"github.com/e2b-dev/infra/packages/api/pkg/apikeys"
 	"github.com/e2b-dev/infra/packages/api/pkg/identity"
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
+	"github.com/e2b-dev/infra/packages/api/pkg/templatebuilds"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
@@ -103,6 +107,10 @@ const (
 
 // Options are what a binary built on the api passes to Run.
 type Options struct {
+	// APIKeyEventProducer optionally writes transactional key change notifications.
+	APIKeyEventProducer apikeys.EventProducer
+	// ConfigureOutbox registers additional workers and queues before startup.
+	ConfigureOutbox func(*river.Workers, map[string]river.QueueConfig) error
 	// Version, CommitSHA and ExpectedMigrationTimestamp are the binary's
 	// build stamps.
 	Version                    string
@@ -113,18 +121,26 @@ type Options struct {
 	// after the api's gRPC listeners stopped taking requests, nil for
 	// nothing. An error fails the start.
 	Runtime func(ctx context.Context, rt Runtime) (func(context.Context) error, error)
+	// EnrichSandboxEgress can replace the egress and IAM sent at sandbox start.
+	// Network updates use only the resulting egress.
+	EnrichSandboxEgress func(ctx context.Context, sbx *SandboxEgress)
 	// Internal RPC guards run after service mTLS has established the peer.
 	InternalUnaryGuard  grpc.UnaryServerInterceptor
 	InternalStreamGuard grpc.StreamServerInterceptor
 }
 
+type SandboxEgress = orchestrator.SandboxEgress
+
 // Runtime is what Options.Runtime receives: the api's internal gRPC server,
 // for services of its own, and the clients the api runs on.
 type Runtime struct {
-	InternalGRPC *grpc.Server
-	Tel          *telemetry.Client
-	Logger       logger.Logger
-	FeatureFlags *featureflags.Client
+	// LookupActiveAPIKey loads a hash by project ID and key ID from the primary.
+	// It returns pgx.ErrNoRows for absent keys or deleted projects. Never log the hash.
+	LookupActiveAPIKey func(context.Context, uuid.UUID, uuid.UUID) (string, error)
+	InternalGRPC       *grpc.Server
+	Tel                *telemetry.Client
+	Logger             logger.Logger
+	FeatureFlags       *featureflags.Client
 	// LookupAPIKeyProject validates a key using the API's auth store and
 	// returns its owning project and an HTTP status code.
 	LookupAPIKeyProject func(context.Context, string) (string, int)
@@ -136,6 +152,9 @@ type Runtime struct {
 	// Identity resolves the public API's credentials as the REST API
 	// does.
 	Identity identity.Service
+	// TemplateBuilds runs template builds for a team the caller has
+	// verified.
+	TemplateBuilds templatebuilds.Service
 }
 
 func NewGinServer(ctx context.Context, config cfg.Config, tel *telemetry.Client, l logger.Logger, apiStore *handlers.APIStore, adminJWTVerifier *auth.JWKSVerifier, redisClient redis.UniversalClient, ff *featureflags.Client, swagger *openapi3.T) *http.Server {
@@ -227,6 +246,7 @@ func NewGinServer(ctx context.Context, config cfg.Config, tel *telemetry.Client,
 	AuthenticationFunc := auth.CreateAuthenticationFunc(
 		[]auth.Authenticator{
 			auth.NewApiKeyAuthenticator(apiStore.GetTeamFromAPIKey),
+			auth.NewProjectTokenAuthenticator(apiStore.GetTeamFromProjectToken),
 			auth.NewAuthProviderBearerAuthenticator(apiStore.GetUserIDFromAuthProviderToken),
 			auth.NewAuthProviderTeamAuthenticator(apiStore.GetTeamFromAuthProviderToken),
 			auth.NewAdminApiKeyAuthenticator(config.AdminToken),
@@ -537,10 +557,11 @@ func run(opts Options) int {
 	// Create an instance of our handler which satisfies the generated interface
 	//  (use the outer context rather than the signal handling
 	//   context so it doesn't exit first.)
-	apiStore := handlers.NewAPIStore(ctx, tel, redisClient, featureFlags, config, tlsConfig.hops)
+	apiStore := handlers.NewAPIStore(ctx, tel, redisClient, featureFlags, config, tlsConfig.hops, opts.EnrichSandboxEgress)
 	cleanupFns = append(cleanupFns, apiStore.Close)
 
-	riverOutbox, err := apiStore.NewOutbox(l)
+	apiStore.SetAPIKeyEventProducer(opts.APIKeyEventProducer)
+	riverOutbox, err := apiStore.NewOutbox(l, opts.ConfigureOutbox)
 	if err != nil {
 		l.Error(ctx, "initializing the outbox", zap.Error(err))
 
@@ -603,9 +624,11 @@ func run(opts Options) int {
 			Logger:              l,
 			FeatureFlags:        featureFlags,
 			LookupAPIKeyProject: apiStore.LookupAPIKeyProject,
+			LookupActiveAPIKey:  apiStore.LookupActiveAPIKey,
 			MTLS:                tlsProcess,
 			Sandboxes:           handlers.NewSandboxesService(apiStore),
 			Identity:            handlers.NewIdentityService(apiStore),
+			TemplateBuilds:      handlers.NewTemplateBuildsService(apiStore),
 		})
 		if err != nil {
 			l.Fatal(ctx, "failed to hand the runtime to the binary", zap.Error(err))

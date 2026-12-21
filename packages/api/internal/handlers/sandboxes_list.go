@@ -22,7 +22,9 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
+	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
@@ -403,12 +405,11 @@ func (a *APIStore) GetSandboxes(c *gin.Context, params api.GetSandboxesParams) {
 	// Sort sandboxes by start time descending
 	utils.SortPaginatedSandboxesDesc(runningSandboxes)
 
-	c.JSON(http.StatusOK, runningSandboxes)
+	c.JSON(http.StatusOK, mapPaginatedSandboxesToListedSandboxes(runningSandboxes))
 }
 
 func (a *APIStore) GetV2Sandboxes(c *gin.Context, params api.GetV2SandboxesParams) {
 	ctx := c.Request.Context()
-	telemetry.ReportEvent(ctx, "list sandboxes")
 
 	teamInfo := auth.MustGetTeamInfo(c)
 	team := teamInfo.Team
@@ -416,6 +417,31 @@ func (a *APIStore) GetV2Sandboxes(c *gin.Context, params api.GetV2SandboxesParam
 	a.posthog.IdentifyAnalyticsTeam(ctx, team.ID.String(), team.Name)
 	properties := a.posthog.GetPackageToPosthogProperties(&c.Request.Header)
 	a.posthog.CountAnalyticsTeamEvent(ctx, team.ID.String(), "listed sandboxes", properties)
+
+	page, apiErr := a.listSandboxes(ctx, teamInfo, params)
+	if apiErr != nil {
+		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
+
+		return
+	}
+
+	if page.TotalRunning != nil {
+		c.Header(headerTotalRunning, strconv.Itoa(*page.TotalRunning))
+	}
+	if page.NextPageToken != "" {
+		c.Header("X-Next-Token", page.NextPageToken)
+	}
+
+	c.JSON(http.StatusOK, sharedUtils.Map(page.Sandboxes, mapSandboxToListedSandbox))
+}
+
+// listSandboxes returns the page of the team's sandboxes GET /v2/sandboxes
+// answers. Its TotalRunning is set only when running sandboxes were requested,
+// as the X-Total-Running header is documented.
+func (a *APIStore) listSandboxes(ctx context.Context, teamInfo *authtypes.Team, params api.GetV2SandboxesParams) (sandboxes.ListPage, *api.APIError) {
+	team := teamInfo.Team
+
+	telemetry.ReportEvent(ctx, "list sandboxes")
 
 	// If no state is provided we want to return both running and paused sandboxes
 	states := make([]api.SandboxState, 0)
@@ -427,9 +453,7 @@ func (a *APIStore) GetV2Sandboxes(c *gin.Context, params api.GetV2SandboxesParam
 
 	order, err := parseSandboxListOrder(params.Order)
 	if err != nil {
-		a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("Invalid order parameter: %s", err))
-
-		return
+		return sandboxes.ListPage{}, &api.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Invalid order parameter: %s", err), Err: err}
 	}
 
 	// Initialize pagination
@@ -447,17 +471,15 @@ func (a *APIStore) GetV2Sandboxes(c *gin.Context, params api.GetV2SandboxesParam
 	)
 	if err != nil {
 		telemetry.ReportError(ctx, "error parsing pagination cursor", err)
-		a.sendAPIStoreError(c, http.StatusBadRequest, "Invalid next token")
 
-		return
+		return sandboxes.ListPage{}, &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Invalid next token", Err: err}
 	}
 
 	metadataFilter, err := utils.ParseMetadata(ctx, params.Metadata)
 	if err != nil {
 		logger.L().Error(ctx, "Error parsing metadata", zap.Error(err))
-		a.sendAPIStoreError(c, http.StatusBadRequest, "Error parsing metadata")
 
-		return
+		return sandboxes.ListPage{}, &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Error parsing metadata", Err: err}
 	}
 
 	startedAfter := parseSandboxListStartedAfter(params.StartedAfter)
@@ -466,12 +488,10 @@ func (a *APIStore) GetV2Sandboxes(c *gin.Context, params api.GetV2SandboxesParam
 	if params.Template != nil {
 		identifier, err := parseSandboxListTemplateFilter(*params.Template)
 		if err != nil {
-			a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("Invalid template: %s", err))
-
-			return
+			return sandboxes.ListPage{}, &api.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Invalid template: %s", err), Err: err}
 		}
 
-		templateID, outcome := a.resolveTemplateFilter(c, identifier, team.Slug, "error resolving sandbox list template")
+		templateID, outcome, apiErr := a.resolveTemplateFilterID(ctx, identifier, team.Slug, "error resolving sandbox list template")
 		switch outcome {
 		case templateFilterResolved:
 			templateIDFilter = &templateID
@@ -480,28 +500,27 @@ func (a *APIStore) GetV2Sandboxes(c *gin.Context, params api.GetV2SandboxesParam
 			// requested, so a paused-only request must not see a running total here
 			// either -- a client that keys off its presence would read the 0 as a
 			// real count.
+			page := sandboxes.ListPage{Sandboxes: []sandboxes.Sandbox{}}
 			if slices.Contains(states, api.Running) {
-				c.Header(headerTotalRunning, "0")
+				page.TotalRunning = new(0)
 			}
 
-			c.JSON(http.StatusOK, []api.ListedSandbox{})
-
-			return
+			return page, nil
 		case templateFilterFailed:
-			return
+			return sandboxes.ListPage{}, apiErr
 		}
 	}
 
 	// Get sandboxes with pagination
-	sandboxes := make([]utils.PaginatedSandbox, 0)
+	listed := make([]utils.PaginatedSandbox, 0)
 	var pausedWalkedTo *utils.Cursor
+	var totalRunning *int
 
 	allSandboxes, err := a.orchestrator.ListSandboxes(ctx, team.ID, []sandbox.State{sandbox.StateRunning, sandbox.StatePausing})
 	if err != nil {
 		logger.L().Error(ctx, "Error getting sandboxes", zap.Error(err))
-		a.sendAPIStoreError(c, http.StatusInternalServerError, "Error when getting sandboxes")
 
-		return
+		return sandboxes.ListPage{}, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error when getting sandboxes", Err: err}
 	}
 
 	runningSandboxes := sharedUtils.Filter(allSandboxes, func(sbx sandbox.Sandbox) bool {
@@ -519,12 +538,12 @@ func (a *APIStore) GetV2Sandboxes(c *gin.Context, params api.GetV2SandboxesParam
 		runningSandboxList = utils.FilterSandboxesOnStartedAtAndTemplate(runningSandboxList, startedAfter, templateIDFilter)
 
 		// Set the total (before we apply the limit, but already with all filters)
-		c.Header(headerTotalRunning, strconv.Itoa(len(runningSandboxList)))
+		totalRunning = new(len(runningSandboxList))
 
 		// Filter based on cursor
 		runningSandboxList = utils.FilterBasedOnCursor(runningSandboxList, pagination.CursorTime(), pagination.CursorID(), order)
 
-		sandboxes = append(sandboxes, runningSandboxList...)
+		listed = append(listed, runningSandboxList...)
 	}
 
 	if slices.Contains(states, api.Paused) {
@@ -548,9 +567,8 @@ func (a *APIStore) GetV2Sandboxes(c *gin.Context, params api.GetV2SandboxesParam
 		pausedWalkedTo = walkedTo
 		if err != nil {
 			logger.L().Error(ctx, "Error getting paused sandboxes", zap.Error(err))
-			a.sendAPIStoreError(c, http.StatusInternalServerError, "Error getting paused sandboxes")
 
-			return
+			return sandboxes.ListPage{}, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error getting paused sandboxes", Err: err}
 		}
 
 		pausingSandboxList := instanceInfoToPaginatedSandboxes(pausingSandboxes)
@@ -558,8 +576,8 @@ func (a *APIStore) GetV2Sandboxes(c *gin.Context, params api.GetV2SandboxesParam
 		pausingSandboxList = utils.FilterSandboxesOnStartedAtAndTemplate(pausingSandboxList, startedAfter, templateIDFilter)
 		pausingSandboxList = utils.FilterBasedOnCursor(pausingSandboxList, pagination.CursorTime(), pagination.CursorID(), order)
 
-		sandboxes = append(sandboxes, pausedSandboxList...)
-		sandboxes = append(sandboxes, pausingSandboxList...)
+		listed = append(listed, pausedSandboxList...)
+		listed = append(listed, pausingSandboxList...)
 	}
 
 	if pausedWalkedTo != nil {
@@ -567,20 +585,24 @@ func (a *APIStore) GetV2Sandboxes(c *gin.Context, params api.GetV2SandboxesParam
 		telemetry.ReportEvent(ctx, "paused page stopped early")
 	}
 
-	c.JSON(http.StatusOK, pageSandboxes(c, pagination, sandboxes, order, pausedWalkedTo))
+	page, nextToken := pageSandboxes(pagination, listed, order, pausedWalkedTo)
+
+	return sandboxes.ListPage{
+		Sandboxes:     sharedUtils.Map(page, func(s utils.PaginatedSandbox) sandboxes.Sandbox { return s.Sandbox }),
+		NextPageToken: nextToken,
+		PageTokens: sharedUtils.Map(page, func(s utils.PaginatedSandbox) string {
+			return pagination.CursorAfter(s.PaginationTimestamp, s.SandboxID)
+		}),
+		TotalRunning: totalRunning,
+	}, nil
 }
 
 func snapshotsToPaginatedSandboxes(ctx context.Context, snapshots []queries.GetSnapshotsWithCursorRow) []utils.PaginatedSandbox {
-	sandboxes := make([]utils.PaginatedSandbox, 0)
+	listed := make([]utils.PaginatedSandbox, 0)
 
 	// Add snapshots to results
 	for _, record := range snapshots {
 		snapshot := record.Snapshot
-
-		var alias *string
-		if len(record.Aliases) > 0 {
-			alias = &record.Aliases[0]
-		}
 
 		diskSize := int32(0)
 		if record.BuildTotalDiskSizeMb != nil {
@@ -596,124 +618,158 @@ func snapshotsToPaginatedSandboxes(ctx context.Context, snapshots []queries.GetS
 			logger.L().Error(ctx, "envd version is not set for the sandbox", logger.WithSandboxID(snapshot.SandboxID))
 		}
 
-		sandbox := utils.PaginatedSandbox{
-			ListedSandbox: api.ListedSandbox{
-				ClientID:                consts.ClientID, // for backwards compatibility we need to return a client id
-				Alias:                   alias,
-				TemplateID:              snapshot.BaseEnvID,
-				SandboxID:               snapshot.SandboxID,
-				StartedAt:               snapshot.SandboxStartedAt.Time,
-				CpuCount:                int32(record.BuildVcpu),
-				MemoryMB:                pausedSandboxMemoryMB(record.BuildRamMb, record.BuildMaxRamMb, record.BuildStartMemoryMb),
-				DiskSizeMB:              diskSize,
-				EndAt:                   record.BuildCreatedAt,
-				State:                   api.Paused,
-				EnvdVersion:             envdVersion,
-				EnvdUnresponsiveAtPause: envdUnresponsiveAtPause(record.BuildEnvdUnresponsive),
-				ExpiresAt:               snapshot.ExpiresAt,
+		paused := utils.PaginatedSandbox{
+			Sandbox: sandboxes.Sandbox{
+				ClientID:   consts.ClientID, // for backwards compatibility we need to return a client id
+				TemplateID: snapshot.BaseEnvID,
+				SandboxID:  snapshot.SandboxID,
+				StartTime:  snapshot.SandboxStartedAt.Time,
+				CPUCount:   int32(record.BuildVcpu),
+				MemoryMB:   pausedSandboxMemoryMB(record.BuildRamMb, record.BuildMaxRamMb, record.BuildStartMemoryMb),
+				DiskSizeMB: diskSize,
+				State:      sandboxes.StatePaused,
+				Pause: &sandboxes.PauseInfo{
+					EndTime:          record.BuildCreatedAt,
+					ExpireTime:       snapshot.ExpiresAt,
+					EnvdUnresponsive: sharedUtils.DerefOrDefault(record.BuildEnvdUnresponsive, false),
+				},
+				EnvdVersion: envdVersion,
 			},
 			PaginationTimestamp: snapshot.SandboxStartedAt.Time,
 		}
 
+		if len(record.Aliases) > 0 {
+			paused.Alias = record.Aliases[0]
+			paused.HasAlias = true
+		}
+
 		if snapshot.Config != nil {
-			sandbox.ListedSandbox.VolumeMounts = convertFromDBMountsToAPIMounts(snapshot.Config.VolumeMounts)
-			sandbox.PausedRetentionSeconds = snapshot.Config.PausedTTL
+			paused.VolumeMounts = mapDBMountsToVolumeMounts(snapshot.Config.VolumeMounts)
+			paused.PausedRetentionSeconds = snapshot.Config.PausedTTL
 		}
 
 		if snapshot.Metadata != nil {
-			meta := api.SandboxMetadata(snapshot.Metadata)
-			sandbox.Metadata = &meta
+			paused.Metadata = snapshot.Metadata
 		}
 
-		sandboxes = append(sandboxes, sandbox)
+		listed = append(listed, paused)
 	}
 
-	return sandboxes
+	return listed
 }
 
 // pageSandboxes sorts the merged running and paused sandboxes and cuts the page. When
 // the paused walk stopped early at walkedTo, nothing past it is listed, since paused rows
-// past it were not read, and the next page continues after it.
+// past it were not read, and the next page continues after it. It returns the page and
+// the next token, empty when the list ends.
 func pageSandboxes(
-	c *gin.Context,
 	pagination *utils.Pagination[utils.PaginatedSandbox],
-	sandboxes []utils.PaginatedSandbox,
+	listed []utils.PaginatedSandbox,
 	order utils.SortDirection,
 	walkedTo *utils.Cursor,
-) []utils.PaginatedSandbox {
-	utils.SortPaginatedSandboxes(sandboxes, order)
+) ([]utils.PaginatedSandbox, string) {
+	utils.SortPaginatedSandboxes(listed, order)
 	if walkedTo != nil {
-		sandboxes = utils.FilterUpToCursor(sandboxes, walkedTo.Time, walkedTo.ID, order)
+		listed = utils.FilterUpToCursor(listed, walkedTo.Time, walkedTo.ID, order)
 	}
 
-	return pagination.ProcessResultsWithHeaderContinuing(c, sandboxes, func(s utils.PaginatedSandbox) (time.Time, string) {
+	return pagination.ProcessResultsContinuing(listed, func(s utils.PaginatedSandbox) (time.Time, string) {
 		return s.PaginationTimestamp, s.SandboxID
 	}, walkedTo)
 }
 
 func instanceInfoToPaginatedSandboxes(runningSandboxes []sandbox.Sandbox) []utils.PaginatedSandbox {
-	sandboxes := make([]utils.PaginatedSandbox, 0)
+	listed := make([]utils.PaginatedSandbox, 0)
 
 	// Add running sandboxes to results
 	for _, info := range runningSandboxes {
-		state := api.Running
-		// If the sandbox is pausing, for the user it behaves like a paused sandbox - it can be resumed, etc.
-		if info.State == sandbox.StatePausing {
-			state = api.Paused
-		}
-
-		sandbox := utils.PaginatedSandbox{
-			ListedSandbox: api.ListedSandbox{
+		live := utils.PaginatedSandbox{
+			Sandbox: sandboxes.Sandbox{
 				ClientID:               info.ClientID,
 				TemplateID:             info.BaseTemplateID,
-				Alias:                  info.Alias,
+				Alias:                  sharedUtils.FromPtr(info.Alias),
+				HasAlias:               info.Alias != nil,
 				SandboxID:              info.SandboxID,
-				StartedAt:              info.StartTime,
-				CpuCount:               api.CPUCount(info.VCpu),
-				MemoryMB:               api.MemoryMB(info.TotalMemoryMB()),
-				DiskSizeMB:             api.DiskSizeMB(info.TotalDiskSizeMB),
-				EndAt:                  info.EndTime,
-				State:                  state,
+				StartTime:              info.StartTime,
+				CPUCount:               int32(info.VCpu),
+				MemoryMB:               int32(info.TotalMemoryMB()),
+				DiskSizeMB:             int32(info.TotalDiskSizeMB),
+				State:                  sandboxes.StateRunning,
 				EnvdVersion:            info.EnvdVersion,
-				VolumeMounts:           convertFromDBMountsToAPIMounts(info.VolumeMounts),
+				Metadata:               info.Metadata,
+				VolumeMounts:           mapDBMountsToVolumeMounts(info.VolumeMounts),
 				PausedRetentionSeconds: orchestrator.PausedTTLSeconds(info.PausedTTL),
 			},
 			// Paused snapshots come from Postgres at microsecond precision, but running
 			// sandboxes carry nanosecond StartTime from time.Now(). Truncate only the
-			// pagination key (not the public StartedAt) so the in-memory sort/cursor and
+			// pagination key (not the public StartTime) so the in-memory sort/cursor and
 			// the SQL predicate agree at the running/paused boundary; otherwise asc
 			// pagination can re-emit rows that share a truncated microsecond with the cursor.
 			PaginationTimestamp: info.StartTime.Truncate(time.Microsecond),
 		}
 
-		if info.Metadata != nil {
-			meta := api.SandboxMetadata(info.Metadata)
-			sandbox.Metadata = &meta
+		// If the sandbox is pausing, for the user it behaves like a paused sandbox - it can
+		// be resumed, etc. It ends when it would have timed out.
+		if info.State == sandbox.StatePausing {
+			live.State = sandboxes.StatePaused
+			live.Pause = &sandboxes.PauseInfo{EndTime: info.EndTime}
+		} else {
+			live.EndTime = info.EndTime
 		}
 
-		sandboxes = append(sandboxes, sandbox)
+		listed = append(listed, live)
 	}
 
-	return sandboxes
+	return listed
 }
 
-func convertFromDBMountsToAPIMounts(mounts []*dbtypes.SandboxVolumeMountConfig) *[]api.SandboxVolumeMount {
-	results := make([]api.SandboxVolumeMount, 0, len(mounts))
-
-	for _, item := range mounts {
-		if item == nil {
-			continue
-		}
-
-		results = append(results, api.SandboxVolumeMount{
-			Name: item.Name,
-			Path: item.Path,
-		})
+func mapPaginatedSandboxesToListedSandboxes(listed []utils.PaginatedSandbox) []api.ListedSandbox {
+	out := make([]api.ListedSandbox, 0, len(listed))
+	for _, sbx := range listed {
+		out = append(out, mapSandboxToListedSandbox(sbx.Sandbox))
 	}
 
-	// this intentionally returns a pointer to the slice.
-	// generated code adds `omitempty` for backwards compatibility reasons; we should always return a slice here.
-	return &results
+	return out
+}
+
+// mapSandboxToListedSandbox maps a listed sandbox to an item of
+// GET /v2/sandboxes's body.
+func mapSandboxToListedSandbox(sbx sandboxes.Sandbox) api.ListedSandbox {
+	listed := api.ListedSandbox{
+		ClientID:               sbx.ClientID,
+		TemplateID:             sbx.TemplateID,
+		SandboxID:              sbx.SandboxID,
+		StartedAt:              sbx.StartTime,
+		CpuCount:               sbx.CPUCount,
+		MemoryMB:               sbx.MemoryMB,
+		DiskSizeMB:             sbx.DiskSizeMB,
+		EndAt:                  sbx.EndTime,
+		State:                  api.SandboxState(sbx.State),
+		EnvdVersion:            sbx.EnvdVersion,
+		PausedRetentionSeconds: sbx.PausedRetentionSeconds,
+	}
+	if sbx.HasAlias {
+		listed.Alias = new(sbx.Alias)
+	}
+	if sbx.Metadata != nil {
+		listed.Metadata = new(api.SandboxMetadata(sbx.Metadata))
+	}
+	if sbx.VolumeMounts != nil {
+		mounts := make([]api.SandboxVolumeMount, 0, len(*sbx.VolumeMounts))
+		for _, m := range *sbx.VolumeMounts {
+			mounts = append(mounts, api.SandboxVolumeMount{Name: m.Name, Path: m.Path})
+		}
+		listed.VolumeMounts = &mounts
+	}
+	if p := sbx.Pause; p != nil {
+		listed.EndAt = p.EndTime
+		listed.ExpiresAt = p.ExpireTime
+		if p.EnvdUnresponsive {
+			listed.EnvdUnresponsiveAtPause = new(true)
+		}
+	}
+
+	return listed
 }
 
 // The snapshot cursor query exists in four variants because sqlc emits one function

@@ -174,13 +174,31 @@ func (u *Userfaultfd) balloonMode() BalloonMode {
 	return BalloonMode(u.mode.Load())
 }
 
+// handlerKind is the `handler` label on the serve, prefault and WP-resolve
+// instruments: the handler in this process, or an external one whose
+// counters RecordExternal replays. A query can split the two by it, and one
+// that ignores the label sees both as before; no dashboard panel splits by
+// it yet.
+type handlerKind int
+
+const (
+	handlerInProcess handlerKind = iota
+	handlerExternal
+	numHandler
+)
+
+var handlerNames = [numHandler]string{
+	handlerInProcess: "in-process",
+	handlerExternal:  "external",
+}
+
 // serveAttrs holds a precomputed metric.MeasurementOption per
-// (balloonMode, generationBucket, pageClass, faultResult) combination so the
-// per-fault hot path allocates no attributes (mirrors the precomputed attrs
-// in block/streaming_chunk.go).
+// (handler, balloonMode, generationBucket, pageClass, faultResult)
+// combination so the per-fault hot path allocates no attributes (mirrors
+// the precomputed attrs in block/streaming_chunk.go).
 var serveAttrs = buildServeAttrs()
 
-func buildServeAttrs() [numBalloonMode][numGenerationBucket][numPageClass][numFaultResult]metric.MeasurementOption {
+func buildServeAttrs() [numHandler][numBalloonMode][numGenerationBucket][numPageClass][numFaultResult]metric.MeasurementOption {
 	classNames := [numPageClass]string{
 		pageClassNew:      "new",
 		pageClassZero:     "zero",
@@ -188,17 +206,20 @@ func buildServeAttrs() [numBalloonMode][numGenerationBucket][numPageClass][numFa
 		pageClassUnknown:  "unknown",
 	}
 
-	var t [numBalloonMode][numGenerationBucket][numPageClass][numFaultResult]metric.MeasurementOption
-	for m := range balloonModeNames {
-		for g := range generationBucketNames {
-			for c := range classNames {
-				for r := range resultNames {
-					t[m][g][c][r] = telemetry.PrecomputeAttrs(
-						attribute.String("balloon_mode", balloonModeNames[m]),
-						attribute.String("generation_bucket", generationBucketNames[g]),
-						attribute.String("page_class", classNames[c]),
-						attribute.String("result", resultNames[r]),
-					)
+	var t [numHandler][numBalloonMode][numGenerationBucket][numPageClass][numFaultResult]metric.MeasurementOption
+	for h := range handlerNames {
+		for m := range balloonModeNames {
+			for g := range generationBucketNames {
+				for c := range classNames {
+					for r := range resultNames {
+						t[h][m][g][c][r] = telemetry.PrecomputeAttrs(
+							attribute.String("handler", handlerNames[h]),
+							attribute.String("balloon_mode", balloonModeNames[m]),
+							attribute.String("generation_bucket", generationBucketNames[g]),
+							attribute.String("page_class", classNames[c]),
+							attribute.String("result", resultNames[r]),
+						)
+					}
 				}
 			}
 		}
@@ -219,6 +240,7 @@ func buildServeNewAttrs() [numBalloonMode][numGenerationBucket][numFaultResult][
 			for r := range resultNames {
 				for s := range storage.NumSources {
 					t[m][g][r][s] = telemetry.PrecomputeAttrs(
+						attribute.String("handler", handlerNames[handlerInProcess]),
 						attribute.String("balloon_mode", balloonModeNames[m]),
 						attribute.String("generation_bucket", generationBucketNames[g]),
 						attribute.String("page_class", "new"),
@@ -239,7 +261,7 @@ func (u *Userfaultfd) serveOption(pclass pageClass, result faultResult, src stor
 		return serveNewAttrs[u.balloonMode()][u.genBucket][result][src]
 	}
 
-	return serveAttrs[u.balloonMode()][u.genBucket][pclass][result]
+	return serveAttrs[handlerInProcess][u.balloonMode()][u.genBucket][pclass][result]
 }
 
 // prefaultMetricName is the metric under which per-page prefault latency /
@@ -315,7 +337,7 @@ const (
 // allocates no attributes.
 var wpResolveAttrs = buildWPResolveAttrs()
 
-func buildWPResolveAttrs() [numBalloonMode][numGenerationBucket][numWPResolveOutcome]metric.MeasurementOption {
+func buildWPResolveAttrs() [numHandler][numBalloonMode][numGenerationBucket][numWPResolveOutcome]metric.MeasurementOption {
 	outcomeNames := [numWPResolveOutcome]string{
 		wpResolveOK:       "resolved",
 		wpResolveOKCoW:    "resolved_cow",
@@ -325,15 +347,18 @@ func buildWPResolveAttrs() [numBalloonMode][numGenerationBucket][numWPResolveOut
 		wpResolveStale:    "stale_removed",
 	}
 
-	var t [numBalloonMode][numGenerationBucket][numWPResolveOutcome]metric.MeasurementOption
-	for m := range balloonModeNames {
-		for g := range generationBucketNames {
-			for o := range outcomeNames {
-				t[m][g][o] = telemetry.PrecomputeAttrs(
-					attribute.String("balloon_mode", balloonModeNames[m]),
-					attribute.String("generation_bucket", generationBucketNames[g]),
-					attribute.String("result", outcomeNames[o]),
-				)
+	var t [numHandler][numBalloonMode][numGenerationBucket][numWPResolveOutcome]metric.MeasurementOption
+	for h := range handlerNames {
+		for m := range balloonModeNames {
+			for g := range generationBucketNames {
+				for o := range outcomeNames {
+					t[h][m][g][o] = telemetry.PrecomputeAttrs(
+						attribute.String("handler", handlerNames[h]),
+						attribute.String("balloon_mode", balloonModeNames[m]),
+						attribute.String("generation_bucket", generationBucketNames[g]),
+						attribute.String("result", outcomeNames[o]),
+					)
+				}
 			}
 		}
 	}
@@ -513,7 +538,7 @@ func (u *Userfaultfd) ServeStats() ServeSnapshot {
 
 // recordDropped counts a MISSING fault handled without a worker or measured serve duration.
 func (u *Userfaultfd) recordDropped(ctx context.Context, pclass pageClass, result faultResult) {
-	serveCount.Add(ctx, 1, serveAttrs[u.balloonMode()][u.genBucket][pclass][result])
+	serveCount.Add(ctx, 1, serveAttrs[handlerInProcess][u.balloonMode()][u.genBucket][pclass][result])
 	u.recordServeStats(pclass, result, 0, 0, storage.UnknownSource)
 }
 
@@ -553,14 +578,17 @@ func (u *Userfaultfd) recordServeStats(pclass pageClass, result faultResult, ser
 // result="skipped" instead).
 var prefaultAttrs = buildPrefaultAttrs()
 
-func buildPrefaultAttrs() [numGenerationBucket][numFaultResult]metric.MeasurementOption {
-	var t [numGenerationBucket][numFaultResult]metric.MeasurementOption
-	for g := range generationBucketNames {
-		for r := range resultNames {
-			t[g][r] = telemetry.PrecomputeAttrs(
-				attribute.String("generation_bucket", generationBucketNames[g]),
-				attribute.String("result", resultNames[r]),
-			)
+func buildPrefaultAttrs() [numHandler][numGenerationBucket][numFaultResult]metric.MeasurementOption {
+	var t [numHandler][numGenerationBucket][numFaultResult]metric.MeasurementOption
+	for h := range handlerNames {
+		for g := range generationBucketNames {
+			for r := range resultNames {
+				t[h][g][r] = telemetry.PrecomputeAttrs(
+					attribute.String("handler", handlerNames[h]),
+					attribute.String("generation_bucket", generationBucketNames[g]),
+					attribute.String("result", resultNames[r]),
+				)
+			}
 		}
 	}
 

@@ -14,23 +14,28 @@ import (
 const deleteProjectAPIKeys = `-- name: DeleteProjectAPIKeys :many
 DELETE FROM public.team_api_keys
 WHERE team_id = $1::uuid
-RETURNING api_key_hash
+RETURNING id, api_key_hash
 `
 
+type DeleteProjectAPIKeysRow struct {
+	ID         uuid.UUID
+	ApiKeyHash string
+}
+
 // Returns the deleted keys' hashes so their cached auth entries can be evicted.
-func (q *Queries) DeleteProjectAPIKeys(ctx context.Context, projectID uuid.UUID) ([]string, error) {
+func (q *Queries) DeleteProjectAPIKeys(ctx context.Context, projectID uuid.UUID) ([]DeleteProjectAPIKeysRow, error) {
 	rows, err := q.db.Query(ctx, deleteProjectAPIKeys, projectID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []string
+	var items []DeleteProjectAPIKeysRow
 	for rows.Next() {
-		var api_key_hash string
-		if err := rows.Scan(&api_key_hash); err != nil {
+		var i DeleteProjectAPIKeysRow
+		if err := rows.Scan(&i.ID, &i.ApiKeyHash); err != nil {
 			return nil, err
 		}
-		items = append(items, api_key_hash)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -38,14 +43,31 @@ func (q *Queries) DeleteProjectAPIKeys(ctx context.Context, projectID uuid.UUID)
 	return items, nil
 }
 
-const deleteProjectMembers = `-- name: DeleteProjectMembers :exec
+const deleteProjectMembers = `-- name: DeleteProjectMembers :many
 DELETE FROM public.users_teams
 WHERE team_id = $1::uuid
+RETURNING user_id
 `
 
-func (q *Queries) DeleteProjectMembers(ctx context.Context, projectID uuid.UUID) error {
-	_, err := q.db.Exec(ctx, deleteProjectMembers, projectID)
-	return err
+// Returns the deleted members' user IDs so their cached session entries can be evicted.
+func (q *Queries) DeleteProjectMembers(ctx context.Context, projectID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, deleteProjectMembers, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var user_id uuid.UUID
+		if err := rows.Scan(&user_id); err != nil {
+			return nil, err
+		}
+		items = append(items, user_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lockProjectForDeletion = `-- name: LockProjectForDeletion :one

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -15,7 +14,6 @@ import (
 	containerregistry "github.com/google/go-containerregistry/pkg/v1"
 	registrygoogle "github.com/google/go-containerregistry/pkg/v1/google"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
-	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"golang.org/x/sync/singleflight"
@@ -60,7 +58,7 @@ func (g *GCPRemoteRepository) GetImage(ctx context.Context, tag string, platform
 	}
 
 	remoteOpts := []remote.Option{
-		remote.WithAuth(g.authToken),
+		remote.WithAuth(withPlatformAuth(g.authToken)),
 		remote.WithPlatform(platform),
 		remote.WithContext(ctx),
 	}
@@ -70,12 +68,7 @@ func (g *GCPRemoteRepository) GetImage(ctx context.Context, tag string, platform
 
 	img, err := remote.Image(ref, remoteOpts...)
 	if err != nil {
-		if registryErr, ok := errors.AsType[*transport.Error](err); ok &&
-			(registryErr.StatusCode == http.StatusUnauthorized || registryErr.StatusCode == http.StatusForbidden) {
-			return nil, fmt.Errorf("%w: %w", ErrRepositoryAccessDenied, err)
-		}
-
-		return nil, fmt.Errorf("error pulling image: %w", err)
+		return nil, wrapPullError(err, http.StatusUnauthorized, http.StatusForbidden)
 	}
 
 	return img, nil

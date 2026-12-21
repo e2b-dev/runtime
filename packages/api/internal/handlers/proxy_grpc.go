@@ -217,6 +217,11 @@ func (s *SandboxService) ResumeSandbox(ctx context.Context, req *proxygrpc.Sandb
 		}
 	}
 
+	// Everything past here starts the sandbox.
+	if req.GetRouteOnly() {
+		return nil, status.Error(codes.NotFound, "sandbox not running")
+	}
+
 	// A filesystem-only snapshot can only be resumed by cold-booting (reboot),
 	// which loses in-memory state. Refuse to do that implicitly on an incoming
 	// request; the caller must resume it explicitly. Checked only once a resume

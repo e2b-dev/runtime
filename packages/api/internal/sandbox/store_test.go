@@ -105,15 +105,15 @@ func (ct *CallbackTracker) AssertCallCount(t *testing.T, name string, count int)
 // NoOpReservationStorage is a no-op implementation for testing
 type NoOpReservationStorage struct{}
 
-func (n *NoOpReservationStorage) Reserve(_ context.Context, _ uuid.UUID, _ string, _ int) (bool, error) {
+func (n *NoOpReservationStorage) Reserve(_ context.Context, _ uuid.UUID, _, _ string, _ int) (bool, error) {
 	return true, nil
 }
 
-func (n *NoOpReservationStorage) FinishStart(_ context.Context, _ uuid.UUID, _ string, _ []byte) error {
+func (n *NoOpReservationStorage) FinishStart(_ context.Context, _ uuid.UUID, _, _ string, _ []byte) error {
 	return nil
 }
 
-func (n *NoOpReservationStorage) Release(_ context.Context, _ uuid.UUID, _ string) error {
+func (n *NoOpReservationStorage) Release(_ context.Context, _ uuid.UUID, _, _ string) error {
 	return nil
 }
 
@@ -388,6 +388,78 @@ func TestAdd_ConcurrentCalls(t *testing.T) {
 	})
 }
 
+// Reserve a new execution after the record leaves the team index, before
+// the store releases the old execution's reservation.
+type reserveAfterRemove struct {
+	Storage
+
+	after func()
+}
+
+func (s reserveAfterRemove) Remove(ctx context.Context, teamID uuid.UUID, id, executionID string) error {
+	if err := s.Storage.Remove(ctx, teamID, id, executionID); err != nil {
+		return err
+	}
+	s.after()
+
+	return nil
+}
+
+func (s reserveAfterRemove) RemoveHeldExecution(ctx context.Context, hold Hold) (Sandbox, error) {
+	removed, err := s.Storage.RemoveHeldExecution(ctx, hold)
+	if err == nil {
+		s.after()
+	}
+
+	return removed, err
+}
+
+func TestRemoveDoesNotLosePendingSuccessor(t *testing.T) {
+	t.Parallel()
+
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("held=%t", held), func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			client := redis_utils.SetupInstance(t)
+			data, err := sandboxredis.NewStorage(client, noop.NewMeterProvider())
+			require.NoError(t, err)
+			go data.Start(ctx)
+			t.Cleanup(func() { data.Close(context.WithoutCancel(ctx)) })
+			reservations := reservationsredis.NewReservationStorage(client, data.Notifier())
+
+			old := createTestSandbox()
+			old.ExecutionID = uuid.NewString()
+			require.NoError(t, data.Add(ctx, old))
+			next := uuid.NewString()
+			started := false
+			gap := reserveAfterRemove{Storage: data, after: func() {
+				reserved, err := reservations.Reserve(ctx, old.TeamID, old.SandboxID, next, 1)
+				require.NoError(t, err)
+				require.True(t, reserved)
+				started = true
+			}}
+			store := NewStore(gap, reservations, Callbacks{}, WithReservationOwnership(func() bool { return true }))
+			if held {
+				hold := Hold{TeamID: old.TeamID, SandboxID: old.SandboxID, ExecutionID: old.ExecutionID, SourceNodeID: old.NodeID, ID: "op"}
+				require.NoError(t, store.HoldExecution(ctx, hold, time.Now().Add(time.Minute)))
+				_, err = store.RemoveHeldExecution(ctx, hold)
+				require.NoError(t, err)
+			} else {
+				store.Remove(ctx, old.TeamID, old.SandboxID, old.ExecutionID)
+			}
+			require.True(t, started)
+			_, claimed, err := store.ClaimKill(ctx, old.TeamID, old.SandboxID)
+			require.NoError(t, err)
+			require.False(t, claimed, "a kill must wait for the pending successor")
+			another, err := reservations.Reserve(ctx, old.TeamID, old.SandboxID, uuid.NewString(), 1)
+			require.NoError(t, err)
+			assert.False(t, another, "a third start must join the successor")
+		})
+	}
+}
+
 // A removal naming a predecessor execution that reaches the store after its
 // successor wrote its record, and before the successor's start finished, is
 // refused by the storage and leaves the successor's start reservation alone:
@@ -404,15 +476,15 @@ func TestRemove_StaleExecutionKeepsSuccessorReservation(t *testing.T) {
 	go storage.Start(ctx)
 	t.Cleanup(func() { storage.Close(context.WithoutCancel(ctx)) })
 	reservations := reservationsredis.NewReservationStorage(client, storage.Notifier())
-	store := NewStore(storage, reservations, Callbacks{})
+	store := NewStore(storage, reservations, Callbacks{}, WithReservationOwnership(func() bool { return true }))
 
 	successor := createTestSandbox()
 	successor.ExecutionID = uuid.NewString()
 	teamID, sandboxID := successor.TeamID, successor.SandboxID
-	reserved, err := reservations.Reserve(ctx, teamID, sandboxID, 1)
+	reserved, err := reservations.Reserve(ctx, teamID, sandboxID, successor.ExecutionID, 1)
 	require.NoError(t, err)
 	require.True(t, reserved)
-	reserved, err = reservations.Reserve(ctx, teamID, sandboxID, 1)
+	reserved, err = reservations.Reserve(ctx, teamID, sandboxID, uuid.NewString(), 1)
 	require.NoError(t, err)
 	require.False(t, reserved)
 	require.NoError(t, storage.Add(ctx, successor))
@@ -431,7 +503,7 @@ func TestRemove_StaleExecutionKeepsSuccessorReservation(t *testing.T) {
 
 	_, err = storage.Get(ctx, teamID, sandboxID)
 	require.ErrorIs(t, err, ErrNotFound)
-	reserved, err = reservations.Reserve(ctx, teamID, sandboxID, 1)
+	reserved, err = reservations.Reserve(ctx, teamID, sandboxID, uuid.NewString(), 1)
 	require.NoError(t, err)
 	require.True(t, reserved, "the successor's removal released its reservation")
 }
@@ -547,14 +619,14 @@ func TestRemove_HeldRecordKeepsReservation(t *testing.T) {
 			require.NoError(t, err)
 			storage := NewMockStorage(backend)
 			reservations := reservationsredis.NewReservationStorage(client, backend.Notifier())
-			store := NewStore(storage, reservations, Callbacks{})
+			store := NewStore(storage, reservations, Callbacks{}, WithReservationOwnership(func() bool { return true }))
 
 			sbx := createTestSandbox()
 			sbx.ExecutionID = uuid.NewString()
-			reserved, err := reservations.Reserve(ctx, sbx.TeamID, sbx.SandboxID, 1)
+			reserved, err := reservations.Reserve(ctx, sbx.TeamID, sbx.SandboxID, sbx.ExecutionID, 1)
 			require.NoError(t, err)
 			require.True(t, reserved)
-			reserved, err = reservations.Reserve(ctx, sbx.TeamID, sbx.SandboxID, 1)
+			reserved, err = reservations.Reserve(ctx, sbx.TeamID, sbx.SandboxID, uuid.NewString(), 1)
 			require.NoError(t, err)
 			require.False(t, reserved)
 			require.NoError(t, storage.Add(ctx, sbx))
@@ -628,12 +700,12 @@ func TestReserve_WaiterOnAnotherStoreGetsStartedSandbox(t *testing.T) {
 	sbx := createTestSandbox()
 	sbx.ExecutionID = uuid.NewString()
 
-	finishStart, waitForStart, err := starter.Reserve(t.Context(), sbx.TeamID, sbx.SandboxID, 10)
+	finishStart, waitForStart, err := starter.Reserve(t.Context(), sbx.TeamID, sbx.SandboxID, sbx.ExecutionID, 10)
 	require.NoError(t, err)
 	require.NotNil(t, finishStart, "the first reserve owns the start")
 	require.Nil(t, waitForStart)
 
-	joinFinish, joinWait, err := joiner.Reserve(t.Context(), sbx.TeamID, sbx.SandboxID, 10)
+	joinFinish, joinWait, err := joiner.Reserve(t.Context(), sbx.TeamID, sbx.SandboxID, uuid.NewString(), 10)
 	require.NoError(t, err)
 	require.Nil(t, joinFinish)
 	require.NotNil(t, joinWait, "a reserve of a pending start joins it")
@@ -658,11 +730,11 @@ func TestReserve_WaiterGetsStartAPIErrorPromptly(t *testing.T) {
 
 	teamID, sandboxID := uuid.New(), "failed-start"
 
-	finishStart, _, err := starter.Reserve(t.Context(), teamID, sandboxID, 10)
+	finishStart, _, err := starter.Reserve(t.Context(), teamID, sandboxID, uuid.NewString(), 10)
 	require.NoError(t, err)
 	require.NotNil(t, finishStart)
 
-	_, waitForStart, err := joiner.Reserve(t.Context(), teamID, sandboxID, 10)
+	_, waitForStart, err := joiner.Reserve(t.Context(), teamID, sandboxID, uuid.NewString(), 10)
 	require.NoError(t, err)
 	require.NotNil(t, waitForStart)
 

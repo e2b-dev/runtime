@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,6 +27,7 @@ var (
 type lockDriver struct {
 	mu       sync.Mutex
 	queries  []string
+	busy     bool
 	unlocked bool
 }
 
@@ -75,7 +77,7 @@ func (c *lockConnection) QueryContext(ctx context.Context, query string, args []
 		return &singleValueRow{value: c.driver.unlocked}, nil
 	}
 
-	return &singleValueRow{value: nil}, nil
+	return &singleValueRow{value: !c.driver.busy}, nil
 }
 
 type singleValueRow struct {
@@ -129,9 +131,32 @@ func TestWithPostgresSessionLockReleasesAfterOperationError(t *testing.T) {
 	require.ErrorIs(t, err, errOperation)
 	queries := fake.recordedQueries()
 	require.Len(t, queries, 3)
-	require.Contains(t, queries[0], "pg_advisory_lock")
+	require.Contains(t, queries[0], "pg_try_advisory_lock")
 	require.Equal(t, "operation", queries[1])
 	require.Contains(t, queries[2], "pg_advisory_unlock")
+}
+
+func TestWithPostgresSessionLockCancelsWhileWaiting(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		databaseConnection, fake := openLockDatabase(t, true)
+		fake.busy = true
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- WithPostgresSessionLock(ctx, databaseConnection, testLockName, func(context.Context) error {
+				return errOperation
+			})
+		}()
+		synctest.Wait()
+		assert.Zero(t, databaseConnection.Stats().InUse)
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		require.Len(t, fake.recordedQueries(), 1, "a waiter must not unlock another session's lock")
+	})
 }
 
 func TestWithPostgresSessionLockReleasesAfterContextCancellation(t *testing.T) {

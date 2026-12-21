@@ -3,6 +3,7 @@ package proxy
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -341,6 +342,101 @@ func TestMatchSandboxHost(t *testing.T) {
 			id, port, err := getTargetFromRequest(&http.Request{Host: tt.host, Header: tt.headers})
 			routed := err == nil && id == sandboxID && port == 3000
 			assert.Equal(t, routed && !tt.local, ok, "routed to the sandbox: %t (id %q, port %d, err %v)", routed, id, port, err)
+		})
+	}
+}
+
+func TestGetTargetFromRequestProjectHosts(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sandboxID = "isv6ril5xadwn1k9t2jye"
+		project   = "7mfb0gpp6c8dsaasre0asc7n3s"
+	)
+	routing := http.Header{headerSandboxID: {sandboxID}, headerSandboxPort: {"49983"}}
+	listed := []string{"hosts.e2b.app"}
+
+	tests := []struct {
+		name      string
+		host      string
+		headers   http.Header
+		domains   []string
+		wantErrIs error
+	}{
+		{name: "project host with routing headers", host: project + ".hosts.e2b.app", headers: routing, domains: listed},
+		{name: "project host with a port", host: project + ".hosts.e2b.app:443", headers: routing, domains: listed},
+		{name: "project host with a trailing dot", host: project + ".hosts.e2b.app.", headers: routing, domains: listed},
+		{name: "project host in uppercase", host: strings.ToUpper(project + ".hosts.e2b.app"), headers: routing, domains: listed},
+		{name: "listed domain written loosely", host: project + ".hosts.e2b.app", headers: routing, domains: []string{" Hosts.E2B.app. ", ""}},
+		{name: "project host without listed domains", host: project + ".hosts.e2b.app", headers: routing, wantErrIs: ErrInvalidHost},
+		{name: "project host under a domain not listed", host: project + ".e2b.app", headers: routing, domains: listed, wantErrIs: ErrInvalidHost},
+		{name: "project label deeper under a listed domain", host: project + ".demo.hosts.e2b.app", headers: routing, domains: listed, wantErrIs: ErrInvalidHost},
+		{name: "project host without routing headers", host: project + ".hosts.e2b.app", domains: listed, wantErrIs: ErrInvalidHost},
+		// A project ID starts with 0 to 7; this label is otherwise one.
+		{name: "label that is not a project ID", host: "8mfb0gpp6c8dsaasre0asc7n3s.hosts.e2b.app", headers: routing, domains: listed, wantErrIs: ErrInvalidHost},
+		{name: "project host without the port header", host: project + ".hosts.e2b.app", headers: http.Header{headerSandboxID: {sandboxID}}, domains: listed, wantErrIs: MissingHeaderError{Header: headerSandboxPort}},
+		// A listed domain serves project hosts only, as its DNS answers no
+		// other name.
+		{name: "sandbox host under a listed domain", host: "49983-" + sandboxID + ".hosts.e2b.app", domains: listed, wantErrIs: ErrInvalidHost},
+		{name: "sandbox host with routing headers under a listed domain", host: "49983-" + sandboxID + ".hosts.e2b.app", headers: routing, domains: listed, wantErrIs: ErrInvalidHost},
+		{name: "shared host under a listed domain", host: "sandbox.hosts.e2b.app", headers: routing, domains: listed, wantErrIs: ErrInvalidHost},
+		{name: "listed domain itself", host: "hosts.e2b.app", headers: routing, domains: listed, wantErrIs: ErrInvalidHost},
+		{name: "sandbox host outside the listed domains", host: "49983-" + sandboxID + ".e2b.app", domains: listed},
+		{name: "shared host outside the listed domains", host: "sandbox.e2b.app", headers: routing, domains: listed},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			gotID, gotPort, err := GetTargetFromRequest(WithProjectHostDomains(tt.domains...))(&http.Request{Host: tt.host, Header: tt.headers})
+			if tt.wantErrIs != nil {
+				require.ErrorIs(t, err, tt.wantErrIs)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, sandboxID, gotID)
+			assert.Equal(t, uint64(49983), gotPort)
+		})
+	}
+}
+
+func TestProjectHostDomain(t *testing.T) {
+	t.Parallel()
+
+	const project = "7mfb0gpp6c8dsaasre0asc7n3s"
+	listed := []string{"hosts.e2b.app", "other.e2b.dev"}
+
+	tests := []struct {
+		name       string
+		host       string
+		domains    []string
+		wantDomain string
+		wantOK     bool
+	}{
+		{name: "project host", host: project + ".hosts.e2b.app", domains: listed, wantDomain: "hosts.e2b.app", wantOK: true},
+		{name: "project host under the second domain", host: project + ".other.e2b.dev", domains: listed, wantDomain: "other.e2b.dev", wantOK: true},
+		{name: "project host with a port leaves the port out of the domain", host: project + ".hosts.e2b.app:443", domains: listed, wantDomain: "hosts.e2b.app", wantOK: true},
+		{name: "domain is returned as written", host: strings.ToUpper(project) + ".Hosts.E2B.app.", domains: listed, wantDomain: "Hosts.E2B.app.", wantOK: true},
+		{name: "no listed domains", host: project + ".hosts.e2b.app"},
+		{name: "domain not listed", host: project + ".e2b.app", domains: listed},
+		{name: "project label deeper under a listed domain", host: project + ".demo.hosts.e2b.app", domains: listed},
+		{name: "project label without a domain", host: project, domains: listed},
+		{name: "label that is not a project ID", host: "8mfb0gpp6c8dsaasre0asc7n3s.hosts.e2b.app", domains: listed},
+		{name: "sandbox host", host: "49983-isv6ril5xadwn1k9t2jye.hosts.e2b.app", domains: listed},
+		{name: "shared host", host: "sandbox.hosts.e2b.app", domains: listed},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			domain, ok := ProjectHostDomain(tt.host, tt.domains)
+
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.wantDomain, domain)
 		})
 	}
 }

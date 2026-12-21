@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
@@ -24,6 +25,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildcontext"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildlogger"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/metrics"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/cache"
@@ -33,6 +35,46 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/templates"
 )
+
+func TestBaseSourceRequiresARegisteredManagementSource(t *testing.T) {
+	t.Parallel()
+	id := uuid.New()
+	image := "e2b://test:" + id.String()
+	installed := &struct{ buildcontext.BaseSource }{}
+	s := &ServerStore{BaseSources: map[string]buildcontext.BaseSourceFactory{
+		"test": func(revision uuid.UUID) buildcontext.BaseSource {
+			require.Equal(t, id, revision)
+
+			return installed
+		},
+	}}
+	cfg := &templatemanager.TemplateConfig{Source: &templatemanager.TemplateConfig_FromImage{FromImage: image}}
+	source, err := s.baseSource(cfg)
+	require.NoError(t, err)
+	require.Nil(t, source, "an ordinary image must not reach the management source")
+
+	for _, ref := range []string{"e2b://test", "e2b://test:latest", "e2b://other:" + id.String()} {
+		cfg.Source = &templatemanager.TemplateConfig_ManagedImage{ManagedImage: ref}
+		_, err = s.baseSource(cfg)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+	}
+	cfg.Source = &templatemanager.TemplateConfig_ManagedImage{ManagedImage: image}
+	cfg.BuildID = id.String()
+	_, err = s.baseSource(cfg)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	cfg.BuildID = uuid.NewString()
+	source, err = s.baseSource(cfg)
+	require.NoError(t, err)
+	require.Same(t, installed, source)
+	cfg.Steps = []*templatemanager.TemplateStep{{Type: "RUN"}}
+	_, err = s.baseSource(cfg)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+	cfg.Steps = nil
+	s.BaseSources = nil
+	_, err = s.baseSource(cfg)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}
 
 // cpuTemplate is the raw build-cpu-template flag value; "" leaves the flag unset.
 func newWorkTrackingServer(t *testing.T, fcVersion, cpuTemplate string) (*ServerStore, *storage.MockStorageProvider, *templatemanager.TemplateCreateRequest) {

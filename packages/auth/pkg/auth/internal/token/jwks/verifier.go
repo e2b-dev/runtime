@@ -16,6 +16,7 @@ import (
 	"github.com/MicahParks/jwkset"
 	"github.com/MicahParks/keyfunc/v3"
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/time/rate"
 )
 
 // httpTimeout is the timeout used for discovery and JWKS HTTP requests.
@@ -62,8 +63,12 @@ func NewVerifier(ctx context.Context, entry Config, httpClient *http.Client, opt
 		return nil, err
 	}
 
+	httpClient, err = internalIssuerClient(httpClient, entry.Issuer)
+	if err != nil {
+		return nil, err
+	}
 	discoveryURL := entry.discoveryURL()
-	if err := validateHTTPSURL(discoveryURL, "discoveryURL"); err != nil {
+	if err := ValidateHTTPSURL(discoveryURL, "discoveryURL"); err != nil {
 		return nil, err
 	}
 
@@ -76,7 +81,7 @@ func NewVerifier(ctx context.Context, entry Config, httpClient *http.Client, opt
 		return nil, fmt.Errorf("discovery document issuer %q does not match configured issuer %q", doc.Issuer, entry.Issuer.URL)
 	}
 
-	if err := validateHTTPSURL(doc.JWKSURI, "discovery jwks_uri"); err != nil {
+	if err := ValidateHTTPSURL(doc.JWKSURI, "discovery jwks_uri"); err != nil {
 		return nil, err
 	}
 
@@ -90,8 +95,12 @@ func NewVerifierFromIssuerJWKS(ctx context.Context, entry Config, httpClient *ht
 		return nil, err
 	}
 
+	httpClient, err = internalIssuerClient(httpClient, entry.Issuer)
+	if err != nil {
+		return nil, err
+	}
 	jwksURL := strings.TrimRight(entry.Issuer.URL, "/") + defaultJWKSPath
-	if err := validateHTTPSURL(jwksURL, "jwksURL"); err != nil {
+	if err := ValidateHTTPSURL(jwksURL, "jwksURL"); err != nil {
 		return nil, err
 	}
 
@@ -130,9 +139,20 @@ func newVerifier(ctx context.Context, entry Config, jwksURL string, httpClient *
 		go pollJWKS(ctx, storage, jwksURL, httpClient)
 	}
 
+	keys := storage
+	if entry.Issuer.InternalURL != "" {
+		keys, err = jwkset.NewHTTPClient(jwkset.HTTPClientOptions{
+			HTTPURLs:          map[string]jwkset.Storage{jwksURL: storage},
+			RefreshUnknownKID: rate.NewLimiter(rate.Every(10*time.Second), 1),
+			RateLimitWaitMax:  time.Second,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("configure installation key refresh: %w", err)
+		}
+	}
 	keyFunc, err := keyfunc.New(keyfunc.Options{
 		Ctx:     ctx,
-		Storage: storage,
+		Storage: keys,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create JWKS keyfunc: %w", err)
@@ -319,10 +339,8 @@ func fetchDiscoveryDocument(ctx context.Context, httpClient *http.Client, discov
 	return &doc, nil
 }
 
-// validateHTTPSURL applies the same checks as validateURL but returns at the
-// first failure. It is intended for runtime validation of URLs derived from
-// the OIDC discovery document where one error is enough to fail fast.
-func validateHTTPSURL(rawURL string, field string) error {
+// ValidateHTTPSURL returns the first URL validation error for a discovery or key endpoint.
+func ValidateHTTPSURL(rawURL string, field string) error {
 	if errs := validateURL(rawURL, field); len(errs) > 0 {
 		return errs[0]
 	}
@@ -354,10 +372,13 @@ func validateURL(rawURL string, field string) []error {
 	if u.Scheme != "https" && (u.Scheme != "http" || !isLoopbackHost(u.Hostname())) {
 		errs = append(errs, fmt.Errorf("invalid %s scheme %q (must be https, or http for loopback hosts)", field, u.Scheme))
 	}
+	if u.Hostname() == "" {
+		errs = append(errs, fmt.Errorf("invalid %s: must contain a host", field))
+	}
 	if u.User != nil {
 		errs = append(errs, fmt.Errorf("invalid %s: must not contain a username or password", field))
 	}
-	if len(u.RawQuery) > 0 {
+	if u.RawQuery != "" || u.ForceQuery {
 		errs = append(errs, fmt.Errorf("invalid %s: must not contain a query", field))
 	}
 	if len(u.Fragment) > 0 {

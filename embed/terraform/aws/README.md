@@ -47,6 +47,7 @@ provider "aws" {
 module "e2b" {
   source       = "github.com/e2b-dev/runtime//embed/terraform/aws?ref=<commit>"
   client_cidrs = ["203.0.113.0/24"]   # where your SDK clients connect from
+  usage_report = true   # or false: the daily usage report, see Usage report
 }
 
 output "api_url" { value = module.e2b.api_url }
@@ -134,7 +135,7 @@ terraform destroy   # the instance, the bucket with its objects, and every other
 
 ### What it creates
 
-Twenty-seven resources with one client CIDR, three more for each further
+Twenty-nine resources with one client CIDR, three more for each further
 one: a VPC with one public subnet, an internet gateway, a route table and
 its default route; an Elastic IP; a security group, a rule per client port
 and CIDR, and one egress rule; an IAM role with its instance profile and
@@ -142,8 +143,9 @@ its one inline policy, and a 30-second `time_sleep` that gives the new
 profile time to reach EC2 (Timings); a private, versioned, encrypted S3
 bucket holding the two files; a launch template (`m8i.xlarge`, a 50 GB
 encrypted gp3 root volume, nested virtualization on, IMDSv2 only, the
-startup script as user data); an Auto Scaling group of one; and the three
-secrets under Secrets below. The providers are aws, random and time.
+startup script as user data); an Auto Scaling group of one; the three
+secrets under Secrets below; and the [usage report](#usage-report)'s install
+ID and its secret. The providers are aws, random and time.
 
 The group replaces the instance when the instance's own watchdog reports it
 unhealthy: `GET :3000/health` has failed for ten minutes. A replacement
@@ -216,7 +218,9 @@ does not print them; read the key with `terraform output -raw e2b_api_key`.
 Set `team_api_key` to choose the key instead; change it and replace the
 instance to rotate it. Keeping the three out of user data, in SSM Parameter
 Store parameters only the instance's role can read, would narrow who can see
-them; this module does not do that.
+them; this module does not do that. The [usage report](#usage-report)'s
+install ID and its secret are generated the same way, and sit in the state
+and in the user data with them.
 
 The instance's role may read the two files in the bucket, move this
 install's Elastic IP to itself, mark its own instance unhealthy, and make
@@ -270,6 +274,13 @@ version, and the next replacement boots it. Set `ami` to pin one.
 commit instead of the files the module ships, for example
 `https://raw.githubusercontent.com/e2b-dev/runtime/<commit>/embed/compose`.
 
+The module needs `usage_report` set: until the module block has that line,
+`terraform plan` stops with `Missing required argument`. An install made with
+a module that does not have that input, and that takes newer Compose files
+through `compose_base_url`, sends the daily [usage report](#usage-report)
+after its next replacement, as a new Docker Compose install does, because
+that module writes no usage setting.
+
 ### Telemetry
 
 `otel_collector = true` runs the built-in OpenTelemetry collector on the
@@ -281,6 +292,33 @@ built-in collector receives nothing, so the dashboard's charts stay empty.
 Both reach the instance's `.env` at first boot only, so changing either later
 takes the replacement under Upgrading; the reference's
 [Observability](../../docs/REFERENCE.md#observability) has the rest.
+
+### Usage report
+
+`usage_report = true` lets the install send E2B one small usage report a day:
+usage counts, the machine's size and the versions it runs. It names no person,
+team or sandbox, and carries none of your code, data or logs. `false` sends
+nothing. The reference's [Usage report](../../docs/REFERENCE.md#usage-report)
+lists every field.
+
+The variable reaches the instance's `.env` at first boot only, so changing it
+later takes the replacement under Upgrading. A replaced instance keeps its
+install ID, which is in the Terraform state, and its first report leaves no
+sooner than one hour after it first starts. An instance that existed before
+the module had this input sends nothing until it is replaced, and follows
+`usage_report` after that.
+
+To turn the report off in place, with no restart, run the Compose command on
+the instance:
+
+```bash
+eval "$(terraform output -raw session_command)"
+cd /opt/e2b && sudo docker compose exec ready bash /opt/e2b/scripts/usage-report.sh off
+```
+
+It prints `usage-report: off`. On Terraform the in-place off lasts until the
+instance is next replaced, which the cloud also does on its own after a failed
+health check. For an off that lasts set `usage_report = false`.
 
 ### Limitations
 
@@ -338,6 +376,8 @@ takes the replacement under Upgrading; the reference's
 | Input | Default | What it is |
 |-------|---------|------------|
 | `client_cidrs` | required | the IPv4 CIDRs allowed to reach 3000, 3001 and 3002, as network addresses (`203.0.113.0/24`, `198.51.100.7/32`); at least one, and a browser's has to be its public IPv4 address; each CIDR takes three of the security group's inbound rules, 60 by default, so up to 20 CIDRs unless the account's quota is raised |
+| `usage_report` | required | `true` or `false`: whether the install sends the daily [usage report](#usage-report) |
+| `usage_report_org_domain` | empty | your organisation's domain, sent with the report |
 | `name` | `e2b-embed` | name prefix for every resource; the IAM role and instance profile, the security group and the Auto Scaling group take it as is, and IAM names are account-wide, so a second install in the same account needs its own `name`, in any region |
 | `instance_type` | `m8i.xlarge` | a nested-virtualization type or an x86-64 `.metal` type: AWS supports nested virtualization on the 7th- and 8th-generation Intel families (`m7i`, `c7i` and `r7i`, `m8i`, `c8i` and `r8i`, and the `-flex` variants AWS offers of them), and this module was validated on `m8i.xlarge`; no arm64 or Mac type; 12 GiB RAM recommended, the default has 16 |
 | `availability_zone` | the first that offers `instance_type` | the zone for the subnet and the instance, one of the region's own (not a Local or Wavelength Zone), read when the subnet is created; it has to offer `instance_type` |

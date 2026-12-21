@@ -23,7 +23,10 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	snapshotcache "github.com/e2b-dev/infra/packages/api/internal/cache/snapshots"
+	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
+	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
@@ -42,6 +45,7 @@ const forkIdempotencyTeamHeader = "X-Fork-Test-Team"
 
 // forkIdempotencyBackend counts every orchestrator call the fork handler makes.
 type forkIdempotencyBackend struct {
+	snapshots     map[uuid.UUID]orchestrator.SnapshotTemplateResult
 	mu            sync.Mutex
 	sourceGone    bool
 	getErr        error
@@ -76,7 +80,14 @@ func (b *forkIdempotencyBackend) GetSandbox(context.Context, uuid.UUID, string) 
 	return sandbox.Sandbox{State: sandbox.StateRunning, TemplateID: "base", EnvdVersion: sharedutils.MinEnvdVersionForSnapshot}, nil
 }
 
-func (b *forkIdempotencyBackend) CheckpointSandbox(context.Context, uuid.UUID, string) error {
+func (b *forkIdempotencyBackend) EnsureSnapshotSupport(context.Context, sandbox.Sandbox, orchestrator.SnapshotTemplateOpts) error {
+	return nil
+}
+
+func (b *forkIdempotencyBackend) CreateSnapshotTemplate(_ context.Context, teamID uuid.UUID, _ string, opts orchestrator.SnapshotTemplateOpts) (orchestrator.SnapshotTemplateResult, error) {
+	if opts.Tag != id.DefaultTag || opts.FilesystemOnly || opts.Alias != nil || opts.ExistingTemplateID != nil {
+		return orchestrator.SnapshotTemplateResult{}, errors.New("expected an unnamed memory snapshot")
+	}
 	b.checkpoints.Add(1)
 	b.mu.Lock()
 	gate, started, err := b.checkpointGate, b.checkpointStarted, b.checkpointErr
@@ -88,13 +99,21 @@ func (b *forkIdempotencyBackend) CheckpointSandbox(context.Context, uuid.UUID, s
 		<-gate
 	}
 
-	return err
+	return b.snapshots[teamID], err
 }
 
-func (b *forkIdempotencyBackend) CreateSandbox(_ context.Context, sandboxID, _ string, _ *authtypes.Team, _ orchestrator.SandboxDataFetcher, _, _ time.Time, _ time.Duration, isResume, _ bool, _ sandbox.CreationMetadata, _ ...orchestrator.CreateOption) (sandbox.Sandbox, *api.APIError) {
+func (b *forkIdempotencyBackend) CreateSandbox(ctx context.Context, sandboxID, _ string, team *authtypes.Team, fetch orchestrator.SandboxDataFetcher, _, _ time.Time, _ time.Duration, isResume, _ bool, _ sandbox.CreationMetadata, _ ...orchestrator.CreateOption) (sandbox.Sandbox, *api.APIError) {
 	call := b.creates.Add(1)
 	if isResume {
 		return sandbox.Sandbox{}, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "a fork must not resume"}
+	}
+	data, apiErr := fetch(ctx)
+	if apiErr != nil {
+		return sandbox.Sandbox{}, apiErr
+	}
+	expected := b.snapshots[team.ID]
+	if data.Build.ID != expected.BuildID || data.BaseTemplateID != expected.TemplateID || data.TemplateID != expected.TemplateID {
+		return sandbox.Sandbox{}, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "unexpected fork origin"}
 	}
 	b.mu.Lock()
 	failFork := b.failFork
@@ -106,7 +125,7 @@ func (b *forkIdempotencyBackend) CreateSandbox(_ context.Context, sandboxID, _ s
 	return sandbox.Sandbox{
 		SandboxID:       sandboxID,
 		ClientID:        "client",
-		BaseTemplateID:  "base",
+		BaseTemplateID:  data.BaseTemplateID,
 		EnvdVersion:     sharedutils.MinEnvdVersionForSnapshot,
 		EnvdAccessToken: new("token-" + sandboxID),
 		NodeID:          "node",
@@ -141,21 +160,44 @@ func newForkIdempotencyHarness(t *testing.T, routeEnabled bool) *forkIdempotency
 
 	h := &forkIdempotencyHarness{
 		t:        t,
-		backend:  &forkIdempotencyBackend{},
+		backend:  &forkIdempotencyBackend{snapshots: make(map[uuid.UUID]orchestrator.SnapshotTemplateResult)},
 		sourceID: InstanceIDPrefix + id.Generate(),
 	}
+	templates := templatecache.NewTemplateCache(db.SqlcClient, client)
+	t.Cleanup(func() { require.NoError(t, templates.Close(context.WithoutCancel(t.Context()))) })
+	tokens, err := sandbox.NewAccessTokenGenerator("test-seed")
+	require.NoError(t, err)
 	h.store = &APIStore{
-		forkBackendOverride:   h.backend,
-		createBackendOverride: h.backend,
-		snapshotCache:         cache,
-		templateSpawnCounter:  apiutils.NewTemplateSpawnCounter(t.Context(), time.Hour, db.SqlcClient),
+		featureFlags:            flags,
+		templateCache:           templates,
+		accessTokenGenerator:    tokens,
+		snapshotBackendOverride: h.backend,
+		createBackendOverride:   h.backend,
+		snapshotCache:           cache,
+		templateSpawnCounter:    apiutils.NewTemplateSpawnCounter(t.Context(), time.Hour, db.SqlcClient),
 	}
 
 	teams := map[string]*authtypes.Team{}
 	for _, name := range []string{"a", "b"} {
 		team := minimalTeamInfo()
 		team.Limits.SandboxConcurrency = 10
+		team.ID = testutils.CreateTestTeam(t, db)
 		teams[name] = team
+
+		// Seed the backend's result separately so the source lookup can
+		// still exercise the missing-sandbox path.
+		baseID := testutils.CreateTestTemplate(t, db, team.ID)
+		sourceID := InstanceIDPrefix + id.Generate()
+		build := testutils.UpsertTestSnapshot(t, t.Context(), db, id.Generate(), sourceID, team.ID, baseID)
+		templateID, err := db.SqlcClient.CreateSnapshotTemplateEnv(t.Context(), queries.CreateSnapshotTemplateEnvParams{
+			TeamID: team.ID, SnapshotID: id.Generate(), SandboxID: sourceID, BuildID: &build.BuildID, Tag: id.DefaultTag,
+		})
+		require.NoError(t, err)
+
+		// A newer assignment must not change the build used for these children.
+		newer := testutils.CreateTestBuild(t, t.Context(), db, templateID, types.BuildStatusGroupReady)
+		testutils.CreateTestBuildAssignment(t, t.Context(), db, templateID, newer, id.DefaultTag)
+		h.backend.snapshots[team.ID] = orchestrator.SnapshotTemplateResult{TemplateID: templateID, BuildID: build.BuildID}
 	}
 
 	h.router = gin.New()
@@ -228,6 +270,64 @@ func decodeForkResults(t *testing.T, w *httptest.ResponseRecorder) (sandboxIDs [
 	}
 
 	return sandboxIDs, failures
+}
+
+// GetSandbox reports a bare sandbox. Checkpoint admission can observe newer
+// settings and those are the ones the child must inherit.
+func TestForkInheritsCheckpointSettings(t *testing.T) {
+	t.Parallel()
+
+	h := newForkIdempotencyHarness(t, true)
+	start := &coreCreateStart{}
+	h.store.createBackendOverride = start
+	config := orchestrator.ForkConfig{
+		Metadata:            map[string]string{"task": "test"},
+		AllowInternetAccess: new(false),
+		Network: &types.SandboxNetworkConfig{
+			Ingress: &types.SandboxNetworkIngressConfig{AllowPublicAccess: new(false), ExposeLocalhostPorts: new(false)},
+			Egress: &types.SandboxNetworkEgressConfig{
+				AllowedAddresses: []string{"example.com"},
+				Rules: map[string][]types.SandboxNetworkRule{
+					"example.com": {{Transform: &types.SandboxNetworkTransform{Headers: map[string]string{"X-Test": "value"}}}},
+				},
+			},
+		},
+		AutoPause:    true,
+		AutoResume:   &types.SandboxAutoResumeConfig{Policy: types.SandboxAutoResumeAny, Timeout: 120},
+		PausedTTL:    new(time.Hour),
+		VolumeMounts: []*types.SandboxVolumeMountConfig{nil, {ID: "vol-1", Name: "data", Path: "/data", Type: "nfs"}},
+		Iam:          &types.SandboxIam{Tokens: map[string]types.SandboxIamToken{"test": {Audience: "service", TokenType: "jwt-svid"}}},
+	}
+	for teamID, snapshot := range h.backend.snapshots {
+		snapshot.ForkConfig = config
+		h.backend.snapshots[teamID] = snapshot
+	}
+
+	response := h.post(h.path(), `{"timeout":30}`, "inherit")
+	require.Equal(t, http.StatusCreated, response.Code)
+	children, failed := decodeForkResults(t, response)
+	require.Zero(t, failed)
+	require.Len(t, children, 1)
+	require.Equal(t, 1, start.calls)
+	assert.Equal(t, 30*time.Second, start.timeout)
+	assert.Equal(t, config.Metadata, start.data.Metadata)
+	assert.Equal(t, config.AllowInternetAccess, start.data.AllowInternetAccess)
+	assert.Equal(t, config.Network, start.data.Network)
+	assert.True(t, start.data.AutoPause)
+	assert.Equal(t, config.AutoResume, start.data.AutoResume)
+	assert.Equal(t, config.PausedTTL, start.data.PausedTTL)
+	assert.Equal(t, config.Iam, start.data.Iam)
+	require.Len(t, start.data.VolumeMounts, 1)
+	assert.Equal(t, "vol-1", start.data.VolumeMounts[0].GetId())
+	assert.Equal(t, "/data", start.data.VolumeMounts[0].GetPath())
+	assert.Empty(t, start.data.Workload)
+	assert.Nil(t, start.data.NodeID)
+	wantToken, err := h.store.accessTokenGenerator.GenerateEnvdAccessToken(children[0])
+	require.NoError(t, err)
+	require.NotNil(t, start.data.EnvdAccessToken)
+	// Keep tokens out of assertion failures.
+	childToken := *start.data.EnvdAccessToken == wantToken
+	assert.True(t, childToken, "the envd access token must belong to the child")
 }
 
 func TestPostSandboxesSandboxIDForkReplaysPartialSuccess(t *testing.T) {

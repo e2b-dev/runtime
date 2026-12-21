@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
@@ -68,6 +69,7 @@ type Orchestrator struct {
 	nodesSynced                   atomic.Bool
 	placementAlgorithm            *placement.BestOfK
 	featureFlagsClient            *featureflags.Client
+	enrichEgress                  EgressEnricher
 	analytics                     *analyticscollector.Analytics
 	posthogClient                 *analyticscollector.PosthogClient
 	sqlcDB                        *sqlcdb.Client
@@ -169,7 +171,14 @@ func New(
 	analyticsCreds, nodeCreds credentials.TransportCredentials,
 	// A concrete type: a nil *grpc.ClientConn in an interface would not be nil.
 	schedulingConn *grpc.ClientConn,
+	enrichEgress EgressEnricher,
 ) (*Orchestrator, error) {
+	// A restarted API must know whether to tag its very first reservation.
+	ownershipEnabled, err := reservationOwnershipEnabled(ctx, redisClient)
+	if err != nil {
+		return nil, fmt.Errorf("read reservation ownership marker: %w", err)
+	}
+
 	analyticsInstance, err := analyticscollector.NewAnalytics(
 		config.AnalyticsCollectorHost,
 		config.AnalyticsCollectorAPIToken,
@@ -200,7 +209,14 @@ func New(
 
 	bestOfKAlgorithm := placement.NewBestOfK(getBestOfKConfig(ctx, featureFlags, config.BestOfKHugepageMemory)).(*placement.BestOfK)
 
-	redisStorage, err := redisbackend.NewStorage(redisClient, tel.MeterProvider)
+	readers := expirationReaders(ctx, config)
+	podName := config.PodName
+	redisStorage, err := redisbackend.NewStorage(redisClient, tel.MeterProvider,
+		redisbackend.WithFeatureFlags(featureFlags),
+		redisbackend.WithExpirationReader(func(ctx context.Context) (int, int) {
+			return readerPosition(ctx, readers, podName)
+		}),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create redis sandbox storage: %w", err)
 	}
@@ -223,6 +239,7 @@ func New(
 		placementAlgorithm:   bestOfKAlgorithm,
 		scoreHugepages:       config.BestOfKHugepageMemory,
 		featureFlagsClient:   featureFlags,
+		enrichEgress:         enrichEgress,
 		accessTokenGenerator: accessTokenGenerator,
 		sqlcDB:               sqlcDB,
 		snapshotCache:        snapshotCache,
@@ -240,13 +257,20 @@ func New(
 		localClusterOwnsOrchestrators: skipNomadSync,
 	}
 
-	var storeOpts []sandbox.Option
+	var ownership atomic.Bool
+	ownership.Store(ownershipEnabled)
+	var schedulerTarget string
+	storeOpts := []sandbox.Option{sandbox.WithReservationOwnership(ownership.Load)}
 	if schedulingConn != nil {
+		schedulerTarget = schedulingConn.CanonicalTarget()
 		storeOpts = append(storeOpts, sandbox.WithRemoteBackend(remote.NewStorage(schedulingConn), remote.NewReservationStorage(schedulingConn), featureFlags))
+	}
+	teamSlotSharding := func(ctx context.Context, teamID uuid.UUID) bool {
+		return featureFlags.BoolFlag(ctx, featureflags.ValkeyShardedTeamSlotsFlag, featureflags.TeamContext(teamID.String()))
 	}
 	o.sandboxStore = sandbox.NewStore(
 		redisStorage,
-		redisreservations.NewReservationStorage(redisClient, redisStorage.Notifier()),
+		redisreservations.NewReservationStorage(redisClient, redisStorage.Notifier(), redisreservations.WithTeamSlotSharding(teamSlotSharding)),
 		sandbox.Callbacks{
 			AsyncNewlyCreatedSandbox: o.handleNewlyCreatedSandbox,
 			KillOrphanSandbox:        o.killOrphanSandbox,
@@ -271,7 +295,25 @@ func New(
 	o.sandboxEvictor = sandboxEvictor
 	backgroundCtx, stopBackground := context.WithCancel(ctx)
 	o.stopBackground = stopBackground
-	o.background.Go(func() { sandboxEvictor.Start(backgroundCtx) })
+	if !ownershipEnabled {
+		o.background.Go(func() {
+			if err := waitForReservationWriters(backgroundCtx, redisClient, config.PodNamespace, podName, schedulerTarget); err != nil {
+				if backgroundCtx.Err() == nil {
+					logger.L().Warn(backgroundCtx, "Keeping reservation ownership disabled", zap.Error(err))
+				}
+
+				return
+			}
+
+			ownership.Store(true)
+			logger.L().Info(backgroundCtx, "Enabled reservation ownership")
+		})
+	}
+	o.background.Go(func() {
+		readers.Start(backgroundCtx)
+		defer readers.Stop(backgroundCtx)
+		sandboxEvictor.Start(backgroundCtx)
+	})
 
 	teamMetricsObserver, err := metrics.NewTeamObserver(ctx, o.sandboxStore)
 	if err != nil {

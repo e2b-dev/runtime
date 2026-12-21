@@ -5,6 +5,7 @@ package block
 import (
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -12,6 +13,33 @@ import (
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
+
+//nolint:paralleltest // swaps the package-level cache instruments
+func TestCacheCloseWaitsForLeaseAndRejectsNewBorrowers(t *testing.T) {
+	reader := swapCacheInstruments(t)
+	bs := int64(os.Getpagesize())
+	cache, err := NewCache(bs, bs, t.TempDir()+"/cache", false)
+	require.NoError(t, err)
+	lease := cache.TryBorrow()
+	require.NotZero(t, lease)
+	defer lease.Release()
+
+	closed := make(chan error, 1)
+	go func() { closed <- cache.Close() }()
+	require.Eventually(t, func() bool {
+		next := cache.TryBorrow()
+		defer next.Release()
+
+		return next == (MappingLease{})
+	}, time.Second, time.Millisecond)
+	require.FileExists(t, cache.filePath)
+	require.False(t, cache.isClosed())
+	lease.Release()
+	require.NoError(t, <-closed)
+	require.Zero(t, cache.TryBorrow())
+	counts := histogramCounts(t, reader, telemetry.OrchestratorBlockCacheCloseDuration, "op", "result")
+	assert.EqualValues(t, 1, counts["lease_wait/ok"])
+}
 
 //nolint:paralleltest // swaps the package-level cache instruments
 func TestCacheCloseRecordsEachStep(t *testing.T) {

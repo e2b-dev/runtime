@@ -127,6 +127,64 @@ func (b *localDiff) CachePath(ctx context.Context) (string, error) {
 	return b.cache.Path(ctx)
 }
 
+// ServePath is the path an external page server opens, when the source has
+// one that differs from its cache path, or "" when it has none another
+// process may open (a mapped memfd); see ServePather.
+func (b *localDiff) ServePath(ctx context.Context) (string, error) {
+	if sp, ok := b.cache.(ServePather); ok {
+		return sp.ServePath(ctx)
+	}
+
+	return b.cache.Path(ctx)
+}
+
+// ServeFile is the source's own descriptor when it offers one (a mapped
+// memfd, a dedup cache still draining), else its serve path opened read-only.
+func (b *localDiff) ServeFile(ctx context.Context) (*os.File, error) {
+	if sf, ok := b.cache.(ServeFiler); ok {
+		return sf.ServeFile(ctx)
+	}
+	path, err := b.ServePath(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return os.Open(path)
+}
+
+// EnsureResident asks the source to make the range readable in its file;
+// a source that cannot say so is sliced, which fetches into the file.
+func (b *localDiff) EnsureResident(ctx context.Context, off, length int64) error {
+	if re, ok := b.cache.(block.ResidencyEnsurer); ok {
+		return re.EnsureResident(ctx, off, length)
+	}
+	_, err := b.cache.Slice(off, length)
+
+	return err
+}
+
+// PresenceFile forwards to the source when it publishes one.
+func (b *localDiff) PresenceFile() string {
+	if p, ok := b.cache.(block.PresenceFiler); ok {
+		return p.PresenceFile()
+	}
+
+	return ""
+}
+
+// PresentInFile forwards to the source when it can say what is resident,
+// for a layout's probe (presenceProber). It is deliberately not IsCached:
+// File.IsCached must keep answering false for a page whose parent is a
+// node-local diff, which is what makes a best-effort dedup store that page
+// as new.
+func (b *localDiff) PresentInFile(ctx context.Context, off, length int64) bool {
+	if p, ok := b.cache.(block.CachePeeker); ok {
+		return p.IsCached(ctx, off, length)
+	}
+
+	return false
+}
+
 func (b *localDiff) Close() error {
 	return b.cache.Close()
 }
@@ -153,6 +211,16 @@ func (b *localDiff) Slice(ctx context.Context, off, length int64, _ *storage.Fra
 
 func (b *localDiff) Size(_ context.Context) (int64, error) {
 	return b.cache.Size()
+}
+
+// ServeSize is the source's own early size when it has one (a dedup cache
+// mid-drain), else Size.
+func (b *localDiff) ServeSize(ctx context.Context) (int64, error) {
+	if ss, ok := b.cache.(ServeSizer); ok {
+		return ss.ServeSize(ctx)
+	}
+
+	return b.Size(ctx)
 }
 
 func (b *localDiff) FileSize(ctx context.Context) (int64, error) {

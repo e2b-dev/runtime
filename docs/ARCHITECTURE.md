@@ -87,10 +87,10 @@ flowchart TB
 |---|---|---|---|
 | API | `packages/api` | API nodes | Public REST API; sandbox lifecycle, placement, auth, quotas |
 | Orchestrator | `packages/orchestrator` | every sandbox node | Runs Firecracker VMs; sandbox create/pause/resume/kill |
-| Template manager | `packages/orchestrator` (role) | build nodes | Builds templates from Docker images |
+| Template manager | `packages/orchestrator` (role) | build nodes | Builds templates from container images, existing templates or registered base sources |
 | Client proxy | `packages/client-proxy` | API nodes | Edge router: sandbox URL → correct node |
 | Envd | `packages/envd` | inside every VM | In-VM agent: process/filesystem API for SDKs |
-| Scheduling API | `packages/scheduling-api` | not deployed yet | gRPC scheduling service; serves the start reservation and sandbox state services on the API's Redis data; the API calls it behind a flag that is off by default |
+| Scheduling API | `packages/scheduling-api` | optional | gRPC scheduling service; serves the start reservation and sandbox state services on the API's Redis data; the API calls it behind a flag that is off by default |
 
 Supporting packages: `packages/shared` (protos, telemetry, storage clients, feature flags),
 `packages/auth` (authentication library), `packages/api/internal/db` (Postgres migrations + sqlc queries),
@@ -115,6 +115,14 @@ image, which E2B Embed runs on port 3001 against the API alone.
   registered before the validator, which rejects undeclared paths.
 - **Auth** (via `packages/auth`): team API keys (`X-API-Key`, `e2b_` prefix), auth-provider JWTs
   (OIDC), and either an admin token or a service JWT verified from the configured admin JWKS.
+  Self-hosted issuers can set `internalURL` to fetch discovery and signing keys over the
+  installation network. Tokens still have to match the configured issuer URL and audience.
+  Routes accepting API keys also accept STS project bearer tokens when `PROJECT_TOKEN_BUNDLE_URL`
+  is configured. This requires `PROJECT_TOKEN_AUDIENCE` and `PROJECT_HOST_DOMAIN`.
+  The API verifies the JWT-SVID against that bundle, audience and project domain
+  and resolves the project from the verified `/wif/{binding}` identity, without `X-Team-ID`.
+  The SPIFFE watcher loads the bundle in the background and follows its refresh hint.
+  Until the first bundle arrives, project tokens cannot authenticate.
   The admin JWKS issuers and audiences come from the JSON `ADMIN_AUTH_PROVIDER_CONFIG` value — the
   same config shape as `AUTH_PROVIDER_CONFIG` — with accepted signing methods derived from each
   JWK's required `alg` metadata. An issuer normally configures at least one accepted audience,
@@ -180,19 +188,73 @@ image, which E2B Embed runs on port 3001 against the API alone.
   default, zero, gives every request its own read with the same store commands as before.
   Only the two list endpoints use the snapshot; the evictor, reconcile, template delete and
   team teardown keep reading the store directly.
+- **Expiration readers**. On Kubernetes, stage `VALKEY_SPLIT_EXPIRATION_READERS=true`
+  on API pods before enabling sharded expiration writes. Check that the local
+  service account can list ready `app.kubernetes.io/name=api` pods in `POD_NAMESPACE`
+  and that the list includes `POD_NAME`. The API rechecks membership every two
+  seconds. A failed list or missing pod restores full scans. Check for fallback
+  warnings and verify the scan load before enabling sharded writes.
+- **Expiration rollback**. Disable `valkey-sharded-expiration-index` on every API and
+  scheduling API replica. Keep binaries that read both index layouts. Wait for all
+  writers to observe the change and finish in-flight writes. An older reader only
+  checks `sandbox:storage:global:expiration`, so it misses sharded deadlines.
+  Before downgrading either service, read `ZCARD` from the primary for each of the
+  64 keys `sandbox:storage:global:expiration:v1:<bits>:members`. Use six binary
+  digits from `000000` through `111111`. Require zero for every key and repeat
+  the check before reverting. A missing reply or an error blocks the downgrade.
+  An empty due scan cannot rule out future deadlines. Never delete buckets to drain them.
+- **Start reservations**. Before serving starts, the API reads the store's
+  persistent reservation ownership marker. An activated store uses execution IDs
+  immediately on restart. A read error stops startup.
+  With no marker the API sends empty IDs while it checks all writers in the
+  namespace over gRPC health. API-only deployments require no live scheduler pods.
+  The first successful check records activation in Redis. Other topologies can
+  activate the same marker after a verified writer upgrade. Two untagged
+  executions can still race before activation.
+  The scheduling service always honors the supplied ID.
+  A finish or release checks the owner in the script that changes the pending
+  start or result. Removing a previous tagged execution cannot cancel a successor.
+  At 90 seconds the reservation stops using capacity and blocking deletion.
+  After another 30 seconds the score and owner become eligible for lazy cleanup.
+  Until removed or replaced, a matching owner can publish a result.
+  After activation, keep owner-aware binaries during rollback. See the
+  rollout instructions in `packages/shared/pkg/sandboxstore/reservations/redis/README.md`.
 - **Sandbox store keys**: a sandbox's record, lock and transition keys are tagged with its
   own sandbox ID, so one team's sandboxes do not share one Redis Cluster slot and thread; the
-  team index and reservations stay under the team tag. Releases before 0.30.0 tagged records
-  with the team ID and read that form only; 0.30.0 and later tag them with the sandbox ID and
-  read that form only, so neither side sees the other's records. A healer re-indexes a running
-  record that lost its index entry, deletes a stale non-running one and drops recordless
-  entries. Upgrading from a release before 0.30.0 is a cold cut: stop every API replica, then
-  start 0.30.0 or later. Sandboxes created before the cut are invisible to the new API, which
-  reports them absent and lets the reconcile kill them as orphans, so end them first or accept
-  their loss; a rolling upgrade that runs replicas from both sides at once is unsupported.
-  Never roll back to a release older than 0.30.0 once sandboxes have been created on 0.30.0 or
-  later, for the same reason in the other direction. The API writes a marker key on start and
-  warns when it was absent, which a single-replica install may ignore.
+  team index and reservations stay under the team tag by default. For high-concurrency teams
+  (`limit >= 1000` or unlimited) opted into LaunchDarkly's `valkey-sharded-team-slots` flag,
+  `Reserve` writes a persistent `sandbox:storage:{teamID}:sharded_used` marker and pins new
+  sandboxes to `"sharded"` in `sandbox:storage:{sandboxID}:slot_mode`, spreading that team's
+  index and reservation keys across 32 CRC16-balanced bucket tags (`teamIndexBucketTagsV1`).
+  Unmarked teams use the exact single-slot limit. Their team list and count
+  queries stay on that slot. Storage writes and repairs may touch other slots.
+  Each sandbox ID must keep the same team throughout its lifecycle.
+- **Team quota and availability**. Marked teams use a 50 ms count cache per
+  replica plus local reservations and in-flight calls. Concurrent replicas can
+  exceed the limit. A remote release or a start counted as both running and
+  pending can also cause an early refusal. Monitor positive excess at refresh
+  with `api.redis.reservations.quota_excess` by `basis` (`running` or `charged`).
+  A failed bucket read can block admission and listing for every marked team,
+  even after rollback. The quota contract and drain checks are in
+  `packages/shared/pkg/sandboxstore/reservations/redis/README.md`.
+- **Team rollback**. Turn the flag off everywhere and keep compatible binaries.
+  New pins use the legacy slot. An existing sharded pin retains its layout even
+  after the team limit drops below 1,000. Before downgrading either service,
+  drain every marked team's sharded index and pending entries across all 32 buckets.
+  Verify no reusable pins remain. A claim can renew a transient pin for 120 seconds,
+  and a running pin has no expiry. The marker persists after drain. Removing it
+  safely requires quiescing the store and restarting replicas with empty caches.
+- **Record compatibility**. Releases
+  before 0.30.0 tagged records with the team ID and read that form only; 0.30.0 and later tag
+  them with the sandbox ID and read that form only, so neither side sees the other's records. A
+  healer re-indexes a running record that lost its index entry, deletes a stale non-running one
+  and drops recordless entries. Upgrading from a release before 0.30.0 is a cold cut: stop every
+  API replica, then start 0.30.0 or later. Sandboxes created before the cut are invisible to the
+  new API, which reports them absent and lets the reconcile kill them as orphans, so end them
+  first or accept their loss; a rolling upgrade that runs replicas from both sides at once is
+  unsupported. Never roll back to a release older than 0.30.0 once sandboxes have been created
+  on 0.30.0 or later, for the same reason in the other direction. The API writes a marker key on
+  start and warns when it was absent, which a single-replica install may ignore.
 - **Workload identity**: sandbox create accepts an optional `iam.tokens` map of caller-named
   workload-token definitions (each an exact `audience` and `tokenType`). A non-empty, validated
   map enables workload identity, whose identity the orchestrator derives from the sandbox's
@@ -274,6 +336,15 @@ image, which E2B Embed runs on port 3001 against the API alone.
   A network rule using a randomized placeholder trims outer spaces and tabs from the configured
   header value. The proxy substitutes the secret only when the request supplies that header once
   and the full value matches. Sandbox details omit those headers.
+- **Trust bindings**: `/trust-bindings` lists, creates and deletes a project's trust bindings:
+  rules that let an outside workload exchange its platform token (Vercel, Google Cloud, AWS) for
+  a project token. The API stores none of them. It authenticates the signed-in member, takes the
+  project from the authenticated team and the actor from the user ID, and forwards each request
+  over `e2b.trustbindings.management.v1` to the backend named by
+  `TRUST_BINDINGS_BACKEND_GRPC_ADDRESS`, which owns the provider rules and refuses a create while
+  the project's feature flag is off. The routes accept a login token only, never an API key.
+  `POST /trust-bindings/check` takes a token's decoded claims, never the token, and answers which
+  binding an exchange would match. Without the address every route answers `503`.
 - **Sandbox events and webhooks**: `/events/sandboxes` reads a team's sandbox lifecycle events,
   and `/events/webhooks` manages the webhook subscriptions those events are delivered to, along
   with each subscription's delivery attempts and delivery statistics. The API stores none of
@@ -354,7 +425,16 @@ image, which E2B Embed runs on port 3001 against the API alone.
   the operator view that picks a sandbox to migrate. The migration manager decides whether
   a sandbox can move.
 - **Outbox** (`internal/outbox`): a River client on the shared database's `river` schema
-  runs workload teardown and webhook retirement. Its job arguments live in
+  runs workload teardown and webhook retirement. Binaries can register additional workers
+  and queues before startup through `apiserver.Options.ConfigureOutbox`.
+  `Options.APIKeyEventProducer` supplies an optional `apikeys.EventProducer`.
+  The producer runs in the data write transaction and can insert a River job through that
+  transaction. A failed producer rolls back both writes. Network delivery runs in a worker
+  after commit. API key change events for creation and revocation, including project deletion,
+  contain only project and key IDs and the operation. These events contain no raw keys or
+  hashes. Existing auth-cache eviction jobs keep their separate payloads for cache removal.
+  With no key event producer configured, key writes enqueue no additional jobs.
+  The built-in job arguments live in
   `packages/api/internal/db/pkg/outbox`. `teardown_team_resources` stops a deleted
   team's workloads; the API's own project deletion enqueues it. A
   guard runs first on every attempt: a team that exists and is not blocked fails the attempt,
@@ -401,7 +481,10 @@ image, which E2B Embed runs on port 3001 against the API alone.
 - Reads ClickHouse for sandbox/team metrics endpoints. Sandbox and template-build logs default to
   Loki, with a LaunchDarkly-gated ClickHouse read path (`logs-read-config`) for local-cluster logs
   during the log storage migration. `LOKI_URL` is optional: without it the api has no Loki client
-  and those reads fail until the flag routes them to ClickHouse. `LOGS_READ_CONFIG=true|false` sets
+  and those reads fail until the flag routes them to ClickHouse. With neither `LOKI_URL` nor
+  `CLICKHOUSE_CONNECTION_STRING` the api keeps no logs and those reads return no entries, for a
+  deployment whose operator collects logs with their own tooling; with `logs-read-config` on they
+  fail instead, because that operator expects ClickHouse. `LOGS_READ_CONFIG=true|false` sets
   the value the flag falls back to when LaunchDarkly has none (no LaunchDarkly, or the flag not
   defined there); a LaunchDarkly value wins. LaunchDarkly feature flags also gate placement
   parameters, rate limits, and rollouts.
@@ -460,12 +543,20 @@ retries.
   user's role becomes. A revocation removes only that user's `users_teams` row;
   projected users and identities are retained. Auth caches member authorization, so each accepted
   command evicts that user's authorization for the project after commit.
+- `PUT /unstable/management/projects/{projectID}/provision` creates or reconciles the project
+  row and applies its effective limits in one transaction on the project database, answering 201
+  or 200 like the upsert route. Because both commit together, a newly created project never
+  serves `default_limits` before its initial limits arrive.
+- `GET /unstable/management/projects/{projectID}/limits/usage` returns live consumption against
+  enforced project limits (currently running sandboxes) for a non-deleted project (404 when
+  missing or deleted).
 - `PUT .../limits` syncs the project's effective limits into `project_limits`, which the team
   lookups read in preference to `default_limits`. It is gated by a monotonic per-project revision
   in `projection.project_limits`: the caller raises it whenever the limits it resolved change, and
   a delivery at or below the recorded revision is dropped and still answers 204. The ledger and the
   values advance in one transaction, so a revision is never recorded without the values it
-  admitted.
+  admitted. `concurrent_sandboxes` may be `0` to park a project with no new running sandbox
+  starts.
 - `PUT .../block` applies a revision-fenced block state: the `projection.project_blocks` revision
   and `teams.is_blocked` / `blocked_reason` commit together, and an older or duplicate revision
   leaves stored state unchanged. Every accepted delivery, a dropped one included, evicts the team's
@@ -518,8 +609,8 @@ deletes memberships, keys and envs created since (a sandbox that paused before t
 it leaves a snapshot); and enqueues the teardown again, which is a no-op while one is still open.
 
 Afterwards the API's deleted-project middleware, running after authentication, answers 404 to every
-non-GET route under `/unstable/management/` that names `{projectID}`: the upsert, member, limits,
-block, ban and settings writes. The DELETE is exempt so a retry
+non-GET route under `/unstable/management/` that names `{projectID}`: the upsert, provision, member,
+limits, block, ban and settings writes. The DELETE is exempt so a retry
 still reaches it. Shared auth refuses a membership or API key still left for the project with 403, and the API leaves the project out of a user's team list. Volumes, builds
 and stored artifacts are not reclaimed.
 
@@ -721,14 +812,18 @@ Key mechanisms (all under `pkg/sandbox/`):
   (with SNI/Host-inspecting TCP firewall for domain allow/deny lists). Slots are pooled and
   reused; slot indexes are allocated locally against the node's netns state (leftover
   namespaces from a previous run are torn down by startup reclaim).
+  The node prepares 32 new slots and keeps up to 100 returned slots by default.
+  `NETWORK_REUSED_SLOTS_POOL_SIZE` sets the reuse fallback. The fill loop checks
+  `network-new-slots-pool-size` (1–1024) and `network-reused-slots-pool-size` (0–1024)
+  at startup and about every 30 seconds. These bounds apply to flag values, not to a
+  larger configured fallback. Lower limits let queued slots drain through use.
   NFS release removes the old lifecycle's route, closes MOUNT admission and invalidates its
   handles before slot reuse. Physical root-descriptor cleanup runs independently and stays
   tracked by `nfs.retirements.gauge` until it finishes; a stuck backing operation does not
   retain the network slot. Pool shutdown removes retained networks while preserving failed
-  release-notification and teardown errors. It also removes the pooled ones and those still
-  being returned, except that, when startup reclaim is enabled, a reuse pool raised above its
-  default (`NETWORK_REUSED_SLOTS_POOL_SIZE`) stops at the shutdown's teardown deadline and
-  leaves the rest for that reclaim.
+  release-notification and teardown errors. If startup reclaim ran and either pool's
+  limit or queue length exceeds its default, shutdown applies an early deadline to
+  pooled and returning slots. The next start reclaims any slots left at that deadline.
   The `/init` caller supplies NFS exports as `/lifecycle_id/volume_name`; the proxy
   checks the request lifecycle against the current IP route before MOUNT admission.
   This prevents a queued or retried old MOUNT from inheriting a reused IP's owner;
@@ -789,7 +884,10 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
   device (`envd-vsock-device`, on cold boot; snapshots keep it) and `envd-vsock-transport` is on,
   over Firecracker's vsock socket; a failed vsock dial falls back to the slot IP within the request
   deadline (`orchestrator.sandbox.envd.vsock_fallback`; the first fallback of each sandbox is also
-  logged). The health check and the metrics poll give each transport their whole 100 ms, so a call
+  logged). A refused vsock dial (the guest runs, envd does not listen on vsock yet, as on a cold
+  boot) keeps trying vsock every 5 ms while the TCP dial connects, until the request's deadline or
+  another vsock error; vsock is preferred, and only a request that ends up on TCP counts as a
+  fallback. The health check and the metrics poll give each transport their whole 100 ms, so a call
   that tries vsock first waits up to 200 ms. A sandbox whose envd version is below the first with vsock (release 0.14.0, or build
   0.13.202612091420) is not dialed over vsock: the version envd reported, else the envd binary the
   orchestrator installed for this boot by an upgrade, else the template's. A build boots its cached base layer with that layer's envd before replacing it, and a
@@ -854,8 +952,18 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
 ### Client proxy (`packages/client-proxy`)
 
 The stateless edge for all sandbox traffic (port 3002; health on 3003). Terminates
-`https://<port>-<sandboxID>.<domain>` requests (host parsing in `packages/shared/pkg/proxy/host.go`),
-looks the sandbox up in the Redis routing record to find the owning node, and reverse-proxies to
+`https://<port>-<sandboxID>.<domain>` requests (host parsing in `packages/shared/pkg/proxy/host.go`).
+The shared host `sandbox.<domain>` names the sandbox in the `E2b-Sandbox-Id` and
+`E2b-Sandbox-Port` headers instead. So does a project host, `<project>.<domain>`: one label
+directly under a domain the proxy lists, and that label is a public project ID without its `prj_`
+prefix. The host parser reads project hosts only under the domains a proxy passes it
+(`WithProjectHostDomains`), and a listed domain serves project hosts only: every other host under
+it, a `<port>-<sandboxID>` host and the shared host included, is refused. client-proxy is the
+only proxy that passes any: those in `PROJECT_HOST_DOMAINS`, empty by default. It always sends a
+project host on as `<port>-<sandboxID>.<DATA_PLANE_DOMAIN>`, the sandbox's host on its plane, which
+the plane serves, so the proxies behind it never see a project host and the sandbox sees a host its
+links can use. `PROJECT_HOST_DOMAINS` needs `DATA_PLANE_DOMAIN`.
+client-proxy then looks the sandbox up in the Redis routing record to find the owning node, and reverse-proxies to
 that node's orchestrator proxy on :5007 by default. `ORCHESTRATOR_PROXY_PORT` selects a
 different downstream port when the node proxy listens elsewhere. If the sandbox is not in the record (paused), it calls
 the API's `ResumeSandbox` gRPC — paused sandboxes wake transparently on traffic.
@@ -919,10 +1027,15 @@ answers 408.
 
 | Store | Owner packages | What lives there |
 |---|---|---|
-| **PostgreSQL** | `packages/api/internal/db` (goose migrations, sqlc) | Durable control-plane state: `teams`, `users`, `default_limits` (the one row of quota defaults), `project_limits` (per-team quota overrides pushed in by the owning service; the team lookups read it in preference to `default_limits`), `envs` (templates), `env_builds` (build rows: vcpu, max_vcpu, ram_mb, max_ram_mb, start_memory_mb, status, versions; `max_vcpu` is NULL for a fixed-size build, else the VM capacity, while `vcpu` is the online count at start; `max_ram_mb` is NULL for a build whose memory cannot grow, else the most memory its sandboxes can grow to, while `ram_mb` is the boot RAM; `start_memory_mb` is the memory a start from the build runs at when it names none, boot RAM for a template build and the paused sandbox's whole size for a snapshot build, NULL when unknown), `env_aliases`, `snapshots` (paused sandboxes), `team_api_keys`, `volumes`, `clusters` (remote cluster records, which the API reaches only through the cluster service) |
+| **PostgreSQL** | `packages/api/internal/db` (goose migrations, sqlc) | Durable control-plane state: `teams`, `users`, `default_limits` (the one row of quota defaults), `project_limits` (per-team quota overrides pushed in by the owning service; the team lookups read it in preference to `default_limits`), `envs` (templates), `env_builds` (build rows: vcpu, max_vcpu, ram_mb, max_ram_mb, start_memory_mb, status, versions; `max_vcpu` is NULL for a fixed-size build, else the VM capacity, while `vcpu` is the online count at start; `max_ram_mb` is NULL for a build whose memory cannot grow, else the most memory its sandboxes can grow to, while `ram_mb` is the boot RAM; `start_memory_mb` is the memory a start from the build runs at when it names none, boot RAM for a template build and the paused sandbox's whole size for a snapshot build, NULL when unknown), `env_aliases`, `snapshots` (sandbox resume points), `snapshot_templates` (reusable snapshots), `team_api_keys`, `volumes`, `clusters` (remote cluster records, which the API reaches only through the cluster service) |
 | **Redis** | API, client-proxy, orchestrator | Ephemeral runtime state: running-sandbox store (source of truth), sandbox→node routing catalog, team/template/snapshot caches, rate limiting, P2P chunk peer registry |
 | **ClickHouse** | `packages/clickhouse` | Time-series/analytics: `metrics_gauge`/`metrics_sum` (written by the OTel collector), `sandbox_events`, `sandbox_host_stats` (written by orchestrator), team metrics, and optionally `sandbox_logs` during the log migration. Read by the API |
-| **Object storage** (GCS/S3/local, `packages/shared/pkg/storage`) | orchestrator, template-manager | Template & snapshot artifacts, keyed by build ID: `{buildID}/memfile`, `{buildID}/rootfs.ext4`, `{buildID}/snapfile`, `{buildID}/metadata.json` + `.header` index files |
+| **Object storage** (GCS/S3/Azure Blob/local, `packages/shared/pkg/storage`) | orchestrator, template-manager | Template & snapshot artifacts, keyed by build ID: `{buildID}/memfile`, `{buildID}/rootfs.ext4`, `{buildID}/snapfile`, `{buildID}/metadata.json` + `.header` index files |
+
+Azure Blob Storage and GCS support `CreateOnlyBlob` for imports that must never replace an existing object.
+
+A prepared disk can record its installed agent in `template.envd_version`
+for checks before cold boot. `running_envd_version` describes a memory snapshot.
 
 The scheduling listener requires mTLS by default. `E2B_TLS_GRPC_ALLOW` names
 the API SPIFFE identities allowed to call it. The shared TLS loader reads the
@@ -1151,6 +1264,11 @@ by `execution_id` and `lifecycle_id` in a Lua script, so a stale lifecycle never
 record of a newer execution, or of the lifecycle its execution moved to. A record without a
 `lifecycle_id`, written before the field was populated, is owned by its execution alone. On a
 miss client-proxy goes to the auto-resume path (`ResumeSandbox` gRPC to the API).
+A `GET` or `HEAD` of envd's `/health`, or a browser's preflight for one, never resumes: the SDKs
+send it to learn whether the sandbox is running. Its miss sets `route_only` on `ResumeSandbox`, so
+the API routes a sandbox that is running, or that becomes running once a pause or snapshot ends,
+and answers NotFound instead of starting one; a paused sandbox gets the not-found page (502).
+Route-only lookups never share a flight with resumes.
 
 `Publish` is for a lifecycle that must know its record landed, such as a migration target: it
 reads the record back and writes it again when it is missing or another lifecycle's. It is not
@@ -1363,14 +1481,15 @@ sequenceDiagram
   because the outcome is unknown to it; it restores the sandbox to Running rather than kill it.
   A caller timeout therefore no longer means the snapshot or the VM creation stopped, only that
   the build row records a failure the node may have gone on to complete.
-- **Fork**: checkpoints the original in place, then starts each fork from that snapshot as a
-  new sandbox rather than a resume — like a sandbox created from a snapshot template — so
-  placement spreads the forks across nodes instead of preferring the original's node. Each fork
-  carries the configuration saved with that snapshot, as a resume does: metadata, internet
-  access, the network config including egress rules and their transforms, the workload-token
-  definitions, volume mounts, and the auto-pause and auto-resume settings. New for each fork are
-  the timeout from the fork request, its own sandbox ID, a fresh execution ID, and, for a secured
-  sandbox, an envd access token scoped to the fork.
+- **Snapshots and forks.** Creating a snapshot updates the running sandbox's resume point
+  and saves a reusable snapshot template for the same build. A fork creates one unnamed
+  memory snapshot and starts independent sandboxes from that exact build in parallel.
+  The snapshot appears in `GET /snapshots` and stays until deleted, even if a child fails
+  to start. Each child reports the snapshot template ID. It inherits the source's metadata,
+  internet access, ingress and egress settings, header transforms, workload-token definitions,
+  volume mounts, auto-pause policy, auto-resume settings and paused retention at checkpoint
+  time. Each child gets the requested timeout, a new sandbox ID and execution ID, and its
+  own access tokens. Placement can spread children across nodes.
 - **Filesystem-only checkpoint**: `memory: false` on snapshot-template creation exports the
   rootfs and no memfile, resumes the same Firecracker process, and produces a template whose
   sandboxes cold-boot; the source keeps running. Routed by its own flag,
@@ -1649,6 +1768,14 @@ orchestrator's evaluations carry no cluster context). With
 `memfile-diff-dedup` says, gated by `build-layer-memfile-dedup`, and keeps the raw diff if the
 dedup fails.
 
+The `managedImage` field in `TemplateCreate` takes `e2b://<source>:<revision-uuid>`.
+`factories.Options.BaseSources` registers a factory per source name at startup. Each request
+binds its own revision. The template manager rejects unknown sources, missing or noncanonical
+UUIDs, the zero UUID and the output build's own ID. A `fromImage` RPC
+field always selects the container registry path, even if the name matches a registered source.
+The source can prepare a parent in the builder's configured template store, boot it and check
+guest readiness. The builder owns the snapshot, upload and build status.
+
 Template creation holds node work through foreground setup and asynchronous build completion,
 including layer uploads, synchronous cleanup, and final status publication. Cancellation can mark
 a build failed before execution finishes; the work hold remains until execution unwinds. Template
@@ -1715,7 +1842,7 @@ packages/
   orchestrator/         Sandbox runtime + template builder (one binary, per-node)
   client-proxy/         Edge router for sandbox traffic
   envd/                 In-VM agent (pkg/version.go is release-please's; see Envd)
-  scheduling-api/       gRPC start reservation and sandbox state services on the API's Redis data (not deployed yet; the API calls it behind a flag, off by default)
+  scheduling-api/       gRPC start reservation and sandbox state services on the API's Redis data (the API calls it behind a flag, off by default)
   shared/               Protos, telemetry, storage clients, proxy engine, feature flags
   auth/                 AuthN library (API keys, JWT/OIDC) used by api
   db/                   Postgres migrations (goose) + queries (sqlc)

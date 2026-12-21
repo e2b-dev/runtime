@@ -23,6 +23,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	templatemanager "github.com/e2b-dev/infra/packages/api/internal/template-manager"
+	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
@@ -123,17 +124,8 @@ func (a *APIStore) startTemplateBuildV2(c *gin.Context, templateID api.TemplateI
 		return &api.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Invalid build ID: %s", buildID), Err: err, Retryable: apierrors.NoRetry}
 	}
 
-	hasImage := body.FromImage != nil && *body.FromImage != ""
-	hasTemplate := body.FromTemplate != nil && *body.FromTemplate != ""
-	if hasImage == hasTemplate {
-		message := "must specify either fromImage or fromTemplate"
-		if hasImage {
-			message = "cannot specify both fromImage and fromTemplate"
-		}
-
-		telemetry.ReportErrorByCode(ctx, http.StatusBadRequest, "template build source rejected", errors.New(message), telemetry.WithTemplateID(templateID))
-
-		return &api.APIError{Code: http.StatusBadRequest, ClientMsg: message, Err: errors.New(message), Retryable: apierrors.NoRetry}
+	if apiErr := checkTemplateBuildSource(ctx, templateID, body); apiErr != nil {
+		return apiErr
 	}
 
 	telemetry.ReportEvent(ctx, "started environment build")
@@ -171,13 +163,47 @@ func (a *APIStore) startTemplateBuildV2(c *gin.Context, templateID api.TemplateI
 		return &api.APIError{Code: http.StatusForbidden, ClientMsg: "User does not have access to the template", Err: errors.New("team does not own the template"), Retryable: apierrors.NoRetry}
 	}
 
+	if apiErr := a.startTemplateBuild(ctx, team, templateID, templateBuildDB.ActiveEnv.ClusterID, templateBuildDB.EnvBuild, body, c.Request.UserAgent()); apiErr != nil {
+		return apiErr
+	}
+
+	c.Status(http.StatusAccepted)
+
+	return nil
+}
+
+// checkTemplateBuildSource refuses a build start that names neither or both of
+// an image and a template to build from.
+func checkTemplateBuildSource(ctx context.Context, templateID string, body api.TemplateBuildStartV2) *api.APIError {
+	hasImage := body.FromImage != nil && *body.FromImage != ""
+	hasTemplate := body.FromTemplate != nil && *body.FromTemplate != ""
+	if hasImage != hasTemplate {
+		return nil
+	}
+
+	message := "must specify either fromImage or fromTemplate"
+	if hasImage {
+		message = "cannot specify both fromImage and fromTemplate"
+	}
+
+	telemetry.ReportErrorByCode(ctx, http.StatusBadRequest, "template build source rejected", errors.New(message), telemetry.WithTemplateID(templateID))
+
+	return &api.APIError{Code: http.StatusBadRequest, ClientMsg: message, Err: errors.New(message), Retryable: apierrors.NoRetry}
+}
+
+// startTemplateBuild cancels the template's other running builds and starts
+// the team's waiting build of the template on a builder in its cluster.
+func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team, templateID string, templateClusterID *uuid.UUID, build queries.EnvBuild, body api.TemplateBuildStartV2, userAgent string) *api.APIError {
+	buildUUID := build.ID
+	buildID := buildUUID.String()
+
 	currentCluster, err := a.sqlcDB.GetTeamClusterForTemplateBuild(ctx, team.ID)
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error when getting team cluster", err)
 
 		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error when checking the team's cluster", Err: err, Retryable: apierrors.CanRetry}
 	}
-	clusterID := clusters.WithClusterFallback(templateBuildDB.ActiveEnv.ClusterID)
+	clusterID := clusters.WithClusterFallback(templateClusterID)
 	if clusterID != clusters.WithClusterFallback(currentCluster) {
 		apiErr := templatecache.ErrorToAPIError(templatecache.ErrClusterMismatch, templateID)
 		telemetry.ReportErrorByCode(ctx, apiErr.Code, "template build start cluster mismatch", apiErr.Err, telemetry.WithTemplateID(templateID))
@@ -206,7 +232,6 @@ func (a *APIStore) startTemplateBuildV2(c *gin.Context, templateID api.TemplateI
 	}
 
 	startTime := time.Now()
-	build := templateBuildDB.EnvBuild
 
 	// only waiting builds can be triggered
 	if build.StatusGroup != types.BuildStatusGroupPending {
@@ -227,7 +252,7 @@ func (a *APIStore) startTemplateBuildV2(c *gin.Context, templateID api.TemplateI
 		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when processing steps: %s", err), Err: err, Retryable: apierrors.NoRetry}
 	}
 
-	version, err := userAgentToTemplateVersion(ctx, logger.L().With(logger.WithTemplateID(templateID), logger.WithBuildID(buildID)), c.Request.UserAgent())
+	version, err := userAgentToTemplateVersion(ctx, logger.L().With(logger.WithTemplateID(templateID), logger.WithBuildID(buildID)), userAgent)
 	if err != nil {
 		telemetry.ReportErrorByCode(ctx, http.StatusBadRequest, "error when parsing user agent", err, telemetry.WithTemplateID(templateID))
 
@@ -319,8 +344,6 @@ func (a *APIStore) startTemplateBuildV2(c *gin.Context, templateID api.TemplateI
 
 		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when starting template build: %s", err), Err: err, Retryable: apierrors.NoRetry}
 	}
-
-	c.Status(http.StatusAccepted)
 
 	return nil
 }

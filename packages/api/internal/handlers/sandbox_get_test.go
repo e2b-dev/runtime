@@ -25,6 +25,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
@@ -61,7 +62,7 @@ func newSandboxGetTestStore(t *testing.T) (*APIStore, redis.UniversalClient) {
 	snapshots := snapshotcache.NewSnapshotCache(nil, redisClient)
 	orch, err := orchestrator.New(ctx, cfg.Config{}, &telemetry.Client{MeterProvider: noop.NewMeterProvider()},
 		nil, true, nil, redisClient, nil, clusters.NewTestPool(), flags, nil, snapshots, nil,
-		insecure.NewCredentials(), insecure.NewCredentials(), nil)
+		insecure.NewCredentials(), insecure.NewCredentials(), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, orch.Close(context.WithoutCancel(t.Context())))
@@ -258,21 +259,21 @@ func TestGetSandboxesSandboxID_PausedTTL(t *testing.T) {
 	}
 }
 
-func TestSandboxPauseModeToAPI(t *testing.T) {
+func TestMapDBConfigToPauseMode(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name   string
 		config *dbtypes.PausedSandboxConfig
-		want   api.SandboxPauseMode
+		want   sandboxes.PauseMode
 	}{
-		{"row without a config is a full snapshot", nil, api.Full},
-		{"full snapshot", &dbtypes.PausedSandboxConfig{}, api.Full},
-		{"filesystem-only snapshot", &dbtypes.PausedSandboxConfig{FilesystemOnly: true}, api.Filesystem},
+		{"row without a config is a full snapshot", nil, sandboxes.PauseModeFull},
+		{"full snapshot", &dbtypes.PausedSandboxConfig{}, sandboxes.PauseModeFull},
+		{"filesystem-only snapshot", &dbtypes.PausedSandboxConfig{FilesystemOnly: true}, sandboxes.PauseModeFilesystem},
 		{
 			"an auto-pause policy does not change the latest pause",
 			&dbtypes.PausedSandboxConfig{AutoPauseFilesystemOnly: true},
-			api.Full,
+			sandboxes.PauseModeFull,
 		},
 	}
 
@@ -280,10 +281,7 @@ func TestSandboxPauseModeToAPI(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result := sandboxPauseModeToAPI(tt.config)
-
-			require.NotNil(t, result)
-			assert.Equal(t, tt.want, *result)
+			assert.Equal(t, tt.want, mapDBConfigToPauseMode(tt.config))
 		})
 	}
 }
@@ -296,7 +294,7 @@ func TestDBNetworkConfigToAPI_EgressProxy(t *testing.T) {
 	t.Run("credentials and CA bundle are withheld", func(t *testing.T) {
 		t.Parallel()
 
-		result := dbNetworkConfigToAPI(&dbtypes.SandboxNetworkConfig{
+		result := mapDBNetworkToSandboxNetworkConfig(&dbtypes.SandboxNetworkConfig{
 			Egress: &dbtypes.SandboxNetworkEgressConfig{
 				EgressProxyAddress:  "proxy.example.com:1080",
 				EgressProxyUsername: "alice",
@@ -326,7 +324,7 @@ func TestDBNetworkConfigToAPI_EgressProxy(t *testing.T) {
 	t.Run("a plaintext proxy reports no TLS", func(t *testing.T) {
 		t.Parallel()
 
-		result := dbNetworkConfigToAPI(&dbtypes.SandboxNetworkConfig{
+		result := mapDBNetworkToSandboxNetworkConfig(&dbtypes.SandboxNetworkConfig{
 			Egress: &dbtypes.SandboxNetworkEgressConfig{
 				EgressProxyAddress: "proxy.example.com:1080",
 			},
@@ -339,7 +337,7 @@ func TestDBNetworkConfigToAPI_EgressProxy(t *testing.T) {
 	t.Run("no proxy reports nothing", func(t *testing.T) {
 		t.Parallel()
 
-		result := dbNetworkConfigToAPI(&dbtypes.SandboxNetworkConfig{
+		result := mapDBNetworkToSandboxNetworkConfig(&dbtypes.SandboxNetworkConfig{
 			Egress: &dbtypes.SandboxNetworkEgressConfig{},
 		})
 
@@ -374,14 +372,18 @@ func TestGetSandboxesSandboxIDOmitsRandomizedPlaceholderHeaders(t *testing.T) {
 		StartTime: now, EndTime: now.Add(time.Hour), MaxInstanceLength: time.Hour,
 		ClusterID: consts.LocalClusterID, State: sandbox.StateRunning, Network: network,
 	}))
-	seedPausedSnapshot(t, redisClient, nil, queries.Snapshot{
-		SandboxID: "pausedprotected", TeamID: teamID, BaseEnvID: "template",
-		Config: &dbtypes.PausedSandboxConfig{Network: network},
-	})
 
 	for _, id := range []string{"runningprotected", "pausedprotected"} {
 		t.Run(id, func(t *testing.T) {
 			t.Parallel()
+
+			// A parallel subtest can wait longer than the cache refresh interval.
+			if id == "pausedprotected" {
+				seedPausedSnapshot(t, redisClient, nil, queries.Snapshot{
+					SandboxID: id, TeamID: teamID, BaseEnvID: "template",
+					Config: &dbtypes.PausedSandboxConfig{Network: network},
+				})
+			}
 
 			body, raw := getSandboxBody(t, store, teamID, authtypes.TeamRoleMember, id)
 			var detail api.SandboxNetworkConfig
@@ -397,7 +399,7 @@ func TestGetSandboxesSandboxIDOmitsRandomizedPlaceholderHeaders(t *testing.T) {
 	}
 
 	// Filtering a stored rule must not remove headers from the configuration used by the sandbox.
-	dbNetworkConfigToAPI(network)
+	mapDBNetworkToSandboxNetworkConfig(network)
 	assert.Contains(t, headers["Authorization"], marker)
 	assert.Contains(t, headers["X-Malformed"], "${e2b.secrets.v2.")
 }
@@ -421,7 +423,7 @@ func TestDBNetworkConfigToAPI_DnsServers(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result := dbNetworkConfigToAPI(&dbtypes.SandboxNetworkConfig{
+			result := mapDBNetworkToSandboxNetworkConfig(&dbtypes.SandboxNetworkConfig{
 				Egress: &dbtypes.SandboxNetworkEgressConfig{
 					AllowedAddresses: []string{"example.com"},
 					DnsServers:       tt.stored,
@@ -512,4 +514,10 @@ func TestGetSandboxesSandboxID_ResizeLimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+// mapDBNetworkToSandboxNetworkConfig is the network object GET answers for a
+// stored network configuration.
+func mapDBNetworkToSandboxNetworkConfig(network *dbtypes.SandboxNetworkConfig) *api.SandboxNetworkConfig {
+	return mapNetworkDetailToNetworkConfig(mapDBNetworkToNetworkDetail(network))
 }

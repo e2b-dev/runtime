@@ -7,6 +7,7 @@ import "google.golang.org/grpc/credentials"
 type Hops struct {
 	SecretsStore   credentials.TransportCredentials
 	Webhooks       credentials.TransportCredentials
+	TrustBindings  credentials.TransportCredentials
 	Analytics      credentials.TransportCredentials
 	Orchestrator   credentials.TransportCredentials
 	ClusterService credentials.TransportCredentials

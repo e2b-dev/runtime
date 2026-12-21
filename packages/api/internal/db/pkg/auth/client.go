@@ -8,6 +8,7 @@ import (
 	_ "github.com/lib/pq" //nolint:blank-imports
 
 	authqueries "github.com/e2b-dev/infra/packages/api/internal/db/pkg/auth/queries"
+	"github.com/e2b-dev/infra/packages/api/pkg/apikeys"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/pool"
 )
 
@@ -16,7 +17,8 @@ const poolName = "auth"
 type Client struct {
 	*authqueries.Queries
 
-	conn *pgxpool.Pool
+	conn                *pgxpool.Pool
+	APIKeyEventProducer apikeys.EventProducer
 }
 
 func NewClient(ctx context.Context, databaseURL string, options ...pool.Option) (*Client, error) {

@@ -854,7 +854,8 @@ const (
 	// ApiRedisStorageListGets is the commands one bulk record read issued, by
 	// the sandbox list, the evictor or the node reconcile: one GET per record
 	// on the sandbox-tagged keys.
-	ApiRedisStorageListGets HistogramType = "api.redis_storage.list.gets"
+	ApiRedisStorageListGets        HistogramType = "api.redis_storage.list.gets"
+	ApiRedisReservationQuotaExcess HistogramType = "api.redis.reservations.quota_excess"
 
 	// Firecracker net histograms — per-sandbox distribution per metrics flush, no sandbox_id.
 	// Firecracker serializes SharedIncMetric as per-flush deltas (default flush interval: 60 s).
@@ -1235,7 +1236,7 @@ var observableCounterUnits = map[ObservableCounterType]string{
 
 var observableUpDownCounterDesc = map[ObservableUpDownCounterType]string{
 	OrchestratorSandboxCountMeterName:                  "Counter of running sandboxes on the orchestrator.",
-	OrchestratorSandboxNetworkModeCountMeterName:       "Running sandboxes by project and assigned network mode.",
+	OrchestratorSandboxNetworkModeCountMeterName:       "Running sandboxes by project, assigned network mode and current BYOP configuration.",
 	OrchestratorBlockCachePunchInflight:                "Block cache hole punches in progress, a refused punch's zero-filling included; one that stays above zero is a punch that has not returned.",
 	OrchestratorBlockReadAheadInflight:                 "Rootfs read-ahead fetches in progress on the orchestrator, against the node cap (nodeMaxInflight in the rootfs-read-ahead flag).",
 	ClientProxyServerConnectionsMeterCounterName:       "Open connections to the client proxy from load balancer.",
@@ -1431,6 +1432,7 @@ func GetGaugeInt(meter metric.Meter, name GaugeIntType) (metric.Int64ObservableG
 }
 
 var histogramDesc = map[HistogramType]string{
+	ApiRedisReservationQuotaExcess:          "Positive excess above the team limit at refresh by basis (running index or running plus pending charges)",
 	ApiRedisStoragePublisherPublishDuration: "Duration of a single Redis PUBLISH round-trip from the storage publisher",
 	ApiRedisScriptDuration:                  "Round trip of one Lua script run against the sandbox store, by script",
 	ApiSandboxListAge:                       "Age of a served sandbox list: the store sweep's duration for a read, the wait from the sweep's start for a joined (shared) read, the snapshot's lag for a hit",
@@ -1442,7 +1444,7 @@ var histogramDesc = map[HistogramType]string{
 	FPHRunFaultsName:                                  "Demand faults the serve loop resolved for one sandbox across a periodic hinting attempt (window=run) and over the interval that followed a tick (window=interval), labeled by kind (served pages, deferred installs, wp faults, deferred wp resolves) and outcome: the attempt's run outcome, or for a tick that attempted nothing the skip reason or observe-only, which is the baseline an attempt is read against",
 	NetworkSlotReturnDurationName:                     "Network slot return attempt duration, by network_version, phase (total including reuse delay or cleanup after it), and result (success, shutdown, retained, error)",
 	OrchestratorBlockCachePunchDuration:               "Time inside one block cache hole punch, by source (zero_run|zeroes_request|fold|export|grow) and result (removed: MADV_REMOVE; zeroed: refused, the time includes zero-filling the range)",
-	OrchestratorBlockCacheCloseDuration:               "Time of each step of closing a block cache, by op (unmap: munmap of the cache mapping; remove: deleting its file) and result (ok|error)",
+	OrchestratorBlockCacheCloseDuration:               "Time of each step of closing a block cache, by op (lease_wait: waiting for a busy mapping; unmap: munmap of the cache mapping; remove: deleting its file) and result (ok|error)",
 	NetworkEgressRetirementDurationName:               "Time waiting for execution-owned egress flows to close before other network release subscribers, by result (success, timeout, error)",
 	BuildDurationHistogramName:                        "Time taken to build a template",
 	BuildPhaseDurationHistogramName:                   "Time taken to build each phase of a template",
@@ -1543,6 +1545,7 @@ var histogramDesc = map[HistogramType]string{
 }
 
 var histogramUnits = map[HistogramType]string{
+	ApiRedisReservationQuotaExcess:          "{sandbox}",
 	ApiRedisStoragePublisherPublishDuration: "ms",
 	ApiRedisScriptDuration:                  "ms",
 	ApiSandboxListAge:                       "ms",
@@ -1758,6 +1761,15 @@ func NewFloatTimerFactory(
 
 func (f *FloatTimerFactory) Record(ctx context.Context, dur time.Duration, total int64, attrs metric.MeasurementOption) {
 	f.duration.Record(ctx, float64(dur)/float64(time.Millisecond), attrs)
+	f.bytes.Add(ctx, total, attrs)
+	f.count.Add(ctx, 1, attrs)
+}
+
+// Record records one operation that was timed elsewhere: its duration in
+// whole milliseconds, the bytes it moved and one count, under precomputed
+// attributes. For replaying samples another process measured.
+func (f *TimerFactory) Record(ctx context.Context, dur time.Duration, total int64, attrs metric.MeasurementOption) {
+	f.duration.Record(ctx, dur.Milliseconds(), attrs)
 	f.bytes.Add(ctx, total, attrs)
 	f.count.Add(ctx, 1, attrs)
 }

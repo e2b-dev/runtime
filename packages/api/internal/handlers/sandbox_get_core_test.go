@@ -1,8 +1,10 @@
 package handlers
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
@@ -71,14 +73,14 @@ func TestGetSandboxCore(t *testing.T) {
 		f := newKillFixture(t)
 		sandboxID, endTime := f.runWith(t, map[string]string{"owner": "core"}, nil)
 
-		detail, apiErr := f.api.getSandbox(t.Context(), f.team, sandboxID)
+		sbx, apiErr := f.api.getSandbox(t.Context(), f.team, sandboxID)
 		require.Nil(t, apiErr)
-		assert.Equal(t, sandboxID, detail.SandboxID)
-		assert.Equal(t, f.base, detail.TemplateID)
-		assert.Equal(t, api.Running, detail.State)
-		assert.True(t, endTime.Equal(detail.EndAt), detail.EndAt)
-		require.NotNil(t, detail.Metadata)
-		assert.Equal(t, api.SandboxMetadata{"owner": "core"}, *detail.Metadata)
+		assert.Equal(t, sandboxID, sbx.SandboxID)
+		assert.Equal(t, f.base, sbx.TemplateID)
+		assert.Equal(t, sandboxes.StateRunning, sbx.State)
+		assert.True(t, endTime.Equal(sbx.EndTime), sbx.EndTime)
+		assert.Nil(t, sbx.Pause)
+		assert.Equal(t, map[string]string{"owner": "core"}, sbx.Metadata)
 	})
 
 	t.Run("a paused sandbox is paused", func(t *testing.T) {
@@ -87,13 +89,15 @@ func TestGetSandboxCore(t *testing.T) {
 		f := newKillFixture(t)
 		sandboxID := f.pausedWithMetadata(t)
 
-		detail, apiErr := f.api.getSandbox(t.Context(), f.team, sandboxID)
+		sbx, apiErr := f.api.getSandbox(t.Context(), f.team, sandboxID)
 		require.Nil(t, apiErr)
-		assert.Equal(t, sandboxID, detail.SandboxID)
-		assert.Equal(t, api.Paused, detail.State)
-		assert.False(t, detail.EndAt.IsZero())
-		require.NotNil(t, detail.Metadata)
-		assert.Equal(t, api.SandboxMetadata{"owner": "core"}, *detail.Metadata)
+		assert.Equal(t, sandboxID, sbx.SandboxID)
+		assert.Equal(t, sandboxes.StatePaused, sbx.State)
+		assert.True(t, sbx.EndTime.IsZero())
+		require.NotNil(t, sbx.Pause)
+		assert.False(t, sbx.Pause.EndTime.IsZero())
+		assert.Equal(t, sandboxes.PauseModeFull, sbx.Pause.Mode)
+		assert.Equal(t, map[string]string{"owner": "core"}, sbx.Metadata)
 	})
 
 	t.Run("a pausing sandbox is paused", func(t *testing.T) {
@@ -102,9 +106,11 @@ func TestGetSandboxCore(t *testing.T) {
 		f := newKillFixture(t)
 		sandboxID, _ := f.runIn(t, sandbox.StatePausing, nil, nil)
 
-		detail, apiErr := f.api.getSandbox(t.Context(), f.team, sandboxID)
+		sbx, apiErr := f.api.getSandbox(t.Context(), f.team, sandboxID)
 		require.Nil(t, apiErr)
-		assert.Equal(t, api.Paused, detail.State)
+		assert.Equal(t, sandboxes.StatePaused, sbx.State)
+		require.NotNil(t, sbx.Pause)
+		assert.Empty(t, sbx.Pause.Mode)
 	})
 
 	t.Run("a killing sandbox is not found", func(t *testing.T) {
@@ -210,7 +216,46 @@ func TestSandboxesGet(t *testing.T) {
 		assert.True(t, endTime.Equal(sbx.EndTime), sbx.EndTime)
 		assert.Equal(t, map[string]string{"owner": "seam"}, sbx.Metadata)
 		assert.Empty(t, sbx.TrafficAccessToken)
-		assert.Empty(t, sbx.EnvdAccessToken)
+	})
+
+	t.Run("a sandbox reads as the REST route answers it", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		running, _ := f.runWith(t, map[string]string{"owner": "seam"}, &dbtypes.SandboxNetworkConfig{
+			Ingress: &dbtypes.SandboxNetworkIngressConfig{AllowPublicAccess: new(false), MaskRequestHost: new("masked.test")},
+			Egress: &dbtypes.SandboxNetworkEgressConfig{
+				AllowedAddresses: []string{"example.com"},
+				DeniedAddresses:  []string{},
+				Rules:            map[string][]dbtypes.SandboxNetworkRule{"api.example.com": {{Transform: &dbtypes.SandboxNetworkTransform{Headers: map[string]string{"Authorization": "Bearer x"}}}}},
+			},
+		})
+		paused := f.pausedWithMetadata(t)
+
+		for _, sandboxID := range []string{running, paused} {
+			recorder := getSandboxREST(t, f, sandboxID)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			sbx, err := NewSandboxesService(f.api).Get(t.Context(), f.teamID, sandboxID)
+			require.NoError(t, err)
+			got, err := json.Marshal(mapSandboxToSandboxDetail(sbx))
+			require.NoError(t, err)
+			assert.JSONEq(t, recorder.Body.String(), string(got), sandboxID)
+		}
+	})
+
+	t.Run("a sandbox ID with a client ID suffix is read and named as given", func(t *testing.T) {
+		t.Parallel()
+
+		f := newKillFixture(t)
+		sandboxID, _ := f.runWith(t, nil, nil)
+
+		sbx, err := NewSandboxesService(f.api).Get(t.Context(), f.teamID, sandboxID+"-client")
+		require.NoError(t, err)
+		assert.Equal(t, sandboxID, sbx.SandboxID)
+
+		unknown := "i" + id.Generate() + "-client"
+		_, err = NewSandboxesService(f.api).Get(t.Context(), f.teamID, unknown)
+		requireAPIError(t, err, http.StatusNotFound, utils.SandboxNotFoundMsg(unknown))
 	})
 
 	t.Run("a private sandbox has the traffic access token create gives it", func(t *testing.T) {
@@ -249,6 +294,8 @@ func TestSandboxesGet(t *testing.T) {
 		assert.Equal(t, sandboxID, sbx.SandboxID)
 		assert.Equal(t, sandboxes.StatePaused, sbx.State)
 		assert.True(t, sbx.EndTime.IsZero(), sbx.EndTime)
+		require.NotNil(t, sbx.Pause)
+		assert.False(t, sbx.Pause.EndTime.IsZero())
 		assert.Equal(t, map[string]string{"owner": "core"}, sbx.Metadata)
 	})
 
@@ -272,31 +319,226 @@ func TestSandboxesGet(t *testing.T) {
 	})
 }
 
-func TestSandboxDetailResult(t *testing.T) {
+func TestMapSandboxToSandboxDetail(t *testing.T) {
 	t.Parallel()
 
+	startedAt := time.Date(2026, 12, 3, 9, 0, 0, 1, time.UTC)
 	endAt := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
 	tests := []struct {
 		name string
-		in   *api.SandboxDetail
-		want sandboxes.Sandbox
+		in   sandboxes.Sandbox
+		want api.SandboxDetail
 	}{
 		{
-			name: "absent optional fields are empty and a paused sandbox has no end time",
-			in:   &api.SandboxDetail{SandboxID: "isandbox", TemplateID: "base", EnvdVersion: "0.5.0", State: api.Paused, EndAt: endAt},
-			want: sandboxes.Sandbox{SandboxID: "isandbox", TemplateID: "base", EnvdVersion: "0.5.0", State: sandboxes.StatePaused},
+			name: "absent fields stay absent",
+			in:   sandboxes.Sandbox{SandboxID: "isandbox", TemplateID: "base", ClientID: "client", EnvdVersion: "0.5.0", State: sandboxes.StateRunning, StartTime: startedAt, EndTime: endAt},
+			want: api.SandboxDetail{SandboxID: "isandbox", TemplateID: "base", ClientID: "client", EnvdVersion: "0.5.0", State: api.Running, StartedAt: startedAt, EndAt: endAt},
 		},
 		{
-			name: "present optional fields are copied except the envd access token",
-			in:   &api.SandboxDetail{SandboxID: "isandbox", State: api.Running, EndAt: endAt, EnvdAccessToken: new("envd"), Domain: new("example.test"), Metadata: new(api.SandboxMetadata{"owner": "test"})},
-			want: sandboxes.Sandbox{SandboxID: "isandbox", State: sandboxes.StateRunning, EndTime: endAt, Domain: "example.test", Metadata: map[string]string{"owner": "test"}},
+			name: "a pausing sandbox answers its pause's end without a mode",
+			in:   sandboxes.Sandbox{SandboxID: "isandbox", State: sandboxes.StatePaused, StartTime: startedAt, Pause: &sandboxes.PauseInfo{EndTime: endAt}},
+			want: api.SandboxDetail{SandboxID: "isandbox", State: api.Paused, StartedAt: startedAt, EndAt: endAt},
+		},
+		{
+			name: "every field is answered",
+			in:   everySandboxField(startedAt, endAt),
+			want: everySandboxDetailField(startedAt, endAt),
+		},
+		{
+			name: "empty values stay empty",
+			in: sandboxes.Sandbox{
+				SandboxID: "isandbox", State: sandboxes.StateRunning, StartTime: startedAt, EndTime: endAt,
+				HasAlias: true, Metadata: map[string]string{},
+				Network: &sandboxes.NetworkDetail{
+					AllowOut: &[]string{}, DenyOut: &[]string{}, DNSServers: &[]string{}, HTTPSPorts: &[]uint32{},
+					Rules: &map[string][]sandboxes.NetworkRuleDetail{
+						"none.test":    {},
+						"empty.test":   {{}, {Transform: &sandboxes.NetworkTransform{}}, {Transform: &sandboxes.NetworkTransform{Headers: &map[string]string{}}}},
+						"headers.test": {{Transform: &sandboxes.NetworkTransform{Headers: &map[string]string{"A": "b"}}}},
+					},
+				},
+				VolumeMounts: &[]sandboxes.VolumeMount{},
+			},
+			want: api.SandboxDetail{
+				SandboxID: "isandbox", State: api.Running, StartedAt: startedAt, EndAt: endAt,
+				Alias:    new(""),
+				Metadata: &api.SandboxMetadata{},
+				Network: &api.SandboxNetworkConfig{
+					AllowOut:   &[]string{},
+					DenyOut:    &[]string{},
+					DnsServers: &[]string{},
+					HttpsPorts: &[]uint32{},
+					Rules: &map[string][]api.SandboxNetworkRule{
+						"none.test":    {},
+						"empty.test":   {{}, {Transform: &api.SandboxNetworkTransform{}}, {Transform: &api.SandboxNetworkTransform{Headers: &map[string]string{}}}},
+						"headers.test": {{Transform: &api.SandboxNetworkTransform{Headers: &map[string]string{"A": "b"}}}},
+					},
+				},
+				VolumeMounts: &[]api.SandboxVolumeMount{},
+			},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Equal(t, tt.want, sandboxDetailResult(tt.in))
+			assert.Equal(t, tt.want, mapSandboxToSandboxDetail(tt.in))
 		})
 	}
+}
+
+// A field the REST body gains must be carried by sandboxes.Sandbox, or the
+// private read cannot answer it.
+func TestMapSandboxToSandboxDetailCoversEveryField(t *testing.T) {
+	t.Parallel()
+
+	value := reflect.ValueOf(mapSandboxToSandboxDetail(everySandboxField(time.Now(), time.Now())))
+	for i := range value.NumField() {
+		assert.False(t, value.Field(i).IsZero(), "carry %s in sandboxes.Sandbox and set it in everySandboxField", value.Type().Field(i).Name)
+	}
+}
+
+func TestMapDBNetworkToNetworkDetailDropsProxySecrets(t *testing.T) {
+	t.Parallel()
+
+	network := mapDBNetworkToNetworkDetail(&dbtypes.SandboxNetworkConfig{Egress: &dbtypes.SandboxNetworkEgressConfig{
+		EgressProxyAddress:  "proxy.test:1080",
+		EgressProxyPassword: "secret",
+		EgressProxyTLS:      &dbtypes.SandboxEgressProxyTLSConfig{Enabled: true, CACert: "pem"},
+	}})
+	require.NotNil(t, network.EgressProxy)
+	assert.Nil(t, network.EgressProxy.Password)
+	require.NotNil(t, network.EgressProxy.TLS)
+	assert.Nil(t, network.EgressProxy.TLS.CACert)
+}
+
+// everySandboxField sets every field of a sandbox that the REST API's detail
+// answers, except the egress proxy's password and CA, which it never does.
+func everySandboxField(startedAt, endAt time.Time) sandboxes.Sandbox {
+	return sandboxes.Sandbox{
+		SandboxID:       "isandbox",
+		TemplateID:      "base",
+		Alias:           "my-template",
+		HasAlias:        true,
+		ClientID:        "client",
+		StartTime:       startedAt,
+		EnvdVersion:     "0.5.0",
+		EnvdAccessToken: "envd-token",
+		Domain:          "example.test",
+		CPUCount:        2,
+		MaxCPUCount:     new(int32(8)),
+		MemoryMB:        512,
+		MaxMemoryMB:     new(int32(4096)),
+		DiskSizeMB:      1024,
+		Metadata:        map[string]string{"owner": "test"},
+		State:           sandboxes.StatePaused,
+		Pause: &sandboxes.PauseInfo{
+			EndTime: endAt, Mode: sandboxes.PauseModeFilesystem, ExpireTime: new(endAt.Add(2 * time.Hour)), EnvdUnresponsive: true,
+		},
+		AllowInternetAccess: new(false),
+		Network: &sandboxes.NetworkDetail{
+			AllowPublicTraffic:   new(false),
+			ExposeLocalhostPorts: new(true),
+			AllowOut:             &[]string{"example.com", "8.8.8.8"},
+			DenyOut:              &[]string{"0.0.0.0/0"},
+			DNSServers:           &[]string{"1.1.1.1"},
+			EgressProxy: &sandboxes.EgressProxy{
+				Address:  "proxy.test:1080",
+				Username: new("user"),
+				TLS:      &sandboxes.EgressProxyTLS{Enabled: true, ServerName: new("proxy.test")},
+			},
+			HTTPSPorts:      &[]uint32{8443},
+			MaskRequestHost: new("masked.test"),
+			Rules: &map[string][]sandboxes.NetworkRuleDetail{
+				"api.example.com": {{Transform: &sandboxes.NetworkTransform{Headers: &map[string]string{"Authorization": "Bearer x"}}}},
+			},
+		},
+		Lifecycle:              &sandboxes.Lifecycle{AutoResume: true, OnTimeout: sandboxes.OnTimeoutPause},
+		PausedRetentionSeconds: new(int64(7200)),
+		VolumeMounts:           &[]sandboxes.VolumeMount{{Name: "data", Path: "/data"}},
+	}
+}
+
+// everySandboxDetailField sets every field of a sandbox detail the REST API
+// can answer, except the egress proxy's password and CA, which it never does.
+func everySandboxDetailField(startedAt, endAt time.Time) api.SandboxDetail {
+	return api.SandboxDetail{
+		SandboxID:               "isandbox",
+		TemplateID:              "base",
+		Alias:                   new("my-template"),
+		ClientID:                "client",
+		StartedAt:               startedAt,
+		EndAt:                   endAt,
+		EnvdVersion:             "0.5.0",
+		EnvdUnresponsiveAtPause: new(true),
+		EnvdAccessToken:         new("envd-token"),
+		AllowInternetAccess:     new(false),
+		Domain:                  new("example.test"),
+		CpuCount:                2,
+		MaxCpuCount:             new(int32(8)),
+		MemoryMB:                512,
+		MaxMemoryMB:             new(int32(4096)),
+		DiskSizeMB:              1024,
+		Metadata:                &api.SandboxMetadata{"owner": "test"},
+		State:                   api.Paused,
+		Network: &api.SandboxNetworkConfig{
+			AllowPublicTraffic:   new(false),
+			ExposeLocalhostPorts: new(true),
+			AllowOut:             &[]string{"example.com", "8.8.8.8"},
+			DenyOut:              &[]string{"0.0.0.0/0"},
+			DnsServers:           &[]string{"1.1.1.1"},
+			EgressProxy: &api.SandboxEgressProxyConfig{
+				Address:  "proxy.test:1080",
+				Username: new("user"),
+				Tls:      &api.SandboxEgressProxyTLSConfig{Enabled: true, ServerName: new("proxy.test")},
+			},
+			HttpsPorts:      &[]uint32{8443},
+			MaskRequestHost: new("masked.test"),
+			Rules: &map[string][]api.SandboxNetworkRule{
+				"api.example.com": {{Transform: &api.SandboxNetworkTransform{Headers: &map[string]string{"Authorization": "Bearer x"}}}},
+			},
+		},
+		Lifecycle:              &api.SandboxLifecycle{AutoResume: true, OnTimeout: api.Pause},
+		PauseMode:              new(api.Filesystem),
+		PausedRetentionSeconds: new(int64(7200)),
+		ExpiresAt:              new(endAt.Add(2 * time.Hour)),
+		VolumeMounts:           &[]api.SandboxVolumeMount{{Name: "data", Path: "/data"}},
+	}
+}
+
+func TestSandboxesGetAnswersWhatAWriterReads(t *testing.T) {
+	t.Parallel()
+
+	f := newKillFixture(t)
+	sandboxID := "i" + id.Generate()
+	endTime := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	token := "envd-token"
+	require.NoError(t, f.store.Add(t.Context(), sandbox.Sandbox{
+		SandboxID:         sandboxID,
+		TemplateID:        f.base,
+		ExecutionID:       uuid.NewString(),
+		TeamID:            f.teamID,
+		BaseTemplateID:    f.base,
+		MaxInstanceLength: time.Hour,
+		StartTime:         endTime.Add(-time.Hour),
+		EndTime:           endTime,
+		VCpu:              2,
+		RamMB:             512,
+		NodeID:            "test-node",
+		State:             sandbox.StateRunning,
+		EnvdVersion:       "0.5.0",
+		EnvdAccessToken:   &token,
+		Network: &dbtypes.SandboxNetworkConfig{Egress: &dbtypes.SandboxNetworkEgressConfig{
+			Rules: map[string][]dbtypes.SandboxNetworkRule{"api.example.com": {{Transform: &dbtypes.SandboxNetworkTransform{Headers: map[string]string{"Authorization": "Bearer x"}}}}},
+		}},
+	}, nil))
+
+	// The private read answers a member who may write; its caller withholds.
+	sbx, err := NewSandboxesService(f.api).Get(t.Context(), f.teamID, sandboxID)
+	require.NoError(t, err)
+	assert.Equal(t, token, sbx.EnvdAccessToken)
+	require.NotNil(t, sbx.Network)
+	require.NotNil(t, sbx.Network.Rules)
+	require.Len(t, (*sbx.Network.Rules)["api.example.com"], 1)
+	assert.NotNil(t, (*sbx.Network.Rules)["api.example.com"][0].Transform)
 }
