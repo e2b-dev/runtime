@@ -209,6 +209,13 @@ func (b *localDiff) Slice(ctx context.Context, off, length int64, _ *storage.Fra
 	return s, err
 }
 
+// SliceCopies forwards to the source; a source without it slices its mapping.
+func (b *localDiff) SliceCopies() bool {
+	c, ok := b.cache.(block.CopyingSlicer)
+
+	return ok && c.SliceCopies()
+}
+
 func (b *localDiff) Size(_ context.Context) (int64, error) {
 	return b.cache.Size()
 }

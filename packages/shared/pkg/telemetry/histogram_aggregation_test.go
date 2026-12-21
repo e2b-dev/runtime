@@ -60,6 +60,43 @@ func TestExplicitHistogramViewsExport(t *testing.T) {
 	}
 }
 
+func TestPrefetchBufferWaitExportsExplicitBuckets(t *testing.T) {
+	t.Parallel()
+
+	reader := sdkmetric.NewManualReader(sdkmetric.WithAggregationSelector(histogramAggregation))
+	provider, err := NewMeterProvider(noopMetricExporter{}, time.Hour, nil, sdkmetric.WithReader(reader))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.WithoutCancel(t.Context()))) })
+	meter := provider.Meter("github.com/e2b-dev/infra/packages/shared/pkg/telemetry")
+	histogram, err := GetFloatHistogram(meter, OrchestratorPrefetchBufferWaitDuration)
+	require.NoError(t, err)
+	for _, wait := range []float64{0.005, 0.25, 12} {
+		histogram.Record(t.Context(), wait)
+	}
+
+	var collected metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &collected))
+	require.Len(t, collected.ScopeMetrics, 1)
+	require.Len(t, collected.ScopeMetrics[0].Metrics, 1)
+	m := collected.ScopeMetrics[0].Metrics[0]
+	assert.Equal(t, "s", m.Unit)
+	data, ok := m.Data.(metricdata.Histogram[float64])
+	require.Truef(t, ok, "buffer waits must export explicit buckets, got %T", m.Data)
+	require.Len(t, data.DataPoints, 1)
+	point := data.DataPoints[0]
+	assert.Equal(t, uint64(3), point.Count)
+	assert.InDelta(t, 12.255, point.Sum, 0.000001)
+	require.Len(t, point.BucketCounts, len(point.Bounds)+1)
+	occupied := make(map[float64]uint64)
+	for i, upperBound := range point.Bounds {
+		if point.BucketCounts[i] > 0 {
+			occupied[upperBound] = point.BucketCounts[i]
+		}
+	}
+	assert.Equal(t, map[float64]uint64{0.01: 1, 1: 1, 15: 1}, occupied)
+	assert.Zero(t, point.BucketCounts[len(point.Bounds)], "ordinary waits must not fall into the overflow bucket")
+}
+
 // Histograms here measure everything from sub-millisecond cache hits to
 // multi-day sandbox lifetimes, which no fixed boundary set covers. Exponential
 // buckets adapt to whatever a metric records, so nothing has to be tuned per

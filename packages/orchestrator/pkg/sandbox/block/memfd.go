@@ -853,6 +853,17 @@ func (d *DedupedMemfdCache) ReadAt(b []byte, off int64) (int, error) {
 	return c.ReadAt(b, off)
 }
 
+// SliceCopies reports whether Slice copies out of the memfd: only while the
+// drain runs with inflight serving on.
+func (d *DedupedMemfdCache) SliceCopies() bool {
+	select {
+	case <-d.done.Done:
+		return false
+	default:
+		return d.inflight
+	}
+}
+
 func (d *DedupedMemfdCache) Slice(off, length int64) ([]byte, error) {
 	if served, ok := d.tryInflightRead(nil, off, length); ok {
 		return served, nil
@@ -961,6 +972,9 @@ func NewMemfdIdentitySource(d *DedupedMemfdCache, size int64) *MemfdIdentitySour
 }
 
 func (s *MemfdIdentitySource) ReadAt(b []byte, off int64) (int, error) { return s.d.ServeMemfd(b, off) }
+
+// SliceCopies is always true: the memfd is read through a lock, never lent.
+func (s *MemfdIdentitySource) SliceCopies() bool { return true }
 
 func (s *MemfdIdentitySource) Slice(off, length int64) ([]byte, error) {
 	b := make([]byte, length)

@@ -31,6 +31,19 @@ type Slicer interface {
 	BlockSize() int64
 }
 
+// ViewSlicer returns a range as a view of the one mapping that holds it, or
+// false when the range has to be read with ReadAt into the caller's buffer.
+type ViewSlicer interface {
+	SliceView(ctx context.Context, off, length int64) ([]byte, bool)
+	ReadAt(ctx context.Context, p []byte, off int64) (int, error)
+}
+
+// CopyingSlicer is a source whose Slice can return a fresh copy instead of a
+// view of a mapping; SliceCopies reports whether it does now.
+type CopyingSlicer interface {
+	SliceCopies() bool
+}
+
 type ReadonlyDevice interface {
 	ReadAt(ctx context.Context, p []byte, off int64) (int, error)
 	Size(ctx context.Context) (int64, error)

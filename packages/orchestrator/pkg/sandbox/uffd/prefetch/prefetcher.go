@@ -30,10 +30,12 @@ var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/san
 type prefetchData struct {
 	offset int64
 	data   []byte
+	// buffer holds data when it is a copy; released once the page is installed.
+	buffer *fetchBuffer
 }
 
 // extent is a run of contiguous block indices fetched from the source in a
-// single source.Slice call. Coalescing contiguous indices into one extent
+// single source read. Coalescing contiguous indices into one extent
 // turns many small sequential reads into fewer, larger ones. The copy phase
 // always stays per-block (split out of the fetched extent) because
 // Userfaultfd.Prefault installs one page per call (UFFDIO_COPY itself accepts
@@ -73,7 +75,9 @@ func coalesceIndices(indices []uint64, maxBlocks int) []extent {
 // 1. Fetch phase: Immediately starts fetching pages from the source (populates cache)
 // 2. Copy phase: Once uffd is ready, copies the fetched pages to guest memory
 //
-// Both phases run with their own parallelism limits and don't block each other.
+// Both phases have their own worker limits. With a buffer limit set, copied reads
+// share that many buffers, and a full set also delays later view reads until
+// copying can proceed.
 type Prefetcher struct {
 	logger  logger.Logger
 	source  block.Slicer
@@ -146,6 +150,8 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 	maxFetchWorkers := p.featureFlags.IntFlag(ctx, featureflags.MemoryPrefetchMaxFetchWorkers)
 	maxCopyWorkers := p.featureFlags.IntFlag(ctx, featureflags.MemoryPrefetchMaxCopyWorkers)
 	coalesceMaxMB := p.featureFlags.IntFlag(ctx, featureflags.MemoryPrefetchCoalesceMaxMB)
+	maxBuffers := p.featureFlags.IntFlag(ctx, featureflags.MemoryPrefetchMaxBuffers)
+	prefault := p.Prefault && maxCopyWorkers > 0
 
 	// cancelRun aborts the whole run early. Copy workers fire it on ErrClosed
 	// (uffd gone: sandbox teardown) so fetch workers stop fetching and
@@ -164,7 +170,7 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 	// fetch-only (last-cycle) distribution is separable from the prefaulted
 	// init trace. Available for rollout dashboards without Tempo sampling.
 	modeAttr := modeFetchAttr
-	if p.Prefault {
+	if prefault {
 		modeAttr = modePrefaultAttr
 	}
 	restoreAttrs := []attribute.KeyValue{
@@ -185,7 +191,7 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 		attribute.Int("prefetch.max_fetch_workers", maxFetchWorkers),
 		attribute.Int("prefetch.max_copy_workers", maxCopyWorkers),
 		attribute.Int("prefetch.coalesce_max_mb", coalesceMaxMB),
-		attribute.Bool("prefetch.prefault", p.Prefault),
+		attribute.Bool("prefetch.prefault", prefault),
 	)
 
 	p.logger.Debug(ctx, "prefetch: starting background prefetch",
@@ -212,7 +218,7 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 	// when prefaulting; a fetch-only run leaves it nil and skips the copy phase,
 	// so fetched bytes are dropped after warming the cache (no in-memory pile-up).
 	var copyCh chan prefetchData
-	if p.Prefault {
+	if prefault {
 		copyCh = make(chan prefetchData, totalPages)
 	}
 
@@ -232,6 +238,23 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 	// duration below is immune to wall-clock steps.
 	var copyStart atomic.Pointer[time.Time]
 
+	// Reads that cannot be views of the source's mapping share these; a
+	// prefault run lends one to the copy workers until its pages are installed.
+	// Without a buffer limit there is no manager and the source allocates.
+	var buffers *bufferManager
+	bufferCount := min(max(0, maxBuffers), len(extents))
+	if bufferCount > 0 {
+		var bufferSize int64
+		for _, e := range extents {
+			bufferSize = max(bufferSize, blockSize*int64(e.blocks))
+		}
+		buffers = newBufferManager(ctx, p.logger, bufferCount, bufferSize, prefault)
+		defer buffers.close(ctx)
+		span.SetAttributes(attribute.Int64("prefetch.buffer_size", bufferSize))
+	}
+	span.SetAttributes(attribute.Int("prefetch.max_buffers", bufferCount))
+	var reads extentReads
+
 	// Queue all extents to fetch, in offset order.
 	for _, e := range extents {
 		fetchCh <- e
@@ -244,13 +267,13 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 			activeFetchWorkers.Add(1)
 			defer activeFetchWorkers.Add(-1)
 
-			p.fetchWorker(ctx, fetchCh, copyCh, blockSize, &fetchedCount, &fetchSkippedCount)
+			p.fetchWorker(ctx, fetchCh, copyCh, buffers, &reads, blockSize, &fetchedCount, &fetchSkippedCount)
 		})
 	}
 
 	// Start copy coordinator - waits for uffd ready, then spawns copy workers.
 	// Skipped entirely for fetch-only runs.
-	if p.Prefault {
+	if prefault {
 		copyWg.Go(func() {
 			p.startCopyWorkers(ctx, cancelRun, copyCh, maxCopyWorkers, &copyStart, &copiedCount, &copySkippedCount)
 		})
@@ -277,6 +300,7 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 	pagesCounter.Add(ctx, int64(fetchSkipped), stageFetchSkippedAttr, restoreMode)
 	pagesCounter.Add(ctx, int64(copied), stageCopiedAttr, restoreMode)
 	pagesCounter.Add(ctx, int64(copySkipped), stageCopySkippedAttr, restoreMode)
+	reads.record(ctx, modeAttr)
 	durationHistogram.Record(ctx, fetchDuration.Milliseconds(), phaseFetchAttr, restoreMode)
 	span.SetAttributes(
 		attribute.Int64("prefetch.fetched_pages", int64(fetched)),
@@ -349,8 +373,8 @@ func (p *Prefetcher) startCopyWorkers(
 }
 
 // fetchWorker fetches extents from the source to populate the cache. An
-// extent is one contiguous run of blocks fetched in a single source.Slice
-// call; with coalescing off (the default) every extent is a single block,
+// extent is one contiguous run of blocks fetched in a single source read;
+// with coalescing off (the default) every extent is a single block,
 // reproducing the plain per-block fetch. The copy phase always stays
 // per-block: an extent is split into page-sized sub-slices because
 // Userfaultfd.Prefault installs one page per call.
@@ -358,6 +382,8 @@ func (p *Prefetcher) fetchWorker(
 	ctx context.Context,
 	fetchCh <-chan extent,
 	copyCh chan<- prefetchData,
+	buffers *bufferManager,
+	reads *extentReads,
 	blockSize int64,
 	fetchedCount *atomic.Uint64,
 	skippedCount *atomic.Uint64,
@@ -371,56 +397,104 @@ func (p *Prefetcher) fetchWorker(
 				return
 			}
 
-			baseOffset := header.BlockOffset(int64(e.startIdx), blockSize)
-
-			// Fetch from source - this populates the cache. A multi-block
-			// extent is one larger sequential read spanning e.blocks pages.
-			data, err := p.source.Slice(ctx, baseOffset, blockSize*int64(e.blocks))
-			if err != nil {
-				p.logger.Debug(ctx, "prefetch: failed to fetch extent",
-					zap.Int64("offset", baseOffset),
-					zap.Int("blocks", e.blocks),
-					zap.Error(err),
-				)
-				skippedCount.Add(uint64(e.blocks))
-
-				continue
-			}
-
-			// Guard against a short read with a nil error: the per-page slicing
-			// below indexes up to blockSize*e.blocks and would panic (slice
-			// bounds out of range) — which crashes the whole orchestrator — if
-			// the source returned fewer bytes than requested.
-			if int64(len(data)) < blockSize*int64(e.blocks) {
-				p.logger.Debug(ctx, "prefetch: short read from source",
-					zap.Int64("offset", baseOffset),
-					zap.Int("blocks", e.blocks),
-					zap.Int("got_bytes", len(data)),
-				)
-				skippedCount.Add(uint64(e.blocks))
-
-				continue
-			}
-
-			fetchedCount.Add(uint64(e.blocks))
-
-			// Queue each page for copy (non-blocking - channel has enough
-			// capacity). Fetch-only runs pass a nil copyCh: warming the cache is
-			// the whole job, so the fetched bytes are dropped here.
-			if copyCh == nil {
-				continue
-			}
-			for b := range e.blocks {
-				off := baseOffset + int64(b)*blockSize
-				sub := data[int64(b)*blockSize : int64(b+1)*blockSize]
-				select {
-				case copyCh <- prefetchData{offset: off, data: sub}:
-				case <-ctx.Done():
-					return
-				}
-			}
+			p.fetchExtent(ctx, e, copyCh, buffers, reads, blockSize, fetchedCount, skippedCount)
 		}
 	}
+}
+
+func (p *Prefetcher) fetchExtent(
+	ctx context.Context,
+	e extent,
+	copyCh chan<- prefetchData,
+	buffers *bufferManager,
+	reads *extentReads,
+	blockSize int64,
+	fetchedCount *atomic.Uint64,
+	skippedCount *atomic.Uint64,
+) {
+	baseOffset := header.BlockOffset(int64(e.startIdx), blockSize)
+
+	// Fetch from source - this populates the cache. A multi-block
+	// extent is one larger sequential read spanning e.blocks pages.
+	data, buffer, err := p.readExtent(ctx, baseOffset, blockSize*int64(e.blocks), buffers, reads)
+	defer buffer.release(ctx)
+	if err != nil {
+		p.logger.Debug(ctx, "prefetch: failed to fetch extent",
+			zap.Int64("offset", baseOffset),
+			zap.Int("blocks", e.blocks),
+			zap.Error(err),
+		)
+		skippedCount.Add(uint64(e.blocks))
+
+		return
+	}
+
+	// Guard against a short read with a nil error: the per-page slicing
+	// below indexes up to blockSize*e.blocks and would panic (slice
+	// bounds out of range) — which crashes the whole orchestrator — if
+	// the source returned fewer bytes than requested.
+	if int64(len(data)) < blockSize*int64(e.blocks) {
+		p.logger.Debug(ctx, "prefetch: short read from source",
+			zap.Int64("offset", baseOffset),
+			zap.Int("blocks", e.blocks),
+			zap.Int("got_bytes", len(data)),
+		)
+		skippedCount.Add(uint64(e.blocks))
+
+		return
+	}
+
+	fetchedCount.Add(uint64(e.blocks))
+
+	// Queue each page for copy (non-blocking - channel has enough
+	// capacity). Fetch-only runs pass a nil copyCh: warming the cache is
+	// the whole job, so the fetched bytes are dropped here.
+	if copyCh == nil {
+		return
+	}
+	for b := range e.blocks {
+		off := baseOffset + int64(b)*blockSize
+		sub := data[int64(b)*blockSize : int64(b+1)*blockSize]
+		buffer.hold(ctx)
+		select {
+		case copyCh <- prefetchData{offset: off, data: sub, buffer: buffer}:
+		case <-ctx.Done():
+			buffer.release(ctx)
+
+			return
+		}
+	}
+}
+
+// readExtent returns a view of the source's mapping when it has one, else a
+// copy read into a buffer from buffers, which the caller releases. With nil
+// buffers the source's Slice returns a view or allocates the copy itself.
+func (p *Prefetcher) readExtent(ctx context.Context, off, length int64, buffers *bufferManager, reads *extentReads) ([]byte, *fetchBuffer, error) {
+	viewer, ok := p.source.(block.ViewSlicer)
+	if !ok || buffers == nil {
+		data, err := p.source.Slice(ctx, off, length)
+		reads.slice.Add(1)
+
+		return data, nil, err
+	}
+	if source, ok := p.source.(block.NodeLocalDevice); ok && source.NodeLocalDiffPending() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, block.NodeLocalReadTimeout)
+		defer cancel()
+	}
+	if view, ok := viewer.SliceView(ctx, off, length); ok {
+		reads.view.Add(1)
+
+		return view, nil, nil
+	}
+	buffer, err := buffers.take(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	n, err := viewer.ReadAt(ctx, buffer.data[:length], off)
+	reads.buffer.Add(1)
+
+	return buffer.data[:n], buffer, err
 }
 
 // copyWorker copies pages to guest memory via uffd
@@ -441,6 +515,8 @@ func (p *Prefetcher) copyWorker(
 			}
 
 			installed, err := p.uffd.Prefault(ctx, d.offset, d.data)
+			// Prefault has copied the page into the guest or will never do so.
+			d.buffer.release(ctx)
 			if errors.Is(err, userfaultfd.ErrClosed) {
 				// The uffd is gone (sandbox teardown): every remaining queued
 				// page would hit the same path. Cancel the run so the fetch

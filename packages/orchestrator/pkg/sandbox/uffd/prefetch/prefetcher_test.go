@@ -4,10 +4,12 @@ package prefetch
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
@@ -231,11 +233,13 @@ func TestFetchWorkerSplitsCoalescedExtentIntoPerPageCopies(t *testing.T) {
 	copyCh := make(chan prefetchData, blocks)
 
 	var fetched, skipped atomic.Uint64
-	p.fetchWorker(t.Context(), fetchCh, copyCh, blockSize, &fetched, &skipped)
+	var reads extentReads
+	p.fetchWorker(t.Context(), fetchCh, copyCh, nil, &reads, blockSize, &fetched, &skipped)
 	close(copyCh)
 
 	require.EqualValues(t, blocks, fetched.Load(), "one coalesced extent still counts as its full block count")
 	require.Zero(t, skipped.Load())
+	require.EqualValues(t, 1, reads.slice.Load(), "a run without a buffer limit reads through the source's Slice")
 
 	var got []prefetchData
 	for d := range copyCh {
@@ -271,7 +275,7 @@ func TestFetchWorkerFetchOnlyQueuesNothing(t *testing.T) {
 
 	var fetched, skipped atomic.Uint64
 	// nil copyCh == fetch-only. Must return (not deadlock) and count fetches.
-	p.fetchWorker(t.Context(), fetchCh, nil, blockSize, &fetched, &skipped)
+	p.fetchWorker(t.Context(), fetchCh, nil, nil, &extentReads{}, blockSize, &fetched, &skipped)
 
 	require.EqualValues(t, 3, fetched.Load(), "fetch-only still fetches every block to warm the cache")
 	require.Zero(t, skipped.Load())
@@ -351,11 +355,99 @@ func TestFetchWorkerShortReadDoesNotPanic(t *testing.T) {
 
 	var fetched, skipped atomic.Uint64
 	require.NotPanics(t, func() {
-		p.fetchWorker(t.Context(), fetchCh, copyCh, blockSize, &fetched, &skipped)
+		p.fetchWorker(t.Context(), fetchCh, copyCh, nil, &extentReads{}, blockSize, &fetched, &skipped)
 	})
 	close(copyCh)
 
 	require.Zero(t, fetched.Load(), "a short read is not counted as fetched")
 	require.EqualValues(t, 2, skipped.Load(), "both blocks of the extent are skipped")
 	require.Empty(t, copyCh, "nothing is queued for copy on a short read")
+}
+
+// copyingSource lends no views, so every read is a ReadAt into the caller's
+// buffer; byte i of the source equals byte(i). ReadAt returns short bytes
+// fewer than asked, or err.
+type copyingSource struct {
+	fakeSlicer
+
+	short int
+	err   error
+}
+
+func (*copyingSource) SliceView(context.Context, int64, int64) ([]byte, bool) { return nil, false }
+
+func (s *copyingSource) ReadAt(_ context.Context, p []byte, off int64) (int, error) {
+	if s.err != nil {
+		return 0, s.err
+	}
+	p = p[:len(p)-s.short]
+	for i := range p {
+		p[i] = byte(off + int64(i))
+	}
+
+	return len(p), nil
+}
+
+// TestFetchWorkerReadsIntoReusedBuffer covers a read the source cannot lend as
+// a view. A full read stays in its buffer until the copy phase has released
+// every page of it; a short or failed read queues nothing and gives the buffer
+// back.
+func TestFetchWorkerReadsIntoReusedBuffer(t *testing.T) {
+	t.Parallel()
+
+	const (
+		blockSize = 4096
+		startIdx  = 5
+		blocks    = 3
+	)
+
+	for _, tc := range []struct {
+		name   string
+		source copyingSource
+		queued int
+	}{
+		{name: "full read", queued: blocks},
+		{name: "short read", source: copyingSource{short: 1}},
+		{name: "failed read", source: copyingSource{err: errors.New("read failed")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := &Prefetcher{logger: logger.NewNopLogger(), source: &tc.source}
+			fetchCh := make(chan extent, 1)
+			fetchCh <- extent{startIdx: startIdx, blocks: blocks}
+			close(fetchCh)
+			copyCh := make(chan prefetchData, blocks)
+			buffers := newBufferManager(t.Context(), logger.NewNopLogger(), 1, blocks*blockSize, true)
+			defer buffers.close(t.Context())
+
+			var fetched, skipped atomic.Uint64
+			var reads extentReads
+			p.fetchWorker(t.Context(), fetchCh, copyCh, buffers, &reads, blockSize, &fetched, &skipped)
+			close(copyCh)
+
+			assert.EqualValues(t, tc.queued, fetched.Load())
+			assert.EqualValues(t, blocks-tc.queued, skipped.Load())
+			assert.EqualValues(t, 1, reads.buffer.Load())
+			require.Len(t, copyCh, tc.queued)
+
+			// A take that cannot wait fails while the run's one buffer is lent.
+			noWait, cancel := context.WithCancel(t.Context())
+			cancel()
+			page := 0
+			for d := range copyCh {
+				_, err := buffers.take(noWait)
+				require.ErrorIs(t, err, context.Canceled, "the buffer came back while page %d still used it", page)
+				wantOffset := header.BlockOffset(int64(startIdx+page), blockSize)
+				assert.Equal(t, wantOffset, d.offset)
+				require.Len(t, d.data, blockSize)
+				assert.Equal(t, byte(wantOffset), d.data[0], "each page must carry its own block's bytes")
+				d.buffer.release(t.Context())
+				page++
+			}
+			returned, err := buffers.take(noWait)
+			require.NoError(t, err, "the buffer did not come back")
+			returned.release(t.Context())
+		})
+	}
 }

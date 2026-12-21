@@ -1016,6 +1016,11 @@ var (
 	// Copy uses uffd syscalls, so we limit parallelism to avoid overwhelming the system.
 	MemoryPrefetchMaxCopyWorkers = NewIntFlag("memory-prefetch-max-copy-workers", 8)
 
+	// MemoryPrefetchMaxBuffers is the number of buffers one prefetch run reuses
+	// for reads it has to copy. 0 or less means none: each copied read
+	// allocates its own buffer and no fetch worker waits for one.
+	MemoryPrefetchMaxBuffers = NewIntFlag("memory-prefetch-max-buffers", 0)
+
 	// MemoryPrefetchCoalesceMaxMB caps how many contiguous prefetch blocks are
 	// merged into a single source.Slice fetch (in MiB of extent size). 0
 	// disables coalescing: every block is fetched individually, matching

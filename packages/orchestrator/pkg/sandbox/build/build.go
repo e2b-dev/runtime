@@ -439,36 +439,28 @@ func (b *File) Slice(ctx context.Context, off, length int64) ([]byte, error) {
 	return fileRead{File: b}.slice(ctx, off, length)
 }
 
+var _ block.ViewSlicer = (*File)(nil)
+
+// SliceView returns [off, off+length) when one mapping holds it as a view,
+// and false when it has to be read with ReadAt.
+func (b *File) SliceView(ctx context.Context, off, length int64) ([]byte, bool) {
+	if b.NodeLocalDiffPending() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, block.NodeLocalReadTimeout)
+		defer cancel()
+	}
+
+	return fileRead{File: b}.sliceView(ctx, off, length)
+}
+
 func (b fileRead) slice(ctx context.Context, off, length int64) ([]byte, error) {
 	if b.NodeLocalDiffPending() {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, block.NodeLocalReadTimeout)
 		defer cancel()
 	}
-	if length > 0 {
-		h := b.Header()
-		m, err := h.GetShiftedMapping(ctx, off)
-		if err == nil && int64(m.Length) >= length {
-			if m.BuildId == uuid.Nil && length <= int64(len(header.EmptyHugePage)) {
-				storage.ReportSource(ctx, storage.SourceZero)
-
-				return header.EmptyHugePage[:length], nil
-			}
-			if m.BuildId != uuid.Nil {
-				ft := h.GetBuildFrameData(m.BuildId)
-				diff, derr := b.getBuild(ctx, m.BuildId)
-				if derr != nil {
-					logger.L().Warn(ctx, "failed to get build for slice fast path", zap.Error(derr))
-				} else {
-					slice, sErr := diff.Slice(ctx, int64(m.Offset), length, ft)
-					if sErr == nil {
-						return slice, nil
-					}
-					logger.L().Warn(ctx, "failed to slice build fast path", zap.Error(sErr))
-				}
-				// Errors fall through to ReadAt.
-			}
-		}
+	if view, ok := b.sliceView(ctx, off, length); ok {
+		return view, nil
 	}
 	out := make([]byte, length)
 	if _, err := b.readAt(ctx, out, off); err != nil {
@@ -476,6 +468,43 @@ func (b fileRead) slice(ctx context.Context, off, length int64) ([]byte, error) 
 	}
 
 	return out, nil
+}
+
+func (b fileRead) sliceView(ctx context.Context, off, length int64) ([]byte, bool) {
+	if length <= 0 {
+		return nil, false
+	}
+	h := b.Header()
+	m, err := h.GetShiftedMapping(ctx, off)
+	if err != nil || int64(m.Length) < length {
+		return nil, false
+	}
+	if m.BuildId == uuid.Nil {
+		if length > int64(len(header.EmptyHugePage)) {
+			return nil, false
+		}
+		storage.ReportSource(ctx, storage.SourceZero)
+
+		return header.EmptyHugePage[:length], true
+	}
+	diff, err := b.getBuild(ctx, m.BuildId)
+	if err != nil {
+		logger.L().Warn(ctx, "failed to get build for slice fast path", zap.Error(err))
+
+		return nil, false
+	}
+	// A copy is read into the caller's buffer instead.
+	if c, ok := diff.(block.CopyingSlicer); ok && c.SliceCopies() {
+		return nil, false
+	}
+	view, err := diff.Slice(ctx, int64(m.Offset), length, h.GetBuildFrameData(m.BuildId))
+	if err != nil {
+		logger.L().Warn(ctx, "failed to slice build fast path", zap.Error(err))
+
+		return nil, false
+	}
+
+	return view, true
 }
 
 // IsCached reports whether the range is fully resident locally; uuid.Nil
