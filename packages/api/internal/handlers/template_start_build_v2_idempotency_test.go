@@ -76,6 +76,7 @@ func (b *buildStartV2Builder) TemplateCreate(context.Context, *templatemanagergr
 	b.creates.Add(1)
 	b.mu.Lock()
 	entered, release, err := b.createEntered, b.createRelease, b.createErr
+	b.createEntered = nil
 	b.mu.Unlock()
 	if entered != nil {
 		close(entered)
@@ -437,6 +438,127 @@ func TestPostV2TemplateBuildStartRunsOnceForConcurrentDuplicates(t *testing.T) {
 	env.waitForPoll(t)
 }
 
+func (e *buildStartV2Env) startUntilDispatch(t *testing.T, build *api.TemplateRequestResponseV3) func() *httptest.ResponseRecorder {
+	t.Helper()
+	entered, release := e.builder.blockCreate()
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	started := make(chan *httptest.ResponseRecorder, 1)
+	go func() { started <- e.start(t, buildStartV2Request{path: buildStartV2Path(build), key: "first"}) }()
+	select {
+	case <-entered:
+	case response := <-started:
+		require.Failf(t, "build returned before dispatch", "%d %s", response.Code, response.Body.String())
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "builder never received the start request")
+	}
+
+	return func() *httptest.ResponseRecorder {
+		t.Helper()
+		unblock()
+
+		return <-started
+	}
+}
+
+func TestPostV2TemplateBuildStartSerializesCompetingRequests(t *testing.T) {
+	t.Parallel()
+	env := newBuildStartV2Env(t, true, infogrpc.ServiceInfoStatus_Healthy)
+	env.registerRunningBuild(t)
+	build := env.registerBuild(t)
+	finish := env.startUntilDispatch(t, build)
+	require.Equal(t, dbtypes.BuildStatusGroupInProgress, env.buildStatus(t, build))
+
+	// Competing starts and overlapping registrations do not block on the in-flight RPC.
+	second := env.start(t, buildStartV2Request{path: buildStartV2Path(build), key: "second", body: `{"fromImage":"ubuntu"}`})
+	requireBuildStartV2Error(t, second, http.StatusBadRequest, "build is not in waiting state", "false")
+
+	_, _, apiErr := env.store.registerTeamTemplate(t.Context(), env.team, teamTemplateRegistration{Name: "base"})
+	require.Nil(t, apiErr)
+
+	first := finish()
+	require.Equal(t, http.StatusAccepted, first.Code, first.Body.String())
+	env.requireCounts(t, 1, 1)
+	require.Equal(t, dbtypes.BuildStatusGroupInProgress, env.buildStatus(t, build))
+	env.waitForPoll(t)
+}
+
+func TestPostV2TemplateBuildStartSupersedingStartCancelsDispatchedPeer(t *testing.T) {
+	t.Parallel()
+	env := newBuildStartV2Env(t, true, infogrpc.ServiceInfoStatus_Healthy)
+	firstBuild := env.registerBuild(t)
+	finishFirst := env.startUntilDispatch(t, firstBuild)
+
+	secondBuild := env.registerBuild(t)
+	second := env.start(t, buildStartV2Request{path: buildStartV2Path(secondBuild), key: "second"})
+	require.Equal(t, http.StatusAccepted, second.Code, second.Body.String())
+
+	first := finishFirst()
+	requireBuildStartV2Error(t, first, http.StatusConflict, "no longer pending", "false")
+	require.Equal(t, dbtypes.BuildStatusGroupFailed, env.buildStatus(t, firstBuild))
+	require.Equal(t, dbtypes.BuildStatusGroupInProgress, env.buildStatus(t, secondBuild))
+	env.requireCounts(t, 2, 2)
+	env.waitForPoll(t)
+}
+
+func TestPostV2TemplateBuildStartConcurrentAdminCancel(t *testing.T) {
+	t.Parallel()
+	env := newBuildStartV2Env(t, true, infogrpc.ServiceInfoStatus_Healthy)
+	build := env.registerBuild(t)
+	finish := env.startUntilDispatch(t, build)
+
+	_, _, err := env.store.templateManager.CancelTeamBuilds(t.Context(), env.team.ID, templatemanager.CancelledByAdminReason)
+	require.NoError(t, err)
+
+	first := finish()
+	requireBuildStartV2Error(t, first, http.StatusConflict, "no longer pending", "false")
+	require.Equal(t, dbtypes.BuildStatusGroupFailed, env.buildStatus(t, build))
+	env.requireCounts(t, 1, 2)
+}
+
+func TestCancelConcurrentBuildsLeavesReadyPeerArtifactsIntact(t *testing.T) {
+	t.Parallel()
+	env := newBuildStartV2Env(t, true, infogrpc.ServiceInfoStatus_Healthy)
+	peer := env.registerBuild(t)
+	peerID := uuid.MustParse(peer.BuildID)
+	require.NoError(t, env.db.SqlcClient.TestsRawSQL(t.Context(),
+		`UPDATE public.env_builds SET status_group = 'ready', cluster_node_id = $2 WHERE id = $1`, peerID, buildStartV2Node))
+	build := env.registerBuild(t)
+
+	err := env.store.cancelConcurrentBuilds(t.Context(), build.TemplateID, uuid.MustParse(build.BuildID), consts.LocalClusterID, []queries.EnvBuild{{
+		ID:            peerID,
+		StatusGroup:   dbtypes.BuildStatusGroupInProgress,
+		ClusterNodeID: new(buildStartV2Node),
+	}})
+	require.NoError(t, err)
+	env.requireCounts(t, 0, 0)
+	require.Equal(t, dbtypes.BuildStatusGroupReady, env.buildStatus(t, peer))
+}
+
+func TestCancelConcurrentBuildsStopsAllRecordedPeersOnError(t *testing.T) {
+	t.Parallel()
+	env := newBuildStartV2Env(t, true, infogrpc.ServiceInfoStatus_Healthy)
+	firstPeer := env.registerBuild(t)
+	firstPeerID := uuid.MustParse(firstPeer.BuildID)
+	secondPeer := env.registerBuild(t)
+	secondPeerID := uuid.MustParse(secondPeer.BuildID)
+	for _, id := range []uuid.UUID{firstPeerID, secondPeerID} {
+		require.NoError(t, env.db.SqlcClient.TestsRawSQL(t.Context(),
+			`UPDATE public.env_builds SET status_group = 'in_progress', cluster_node_id = $2 WHERE id = $1`, id, buildStartV2Node))
+	}
+	build := env.registerBuild(t)
+
+	env.builder.failDelete(status.Error(codes.Unavailable, "builder unavailable"))
+	err := env.store.cancelConcurrentBuilds(t.Context(), build.TemplateID, uuid.MustParse(build.BuildID), consts.LocalClusterID, []queries.EnvBuild{
+		{ID: firstPeerID, StatusGroup: dbtypes.BuildStatusGroupInProgress, ClusterNodeID: new(buildStartV2Node)},
+		{ID: secondPeerID, StatusGroup: dbtypes.BuildStatusGroupInProgress, ClusterNodeID: new(buildStartV2Node)},
+	})
+	require.Error(t, err)
+	env.requireCounts(t, 0, 2)
+	require.Equal(t, dbtypes.BuildStatusGroupFailed, env.buildStatus(t, firstPeer))
+	require.Equal(t, dbtypes.BuildStatusGroupFailed, env.buildStatus(t, secondPeer))
+}
+
 func TestPostV2TemplateBuildStartRetriesOnlyFailuresWithoutSideEffects(t *testing.T) {
 	t.Parallel()
 
@@ -500,21 +622,23 @@ func TestPostV2TemplateBuildStartRetriesOnlyFailuresWithoutSideEffects(t *testin
 		env.waitForPoll(t)
 	})
 
-	t.Run("no builder after a cancellation", func(t *testing.T) {
+	t.Run("no builder leaves running peer intact and retries", func(t *testing.T) {
 		t.Parallel()
 		env := newBuildStartV2Env(t, true, infogrpc.ServiceInfoStatus_Draining)
 		env.registerRunningBuild(t)
 		build := env.registerBuild(t)
-		request := buildStartV2Request{path: buildStartV2Path(build), key: "replay-capacity"}
+		request := buildStartV2Request{path: buildStartV2Path(build), key: "retry-capacity-with-peer"}
 
-		failed := env.start(t, request)
-		requireBuildStartV2Error(t, failed, http.StatusServiceUnavailable, "Error when getting available build client", "false")
-		env.requireCounts(t, 0, 1)
+		requireBuildStartV2Error(t, env.start(t, request), http.StatusServiceUnavailable, "Error when getting available build client", "true")
+		env.requireCounts(t, 0, 0)
+		require.Equal(t, dbtypes.BuildStatusGroupPending, env.buildStatus(t, build))
 
 		env.useBuilder(t, infogrpc.ServiceInfoStatus_Healthy)
-		requireBuildStartV2Replay(t, failed, env.start(t, request))
-		env.requireCounts(t, 0, 1)
-		require.Equal(t, dbtypes.BuildStatusGroupPending, env.buildStatus(t, build))
+		started := env.start(t, request)
+		require.Equal(t, http.StatusAccepted, started.Code, started.Body.String())
+		requireBuildStartV2Replay(t, started, env.start(t, request))
+		env.requireCounts(t, 1, 1)
+		env.waitForPoll(t)
 	})
 
 	t.Run("failed cancellation", func(t *testing.T) {
@@ -530,14 +654,30 @@ func TestPostV2TemplateBuildStartRetriesOnlyFailuresWithoutSideEffects(t *testin
 		env.builder.failDelete(nil)
 		requireBuildStartV2Replay(t, failed, env.start(t, request))
 		env.requireCounts(t, 0, 1)
+		require.Equal(t, dbtypes.BuildStatusGroupFailed, env.buildStatus(t, build))
 	})
 
-	t.Run("unavailable dispatch", func(t *testing.T) {
+	t.Run("unavailable dispatch leaves build in progress for polling", func(t *testing.T) {
 		t.Parallel()
 		env := newBuildStartV2Env(t, true, infogrpc.ServiceInfoStatus_Healthy)
 		build := env.registerBuild(t)
 		request := buildStartV2Request{path: buildStartV2Path(build), key: "replay-dispatch"}
 		env.builder.failCreate(status.Error(codes.Unavailable, "builder unavailable"))
+
+		failed := env.start(t, request)
+		requireBuildStartV2Error(t, failed, http.StatusInternalServerError, "Error when starting template build", "false")
+		env.builder.failCreate(nil)
+		requireBuildStartV2Replay(t, failed, env.start(t, request))
+		env.requireCounts(t, 1, 0)
+		require.Equal(t, dbtypes.BuildStatusGroupInProgress, env.buildStatus(t, build))
+	})
+
+	t.Run("rejected dispatch marks build failed", func(t *testing.T) {
+		t.Parallel()
+		env := newBuildStartV2Env(t, true, infogrpc.ServiceInfoStatus_Healthy)
+		build := env.registerBuild(t)
+		request := buildStartV2Request{path: buildStartV2Path(build), key: "replay-rejected"}
+		env.builder.failCreate(status.Error(codes.InvalidArgument, "invalid template config"))
 
 		failed := env.start(t, request)
 		requireBuildStartV2Error(t, failed, http.StatusInternalServerError, "Error when starting template build", "false")
@@ -593,20 +733,4 @@ func TestPostV2TemplateBuildStartWithoutIdempotencyRunsEveryRequest(t *testing.T
 			env.waitForPoll(t)
 		})
 	}
-}
-
-func TestCheckAndCancelConcurrentBuildsFencesPeerBeforeDelete(t *testing.T) {
-	t.Parallel()
-	env := newBuildStartV2Env(t, true, infogrpc.ServiceInfoStatus_Healthy)
-	running := env.registerBuild(t)
-	runningID := uuid.MustParse(running.BuildID)
-	require.NoError(t, env.db.SqlcClient.TestsRawSQL(t.Context(),
-		`UPDATE public.env_builds SET status_group = 'in_progress', cluster_node_id = $2 WHERE id = $1`, runningID, buildStartV2Node))
-	next := env.registerBuild(t)
-
-	cancelled, err := env.store.CheckAndCancelConcurrentBuilds(t.Context(), next.TemplateID, uuid.MustParse(next.BuildID), consts.LocalClusterID)
-	require.NoError(t, err)
-	require.True(t, cancelled)
-	require.Equal(t, dbtypes.BuildStatusGroupFailed, env.buildStatus(t, running))
-	env.requireCounts(t, 0, 1)
 }

@@ -1654,6 +1654,18 @@ sequenceDiagram
     API->>API: mark build ready in Postgres
 ```
 
+The API picks a builder, then atomically transitions the pending build to `in_progress` with its
+assigned node and lists overlapping peers in one short database transaction before calling any
+builder RPC. Competing starts return 409 immediately (mapped to `AlreadyExists` on internal gRPC
+when another start already moved the build to `in_progress` or `ready`). Before sending
+`TemplateCreate`, each running peer is fenced to `failed` before its node-side delete so a peer
+that just finished `ready` keeps its artifacts, and each recorded delete runs on a detached
+timeout. `TemplateCreate` runs on a bounded detached timeout; if another writer ended the build
+while `TemplateCreate` was in flight, the API deletes it on the builder and returns 409. Pollers
+treat builder status errors as transient for 2 minutes after `updated_at` so periodic sync does not
+fail a build whose `TemplateCreate` RPC is still in flight, and naturally reconciles interrupted or
+ambiguous dispatches.
+
 Every API instance polls every build in progress: the instance that started a build polls it at
 once, and a periodic sync picks up the others. An instance that is shutting down stops its
 pollers, and waits for them, before it closes its builder connections and database clients, so a

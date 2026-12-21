@@ -3,7 +3,10 @@ package handlers
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/google/uuid"
@@ -23,6 +26,7 @@ import (
 	infogrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	templatemanagergrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
 	redisutils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
+	"github.com/e2b-dev/infra/packages/shared/pkg/templates"
 )
 
 const (
@@ -275,6 +279,9 @@ func TestManagedImageBuildChecksFreshDBClusterAndFailureHandling(t *testing.T) {
 			RequireLocal: true,
 		})
 		require.Nil(t, apiErr)
+		firstID := uuid.MustParse(first.BuildID)
+		pending, apiErr := env.store.getTeamTemplateBuild(t.Context(), team.ID, first.TemplateID, firstID)
+		require.Nil(t, apiErr)
 
 		second, _, apiErr := env.store.registerTeamTemplate(t.Context(), team, teamTemplateRegistration{
 			Name:         "test-base",
@@ -288,19 +295,67 @@ func TestManagedImageBuildChecksFreshDBClusterAndFailureHandling(t *testing.T) {
 			uuid.MustParse(second.BuildID)))
 
 		source := templatemanager.ManagedImageSource{Name: "test-disk", Revision: uuid.New()}
-		apiErr = env.store.startRegisteredManagedBuild(t.Context(), team, first.TemplateID, uuid.MustParse(first.BuildID), source)
+		apiErr = env.store.startRegisteredManagedBuild(t.Context(), team, first.TemplateID, firstID, source)
 		require.NotNil(t, apiErr)
 		assert.Equal(t, http.StatusConflict, apiErr.Code)
 		assert.Equal(t, apierrors.NoRetry, apiErr.Retryable)
+
+		// The registration can also commit after the first request has loaded its build.
+		_, apiErr = env.store.startTemplateBuild(t.Context(), team, first.TemplateID, pending.ActiveEnv.ClusterID, pending.EnvBuild, source, templates.TemplateV2LatestVersion)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusConflict, apiErr.Code)
 		assert.Empty(t, client.deleteRequests())
 		assert.Empty(t, client.createRequests())
+		assert.Equal(t, dbtypes.BuildStatusGroupFailed, testutils.GetBuildStatusGroup(t, t.Context(), env.db, firstID))
+	})
 
-		row, err := env.db.SqlcClient.GetTemplateBuildWithTemplate(t.Context(), queries.GetTemplateBuildWithTemplateParams{
-			TemplateID: first.TemplateID,
-			BuildID:    uuid.MustParse(first.BuildID),
-		})
-		require.NoError(t, err)
-		assert.Equal(t, dbtypes.BuildStatusGroupFailed, row.EnvBuild.StatusGroup)
+	t.Run("polls an accepted build after the caller disconnects", func(t *testing.T) {
+		t.Parallel()
+
+		env, client := newManagedImageBuildEnv(t, 0, infogrpc.ServiceInfoStatus_Healthy)
+		env.store.ManagedImageSources = []string{"test-disk"}
+		owner, _ := env.apiKeyTeam(t, "")
+		statusGate := make(chan struct{})
+		releaseStatus := func() {
+			select {
+			case <-statusGate:
+			default:
+				close(statusGate)
+			}
+		}
+		t.Cleanup(releaseStatus)
+		client.statusGate = statusGate
+
+		reqCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var rpcCtxErr error
+		client.onCreate = func(ctx context.Context, _ *templatemanagergrpc.TemplateCreateRequest) error {
+			cancel()
+			rpcCtxErr = ctx.Err()
+
+			return nil
+		}
+
+		body := `{"name":"test-base","managedImage":"` + managedImage + `"}`
+		req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, adminTemplatesBuildsPath, strings.NewReader(body))
+		req.Header = v3TemplatesHeader("disconnected", "X-Admin-Token", v3TemplatesAdminToken, "X-Team-ID", owner.String(), "Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		env.router.ServeHTTP(w, req)
+		build := decodeV3TemplateBuild(t, w)
+		require.NoError(t, rpcCtxErr)
+		id := uuid.MustParse(build.BuildID)
+		require.Equal(t, dbtypes.BuildStatusGroupInProgress, testutils.GetBuildStatusGroup(t, t.Context(), env.db, id))
+		requireV3TemplatesReplay(t, w, env.post(t, adminTemplatesBuildsPath, body, req.Header))
+		require.Len(t, client.createRequests(), 1)
+		releaseStatus()
+
+		require.Eventually(t, func() bool {
+			row, err := env.db.SqlcClient.GetTemplateBuildWithTemplate(t.Context(), queries.GetTemplateBuildWithTemplateParams{
+				TemplateID: build.TemplateID, BuildID: id,
+			})
+
+			return err == nil && row.EnvBuild.Reason.Message == "test builder"
+		}, 5*time.Second, 20*time.Millisecond)
 	})
 
 	t.Run("does not mark a build failed after builder dispatch returns a cancelled context", func(t *testing.T) {
@@ -336,7 +391,13 @@ func TestManagedImageBuildChecksFreshDBClusterAndFailureHandling(t *testing.T) {
 			BuildID:    uuid.MustParse(registered.BuildID),
 		})
 		require.NoError(t, err)
-		assert.Equal(t, dbtypes.BuildStatusGroupPending, row.EnvBuild.StatusGroup)
+		assert.Equal(t, dbtypes.BuildStatusGroupInProgress, row.EnvBuild.StatusGroup)
+		assert.NotNil(t, row.EnvBuild.ClusterNodeID)
+
+		apiErr = env.store.startRegisteredManagedBuild(t.Context(), team, registered.TemplateID, uuid.MustParse(registered.BuildID), source)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusConflict, apiErr.Code)
+		require.Len(t, client.createRequests(), 1)
 	})
 
 	t.Run("marks a build failed when request context cancels before reload or before builder RPC", func(t *testing.T) {

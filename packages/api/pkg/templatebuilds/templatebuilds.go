@@ -48,6 +48,10 @@ var ErrTemplateNotFound = errors.New("template not found")
 // ErrBuildNotFound marks a build that is not a build of the template.
 var ErrBuildNotFound = errors.New("template build not found")
 
+// ErrBuildAlreadyStarted distinguishes a lost start claim on an in-progress or
+// ready build from a superseded or cancelled build.
+var ErrBuildAlreadyStarted = errors.New("template build already started")
+
 type RequestBuildRequest struct {
 	// Key is the team's idempotency key, with the format of the REST
 	// Idempotency-Key header and at most 240 characters: a retry with the

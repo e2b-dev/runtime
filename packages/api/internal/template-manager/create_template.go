@@ -4,15 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/Masterminds/semver/v3"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
-	"github.com/e2b-dev/infra/packages/api/internal/clusters"
-	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fcversion"
 	templatemanagergrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
@@ -91,46 +93,12 @@ type CreateTemplateInput struct {
 	MaxVCpuCount       *int64
 	MaxMemoryMB        *int64
 	Source             BuildSource
-	ClusterID          uuid.UUID
-	NodeID             string
 	Version            string
 }
 
-func (tm *TemplateManager) CreateTemplate(ctx context.Context, input CreateTemplateInput) (_ bool, e error) {
-	ctx, span := tracer.Start(ctx, "create-template",
-		trace.WithAttributes(
-			telemetry.WithTemplateID(input.TemplateID),
-		),
-	)
-	defer span.End()
-
-	defer func() {
-		if e == nil {
-			return
-		}
-
-		// Report build failure status on any error while creating the template
-		telemetry.ReportCriticalError(ctx, "build failed", e, telemetry.WithTemplateID(input.TemplateID))
-		err := tm.SetStatus(
-			ctx,
-			input.BuildID,
-			types.BuildStatusGroupFailed,
-			&templatemanagergrpc.TemplateBuildStatusReason{
-				Message: fmt.Sprintf("error when building env: %s", e),
-			},
-		)
-		if err != nil {
-			e = errors.Join(e, fmt.Errorf("failed to set build status to failed: %w", err))
-		}
-	}()
-
+func (tm *TemplateManager) PrepareTemplate(ctx context.Context, input CreateTemplateInput) (*templatemanagergrpc.TemplateCreateRequest, error) {
 	if _, err := fcversion.New(input.FirecrackerVersion); err != nil {
-		return false, fmt.Errorf("failed to get features for firecracker version '%s': %w", input.FirecrackerVersion, err)
-	}
-
-	client, err := tm.buildDispatchClient(ctx, input.ClusterID, input.NodeID, clusters.TemplateBuilderMinVersion(input.MaxVCpuCount, input.MaxMemoryMB))
-	if err != nil {
-		return false, fmt.Errorf("failed to get builder: %w", err)
+		return nil, fmt.Errorf("failed to get features for firecracker version '%s': %w", input.FirecrackerVersion, err)
 	}
 
 	// TODO(ENG-3852): Remove later. KernelVersion, FirecrackerVersion and HugePages are
@@ -152,73 +120,90 @@ func (tm *TemplateManager) CreateTemplate(ctx context.Context, input CreateTempl
 		MaxMemoryMB:        sharedutils.CastPtr(input.MaxMemoryMB, func(v int64) int32 { return int32(v) }),
 	}
 
-	err = applyBuildSource(ctx, tm, input.TeamID, input.TeamSlug, template, input.Source)
-	if err != nil {
-		// If the error is related to fromTemplate, set the build status to failed with the appropriate message
-		// This is to unify the error handling with fromImage errors
-		if _, ok := errors.AsType[*FromTemplateError](err); !ok {
-			return false, fmt.Errorf("failed to set template source: %w", err)
-		}
-
-		err = tm.SetStatus(
-			ctx,
-			input.BuildID,
-			types.BuildStatusGroupFailed,
-			&templatemanagergrpc.TemplateBuildStatusReason{
-				Message: err.Error(),
-				Step:    new("base"),
-			},
-		)
-		if err != nil {
-			return false, fmt.Errorf("failed to set build status: %w", err)
-		}
-
-		return false, nil
+	if err := applyBuildSource(ctx, tm, input.TeamID, input.TeamSlug, template, input.Source); err != nil {
+		return nil, fmt.Errorf("failed to set template source: %w", err)
 	}
 
-	_, err = client.Template.TemplateCreate(
-		ctx, &templatemanagergrpc.TemplateCreateRequest{
-			Template:   template,
-			CacheScope: new(input.TeamID.String()),
-			Version:    &input.Version,
-		},
-	)
+	return &templatemanagergrpc.TemplateCreateRequest{
+		Template:   template,
+		CacheScope: new(input.TeamID.String()),
+		Version:    &input.Version,
+	}, nil
+}
 
-	err = utils.UnwrapGRPCError(err)
+// DispatchOutcome classifies the result of a TemplateCreate dispatch before
+// gRPC status codes are unwrapped into display strings.
+type DispatchOutcome int
+
+const (
+	DispatchNotAttempted DispatchOutcome = iota
+	DispatchAccepted
+	DispatchRejected
+	DispatchAmbiguous
+)
+
+const templateCreateTimeout = 15 * time.Second
+
+func (tm *TemplateManager) CreateTemplate(ctx context.Context, clusterID uuid.UUID, nodeID string, minVersion *semver.Version, req *templatemanagergrpc.TemplateCreateRequest) (DispatchOutcome, error) {
+	templateID := req.GetTemplate().GetTemplateID()
+	ctx, span := tracer.Start(ctx, "create-template", trace.WithAttributes(telemetry.WithTemplateID(templateID)))
+	defer span.End()
+
+	client, err := tm.buildDispatchClient(ctx, clusterID, nodeID, minVersion)
 	if err != nil {
-		return true, fmt.Errorf("failed to create template '%s': %w", input.TemplateID, err)
+		return DispatchNotAttempted, fmt.Errorf("failed to get builder: %w", err)
+	}
+
+	// Detach from caller cancellation once the build is claimed so a client
+	// disconnect mid-RPC does not turn an accepted dispatch into an unknown outcome.
+	rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), templateCreateTimeout)
+	defer cancel()
+
+	if _, err := client.Template.TemplateCreate(rpcCtx, req); err != nil {
+		outcome := DispatchRejected
+		if isAmbiguousDispatchError(rpcCtx, err) {
+			outcome = DispatchAmbiguous
+		}
+
+		return outcome, fmt.Errorf("failed to create template '%s': %w", templateID, utils.UnwrapGRPCError(err))
 	}
 	telemetry.ReportEvent(ctx, "Template build started")
 
-	// status building must be set after build is triggered because then
-	// it's possible build status job will be triggered before build cache on template manager is created and build will fail
-	err = tm.SetStatus(
-		ctx,
-		input.BuildID,
-		types.BuildStatusGroupInProgress,
-		nil,
-	)
-	if err != nil {
-		return true, fmt.Errorf("failed to set build status to building: %w", err)
-	}
-	telemetry.ReportEvent(ctx, "created new environment", telemetry.WithTemplateID(input.TemplateID))
+	return DispatchAccepted, nil
+}
 
-	// Do not wait for global build sync trigger it immediately
+func isAmbiguousDispatchError(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+
+	st, ok := grpcstatus.FromError(err)
+	if !ok {
+		return true
+	}
+
+	switch st.Code() {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.Aborted:
+		return true
+	default:
+		return false
+	}
+}
+
+func (tm *TemplateManager) StartBuildStatusSync(ctx context.Context, buildID uuid.UUID, templateID string, clusterID uuid.UUID, nodeID string) {
 	go func(ctx context.Context) {
 		ctx, span := tracer.Start(ctx, "template-background-build-env")
 		defer span.End()
 
-		l := logger.L().With(logger.WithBuildID(input.BuildID.String()), logger.WithTemplateID(input.TemplateID))
+		l := logger.L().With(logger.WithBuildID(buildID.String()), logger.WithTemplateID(templateID))
 
-		err := tm.BuildStatusSync(ctx, input.BuildID, input.TemplateID, input.ClusterID, &input.NodeID)
+		err := tm.BuildStatusSync(ctx, buildID, templateID, clusterID, &nodeID)
 		if err != nil {
 			l.Error(ctx, "error syncing build status", zap.Error(err))
 		}
 
 		telemetry.ReportEvent(ctx, "build status sync completed")
 	}(context.WithoutCancel(ctx))
-
-	return true, nil
 }
 
 func applyStandardRecipe(

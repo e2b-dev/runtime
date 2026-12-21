@@ -40,11 +40,12 @@ const buildFilesHash = "0123456789abcdef0123456789abcdef0123456789abcdef01234567
 type buildServiceClient struct {
 	templatemanagergrpc.TemplateServiceClient
 
-	mu       sync.Mutex
-	creates  []*templatemanagergrpc.TemplateCreateRequest
-	deletes  []*templatemanagergrpc.TemplateBuildDeleteRequest
-	uploads  []*templatemanagergrpc.InitLayerFileUploadRequest
-	onCreate func(context.Context, *templatemanagergrpc.TemplateCreateRequest) error
+	mu         sync.Mutex
+	creates    []*templatemanagergrpc.TemplateCreateRequest
+	deletes    []*templatemanagergrpc.TemplateBuildDeleteRequest
+	uploads    []*templatemanagergrpc.InitLayerFileUploadRequest
+	onCreate   func(context.Context, *templatemanagergrpc.TemplateCreateRequest) error
+	statusGate <-chan struct{}
 }
 
 func (c *buildServiceClient) TemplateCreate(ctx context.Context, in *templatemanagergrpc.TemplateCreateRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
@@ -69,7 +70,18 @@ func (c *buildServiceClient) TemplateBuildDelete(_ context.Context, in *template
 	return &emptypb.Empty{}, nil
 }
 
-func (c *buildServiceClient) TemplateBuildStatus(context.Context, *templatemanagergrpc.TemplateStatusRequest, ...grpc.CallOption) (*templatemanagergrpc.TemplateBuildStatusResponse, error) {
+func (c *buildServiceClient) TemplateBuildStatus(ctx context.Context, _ *templatemanagergrpc.TemplateStatusRequest, _ ...grpc.CallOption) (*templatemanagergrpc.TemplateBuildStatusResponse, error) {
+	c.mu.Lock()
+	gate := c.statusGate
+	c.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
 	return &templatemanagergrpc.TemplateBuildStatusResponse{
 		Status: templatemanagergrpc.TemplateBuildState_Failed,
 		Reason: &templatemanagergrpc.TemplateBuildStatusReason{Message: "test builder"},
@@ -427,6 +439,63 @@ func TestTemplateBuildsStartBuild(t *testing.T) {
 		require.NotNil(t, tmpl.GetFromTemplate())
 		assert.Equal(t, fromTemplate, tmpl.GetFromTemplate().GetAlias())
 		assert.Equal(t, baseBuildID.String(), tmpl.GetFromTemplate().GetBuildID())
+	})
+
+	t.Run("a missing parent fails the base step without dispatch", func(t *testing.T) {
+		t.Parallel()
+
+		f := newBuildServiceFixture(t)
+		build := f.requestBuild(t, f.teamID, "")
+		err := f.service.StartBuild(t.Context(), f.teamID, build.TemplateID, build.BuildID, templatebuilds.StartBuildRequest{FromTemplate: "missing-parent"})
+		require.NoError(t, err)
+		status, err := f.service.GetBuildStatus(t.Context(), f.teamID, build.TemplateID, build.BuildID)
+		require.NoError(t, err)
+		require.Equal(t, templatebuilds.StatusError, status.Status)
+		require.NotNil(t, status.Reason)
+		assert.Equal(t, "base", status.Reason.Step)
+		assert.Empty(t, f.client.createRequests())
+	})
+
+	t.Run("a lost claim wraps ErrBuildAlreadyStarted while superseded does not", func(t *testing.T) {
+		t.Parallel()
+
+		f := newBuildServiceFixture(t)
+		ctx := t.Context()
+		team := templateClusterTeam(t, f.db, nil)
+		team.ID = f.teamID
+
+		// Caller loaded the row while pending, then another start claimed it first.
+		claimed := f.requestBuild(t, f.teamID, "")
+		pendingRow, apiErr := f.api.getTeamTemplateBuild(ctx, f.teamID, claimed.TemplateID, claimed.BuildID)
+		require.Nil(t, apiErr)
+		rows, err := f.db.SqlcClient.ClaimPendingTemplateBuild(ctx, queries.ClaimPendingTemplateBuildParams{
+			BuildUuid:     claimed.BuildID,
+			ClusterNodeID: new("builder-node"),
+		})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, rows)
+
+		_, apiErr = f.api.startTemplateBuild(ctx, team, claimed.TemplateID, pendingRow.ActiveEnv.ClusterID, pendingRow.EnvBuild, templatemanager.OCIImageSource{Image: "alpine"}, "v2.0.0")
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusConflict, apiErr.Code)
+		require.ErrorIs(t, apiErr.Err, templatebuilds.ErrBuildAlreadyStarted)
+
+		err = f.service.StartBuild(ctx, f.teamID, claimed.TemplateID, claimed.BuildID, templatebuilds.StartBuildRequest{FromImage: "alpine"})
+		requireServiceRefusal(t, err, http.StatusBadRequest, templatebuilds.ErrBuildAlreadyStarted)
+
+		superseded := f.requestBuild(t, f.teamID, "")
+		staleRow, apiErr := f.api.getTeamTemplateBuild(ctx, f.teamID, superseded.TemplateID, superseded.BuildID)
+		require.Nil(t, apiErr)
+		f.requestBuild(t, f.teamID, superseded.TemplateID)
+
+		_, apiErr = f.api.startTemplateBuild(ctx, team, superseded.TemplateID, staleRow.ActiveEnv.ClusterID, staleRow.EnvBuild, templatemanager.OCIImageSource{Image: "alpine"}, "v2.0.0")
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusConflict, apiErr.Code)
+		require.NotErrorIs(t, apiErr.Err, templatebuilds.ErrBuildAlreadyStarted)
+
+		err = f.service.StartBuild(ctx, f.teamID, superseded.TemplateID, superseded.BuildID, templatebuilds.StartBuildRequest{FromImage: "alpine"})
+		requireServiceRefusal(t, err, http.StatusBadRequest, nil)
+		require.NotErrorIs(t, err, templatebuilds.ErrBuildAlreadyStarted)
 	})
 
 	t.Run("refusals reach no builder", func(t *testing.T) {

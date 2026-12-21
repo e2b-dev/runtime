@@ -77,6 +77,15 @@ func TestBuildWritersSetStatusGroupThemselves(t *testing.T) {
 	finishBuild(t, ctx, db, finished)
 	writes = append(writes, write{"FinishTemplateBuild", finished, types.BuildStatusGroupReady})
 
+	claimed := createBuild(t)
+	rows, err := db.SqlcClient.ClaimPendingTemplateBuild(ctx, queries.ClaimPendingTemplateBuildParams{
+		BuildUuid:     claimed,
+		ClusterNodeID: new("node-1"),
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, rows)
+	writes = append(writes, write{"ClaimPendingTemplateBuild", claimed, types.BuildStatusGroupInProgress})
+
 	invalidated := createBuild(t)
 	testutils.CreateTestBuildAssignment(t, ctx, db, templateID, invalidated, "unstarted")
 	require.NoError(t, db.SqlcClient.InvalidateUnstartedTemplateBuilds(ctx, queries.InvalidateUnstartedTemplateBuildsParams{

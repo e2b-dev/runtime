@@ -1,6 +1,7 @@
--- name: UpdateTemplateBuild :exec
+-- name: ClaimPendingTemplateBuild :execrows
 UPDATE "public"."env_builds"
 SET
+    status_group = 'in_progress',
     start_cmd = @start_cmd,
     ready_cmd = @ready_cmd,
     dockerfile = @dockerfile,
@@ -12,4 +13,5 @@ SET
     cpu_flags = @cpu_flags,
     updated_at = NOW()
 WHERE
-    id = @build_uuid;
+    id = @build_uuid
+    AND status_group = 'pending';

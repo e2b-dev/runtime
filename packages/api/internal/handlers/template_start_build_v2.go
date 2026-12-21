@@ -15,6 +15,7 @@ import (
 	"github.com/posthog/posthog-go"
 	"go.opentelemetry.io/otel/attribute"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
@@ -23,11 +24,13 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	templatemanager "github.com/e2b-dev/infra/packages/api/internal/template-manager"
+	"github.com/e2b-dev/infra/packages/api/pkg/templatebuilds"
 	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/ginutils"
+	templatemanagergrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -60,27 +63,115 @@ func dockerfileStoreFor(source templatemanager.BuildSource) (dockerfileStore, *s
 	}
 }
 
-// CheckAndCancelConcurrentBuilds checks for concurrent builds and cancels them if found.
-// It reports whether it requested a cancellation, which may have taken effect even when it returns an error.
-func (a *APIStore) CheckAndCancelConcurrentBuilds(ctx context.Context, templateID api.TemplateID, buildID uuid.UUID, teamClusterID uuid.UUID) (bool, error) {
-	concurrentBuilds, err := a.sqlcDB.GetConcurrentTemplateBuilds(ctx, queries.GetConcurrentTemplateBuildsParams{
-		TemplateID:     templateID,
-		CurrentBuildID: buildID,
-	})
+// claimAndLoadConcurrentBuilds atomically transitions a pending build to
+// in_progress with its assigned builder node and lists overlapping peers in the
+// same short transaction.
+func (a *APIStore) claimAndLoadConcurrentBuilds(ctx context.Context, templateID api.TemplateID, params queries.ClaimPendingTemplateBuildParams) ([]queries.EnvBuild, *api.APIError) {
+	db, tx, err := a.sqlcDB.WithTx(ctx)
 	if err != nil {
-		telemetry.ReportErrorByCode(ctx, http.StatusInternalServerError, "Error when getting running builds", err, telemetry.WithTemplateID(templateID), telemetry.WithBuildID(buildID.String()))
+		return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error starting build transaction", Err: err, Retryable: apierrors.CanRetry}
+	}
+	defer func() {
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = tx.Rollback(rollbackCtx)
+	}()
 
-		return false, fmt.Errorf("error when getting running builds: %w", err)
+	claimed, err := db.ClaimPendingTemplateBuild(ctx, params)
+	if err != nil {
+		telemetry.ReportCriticalError(ctx, "error when updating build", err)
+
+		return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when updating build: %s", err), Err: err, Retryable: apierrors.NoRetry}
+	}
+	if claimed == 0 {
+		// Release the transaction connection before buildStartConflict acquires one from the same pool.
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = tx.Rollback(rollbackCtx)
+		cancel()
+
+		return nil, a.buildStartConflict(ctx, templateID, params.BuildUuid)
 	}
 
-	cancelRequested := false
+	concurrentBuilds, err := db.GetConcurrentTemplateBuilds(ctx, queries.GetConcurrentTemplateBuildsParams{
+		TemplateID:     templateID,
+		CurrentBuildID: params.BuildUuid,
+	})
+	if err != nil {
+		telemetry.ReportErrorByCode(ctx, http.StatusInternalServerError, "Error when getting running builds", err, telemetry.WithTemplateID(templateID), telemetry.WithBuildID(params.BuildUuid.String()))
+
+		return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error during template build request", Err: err, Retryable: apierrors.CanRetry}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		telemetry.ReportCriticalError(ctx, "error committing template build claim", err)
+
+		return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when updating build: %s", err), Err: err, Retryable: apierrors.NoRetry}
+	}
+
+	invalidateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	a.templateBuildsCache.Invalidate(invalidateCtx, params.BuildUuid)
+
+	return concurrentBuilds, nil
+}
+
+// buildStartConflict classifies a lost claim: a build already in_progress or
+// ready wraps ErrBuildAlreadyStarted so gRPC callers distinguish it from a
+// superseded or cancelled build.
+func (a *APIStore) buildStartConflict(ctx context.Context, templateID string, buildUUID uuid.UUID) *api.APIError {
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	row, err := a.sqlcDB.GetTemplateBuildWithTemplate(readCtx, queries.GetTemplateBuildWithTemplateParams{
+		TemplateID: templateID,
+		BuildID:    buildUUID,
+	})
+	if err != nil && !dberrors.IsNotFoundError(err) {
+		telemetry.ReportCriticalError(readCtx, "error checking template build state", err, telemetry.WithBuildID(buildUUID.String()))
+
+		return &api.APIError{
+			Code:      http.StatusInternalServerError,
+			ClientMsg: "Error checking template build state",
+			Err:       err,
+			Retryable: apierrors.CanRetry,
+		}
+	}
+	if err == nil && (row.EnvBuild.StatusGroup == types.BuildStatusGroupInProgress || row.EnvBuild.StatusGroup == types.BuildStatusGroupReady) {
+		return &api.APIError{
+			Code:      http.StatusConflict,
+			ClientMsg: "Build is no longer pending",
+			Err:       fmt.Errorf("%w: build %s is %s", templatebuilds.ErrBuildAlreadyStarted, buildUUID, row.EnvBuild.StatusGroup),
+			Retryable: apierrors.NoRetry,
+		}
+	}
+
+	return &api.APIError{
+		Code:      http.StatusConflict,
+		ClientMsg: "Build is no longer pending",
+		Err:       fmt.Errorf("build %s is no longer pending", buildUUID),
+		Retryable: apierrors.NoRetry,
+	}
+}
+
+// cancelConcurrentBuilds fails each running peer before deleting it on its node
+// so a peer that finished ready keeps its artifacts, and bounds total cleanup
+// below dispatchGracePeriod using detached timeouts once this build is claimed.
+func (a *APIStore) cancelConcurrentBuilds(ctx context.Context, templateID api.TemplateID, buildID uuid.UUID, teamClusterID uuid.UUID, concurrentBuilds []queries.EnvBuild) error {
+	fenceCtx, fenceCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer fenceCancel()
+
+	type peerDelete struct {
+		buildID uuid.UUID
+		nodeID  string
+	}
 	var errs []error
+	toDelete := make([]peerDelete, 0, len(concurrentBuilds))
 	for _, b := range concurrentBuilds {
 		if b.StatusGroup != types.BuildStatusGroupInProgress || b.ClusterNodeID == nil {
 			continue
 		}
 
-		nodeID, recorded, err := a.templateManager.CancelDispatchedBuild(ctx, b.ID, "The build was canceled because it was superseded by a newer one.")
+		nodeID, recorded, err := a.templateManager.CancelDispatchedBuild(fenceCtx, b.ID, "The build was canceled because it was superseded by a newer one.")
 		if err != nil {
 			telemetry.ReportErrorByCode(ctx, http.StatusInternalServerError, "Error when canceling running build", err, telemetry.WithTemplateID(templateID), telemetry.WithBuildID(buildID.String()))
 			errs = append(errs, fmt.Errorf("error when canceling running build %s: %w", b.ID, err))
@@ -91,18 +182,32 @@ func (a *APIStore) CheckAndCancelConcurrentBuilds(ctx context.Context, templateI
 			continue
 		}
 
-		cancelRequested = true
-		telemetry.ReportEvent(ctx, "canceling running build", attribute.String("peer_build_id", b.ID.String()))
-		deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		deleteErr := a.templateManager.DeleteBuild(deleteCtx, b.ID, templateID, teamClusterID, *nodeID)
-		cancel()
-		if deleteErr != nil {
-			telemetry.ReportErrorByCode(ctx, http.StatusInternalServerError, "Error when canceling running build", deleteErr, telemetry.WithTemplateID(templateID), telemetry.WithBuildID(buildID.String()))
-			errs = append(errs, fmt.Errorf("error when canceling running build %s: %w", b.ID, deleteErr))
-		}
+		toDelete = append(toDelete, peerDelete{buildID: b.ID, nodeID: *nodeID})
 	}
 
-	return cancelRequested, errors.Join(errs...)
+	if len(toDelete) > 0 {
+		deleteCtx, deleteCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer deleteCancel()
+
+		deleteErrs := make([]error, len(toDelete))
+		var wg errgroup.Group
+		wg.SetLimit(10)
+		for i, peer := range toDelete {
+			wg.Go(func() error {
+				telemetry.ReportEvent(deleteCtx, "canceling running build", attribute.String("peer_build_id", peer.buildID.String()))
+				if err := a.templateManager.DeleteBuild(deleteCtx, peer.buildID, templateID, teamClusterID, peer.nodeID); err != nil {
+					telemetry.ReportErrorByCode(deleteCtx, http.StatusInternalServerError, "Error when canceling running build", err, telemetry.WithTemplateID(templateID), telemetry.WithBuildID(buildID.String()))
+					deleteErrs[i] = fmt.Errorf("error when canceling running build %s: %w", peer.buildID, err)
+				}
+
+				return nil
+			})
+		}
+		_ = wg.Wait()
+		errs = append(errs, deleteErrs...)
+	}
+
+	return errors.Join(errs...)
 }
 
 // PostV2TemplatesTemplateIDBuildsBuildID triggers a new build
@@ -262,20 +367,11 @@ func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team,
 	// setup launch darkly context
 	ctx = featureflags.AddToContext(ctx, featureflags.TemplateContext(templateID))
 
-	// Check and cancel concurrent builds
-	cancelRequested, err := a.CheckAndCancelConcurrentBuilds(ctx, templateID, buildUUID, clusterID)
-	// Failures before dispatch are safe to retry only while no cancellation was requested.
-	retryableBeforeDispatch := apierrors.CanRetry
-	if cancelRequested {
-		retryableBeforeDispatch = apierrors.NoRetry
-	}
-	if err != nil {
-		return false, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error during template build request", Err: err, Retryable: retryableBeforeDispatch}
-	}
-
-	// only waiting builds can be triggered
 	if build.StatusGroup != types.BuildStatusGroupPending {
 		err := fmt.Errorf("build is not in waiting state - current state: %s", build.StatusGroup)
+		if build.StatusGroup == types.BuildStatusGroupInProgress || build.StatusGroup == types.BuildStatusGroupReady {
+			err = fmt.Errorf("%w: %w", templatebuilds.ErrBuildAlreadyStarted, err)
+		}
 		telemetry.ReportErrorByCode(ctx, http.StatusBadRequest, "build is not in waiting state", err, telemetry.WithTemplateID(templateID))
 
 		return false, &api.APIError{Code: http.StatusBadRequest, ClientMsg: "build is not in waiting state", Err: err, Retryable: apierrors.NoRetry}
@@ -287,6 +383,26 @@ func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team,
 		telemetry.ReportCriticalError(ctx, "error when processing steps", err, telemetry.WithTemplateID(templateID))
 
 		return false, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when processing steps: %s", err), Err: err, Retryable: apierrors.NoRetry}
+	}
+
+	request, prepareErr := a.templateManager.PrepareTemplate(ctx, templatemanager.CreateTemplateInput{
+		TeamID:             team.ID,
+		TeamSlug:           team.Slug,
+		TemplateID:         templateID,
+		BuildID:            buildUUID,
+		KernelVersion:      build.KernelVersion,
+		FirecrackerVersion: build.FirecrackerVersion,
+		VCpuCount:          build.Vcpu,
+		DiskSizeMB:         team.Limits.DiskMb,
+		FreeDiskSizeMB:     build.FreeDiskSizeMb,
+		MemoryMB:           build.RamMb,
+		MaxVCpuCount:       build.MaxVcpu,
+		MaxMemoryMB:        build.MaxRamMb,
+		Source:             source,
+		Version:            templateVersion,
+	})
+	if prepareErr != nil {
+		return false, a.failPreparedTemplateBuild(ctx, templateID, buildUUID, prepareErr)
 	}
 
 	minVersion := builderMinVersion(build)
@@ -308,16 +424,16 @@ func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team,
 			)
 			telemetry.ReportErrorByCode(ctx, http.StatusServiceUnavailable, "no template builder at the required version", err, telemetry.WithTemplateID(templateID), telemetry.WithBuildID(buildID))
 
-			return false, &api.APIError{Code: http.StatusServiceUnavailable, ClientMsg: "No template builder supports resizable templates yet", Err: err, Retryable: retryableBeforeDispatch}
+			return false, &api.APIError{Code: http.StatusServiceUnavailable, ClientMsg: "No template builder supports resizable templates yet", Err: err, Retryable: apierrors.CanRetry}
 		}
 
 		telemetry.ReportCriticalError(ctx, "error when getting available build client", err, telemetry.WithTemplateID(templateID))
 
-		return false, &api.APIError{Code: http.StatusServiceUnavailable, ClientMsg: "Error when getting available build client", Err: err, Retryable: retryableBeforeDispatch}
+		return false, &api.APIError{Code: http.StatusServiceUnavailable, ClientMsg: "Error when getting available build client", Err: err, Retryable: apierrors.CanRetry}
 	}
 
 	machineInfo := builderNode.GetMachineInfo()
-	err = a.sqlcDB.UpdateTemplateBuild(ctx, queries.UpdateTemplateBuildParams{
+	concurrentBuilds, apiErr := a.claimAndLoadConcurrentBuilds(ctx, templateID, queries.ClaimPendingTemplateBuildParams{
 		StartCmd:        startCmd,
 		ReadyCmd:        readyCmd,
 		Dockerfile:      new(string(stepsMarshalled)),
@@ -329,38 +445,125 @@ func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team,
 		CpuFlags:        machineInfo.CPUFlags,
 		BuildUuid:       buildUUID,
 	})
-	if err != nil {
-		telemetry.ReportCriticalError(ctx, "error when updating build", err)
-
-		return false, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when updating build: %s", err), Err: err, Retryable: apierrors.NoRetry}
+	if apiErr != nil {
+		return false, apiErr
 	}
 
-	// Call the Template Manager to build the environment
-	dispatched, err := a.templateManager.CreateTemplate(ctx, templatemanager.CreateTemplateInput{
-		TeamID:             team.ID,
-		TeamSlug:           team.Slug,
-		TemplateID:         templateID,
-		BuildID:            buildUUID,
-		KernelVersion:      build.KernelVersion,
-		FirecrackerVersion: build.FirecrackerVersion,
-		VCpuCount:          build.Vcpu,
-		DiskSizeMB:         team.Limits.DiskMb,   // Build-time working space available before customer steps run.
-		FreeDiskSizeMB:     build.FreeDiskSizeMb, // Customer's free-space target after customer steps run.
-		MemoryMB:           build.RamMb,
-		MaxVCpuCount:       build.MaxVcpu,
-		MaxMemoryMB:        build.MaxRamMb,
-		Source:             source,
-		ClusterID:          clusterID,
-		NodeID:             builderNode.NodeID,
-		Version:            templateVersion,
+	if err := a.cancelConcurrentBuilds(ctx, templateID, buildUUID, clusterID, concurrentBuilds); err != nil {
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, failErr := a.templateManager.SetTerminalStatus(writeCtx, buildUUID, types.BuildStatusGroupFailed, &templatemanagergrpc.TemplateBuildStatusReason{
+			Message: fmt.Sprintf("error when canceling concurrent builds: %s", err),
+		}); failErr != nil {
+			telemetry.ReportCriticalError(writeCtx, "error recording template build status", failErr, telemetry.WithBuildID(buildID))
+		}
+
+		return false, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error during template build request", Err: err, Retryable: apierrors.NoRetry}
+	}
+
+	outcome, createErr := a.templateManager.CreateTemplate(ctx, clusterID, builderNode.NodeID, minVersion, request)
+	if outcome == templatemanager.DispatchAccepted {
+		return true, a.completeDispatchedBuild(ctx, templateID, buildUUID, clusterID, builderNode.NodeID)
+	}
+
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	dispatched := outcome != templatemanager.DispatchNotAttempted
+	if outcome == templatemanager.DispatchAmbiguous {
+		row, err := a.sqlcDB.GetTemplateBuildWithTemplate(writeCtx, queries.GetTemplateBuildWithTemplateParams{
+			TemplateID: templateID,
+			BuildID:    buildUUID,
+		})
+		if (err == nil && row.EnvBuild.StatusGroup == types.BuildStatusGroupFailed) || dberrors.IsNotFoundError(err) {
+			a.stopCancelledDispatch(ctx, buildUUID, templateID, clusterID, builderNode.NodeID)
+		}
+	} else {
+		if _, err := a.templateManager.SetTerminalStatus(writeCtx, buildUUID, types.BuildStatusGroupFailed, &templatemanagergrpc.TemplateBuildStatusReason{
+			Message: fmt.Sprintf("error when building template: %s", createErr),
+		}); err != nil {
+			telemetry.ReportCriticalError(writeCtx, "error recording template build status", err, telemetry.WithBuildID(buildID))
+
+			return dispatched, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error recording template build status", Err: errors.Join(createErr, err), Retryable: apierrors.NoRetry}
+		}
+	}
+
+	telemetry.ReportCriticalError(ctx, "build failed", createErr, telemetry.WithTemplateID(templateID))
+
+	return dispatched, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when starting template build: %s", createErr), Err: createErr, Retryable: apierrors.NoRetry}
+}
+
+func (a *APIStore) failPreparedTemplateBuild(ctx context.Context, templateID string, buildUUID uuid.UUID, prepareErr error) *api.APIError {
+	if ctx.Err() != nil {
+		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when starting template build: %s", prepareErr), Err: prepareErr, Retryable: apierrors.CanRetry}
+	}
+
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	reason := types.BuildReason{Message: fmt.Sprintf("error when building template: %s", prepareErr)}
+	parentErr, isParentErr := errors.AsType[*templatemanager.FromTemplateError](prepareErr)
+	if isParentErr {
+		reason = types.BuildReason{Message: parentErr.Error(), Step: new("base")}
+	}
+
+	recorded, err := a.templateManager.FailPendingBuild(writeCtx, buildUUID, reason)
+	if err != nil {
+		telemetry.ReportCriticalError(writeCtx, "error recording template build status", err, telemetry.WithBuildID(buildUUID.String()))
+
+		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error recording template build status", Err: errors.Join(prepareErr, err), Retryable: apierrors.NoRetry}
+	}
+	if !recorded {
+		return a.buildStartConflict(ctx, templateID, buildUUID)
+	}
+	// Parent errors are reported through the build's base step.
+	if isParentErr {
+		return nil
+	}
+
+	telemetry.ReportCriticalError(ctx, "build failed", prepareErr, telemetry.WithTemplateID(templateID))
+
+	return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when starting template build: %s", prepareErr), Err: prepareErr, Retryable: apierrors.NoRetry}
+}
+
+func (a *APIStore) completeDispatchedBuild(ctx context.Context, templateID string, buildUUID uuid.UUID, clusterID uuid.UUID, nodeID string) *api.APIError {
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	current, err := a.sqlcDB.GetTemplateBuildWithTemplate(readCtx, queries.GetTemplateBuildWithTemplateParams{
+		TemplateID: templateID,
+		BuildID:    buildUUID,
 	})
-	if err != nil {
-		telemetry.ReportCriticalError(ctx, "build failed", err, telemetry.WithTemplateID(templateID))
+	switch {
+	case err == nil && current.EnvBuild.StatusGroup == types.BuildStatusGroupInProgress:
+		a.templateManager.StartBuildStatusSync(ctx, buildUUID, templateID, clusterID, nodeID)
 
-		return dispatched, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: fmt.Sprintf("Error when starting template build: %s", err), Err: err, Retryable: apierrors.NoRetry}
+		return nil
+	case err == nil && current.EnvBuild.StatusGroup == types.BuildStatusGroupReady:
+		return nil
+	case err == nil || dberrors.IsNotFoundError(err):
+		a.stopCancelledDispatch(ctx, buildUUID, templateID, clusterID, nodeID)
+
+		return &api.APIError{Code: http.StatusConflict, ClientMsg: "Build is no longer pending", Err: fmt.Errorf("build %s ended during dispatch", buildUUID), Retryable: apierrors.NoRetry}
+	default:
+		// The build is already committed in_progress with its node, so periodic sync will adopt it.
+		telemetry.ReportCriticalError(readCtx, "error verifying template build status", err, telemetry.WithBuildID(buildUUID.String()))
+		a.templateManager.StartBuildStatusSync(ctx, buildUUID, templateID, clusterID, nodeID)
+
+		return nil
 	}
+}
 
-	return dispatched, nil
+func (a *APIStore) stopCancelledDispatch(ctx context.Context, buildUUID uuid.UUID, templateID string, clusterID uuid.UUID, nodeID string) {
+	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := a.templateManager.DeleteBuild(deleteCtx, buildUUID, templateID, clusterID, nodeID); err != nil {
+		logger.L().Warn(deleteCtx, "failed to stop build cancelled during dispatch",
+			logger.WithBuildID(buildUUID.String()),
+			logger.WithTemplateID(templateID),
+			zap.Error(err),
+		)
+	}
 }
 
 // builderMinVersion is the oldest builder allowed to run the build. A builder

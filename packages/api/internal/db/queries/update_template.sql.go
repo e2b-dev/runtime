@@ -11,6 +11,57 @@ import (
 	"github.com/google/uuid"
 )
 
+const claimPendingTemplateBuild = `-- name: ClaimPendingTemplateBuild :execrows
+UPDATE "public"."env_builds"
+SET
+    status_group = 'in_progress',
+    start_cmd = $1,
+    ready_cmd = $2,
+    dockerfile = $3,
+    cluster_node_id = $4,
+    cpu_architecture = $5,
+    cpu_family = $6,
+    cpu_model = $7,
+    cpu_model_name = $8,
+    cpu_flags = $9,
+    updated_at = NOW()
+WHERE
+    id = $10
+    AND status_group = 'pending'
+`
+
+type ClaimPendingTemplateBuildParams struct {
+	StartCmd        *string
+	ReadyCmd        *string
+	Dockerfile      *string
+	ClusterNodeID   *string
+	CpuArchitecture *string
+	CpuFamily       *string
+	CpuModel        *string
+	CpuModelName    *string
+	CpuFlags        []string
+	BuildUuid       uuid.UUID
+}
+
+func (q *Queries) ClaimPendingTemplateBuild(ctx context.Context, arg ClaimPendingTemplateBuildParams) (int64, error) {
+	result, err := q.db.Exec(ctx, claimPendingTemplateBuild,
+		arg.StartCmd,
+		arg.ReadyCmd,
+		arg.Dockerfile,
+		arg.ClusterNodeID,
+		arg.CpuArchitecture,
+		arg.CpuFamily,
+		arg.CpuModel,
+		arg.CpuModelName,
+		arg.CpuFlags,
+		arg.BuildUuid,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const updateTemplate = `-- name: UpdateTemplate :one
 UPDATE "public"."envs" e
 SET public = $1
@@ -35,50 +86,4 @@ func (q *Queries) UpdateTemplate(ctx context.Context, arg UpdateTemplateParams) 
 	var id string
 	err := row.Scan(&id)
 	return id, err
-}
-
-const updateTemplateBuild = `-- name: UpdateTemplateBuild :exec
-UPDATE "public"."env_builds"
-SET
-    start_cmd = $1,
-    ready_cmd = $2,
-    dockerfile = $3,
-    cluster_node_id = $4,
-    cpu_architecture = $5,
-    cpu_family = $6,
-    cpu_model = $7,
-    cpu_model_name = $8,
-    cpu_flags = $9,
-    updated_at = NOW()
-WHERE
-    id = $10
-`
-
-type UpdateTemplateBuildParams struct {
-	StartCmd        *string
-	ReadyCmd        *string
-	Dockerfile      *string
-	ClusterNodeID   *string
-	CpuArchitecture *string
-	CpuFamily       *string
-	CpuModel        *string
-	CpuModelName    *string
-	CpuFlags        []string
-	BuildUuid       uuid.UUID
-}
-
-func (q *Queries) UpdateTemplateBuild(ctx context.Context, arg UpdateTemplateBuildParams) error {
-	_, err := q.db.Exec(ctx, updateTemplateBuild,
-		arg.StartCmd,
-		arg.ReadyCmd,
-		arg.Dockerfile,
-		arg.ClusterNodeID,
-		arg.CpuArchitecture,
-		arg.CpuFamily,
-		arg.CpuModel,
-		arg.CpuModelName,
-		arg.CpuFlags,
-		arg.BuildUuid,
-	)
-	return err
 }

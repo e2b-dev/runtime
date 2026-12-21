@@ -436,27 +436,6 @@ func (tm *TemplateManager) createInProcessingQueue(buildID uuid.UUID, templateID
 	return false
 }
 
-func (tm *TemplateManager) SetStatus(ctx context.Context, buildID uuid.UUID, statusGroup types.BuildStatusGroup, reason *templatemanagergrpc.TemplateBuildStatusReason) error {
-	if statusGroup.IsTerminal() {
-		_, err := tm.SetTerminalStatus(ctx, buildID, statusGroup, reason)
-
-		return err
-	}
-
-	now := time.Now()
-
-	err := tm.sqlcDB.UpdateEnvBuildStatus(ctx, queries.UpdateEnvBuildStatusParams{
-		StatusGroup: statusGroup,
-		FinishedAt:  &now,
-		Reason:      buildReasonFrom(reason),
-		BuildID:     buildID,
-	})
-
-	tm.buildCache.Invalidate(ctx, buildID)
-
-	return err
-}
-
 func (tm *TemplateManager) FailPendingBuild(ctx context.Context, buildID uuid.UUID, reason types.BuildReason) (bool, error) {
 	result, err := tm.failBuild(ctx, queries.FailTemplateBuildAndDeactivateParams{
 		BuildID:     buildID,
