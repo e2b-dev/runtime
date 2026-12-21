@@ -16,7 +16,6 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
-	"github.com/e2b-dev/infra/packages/shared/pkg/fcversion"
 	templatemanagergrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -80,44 +79,31 @@ func (m ManagedImageSource) Ref() string {
 }
 
 type CreateTemplateInput struct {
-	TeamID             uuid.UUID
-	TeamSlug           string
-	TemplateID         string
-	BuildID            uuid.UUID
-	KernelVersion      string
-	FirecrackerVersion string
-	VCpuCount          int64
-	DiskSizeMB         int64
-	FreeDiskSizeMB     int64
-	MemoryMB           int64
-	MaxVCpuCount       *int64
-	MaxMemoryMB        *int64
-	Source             BuildSource
-	Version            string
+	TeamID         uuid.UUID
+	TeamSlug       string
+	TemplateID     string
+	BuildID        uuid.UUID
+	VCpuCount      int64
+	DiskSizeMB     int64
+	FreeDiskSizeMB int64
+	MemoryMB       int64
+	MaxVCpuCount   *int64
+	MaxMemoryMB    *int64
+	Source         BuildSource
+	Version        string
 }
 
 func (tm *TemplateManager) PrepareTemplate(ctx context.Context, input CreateTemplateInput) (*templatemanagergrpc.TemplateCreateRequest, error) {
-	if _, err := fcversion.New(input.FirecrackerVersion); err != nil {
-		return nil, fmt.Errorf("failed to get features for firecracker version '%s': %w", input.FirecrackerVersion, err)
-	}
-
-	// TODO(ENG-3852): Remove later. KernelVersion, FirecrackerVersion and HugePages are
-	// deprecated: template-manager selects its own versions and reports the ones it actually
-	// used via TemplateBuildMetadata. They are still populated here for
-	// backwards compatibility with older template-managers that honor them.
 	template := &templatemanagergrpc.TemplateConfig{
-		TeamID:             input.TeamID.String(),
-		TemplateID:         input.TemplateID,
-		BuildID:            input.BuildID.String(),
-		VCpuCount:          int32(input.VCpuCount),
-		MemoryMB:           int32(input.MemoryMB),
-		DiskSizeMB:         int32(input.DiskSizeMB),
-		FreeDiskSizeMB:     new(int32(input.FreeDiskSizeMB)),
-		KernelVersion:      input.KernelVersion,
-		FirecrackerVersion: input.FirecrackerVersion,
-		HugePages:          true,
-		MaxVCpuCount:       sharedutils.CastPtr(input.MaxVCpuCount, func(v int64) int32 { return int32(v) }),
-		MaxMemoryMB:        sharedutils.CastPtr(input.MaxMemoryMB, func(v int64) int32 { return int32(v) }),
+		TeamID:         input.TeamID.String(),
+		TemplateID:     input.TemplateID,
+		BuildID:        input.BuildID.String(),
+		VCpuCount:      int32(input.VCpuCount),
+		MemoryMB:       int32(input.MemoryMB),
+		DiskSizeMB:     int32(input.DiskSizeMB),
+		FreeDiskSizeMB: new(int32(input.FreeDiskSizeMB)),
+		MaxVCpuCount:   sharedutils.CastPtr(input.MaxVCpuCount, func(v int64) int32 { return int32(v) }),
+		MaxMemoryMB:    sharedutils.CastPtr(input.MaxMemoryMB, func(v int64) int32 { return int32(v) }),
 	}
 
 	if err := applyBuildSource(ctx, tm, input.TeamID, input.TeamSlug, template, input.Source); err != nil {

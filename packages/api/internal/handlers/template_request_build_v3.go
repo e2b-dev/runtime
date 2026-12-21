@@ -189,9 +189,7 @@ func (a *APIStore) registerTeamTemplate(ctx context.Context, team *authtypes.Tea
 	}
 	span.End()
 
-	// TODO(ENG-3852): Stop sending the firecracker/kernel versions from the API.
-	// The orchestrator resolves them itself via the BuildFirecrackerVersion /
-	// BuildKernelVersion feature flags (see packages/orchestrator/pkg/template/server/create_template.go).
+	// Seed the build row until the builder reports the versions it resolved from these flags.
 	firecrackerVersion := a.featureFlags.StringFlag(ctx, featureflags.BuildFirecrackerVersion)
 	kernelVersion := a.featureFlags.StringFlag(ctx, featureflags.BuildKernelVersion)
 	buildReq := template.RegisterBuildData{

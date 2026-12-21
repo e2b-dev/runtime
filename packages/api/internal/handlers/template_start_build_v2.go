@@ -386,20 +386,18 @@ func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team,
 	}
 
 	request, prepareErr := a.templateManager.PrepareTemplate(ctx, templatemanager.CreateTemplateInput{
-		TeamID:             team.ID,
-		TeamSlug:           team.Slug,
-		TemplateID:         templateID,
-		BuildID:            buildUUID,
-		KernelVersion:      build.KernelVersion,
-		FirecrackerVersion: build.FirecrackerVersion,
-		VCpuCount:          build.Vcpu,
-		DiskSizeMB:         team.Limits.DiskMb,
-		FreeDiskSizeMB:     build.FreeDiskSizeMb,
-		MemoryMB:           build.RamMb,
-		MaxVCpuCount:       build.MaxVcpu,
-		MaxMemoryMB:        build.MaxRamMb,
-		Source:             source,
-		Version:            templateVersion,
+		TeamID:         team.ID,
+		TeamSlug:       team.Slug,
+		TemplateID:     templateID,
+		BuildID:        buildUUID,
+		VCpuCount:      build.Vcpu,
+		DiskSizeMB:     team.Limits.DiskMb,
+		FreeDiskSizeMB: build.FreeDiskSizeMb,
+		MemoryMB:       build.RamMb,
+		MaxVCpuCount:   build.MaxVcpu,
+		MaxMemoryMB:    build.MaxRamMb,
+		Source:         source,
+		Version:        templateVersion,
 	})
 	if prepareErr != nil {
 		return false, a.failPreparedTemplateBuild(ctx, templateID, buildUUID, prepareErr)
