@@ -667,7 +667,11 @@ func (o *Orchestrator) CreateSandbox(
 		// records; at or above it the node and the API's record disagree. A shrink
 		// goes out at the recorded size, so a refusal of it is a disagreement too.
 		recordedMB, recordedKnown := BuildStartMemoryMB(sbxData.Build.RamMb, sbxData.Build.MaxRamMb, sbxData.Build.StartMemoryMb)
-		callersSize := opts.memoryMB != nil && shrinkToMB == 0 && (!recordedKnown || int64(*opts.memoryMB) < recordedMB)
+		// A size below the record that the API sent alone, for a new sandbox it expects to boot
+		// from disk, is one it approved: a node that refuses it holds a memory snapshot the
+		// build's record says it does not.
+		callersSize := opts.memoryMB != nil && shrinkToMB == 0 && (!recordedKnown || int64(*opts.memoryMB) < recordedMB) &&
+			!bootsBelowRecorded(sbxData.Build, !isResume, memoryMB)
 		refusalCode := memoryRefusalCodeOf(err)
 		apiErr := placementAPIError(err, callersSize)
 		if opts.memoryMB != nil {
@@ -780,7 +784,11 @@ func (o *Orchestrator) CreateSandbox(
 		sbx.MemoryMB = memoryMB
 	}
 	if shrinkToMB > 0 && sbxData.Build.MaxRamMb != nil && memoryKnown {
-		sbx.MemoryMB = shrinkResult(ctx, memoryMB, shrinkToMB, placed.Response, placed.Response != nil && placed.Response.MemoryMb != nil)
+		sbx.MemoryMB = shrinkResult(ctx, memoryMB, shrinkToMB, placed.Response, placed.Response != nil && placed.Response.MemoryMb != nil, !isResume)
+	}
+	if opts.memoryMB != nil && memoryKnown && bootsBelowRecorded(sbxData.Build, !isResume, memoryMB) {
+		// It booted at the size it named: nothing was left to give back.
+		recordMemoryShrink(ctx, memoryShrinkShrunkFully, true)
 	}
 	// A node that shrank counts only the kept size, so a kill releases that, not the paused size.
 	if charged := requirements.MemoryMiB; charged > sbx.TotalMemoryMB() && shrinkToMB == 0 {

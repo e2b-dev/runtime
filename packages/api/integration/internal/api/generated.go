@@ -1777,7 +1777,7 @@ type NewSandbox struct {
 	Iam *SandboxIam `json:"iam,omitempty"`
 	Mcp *Mcp        `json:"mcp,omitempty"`
 
-	// MemoryMB Memory for the sandbox in MiB. Defaults to the template's memoryMB; at most its maxMemoryMB, in steps of 128 MiB above memoryMB (templates without a maxMemoryMB accept only their memoryMB).
+	// MemoryMB Memory for the sandbox in MiB. Defaults to the template's memoryMB; at most its maxMemoryMB, in steps of 128 MiB above memoryMB (templates without a maxMemoryMB accept only their memoryMB). A size below the one a snapshot template records, down to the template's memoryMB, is accepted only where resuming with less memory is enabled. A sandbox created from a memory snapshot gives memory back best effort and can keep more than asked for, never less; one created from a filesystem-only snapshot starts at the size asked for. The response's memoryMB reports the size the sandbox runs with.
 	MemoryMB *MemoryMB             `json:"memoryMB,omitempty"`
 	Metadata *SandboxMetadata      `json:"metadata,omitempty"`
 	Network  *SandboxNetworkConfig `json:"network,omitempty"`
@@ -1816,7 +1816,7 @@ type NewSandboxV2 struct {
 	Iam *SandboxIam `json:"iam,omitempty"`
 	Mcp *Mcp        `json:"mcp,omitempty"`
 
-	// MemoryMB Memory for the sandbox in MiB. Defaults to the template's memoryMB; at most its maxMemoryMB, in steps of 128 MiB above memoryMB (templates without a maxMemoryMB accept only their memoryMB).
+	// MemoryMB Memory for the sandbox in MiB. Defaults to the template's memoryMB; at most its maxMemoryMB, in steps of 128 MiB above memoryMB (templates without a maxMemoryMB accept only their memoryMB). A size below the one a snapshot template records, down to the template's memoryMB, is accepted only where resuming with less memory is enabled. A sandbox created from a memory snapshot gives memory back best effort and can keep more than asked for, never less; one created from a filesystem-only snapshot starts at the size asked for. The response's memoryMB reports the size the sandbox runs with.
 	MemoryMB               *MemoryMB                      `json:"memoryMB,omitempty"`
 	Metadata               *SandboxMetadata               `json:"metadata,omitempty"`
 	Network                *SandboxNetworkConfig          `json:"network,omitempty"`
@@ -2173,7 +2173,7 @@ type Sandbox struct {
 	// EnvdVersion Version of the envd running in the sandbox
 	EnvdVersion EnvdVersion `json:"envdVersion"`
 
-	// MemoryMB Memory the sandbox runs with in MiB. A connect reports the size of the sandbox it returns, which differs from a requested memoryMB when the request was ignored. A resume or connect that asked for less memory than the sandbox paused with reports the size the sandbox kept, which can be more than asked. While the API does not know a sandbox's size (it was started by an older API version, for example), this reports its boot RAM. Absent from older API versions.
+	// MemoryMB Memory the sandbox runs with in MiB. A connect reports the size of the sandbox it returns, which differs from a requested memoryMB when the request was ignored. A resume or connect that asked for less memory than the sandbox paused with, or a create that asked for less than its snapshot template records, reports the size the sandbox kept, which can be more than asked. While the API does not know a sandbox's size (it was started by an older API version, for example), this reports its boot RAM. Absent from older API versions.
 	MemoryMB *MemoryMB `json:"memoryMB,omitempty"`
 
 	// SandboxID Identifier of the sandbox

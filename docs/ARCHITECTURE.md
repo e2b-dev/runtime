@@ -1708,7 +1708,7 @@ that named a size or count fails before any sandbox was created, because a field
 refused or no node could be found for it, the requests that joined it start the sandbox again on
 their own terms; any other failure reaches them unchanged, so none starts a sandbox that may
 still be being removed. Memory only
-grows, except at a resume (below); a size the sandbox already has survives a lowered team limit, and a new sandbox's growth
+grows, except at a resume or a create from a snapshot template (below); a size the sandbox already has survives a lowered team limit, and a new sandbox's growth
 above boot RAM, named or inherited from a snapshot template, is held to the caller's limit. Every
 start from a build with a max memory sends the resolved size as `memory_mb` and is placed only on
 orchestrators at or above the release that plugs it and reserves only boot RAM plus it. A pause
@@ -1718,9 +1718,14 @@ takes effect only when that build is ready. Placement, node accounting and billi
 size; when it is unknown, placement counts the max memory and billing boot RAM.
 
 A resume or v2 connect of a paused sandbox may name a `memoryMB` below the size it paused with,
-down to the template's `memoryMB`, when the team has the `memory-shrink-at-resume` flag; without
-it, and on any create, a smaller size is refused with 400 `sandbox_memory_shrink_unsupported`.
-Such a start goes out at the paused size in `memory_mb`, with the smaller size in
+down to the template's `memoryMB`, when the team has the `memory-shrink-at-resume` flag, and so
+may a create from a snapshot template, below the size the snapshot records; without the flag a
+smaller size is refused with 400 `sandbox_memory_shrink_unsupported`. A create from a memory
+snapshot starts at the recorded size and gives memory back as a resume does, so the team limit
+and the envd floor are checked against the recorded size. A create from a filesystem-only
+snapshot boots from disk at the size it names: that size goes out alone in `memory_mb`, and is
+the size checked, placed and recorded.
+A resume, and a create from a memory snapshot, goes out at the paused or recorded size in `memory_mb`, with the smaller size in
 `memory_shrink_to_mb`, and placement charges the paused size, which is what the sandbox restores
 at. The shrink is best effort and happens within the start: once envd has reclaimed page cache
 and reported what the workload uses, the node unplugs towards the larger of the size asked for
