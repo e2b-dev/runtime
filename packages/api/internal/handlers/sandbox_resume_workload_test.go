@@ -17,21 +17,16 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 )
 
-// A resume restores the workload the creator named from the snapshot. A fork
-// starts a sandbox that creator did not start, so it carries none, and the
-// orchestrator names the fork itself.
 func TestResumeCarriesTheWorkload(t *testing.T) {
 	t.Parallel()
 
 	stored := sandboxtypes.Workload{Type: "batch", ID: "job-1", Revision: "7"}
 	for name, tc := range map[string]struct {
 		stored sandboxtypes.Workload
-		fork   bool
 		want   sandboxtypes.Workload
 	}{
 		"resume with a workload":    {stored: stored, want: stored},
 		"resume without a workload": {},
-		"fork":                      {stored: stored, fork: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -62,11 +57,7 @@ func TestResumeCarriesTheWorkload(t *testing.T) {
 
 			store := &APIStore{snapshotCache: snapshotcache.NewSnapshotCache(db.SqlcClient, redis_utils.SetupInstance(t))}
 
-			startedID := sandboxID
-			if tc.fork {
-				startedID = "i" + id.Generate()
-			}
-			data, apiErr := store.buildResumeSandboxDataFromSnapshot(sandboxID, startedID, nil, nil)(t.Context())
+			data, apiErr := store.buildResumeSandboxData(sandboxID, nil, nil)(t.Context())
 			require.Nil(t, apiErr)
 
 			assert.Equal(t, tc.want, data.Workload)

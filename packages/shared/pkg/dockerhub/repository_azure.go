@@ -64,7 +64,7 @@ func (g *AzureRemoteRepository) GetImage(ctx context.Context, tag string, platfo
 
 	remoteOpts := []remote.Option{
 		remote.WithContext(ctx),
-		remote.WithAuth(g.authToken),
+		remote.WithAuth(withPlatformAuth(g.authToken)),
 		remote.WithPlatform(platform),
 	}
 	if g.transport != nil {
@@ -78,7 +78,9 @@ func (g *AzureRemoteRepository) GetImage(ctx context.Context, tag string, platfo
 		img, err = remote.Image(ref, remoteOpts...)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("error pulling image: %w", err)
+		// How the ACR cache answers an image missing upstream is not verified, and
+		// ECR's cache answers it with 403, so only a 401 is the platform's.
+		return nil, wrapPullError(err, http.StatusUnauthorized)
 	}
 
 	return img, nil

@@ -32,7 +32,9 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
 // Start reservations of sandboxes per team. Expected results are outcomes in
-// the response; a status other than OK is a failed call.
+// the response; a status other than OK is a failed call. The API authenticates
+// the caller and supplies the team, sandbox and execution IDs. Older callers
+// omit execution_id; they cannot finish or release a start that supplied one.
 type ReservationServiceClient interface {
 	// RESERVED makes the caller the owner of the start: it must end it with
 	// FinishStart or Release.
@@ -40,7 +42,7 @@ type ReservationServiceClient interface {
 	FinishStart(ctx context.Context, in *FinishStartRequest, opts ...grpc.CallOption) (*FinishStartResponse, error)
 	// Long poll: answers WAITING after the server's maximum wait; call again.
 	WaitForStart(ctx context.Context, in *WaitForStartRequest, opts ...grpc.CallOption) (*WaitForStartResponse, error)
-	// Ends the pending start without a result: waiters get NO_RESULT.
+	// Ends this execution's pending start without a result: waiters get NO_RESULT.
 	Release(ctx context.Context, in *ReleaseRequest, opts ...grpc.CallOption) (*ReleaseResponse, error)
 	// Blocks new starts of the sandbox while the claim lasts: Reserve answers
 	// KILLED. Not claimed when a start is pending or the sandbox is stored.
@@ -121,7 +123,9 @@ func (c *reservationServiceClient) ReleaseKillClaim(ctx context.Context, in *Rel
 // for forward compatibility.
 //
 // Start reservations of sandboxes per team. Expected results are outcomes in
-// the response; a status other than OK is a failed call.
+// the response; a status other than OK is a failed call. The API authenticates
+// the caller and supplies the team, sandbox and execution IDs. Older callers
+// omit execution_id; they cannot finish or release a start that supplied one.
 type ReservationServiceServer interface {
 	// RESERVED makes the caller the owner of the start: it must end it with
 	// FinishStart or Release.
@@ -129,7 +133,7 @@ type ReservationServiceServer interface {
 	FinishStart(context.Context, *FinishStartRequest) (*FinishStartResponse, error)
 	// Long poll: answers WAITING after the server's maximum wait; call again.
 	WaitForStart(context.Context, *WaitForStartRequest) (*WaitForStartResponse, error)
-	// Ends the pending start without a result: waiters get NO_RESULT.
+	// Ends this execution's pending start without a result: waiters get NO_RESULT.
 	Release(context.Context, *ReleaseRequest) (*ReleaseResponse, error)
 	// Blocks new starts of the sandbox while the claim lasts: Reserve answers
 	// KILLED. Not claimed when a start is pending or the sandbox is stored.

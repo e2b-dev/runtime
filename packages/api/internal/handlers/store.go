@@ -49,6 +49,7 @@ import (
 	placementpb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/sandbox/placement"
 	nodepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/node"
 	managementv1 "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
+	trustbindings "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/trustbindings/management"
 	webhookevents "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/webhooks/events"
 	webhookmanagement "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/webhooks/management"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -99,42 +100,44 @@ type APIStore struct {
 	// pause handler's two calls — tests use it to assert the gate's wiring
 	// (refusal before RemoveSandbox) without a real orchestrator.
 	pauseBackendOverride   pauseOrchestrator
-	forkBackendOverride    forkOrchestrator
 	pauseLimiter           *pauselimit.Limiter
 	resumeBackendOverride  resumeWaitOrchestrator
 	connectBackendOverride connectOrchestrator
 	createBackendOverride  sandboxCreator
 	// snapshotBackendOverride does the same for the snapshot-template
-	// handler: the memory:false refusals must land before the sandbox leaves
+	// and fork handlers. The memory:false refusals must land before the sandbox leaves
 	// Running.
 	snapshotBackendOverride snapshotOrchestrator
 	// autoResumeBackendOverride does the same for the client-proxy auto-resume
 	// RPC: a running sandbox is routed before its snapshot kind is consulted.
-	autoResumeBackendOverride autoResumeOrchestrator
-	teamSandboxCounter        teamRunningSandboxCounter
-	sandboxLifecycles         sandboxLifecycleReader
-	templateManager           *template_manager.TemplateManager
-	sqlcDB                    *sqlcdb.Client
-	sqlcReadDB                *sqlcdb.Client
-	authDB                    *authdb.Client
-	redisClient               redis.UniversalClient
-	templateCache             *templatecache.TemplateCache
-	templateBuildsCache       *templatecache.TemplatesBuildCache
-	snapshotCache             *snapshotcache.SnapshotCache
-	authService               authservice.Service
-	managementService         *management.Service
-	teamService               *team.Service
-	riverClient               *river.Client[pgx.Tx] // set by NewOutbox
-	templateSpawnCounter      *utils.TemplateSpawnCounter
-	clickhouseStore           clickhouse.Clickhouse
-	sandboxLogsReader         *sandboxlogs.Reader
-	accessTokenGenerator      *sandbox.AccessTokenGenerator
-	featureFlags              *featureflags.Client
-	clusters                  *clusters.Pool
-	snapshotUpsertSem         *sharedutils.AdjustableSemaphore
-	sandboxListSem            *sharedutils.AdjustableSemaphore
-	snapshotDeleteSem         *sharedutils.AdjustableSemaphore
-	templateListCapHits       metric.Int64Counter
+	autoResumeBackendOverride          autoResumeOrchestrator
+	projectConcurrentSandboxesOverride projectConcurrentSandboxCounter
+	teamSandboxCounter                 teamRunningSandboxCounter
+	sandboxLifecycles                  sandboxLifecycleReader
+	templateManager                    *template_manager.TemplateManager
+	sqlcDB                             *sqlcdb.Client
+	sqlcReadDB                         *sqlcdb.Client
+	authDB                             *authdb.Client
+	redisClient                        redis.UniversalClient
+	templateCache                      *templatecache.TemplateCache
+	templateBuildsCache                *templatecache.TemplatesBuildCache
+	snapshotCache                      *snapshotcache.SnapshotCache
+	authService                        authservice.Service
+	projectAuthCache                   outbox.ProjectAuthCache
+	projectTokens                      *projectTokenVerifier
+	managementService                  *management.Service
+	teamService                        *team.Service
+	riverClient                        *river.Client[pgx.Tx] // set by NewOutbox
+	templateSpawnCounter               *utils.TemplateSpawnCounter
+	clickhouseStore                    clickhouse.Clickhouse
+	sandboxLogsReader                  *sandboxlogs.Reader
+	accessTokenGenerator               *sandbox.AccessTokenGenerator
+	featureFlags                       *featureflags.Client
+	clusters                           *clusters.Pool
+	snapshotUpsertSem                  *sharedutils.AdjustableSemaphore
+	sandboxListSem                     *sharedutils.AdjustableSemaphore
+	snapshotDeleteSem                  *sharedutils.AdjustableSemaphore
+	templateListCapHits                metric.Int64Counter
 
 	// secretsConn and secretsManagement are nil when no secrets store backend
 	// address is configured. The routes stay registered either way and answer
@@ -147,6 +150,11 @@ type APIStore struct {
 	webhooksConn      *grpc.ClientConn
 	webhookManagement webhookmanagement.WebhookManagementServiceClient
 	sandboxEvents     webhookevents.SandboxEventsServiceClient
+
+	// The trust binding management backend, dialed only when an address is
+	// configured. Its routes stay registered either way and answer 503.
+	trustBindingsConn *grpc.ClientConn
+	trustBindings     trustbindings.TrustBindingManagementServiceClient
 
 	// clusterService is nil when no cluster service address is configured.
 	clusterServiceConn *grpc.ClientConn
@@ -164,7 +172,7 @@ const (
 	startupStateDraining
 )
 
-func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.UniversalClient, featureFlags *featureflags.Client, config cfg.Config, hops Hops) *APIStore {
+func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.UniversalClient, featureFlags *featureflags.Client, config cfg.Config, hops Hops, enrichEgress orchestrator.EgressEnricher) *APIStore {
 	logger.L().Info(ctx, "Initializing API store and services")
 
 	sqlcDB, err := sqlcdb.NewClient(
@@ -253,14 +261,13 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 		logger.L().Fatal(ctx, "Initializing service discovery", zap.Error(err))
 	}
 
-	if err := noLogStoreError(config.LokiURL, config.ClickhouseConnectionString); err != nil {
-		logger.L().Fatal(ctx, "no log store configured", zap.Error(err))
-	}
-
 	var queryLogsProvider *loki.LokiQueryProvider
-	if config.LokiURL == "" {
+	switch {
+	case config.LokiURL == "" && config.ClickhouseConnectionString == "":
+		logger.L().Warn(ctx, "neither LOKI_URL nor CLICKHOUSE_CONNECTION_STRING is set: sandbox and build log reads return no entries, or fail while logs-read-config is on")
+	case config.LokiURL == "":
 		logger.L().Warn(ctx, "LOKI_URL is not set: sandbox and build log reads need logs-read-config on (ClickHouse) or they fail")
-	} else {
+	default:
 		queryLogsProvider, err = loki.NewLokiQueryProvider(config.LokiURL, config.LokiUser, config.LokiPassword)
 		if err != nil {
 			logger.L().Fatal(ctx, "error when getting logs query provider", zap.Error(err))
@@ -323,7 +330,7 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 	}
 	nodeService := newNodeService(schedulingConn, provider)
 
-	orch, err := orchestrator.New(ctx, config, tel, sd.Nodes, provider == cfg.ServiceDiscoveryProviderLocal, posthogClient, redisClient, sqlcDB, clusters, featureFlags, accessTokenGenerator, snapshotCache, snapshotUpsertSem, hops.Analytics, hops.Orchestrator, schedulingConn)
+	orch, err := orchestrator.New(ctx, config, tel, sd.Nodes, provider == cfg.ServiceDiscoveryProviderLocal, posthogClient, redisClient, sqlcDB, clusters, featureFlags, accessTokenGenerator, snapshotCache, snapshotUpsertSem, hops.Analytics, hops.Orchestrator, schedulingConn, enrichEgress)
 	if err != nil {
 		logger.L().Fatal(ctx, "Initializing Orchestrator client", zap.Error(err))
 	}
@@ -343,6 +350,10 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 	authService, err := authservice.NewAuthService(ctx, redisClient, authDB, config.AuthProvider, authClient)
 	if err != nil {
 		logger.L().Fatal(ctx, "Initializing auth service", zap.Error(err))
+	}
+	projectTokens, err := newProjectTokenVerifier(ctx, config.ProjectTokenBundleURL, config.ProjectTokenAudience, config.ProjectHostDomain)
+	if err != nil {
+		logger.L().Fatal(ctx, "Initializing project token verifier", zap.Error(err))
 	}
 	templateCache := templatecache.NewTemplateCache(sqlcDB, redisClient)
 	templateSpawnCounter := utils.NewTemplateSpawnCounter(ctx, time.Minute, sqlcDB)
@@ -386,6 +397,19 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 		sandboxEvents = webhookevents.NewSandboxEventsServiceClient(webhooksConn)
 	}
 
+	var (
+		trustBindingsConn *grpc.ClientConn
+		trustBindings     trustbindings.TrustBindingManagementServiceClient
+	)
+	if config.TrustBindingsBackendGrpcAddress != "" {
+		trustBindingsConn, err = newTrustBindingsClient(config.TrustBindingsBackendGrpcAddress, hops.TrustBindings)
+		if err != nil {
+			logger.L().Fatal(ctx, "Initializing trust bindings backend client", zap.Error(err))
+		}
+
+		trustBindings = trustbindings.NewTrustBindingManagementServiceClient(trustBindingsConn)
+	}
+
 	a := &APIStore{
 		startupReady:         make(chan struct{}),
 		config:               config,
@@ -403,6 +427,8 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 		templateBuildsCache:  templateBuildsCache,
 		snapshotCache:        snapshotCache,
 		authService:          authService,
+		projectAuthCache:     authService,
+		projectTokens:        projectTokens,
 		managementService:    management.NewService(authDB, sqlcDB, authService, clusterService, tel.MeterProvider),
 		teamService:          team.NewService(sqlcDB, authService, orch, templateManager, banRequestBudget),
 		templateSpawnCounter: templateSpawnCounter,
@@ -419,6 +445,8 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 		secretsConn:          secretsConn,
 		webhooksConn:         webhooksConn,
 		webhookManagement:    webhookManagement,
+		trustBindingsConn:    trustBindingsConn,
+		trustBindings:        trustBindings,
 		sandboxEvents:        sandboxEvents,
 		secretsManagement:    secretsManagement,
 		clusterServiceConn:   clusterServiceConn,
@@ -449,16 +477,17 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 // client. Stop it before Close.
 func (a *APIStore) NewOutbox(l logger.Logger) (*outbox.River, error) {
 	riverOutbox, err := outbox.New(outbox.Dependencies{
-		Pool:         a.sqlcDB.Pool(),
-		Webhooks:     a.webhookManagement,
-		Sandboxes:    a.orchestrator,
-		Containment:  a.teamService,
-		TeamCache:    a.authService,
-		Teams:        a.authDB,
-		PausedExpiry: a,
-		FeatureFlags: a.featureFlags,
-		Logger:       l,
-		Telemetry:    a.Telemetry,
+		Pool:             a.sqlcDB.Pool(),
+		Webhooks:         a.webhookManagement,
+		Sandboxes:        a.orchestrator,
+		Containment:      a.teamService,
+		TeamCache:        a.authService,
+		ProjectAuthCache: a.projectAuthCache,
+		Teams:            a.authDB,
+		PausedExpiry:     a,
+		FeatureFlags:     a.featureFlags,
+		Logger:           l,
+		Telemetry:        a.Telemetry,
 		Config: outbox.Config{
 			MaxWorkers:              a.config.OutboxMaxWorkers,
 			BacklogInterval:         a.config.OutboxBacklogInterval,
@@ -565,6 +594,12 @@ func (a *APIStore) Close(ctx context.Context) error {
 	if a.webhooksConn != nil {
 		if err := a.webhooksConn.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("closing webhooks backend client: %w", err))
+		}
+	}
+
+	if a.trustBindingsConn != nil {
+		if err := a.trustBindingsConn.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("closing trust bindings backend client: %w", err))
 		}
 	}
 

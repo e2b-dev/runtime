@@ -156,6 +156,24 @@ setup() {
   fi
 }
 
+# ready calls usage-report.sh from the tools image, never from the checkout.
+# The script, as the reference guide describes it, is in the image from build
+# v0.32.202612170507 on. v0.32.0 is the last release without it.
+@test "tools image pin is at least the build that carries usage-report.sh" {
+  grep -q 'usage-report.sh run' compose/compose.yaml
+  tools_tag="$(sed -n 's/^E2B_TOOLS_IMAGE=[^ #]*:\(v[^ #]*\).*/\1/p' compose/.env)"
+  [ -n "$tools_tag" ]
+  case "$tools_tag" in
+    *-*) min=v0.32.202612170507 ;;
+    *) min=v0.32.1 ;;
+  esac
+  lowest="$(printf '%s\n%s\n' "$min" "$tools_tag" | sort -V | head -1)"
+  if [ "$lowest" != "$min" ]; then
+    echo "E2B_TOOLS_IMAGE is at $tools_tag; usage-report.sh, as the reference guide describes it, is in the image from build v0.32.202612170507 on, and in every release after v0.32.0" >&2
+    return 1
+  fi
+}
+
 @test "api and db-migrator pins move together" {
   api_tag="$(sed -n 's/^E2B_API_IMAGE=.*:\(v[^ #]*\).*/\1/p' compose/.env)"
   mig_tag="$(sed -n 's/^E2B_DB_MIGRATOR_IMAGE=.*:\(v[^ #]*\).*/\1/p' compose/.env)"

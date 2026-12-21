@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
@@ -75,9 +77,6 @@ type SandboxMetadata struct {
 	PausedTTL       *time.Duration
 	PausedTTLStored bool
 	NodeID          *string
-	// SnapshotSandboxID is the sandbox ID the resume snapshot is stored under.
-	// It differs from the ID of the sandbox being started when forking.
-	SnapshotSandboxID string
 	// FilesystemBoot demands a cold boot of a memory-inclusive snapshot
 	// (explicit memory:false resume). Set only by the resume data fetchers;
 	// template creates and auto-resume never set it.
@@ -117,6 +116,33 @@ func nonEmpty(value string) *string {
 	return &value
 }
 
+type SandboxEgress struct {
+	TeamID       uuid.UUID
+	SandboxID    string
+	FeatureFlags *featureflags.Client
+	Egress       *orchestrator.SandboxNetworkEgressConfig
+	IAM          *orchestrator.SandboxIam
+}
+
+type EgressEnricher func(context.Context, *SandboxEgress)
+
+func (o *Orchestrator) applyEgress(ctx context.Context, sbx *SandboxEgress, network *types.SandboxNetworkConfig) {
+	if o.enrichEgress == nil {
+		return
+	}
+
+	hadDomains := len(sbx.Egress.GetAllowedDomains()) > 0
+	sbx.FeatureFlags = o.featureFlagsClient
+	o.enrichEgress(ctx, sbx)
+	if !hadDomains && len(sbx.Egress.GetAllowedDomains()) > 0 {
+		var servers *[]string
+		if network != nil && network.Egress != nil {
+			servers = network.Egress.DnsServers
+		}
+		allowDNSServers(sbx.Egress, servers)
+	}
+}
+
 // buildEgressConfig constructs the orchestrator egress configuration from
 // allow/deny entry lists. It splits allowed entries into CIDRs and domains.
 // If there are domains, it also allows the DNS servers so the sandbox can
@@ -124,15 +150,6 @@ func nonEmpty(value string) *string {
 // listed servers.
 func buildEgressConfig(allowedEntries, deniedEntries []string, rules map[string][]types.SandboxNetworkRule, dnsServers *[]string) *orchestrator.SandboxNetworkEgressConfig {
 	allowedAddresses, allowedDomains := sandbox_network.ParseAddressesAndDomains(allowedEntries)
-
-	allowedCidrs := sandbox_network.AddressStringsToCIDRs(allowedAddresses)
-	if len(allowedDomains) > 0 {
-		servers := []string{sandbox_network.DefaultNameserver}
-		if dnsServers != nil {
-			servers = *dnsServers
-		}
-		allowedCidrs = append(allowedCidrs, dnsServerCIDRs(servers, allowedCidrs)...)
-	}
 
 	var orchRules map[string]*orchestrator.SandboxNetworkDomainRules
 	if rules != nil {
@@ -143,7 +160,7 @@ func buildEgressConfig(allowedEntries, deniedEntries []string, rules map[string]
 				orchRule := &orchestrator.SandboxNetworkRule{}
 				if r.Transform != nil {
 					orchRule.Transform = &orchestrator.SandboxNetworkTransform{
-						Headers: r.Transform.Headers,
+						Headers: maps.Clone(r.Transform.Headers),
 					}
 				}
 				orchRuleList = append(orchRuleList, orchRule)
@@ -152,12 +169,22 @@ func buildEgressConfig(allowedEntries, deniedEntries []string, rules map[string]
 		}
 	}
 
-	return &orchestrator.SandboxNetworkEgressConfig{
-		AllowedCidrs:   allowedCidrs,
+	egress := &orchestrator.SandboxNetworkEgressConfig{
+		AllowedCidrs:   sandbox_network.AddressStringsToCIDRs(allowedAddresses),
 		DeniedCidrs:    sandbox_network.AddressStringsToCIDRs(deniedEntries),
 		AllowedDomains: allowedDomains,
 		Rules:          orchRules,
 	}
+	if len(allowedDomains) > 0 {
+		allowDNSServers(egress, dnsServers)
+	}
+
+	return egress
+}
+
+func allowDNSServers(egress *orchestrator.SandboxNetworkEgressConfig, dnsServers *[]string) {
+	servers := ut.DerefOrDefault(dnsServers, []string{sandbox_network.DefaultNameserver})
+	egress.AllowedCidrs = append(egress.AllowedCidrs, dnsServerCIDRs(servers, egress.GetAllowedCidrs())...)
 }
 
 // dnsServerCIDRs turns DNS server IPs into /32 CIDRs. It skips servers that
@@ -381,7 +408,7 @@ func (o *Orchestrator) CreateSandbox(
 		reservedAt = time.Now()
 		var waitForStart func(context.Context) (sandbox.Sandbox, error)
 		var reserveErr *api.APIError
-		finishStart, waitForStart, reserveErr = o.reserveStart(ctx, team, sandboxID, int(totalConcurrentInstances))
+		finishStart, waitForStart, reserveErr = o.reserveStart(ctx, team, sandboxID, executionID, int(totalConcurrentInstances))
 		if reserveErr != nil {
 			return sandbox.Sandbox{}, reserveErr
 		}
@@ -483,6 +510,9 @@ func (o *Orchestrator) CreateSandbox(
 	}
 
 	sbxNetwork := buildNetworkConfig(network, sbxData.AllowInternetAccess, trafficAccessToken)
+	egress := SandboxEgress{TeamID: team.ID, SandboxID: sandboxID, Egress: sbxNetwork.GetEgress(), IAM: iamToProto(sbxData.Iam)}
+	o.applyEgress(ctx, &egress, network)
+	sbxNetwork.Egress = egress.Egress
 	if !isResume {
 		askNewSandboxForwardingOn(sbxNetwork.GetIngress())
 	}
@@ -524,7 +554,7 @@ func (o *Orchestrator) CreateSandbox(
 			Network:                 sbxNetwork,
 			TotalDiskSizeMb:         ut.FromPtr(sbxData.Build.TotalDiskSizeMb),
 			VolumeMounts:            sbxData.VolumeMounts,
-			Iam:                     iamToProto(sbxData.Iam),
+			Iam:                     egress.IAM,
 			WorkloadType:            nonEmpty(sbxData.Workload.Type),
 			WorkloadId:              nonEmpty(sbxData.Workload.ID),
 			WorkloadRevision:        nonEmpty(sbxData.Workload.Revision),
@@ -615,13 +645,7 @@ func (o *Orchestrator) CreateSandbox(
 	placed, err := placement.PlaceSandboxCompletingStartedCreate(ctx, o.placementAlgorithm, clusterNodes, node, sbxRequest, requirements, labelFilteringEnabled, allLabels, completeStartedCreateUntil)
 	if err != nil {
 		if isResume && placed.TimedOut {
-			// Remap by the snapshot's own sandbox ID: when forking, the started
-			// sandbox ID has no snapshot row and the remap would silently no-op.
-			snapshotSandboxID := sandboxID
-			if sbxData.SnapshotSandboxID != "" {
-				snapshotSandboxID = sbxData.SnapshotSandboxID
-			}
-			o.maybeRemapResumeOriginNode(ctx, snapshotSandboxID, team, sbxData.NodeID, placed.WarmedNode)
+			o.maybeRemapResumeOriginNode(ctx, sandboxID, team, sbxData.NodeID, placed.WarmedNode)
 		}
 
 		if unsupportedErr, ok := errors.AsType[placement.UnsupportedFeatureError](err); ok {

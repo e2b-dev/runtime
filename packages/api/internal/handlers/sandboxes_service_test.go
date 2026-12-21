@@ -41,6 +41,7 @@ import (
 	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
+	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	sharedmiddleware "github.com/e2b-dev/infra/packages/shared/pkg/middleware"
@@ -420,6 +421,13 @@ func TestSandboxesResume(t *testing.T) {
 		require.Equal(t, 1, starts.calls)
 		assert.True(t, starts.isResume)
 		assert.Equal(t, 10*time.Minute, starts.timeout)
+
+		// The resume answers the detail GET answers for the started sandbox.
+		assert.False(t, sbx.EndTime.IsZero())
+		assert.Equal(t, consts.ClientID, sbx.ClientID)
+		assert.Equal(t, 10*time.Minute, sbx.EndTime.Sub(sbx.StartTime), "%s - %s", sbx.EndTime, sbx.StartTime)
+		assert.Equal(t, int32(2048), sbx.MemoryMB)
+		assert.Nil(t, sbx.Pause)
 	})
 
 	t.Run("a zero timeout is the REST default", func(t *testing.T) {
@@ -499,6 +507,14 @@ func TestSandboxesCreate(t *testing.T) {
 		assert.Equal(t, map[string]string{"owner": "seam"}, start.data.Metadata)
 		assert.Equal(t, map[string]string{"FOO": "bar"}, start.data.EnvVars)
 		assert.Equal(t, sandboxtypes.Workload{Type: "batch", ID: "job-1", Revision: "7"}, start.data.Workload)
+
+		// The create answers the detail GET answers for the new sandbox.
+		assert.Equal(t, map[string]string{"owner": "seam"}, sbx.Metadata)
+		assert.Equal(t, consts.ClientID, sbx.ClientID)
+		assert.False(t, sbx.StartTime.IsZero())
+		assert.Nil(t, sbx.Pause)
+		require.NotNil(t, sbx.Lifecycle)
+		assert.Equal(t, sandboxes.OnTimeoutKill, sbx.Lifecycle.OnTimeout)
 	})
 
 	t.Run("a zero request takes the REST defaults", func(t *testing.T) {
@@ -617,7 +633,9 @@ func TestSandboxesCreateKey(t *testing.T) {
 		assert.NotEmpty(t, first.TrafficAccessToken)
 		assert.Equal(t, sandboxes.StateRunning, first.State)
 		assert.True(t, first.EndTime.Equal(retry.EndTime), "%s != %s", first.EndTime, retry.EndTime)
+		assert.True(t, first.StartTime.Equal(retry.StartTime), "%s != %s", first.StartTime, retry.StartTime)
 		first.EndTime, retry.EndTime = time.Time{}, time.Time{}
+		first.StartTime, retry.StartTime = time.Time{}, time.Time{}
 		assert.Equal(t, first, retry)
 		assert.Equal(t, int32(1), f.storage.adds.Load())
 	})
@@ -955,32 +973,47 @@ func TestCheckTemplate_InheritedSizeAsCreate(t *testing.T) {
 	}
 }
 
-func TestSandboxResult(t *testing.T) {
+func TestMapRecordToSandbox(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name string
-		in   *api.Sandbox
-		want sandboxes.Sandbox
-	}{
-		{
-			name: "absent optional fields are empty",
-			in:   &api.Sandbox{SandboxID: "isandbox", TemplateID: "base", EnvdVersion: "0.5.0"},
-			want: sandboxes.Sandbox{SandboxID: "isandbox", TemplateID: "base", EnvdVersion: "0.5.0", State: sandboxes.StateRunning},
-		},
-		{
-			name: "present optional fields are copied",
-			in:   &api.Sandbox{SandboxID: "isandbox", EnvdAccessToken: new("envd"), TrafficAccessToken: new("traffic"), Domain: new("example.test")},
-			want: sandboxes.Sandbox{SandboxID: "isandbox", EnvdAccessToken: "envd", TrafficAccessToken: "traffic", Domain: "example.test", State: sandboxes.StateRunning},
-		},
+	start := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	traffic, envd, domain, alias := "traffic", "envd", "example.test", "base"
+	sbx := sandbox.Sandbox{
+		SandboxID: "isandbox", ClientID: consts.ClientID, BaseTemplateID: "tmpl", Alias: &alias, EnvdVersion: "0.5.0",
+		EnvdAccessToken: &envd, TrafficAccessToken: &traffic, Domain: &domain,
+		StartTime: start, EndTime: start.Add(time.Hour), VCpu: 2, RamMB: 512, TotalDiskSizeMB: 1024,
+		Metadata: map[string]string{"owner": "test"}, AutoPause: true,
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 
-			assert.Equal(t, tt.want, sandboxResult(tt.in))
-		})
-	}
+	got := mapRecordToSandbox(sbx, &domain, sandboxes.StateRunning)
+	assert.Equal(t, "isandbox", got.SandboxID)
+	assert.Equal(t, "tmpl", got.TemplateID)
+	assert.Equal(t, "envd", got.EnvdAccessToken)
+	assert.Equal(t, "traffic", got.TrafficAccessToken)
+	assert.Equal(t, "example.test", got.Domain)
+	assert.Equal(t, "base", got.Alias)
+	assert.Equal(t, sandboxes.StateRunning, got.State)
+	assert.True(t, start.Add(time.Hour).Equal(got.EndTime))
+	assert.Equal(t, map[string]string{"owner": "test"}, got.Metadata)
+	assert.True(t, got.HasAlias)
+	assert.Equal(t, consts.ClientID, got.ClientID)
+	assert.True(t, start.Equal(got.StartTime))
+	assert.Equal(t, int32(1024), got.DiskSizeMB)
+	assert.Nil(t, got.Pause)
+	require.NotNil(t, got.Lifecycle)
+	assert.Equal(t, sandboxes.OnTimeoutPause, got.Lifecycle.OnTimeout)
+
+	assert.NotNil(t, got.VolumeMounts)
+
+	// A pausing sandbox answers as paused, with the time it would have timed
+	// out as its pause's end.
+	pausing := mapRecordToSandbox(sbx, nil, sandboxes.StatePaused)
+	assert.Equal(t, sandboxes.StatePaused, pausing.State)
+	assert.True(t, pausing.EndTime.IsZero())
+	require.NotNil(t, pausing.Pause)
+	assert.True(t, start.Add(time.Hour).Equal(pausing.Pause.EndTime))
+	assert.Empty(t, pausing.Pause.Mode)
+	assert.Empty(t, pausing.Domain)
 }
 
 func deleteSandbox(t *testing.T, f killFixture, sandboxID string) *httptest.ResponseRecorder {
@@ -1042,7 +1075,7 @@ func TestSandboxesTeam(t *testing.T) {
 		"banned":  {"UPDATE public.teams SET is_banned = true WHERE id = $1", "team is banned"},
 		"blocked": {"UPDATE public.teams SET is_blocked = true, blocked_reason = 'unpaid' WHERE id = $1", "team is blocked: unpaid"},
 	} {
-		t.Run("a "+name+" team is refused to start, extend or pause a sandbox as REST refuses it", func(t *testing.T) {
+		t.Run("a "+name+" team is refused to start, extend, pause or update a sandbox as REST refuses it", func(t *testing.T) {
 			t.Parallel()
 
 			f := newKillFixture(t)
@@ -1058,39 +1091,51 @@ func TestSandboxesTeam(t *testing.T) {
 			service := NewSandboxesService(f.api)
 
 			for _, call := range []struct {
+				method      string
 				route, path string
 				call        func() error
 			}{
-				{"/sandboxes", "/sandboxes", func() error {
+				{http.MethodPost, "/sandboxes", "/sandboxes", func() error {
 					_, err := service.Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{TemplateID: f.base})
 
 					return err
 				}},
-				{"/sandboxes", "/sandboxes", func() error {
+				{http.MethodPost, "/sandboxes", "/sandboxes", func() error {
 					_, err := service.Create(t.Context(), f.teamID, sandboxes.CreateSandboxRequest{Key: "start-1", TemplateID: f.base})
 
 					return err
 				}},
-				{"/sandboxes", "/sandboxes", func() error {
+				{http.MethodPost, "/sandboxes", "/sandboxes", func() error {
 					_, err := service.CheckTemplate(t.Context(), f.teamID, f.base)
 
 					return err
 				}},
-				{"/sandboxes/:sandboxID/resume", "/sandboxes/" + paused + "/resume", func() error {
+				{http.MethodPost, "/sandboxes/:sandboxID/resume", "/sandboxes/" + paused + "/resume", func() error {
 					_, err := service.Resume(t.Context(), f.teamID, paused, 0)
 
 					return err
 				}},
-				{"/sandboxes/:sandboxID/timeout", "/sandboxes/" + running + "/timeout", func() error {
+				{http.MethodPost, "/sandboxes/:sandboxID/timeout", "/sandboxes/" + running + "/timeout", func() error {
 					_, err := service.SetTimeout(t.Context(), f.teamID, running, 2*time.Hour)
 
 					return err
 				}},
-				{"/sandboxes/:sandboxID/pause", "/sandboxes/" + running + "/pause", func() error {
+				{http.MethodPost, "/sandboxes/:sandboxID/pause", "/sandboxes/" + running + "/pause", func() error {
 					return service.Pause(t.Context(), f.teamID, running)
 				}},
+				{http.MethodPost, "/sandboxes/:sandboxID/refreshes", "/sandboxes/" + running + "/refreshes", func() error {
+					_, err := service.Refresh(t.Context(), f.teamID, running, new(time.Hour))
+
+					return err
+				}},
+				{http.MethodPut, "/sandboxes/:sandboxID/network", "/sandboxes/" + running + "/network", func() error {
+					return service.UpdateNetwork(t.Context(), f.teamID, running, sandboxes.NetworkUpdate{})
+				}},
+				{http.MethodPut, "/sandboxes/:sandboxID/paused-retention", "/sandboxes/" + paused + "/paused-retention", func() error {
+					return service.SetPausedRetention(t.Context(), f.teamID, paused, nil)
+				}},
 			} {
-				recorder := restTeamRequest(t, f, http.MethodPost, call.route, call.path)
+				recorder := restTeamRequest(t, f, call.method, call.route, call.path)
 				require.Equal(t, http.StatusForbidden, recorder.Code, call.route)
 				err := call.call()
 				requireAPIError(t, err, recorder.Code, errorMessage(t, recorder))
@@ -1101,6 +1146,7 @@ func TestSandboxesTeam(t *testing.T) {
 			assert.Zero(t, starts.calls)
 			assert.Zero(t, f.api.redisClient.Exists(t.Context(), idempotency.RecordKey(f.teamID.String(), "start-1")).Val())
 			assert.Zero(t, pauseOpts)
+			assert.True(t, f.snapshotExpiry(t, paused).Valid)
 			after, err := f.store.Get(t.Context(), f.teamID, running)
 			require.NoError(t, err)
 			assert.Equal(t, sandbox.StateRunning, after.State)

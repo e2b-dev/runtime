@@ -437,6 +437,9 @@ func (b *StorageDiff) IsCached(ctx context.Context, off, length int64) bool {
 	return b.chunker.IsCached(ctx, off, length)
 }
 
+// PresenceFile is the chunker's bitmap of readable blocks.
+func (b *StorageDiff) PresenceFile() string { return b.chunker.PresenceFile() }
+
 func refreshHeader(ctx context.Context, persistence storage.StorageProvider, buildID uuid.UUID, diffType DiffType, cause string) (*header.Header, error) {
 	timer := frameTableRefreshTimer.Begin(
 		attribute.String("cause", cause),

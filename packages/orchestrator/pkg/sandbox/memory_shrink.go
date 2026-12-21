@@ -18,6 +18,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/envd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -743,14 +744,20 @@ func memoryReleaseOutcome(released int64, err error) string {
 // that settled at keptMB no longer has plugged when ranges is nil, and returns how many bytes it
 // released and the ranges it did not reach.
 func (s *Sandbox) releaseUnpluggedMemory(ctx context.Context, keptMB, slotMB int64, ranges []block.Range) (int64, []block.Range, error) {
-	if s.Resources == nil || s.memory == nil || s.process == nil {
+	if s.Resources == nil || s.memory == nil {
 		return 0, nil, nil
 	}
 	memfd := s.memory.PeekMemfd(ctx)
 	if memfd == nil {
 		return 0, nil, nil
 	}
+	if slotMB <= 0 {
+		slotMB = fc.MemoryHotplugSlotMiB
+	}
 	if ranges == nil {
+		if s.process == nil {
+			return 0, nil, nil
+		}
 		// A guest still plugging back up to kept could plug into a slot the release punches.
 		if err := s.waitMemorySettled(ctx, keptMB); err != nil {
 			return 0, nil, err
@@ -759,17 +766,34 @@ func (s *Sandbox) releaseUnpluggedMemory(ctx context.Context, keptMB, slotMB int
 		if err != nil {
 			return 0, nil, err
 		}
-		if slotMB <= 0 {
-			slotMB = fc.MemoryHotplugSlotMiB
-		}
 		ranges = releasableRanges((s.Config.RamMB+fc.MemoryHotplugUsableMB(keptMB, slotMB))<<20, memfd.MappedBytes(), slotMB<<20, plugged)
 		// Recorded before the first punch, so a copy that runs after a cancelled release skips the
 		// ranges it did not reach too: they are unplugged either way.
 		s.recordReleasedMemory(ranges)
 	}
-	released, err := memfd.Release(ctx, ranges)
+	releaser, ok := s.memory.(uffd.MemoryReleaser)
+	if !ok {
+		released, err := memfd.Release(ctx, ranges)
 
-	return released, unreleasedRanges(ranges, released), err
+		return released, unreleasedRanges(ranges, released), err
+	}
+	// The backend owns the memfd: it punches the ranges and marks the pages removed, and its
+	// window then follows the guest down to the size it kept. The orchestrator's copy is left
+	// as it is; the file's reservation is what the punch returns.
+	released, err := releaser.ReleaseMemory(ctx, ranges)
+	if err != nil {
+		return released, unreleasedRanges(ranges, released), err
+	}
+	if resizer, ok := s.memory.(uffd.MemfdResizer); ok {
+		// The ranges are released by now; only the backend's window is
+		// left wide. Nothing reads the released ranges through it: they
+		// are recorded above and left out of every export.
+		if err := resizer.ResizeMemfd(ctx, memfdUnusedTailForKept(memfd.FileBytes(), s.Config.RamMB, keptMB, slotMB)); err != nil {
+			return released, unreleasedRanges(ranges, released), fmt.Errorf("the memory was released, the backend's window did not follow: %w", err)
+		}
+	}
+
+	return released, unreleasedRanges(ranges, released), nil
 }
 
 // waitMemorySettled waits, for memoryReleaseSettleWait at most, until Firecracker reports both the

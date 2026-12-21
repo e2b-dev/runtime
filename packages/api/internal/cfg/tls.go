@@ -12,6 +12,7 @@ type TLSConfig struct {
 
 	SecretsStore   mtls.HopSettings `envPrefix:"E2B_TLS_SECRETS_STORE_"`
 	Webhooks       mtls.HopSettings `envPrefix:"E2B_TLS_WEBHOOKS_"`
+	TrustBindings  mtls.HopSettings `envPrefix:"E2B_TLS_TRUST_BINDINGS_"`
 	Analytics      mtls.HopSettings `envPrefix:"E2B_TLS_ANALYTICS_"`
 	Orchestrator   mtls.HopSettings `envPrefix:"E2B_TLS_ORCHESTRATOR_"`
 	Scheduling     mtls.HopSettings `envPrefix:"E2B_TLS_SCHEDULING_"`

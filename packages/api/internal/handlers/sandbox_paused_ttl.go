@@ -1,10 +1,13 @@
 package handlers
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
@@ -35,12 +38,23 @@ func (a *APIStore) PutSandboxesSandboxIDPausedRetention(c *gin.Context, sandboxI
 		return
 	}
 
-	if apiErr := a.orchestrator.SetPausedTTL(ctx, teamID, sandboxID, pausedTTLDuration(body.PausedRetentionSeconds)); apiErr != nil {
-		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when setting the paused retention", apiErr.Err)
+	if apiErr := a.setSandboxPausedRetention(ctx, teamID, sandboxID, pausedTTLDuration(body.PausedRetentionSeconds)); apiErr != nil {
 		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
 
 		return
 	}
 
 	c.Status(http.StatusNoContent)
+}
+
+// setSandboxPausedRetention replaces the team's sandbox's paused retention, nil
+// removing it, answering as PUT /sandboxes/{sandboxID}/paused-retention does.
+func (a *APIStore) setSandboxPausedRetention(ctx context.Context, teamID uuid.UUID, sandboxID string, retention *time.Duration) *api.APIError {
+	if apiErr := a.orchestrator.SetPausedTTL(ctx, teamID, sandboxID, retention); apiErr != nil {
+		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when setting the paused retention", apiErr.Err)
+
+		return apiErr
+	}
+
+	return nil
 }

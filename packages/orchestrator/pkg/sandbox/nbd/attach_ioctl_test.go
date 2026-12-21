@@ -23,6 +23,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
@@ -616,9 +618,29 @@ func TestIoctlSessionSurvivesSignals(t *testing.T) {
 	})
 	t.Run("unmasked control", func(t *testing.T) {
 		t.Parallel()
+		if os.Geteuid() != 0 {
+			t.Skip("kernel NBD requires root")
+		}
+		core, logs := observer.New(zap.ErrorLevel)
+		mnt := NewDirectPathMount(ioctlTestBackend(t), newPartitionedPool(t), ioctlTestFlags(t, 1), logger.NewTracedLoggerFromCore(core))
 		var tid int
-		mnt, _, _ := openIoctlMount(t, ioctlTestFlags(t, 1), recordSessionThread(&tid), func(ops *deviceOps) {
-			ops.blockSignals = func() (func() error, error) { return func() error { return nil }, nil }
+		recordSessionThread(&tid)(mnt.ops)
+		mnt.ops.blockSignals = func() (func() error, error) { return func() error { return nil }, nil }
+		_, err := mnt.Open(t.Context())
+		if err != nil {
+			// Runtime signals can end this unmasked session before Open returns.
+			require.ErrorIs(t, err, errIoctlSessionEnded)
+			awaitDeviceReleased(t, heldDevice(t, err))
+			entries := logs.FilterMessage("the kernel ended an NBD_DO_IT session nobody disconnected").All()
+			require.Len(t, entries, 1)
+			require.Equal(t, unix.EBUSY.Error(), entries[0].ContextMap()["error"])
+
+			return
+		}
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+			defer cancel()
+			assert.NoError(t, mnt.Close(ctx))
 		})
 		require.NoError(t, unix.Tgkill(os.Getpid(), tid, unix.SIGURG))
 		select {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -30,9 +31,19 @@ type deferredDiff struct {
 	cacheKey  DiffStoreKey
 	blockSize int64
 	inner     *utils.SetOnce[Diff]
+	// Where the sealed diff will live and how large it will be, when the
+	// producer knows that up front. An external page server reads the file
+	// as the seal fills it, asking EnsureRange (which waits on the seal) for
+	// each range first, so these must not block.
+	cachePath string
+	size      int64
+	hinted    bool
 }
 
-var _ Diff = (*deferredDiff)(nil)
+var (
+	_ Diff                = (*deferredDiff)(nil)
+	_ block.PresenceFiler = (*deferredDiff)(nil)
+)
 
 // NewDeferredDiff wraps a promise of a Diff. cacheKey and blockSize are the
 // synchronously-known identity of the diff; inner is resolved by the background
@@ -43,6 +54,45 @@ func NewDeferredDiff(cacheKey DiffStoreKey, blockSize int64, inner *utils.SetOnc
 		blockSize: blockSize,
 		inner:     inner,
 	}
+}
+
+// NewDeferredDiffAt is NewDeferredDiff for a producer that already knows the
+// cache file the seal writes and its final size: ServePath and Size answer
+// without waiting on the seal, for a layout handed to an external page
+// server while the file fills. CachePath still waits: the upload and the
+// disk admission read the file through it and rely on it as the seal gate.
+func NewDeferredDiffAt(cacheKey DiffStoreKey, blockSize int64, cachePath string, size int64, inner *utils.SetOnce[Diff]) Diff {
+	return &deferredDiff{
+		cacheKey:  cacheKey,
+		blockSize: blockSize,
+		inner:     inner,
+		cachePath: cachePath,
+		size:      size,
+		hinted:    true,
+	}
+}
+
+// PresenceFile is the sealed diff's bitmap, and nothing before the seal.
+// The producer's cache sets a block's bit as soon as the block is written,
+// but the seal can still fail after that, and one of the ways it fails
+// leaves blocks that were written wrong. A reader that waits on the seal,
+// as every read through this diff does, never sees them. A page server that
+// was told the bits would read those blocks straight from the file. So a
+// layout taken before the seal names no bitmap: the page server asks for
+// each chunk, and that request waits on the seal like any other read.
+func (d *deferredDiff) PresenceFile() string {
+	if !d.sealed() {
+		return ""
+	}
+	inner, err := d.inner.Result()
+	if err != nil {
+		return ""
+	}
+	if p, ok := inner.(block.PresenceFiler); ok {
+		return p.PresenceFile()
+	}
+
+	return ""
 }
 
 func (d *deferredDiff) CacheKey() DiffStoreKey {
@@ -66,6 +116,8 @@ func (d *deferredDiff) sealed() bool {
 	}
 }
 
+// CachePath waits for the seal even when the path is known up front: a
+// caller that opens the file through it reads the whole, finished diff.
 func (d *deferredDiff) CachePath(ctx context.Context) (string, error) {
 	inner, err := d.inner.WaitWithContext(ctx)
 	if err != nil {
@@ -94,6 +146,9 @@ func (d *deferredDiff) Slice(ctx context.Context, off, length int64, ft *storage
 }
 
 func (d *deferredDiff) Size(ctx context.Context) (int64, error) {
+	if d.hinted {
+		return d.size, nil
+	}
 	inner, err := d.inner.WaitWithContext(ctx)
 	if err != nil {
 		return 0, err
@@ -109,6 +164,44 @@ func (d *deferredDiff) FileSize(ctx context.Context) (int64, error) {
 	}
 
 	return inner.FileSize(ctx)
+}
+
+// PresentInFile answers for the materialized diff once the seal has resolved and
+// reports absent before that: a layout built while the producer still writes
+// the file must not call its chunks present, through this probe or through
+// PresenceFile. A producer that
+// resolves the diff before the header it is read through (the direct memory
+// export) is always sealed by the time a layout asks.
+func (d *deferredDiff) PresentInFile(ctx context.Context, off, length int64) bool {
+	if !d.sealed() {
+		return false
+	}
+	inner, err := d.inner.Result()
+	if err != nil {
+		return false
+	}
+	switch p := inner.(type) {
+	case presenceProber:
+		return p.PresentInFile(ctx, off, length)
+	case block.CachePeeker:
+		return p.IsCached(ctx, off, length)
+	}
+
+	return false
+}
+
+// ServePath is the hinted cache file, else the materialized diff's own serve
+// path once the seal resolves.
+func (d *deferredDiff) ServePath(ctx context.Context) (string, error) {
+	if d.hinted {
+		return d.cachePath, nil
+	}
+	inner, err := d.inner.WaitWithContext(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	return servePath(ctx, inner)
 }
 
 // Close waits for the seal to resolve and closes the materialized diff. If the

@@ -101,9 +101,7 @@ func envdProbeFlagClientWith(t *testing.T, envdMs *int, fsOnlyCheckpoint bool) *
 	if envdMs != nil {
 		td.Update(td.Flag(featureflags.PauseEnvdHealthTimeoutMs.Key()).ValueForAll(ldvalue.Int(*envdMs)))
 	}
-	if fsOnlyCheckpoint {
-		td.Update(td.Flag(featureflags.FilesystemOnlyCheckpointFlag.Key()).ValueForAll(ldvalue.Bool(true)))
-	}
+	td.Update(td.Flag(featureflags.FilesystemOnlyCheckpointFlag.Key()).VariationForAll(fsOnlyCheckpoint))
 
 	ff, err := featureflags.NewClientWithDatasource(td)
 	require.NoError(t, err)

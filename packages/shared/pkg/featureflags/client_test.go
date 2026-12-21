@@ -207,6 +207,22 @@ func TestClickhouseAsyncOfflineFallback(t *testing.T) {
 	require.True(t, client.BoolFlag(t.Context(), ClickhouseWaitForAsyncInsertFlag))
 }
 
+func TestNetworkSlotPoolFallbacksAreLocal(t *testing.T) {
+	t.Parallel()
+
+	fresh, reused := NetworkSlotPoolFlags(7, 2048)
+	_, _ = NetworkSlotPoolFlags(32, 100)
+	client, err := NewClientWithDatasource(launchDarklyOfflineStore)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close(context.WithoutCancel(t.Context()))) })
+
+	for flag, want := range map[IntFlag]int{fresh: 7, reused: 2048} {
+		got, err := client.IntFlagWithError(t.Context(), flag)
+		require.NoError(t, err)
+		require.Equal(t, want, got, "constructing a second pool changed the first pool's fallback")
+	}
+}
+
 func TestIntFlagOverride(t *testing.T) {
 	t.Parallel()
 

@@ -90,6 +90,19 @@ func newLocalClusterResourceProvider(
 // logs-read-config is on and a ClickHouse reader is configured.
 var errNoLogStore = errors.New("no log store for this read: LOKI_URL is unset and the read did not route to ClickHouse (logs-read-config off, or no CLICKHOUSE_CONNECTION_STRING to read from)")
 
+// keepsNoLogs reports a deployment with no log store at all: the operator
+// collects logs with their own tooling, so a read has nothing to return. A
+// store that is configured but not routed to stays an error (errNoLogStore),
+// and so does logs-read-config on with no reader: that operator expects
+// ClickHouse, and an empty answer would hide a missing connection string.
+func (l *LocalClusterResourceProvider) keepsNoLogs(ctx context.Context) bool {
+	if l.queryLogsProvider != nil || l.sandboxLogsReader != nil {
+		return false
+	}
+
+	return l.featureFlags == nil || !l.featureFlags.BoolFlag(ctx, featureflags.LogsReadConfigFlag)
+}
+
 // readFromClickhouse reports whether log reads should hit ClickHouse. It is
 // true only when the logs-read-config flag is enabled AND a ClickHouse reader
 // is configured; otherwise reads stay on Loki (default behavior).
@@ -222,6 +235,7 @@ func (l *LocalClusterResourceProvider) GetSandboxLogs(ctx context.Context, teamI
 		if err != nil {
 			recordClickhouseLogReadError(ctx, "sandbox")
 		}
+	case l.keepsNoLogs(ctx):
 	case l.queryLogsProvider == nil:
 		err = errNoLogStore
 	default:
@@ -299,6 +313,9 @@ func (l *LocalClusterResourceProvider) logsFromClickhouse(ctx context.Context, t
 
 func (l *LocalClusterResourceProvider) logsFromLocalLoki(ctx context.Context, templateID string, buildID string, start time.Time, end time.Time, limit int, offset int32, level *logs.LogLevel, direction logs.Direction) logSourceFunc {
 	return func() ([]logs.LogEntry, *api.APIError) {
+		if l.keepsNoLogs(ctx) {
+			return nil, nil
+		}
 		if l.queryLogsProvider == nil {
 			return nil, &api.APIError{
 				Err:       errNoLogStore,

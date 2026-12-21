@@ -239,6 +239,19 @@ func NewApiKeyAuthenticator(validationFunc func(ctx context.Context, ginCtx *gin
 	}
 }
 
+func NewProjectTokenAuthenticator(validationFunc func(context.Context, *gin.Context, string) (*types.Team, *APIError)) Authenticator {
+	return &commonAuthenticator[*types.Team]{
+		schemeName: "ProjectTokenAuth",
+		header: headerKey{
+			name:         HeaderAuthorization,
+			removePrefix: PrefixBearer,
+		},
+		validationFunc: validationFunc,
+		setContextFunc: authcontext.SetTeamInfo,
+		errorMessage:   "Invalid project token.",
+	}
+}
+
 // NewAuthProviderBearerAuthenticator creates an authenticator for AuthProviderBearerAuth (Authorization Bearer token).
 func NewAuthProviderBearerAuthenticator(validationFunc func(ctx context.Context, ginCtx *gin.Context, token string) (uuid.UUID, *APIError)) Authenticator {
 	return &commonAuthenticator[uuid.UUID]{

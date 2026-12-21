@@ -3,10 +3,12 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,8 +26,9 @@ import (
 )
 
 type backendCall struct {
-	method string
-	span   trace.SpanContext
+	executionID string
+	method      string
+	span        trace.SpanContext
 }
 
 type fakeBackend struct {
@@ -46,8 +49,12 @@ var (
 )
 
 func (f *fakeBackend) record(ctx context.Context, method string) {
+	f.recordExecution(ctx, method, "")
+}
+
+func (f *fakeBackend) recordExecution(ctx context.Context, method, executionID string) {
 	f.mu.Lock()
-	f.calls = append(f.calls, backendCall{method: method, span: trace.SpanContextFromContext(ctx)})
+	f.calls = append(f.calls, backendCall{method: method, executionID: executionID, span: trace.SpanContextFromContext(ctx)})
 	hook := f.onCall
 	f.mu.Unlock()
 
@@ -90,8 +97,8 @@ func (f *fakeBackend) Get(ctx context.Context, _ uuid.UUID, _ string) (Sandbox, 
 	return Sandbox{}, nil
 }
 
-func (f *fakeBackend) Remove(ctx context.Context, _ uuid.UUID, _, _ string) error {
-	f.record(ctx, "Remove")
+func (f *fakeBackend) Remove(ctx context.Context, _ uuid.UUID, _, executionID string) error {
+	f.recordExecution(ctx, "Remove", executionID)
 
 	return nil
 }
@@ -204,8 +211,8 @@ func (f *fakeBackend) ReleaseHeldExecution(ctx context.Context, _ Hold) error {
 	return nil
 }
 
-func (f *fakeBackend) RemoveHeldExecution(ctx context.Context, _ Hold) (Sandbox, error) {
-	f.record(ctx, "RemoveHeldExecution")
+func (f *fakeBackend) RemoveHeldExecution(ctx context.Context, hold Hold) (Sandbox, error) {
+	f.recordExecution(ctx, "RemoveHeldExecution", hold.ExecutionID)
 
 	return Sandbox{}, nil
 }
@@ -216,14 +223,14 @@ func (f *fakeBackend) Reconcile(ctx context.Context, sandboxes []NodeSandbox, _ 
 	return sandboxes
 }
 
-func (f *fakeBackend) Reserve(ctx context.Context, _ uuid.UUID, _ string, _ int) (bool, error) {
-	f.record(ctx, "Reserve")
+func (f *fakeBackend) Reserve(ctx context.Context, _ uuid.UUID, _, executionID string, _ int) (bool, error) {
+	f.recordExecution(ctx, "Reserve", executionID)
 
 	return f.reserved, f.reserveErr
 }
 
-func (f *fakeBackend) FinishStart(ctx context.Context, _ uuid.UUID, _ string, _ []byte) error {
-	f.record(ctx, "FinishStart")
+func (f *fakeBackend) FinishStart(ctx context.Context, _ uuid.UUID, _, executionID string, _ []byte) error {
+	f.recordExecution(ctx, "FinishStart", executionID)
 
 	return nil
 }
@@ -234,8 +241,8 @@ func (f *fakeBackend) WaitForStart(ctx context.Context, _ uuid.UUID, _ string) (
 	return encodeResult(Sandbox{}, nil)
 }
 
-func (f *fakeBackend) Release(ctx context.Context, _ uuid.UUID, _ string) error {
-	f.record(ctx, "Release")
+func (f *fakeBackend) Release(ctx context.Context, _ uuid.UUID, _, executionID string) error {
+	f.recordExecution(ctx, "Release", executionID)
 
 	return nil
 }
@@ -261,7 +268,7 @@ type fixture struct {
 	sandboxID string
 }
 
-func newFixture(t *testing.T, withRemote bool, callbacks Callbacks) *fixture {
+func newFixture(t *testing.T, withRemote bool, callbacks Callbacks, opts ...Option) *fixture {
 	t.Helper()
 
 	f := &fixture{
@@ -271,7 +278,6 @@ func newFixture(t *testing.T, withRemote bool, callbacks Callbacks) *fixture {
 		teamID:    uuid.New(),
 		sandboxID: "sbx" + uuid.NewString()[:8],
 	}
-	var opts []Option
 	if withRemote {
 		flags, err := featureflags.NewClientWithDatasource(f.td)
 		require.NoError(t, err)
@@ -481,7 +487,7 @@ func storeMethods() []storeMethod {
 			name: "Reserve", span: "sandbox-store reserve", team: true, inside: []string{"Reserve"}, after: []string{"FinishStart"},
 			run: func(t *testing.T, ctx context.Context, f *fixture) func(context.Context) {
 				t.Helper()
-				finishStart, waitForStart, err := f.store.Reserve(ctx, f.teamID, f.sandboxID, 10)
+				finishStart, waitForStart, err := f.store.Reserve(ctx, f.teamID, f.sandboxID, uuid.NewString(), 10)
 				require.NoError(t, err)
 				require.NotNil(t, finishStart)
 				require.Nil(t, waitForStart)
@@ -741,7 +747,7 @@ func TestStoreKeepsOnePairWhenTheFlagFlips(t *testing.T) {
 			want: []string{"Reserve", "FinishStart"},
 			run: func(t *testing.T, f *fixture, startOn bool) {
 				t.Helper()
-				finishStart, _, err := f.store.Reserve(t.Context(), f.teamID, f.sandboxID, 10)
+				finishStart, _, err := f.store.Reserve(t.Context(), f.teamID, f.sandboxID, uuid.NewString(), 10)
 				require.NoError(t, err)
 				require.NotNil(t, finishStart)
 				f.setFlag(!startOn)
@@ -756,7 +762,7 @@ func TestStoreKeepsOnePairWhenTheFlagFlips(t *testing.T) {
 			},
 			run: func(t *testing.T, f *fixture, startOn bool) {
 				t.Helper()
-				_, waitForStart, err := f.store.Reserve(t.Context(), f.teamID, f.sandboxID, 10)
+				_, waitForStart, err := f.store.Reserve(t.Context(), f.teamID, f.sandboxID, uuid.NewString(), 10)
 				require.NoError(t, err)
 				require.NotNil(t, waitForStart)
 				f.setFlag(!startOn)
@@ -772,7 +778,7 @@ func TestStoreKeepsOnePairWhenTheFlagFlips(t *testing.T) {
 			},
 			run: func(t *testing.T, f *fixture, startOn bool) {
 				t.Helper()
-				_, waitForStart, err := f.store.Reserve(t.Context(), f.teamID, f.sandboxID, 10)
+				_, waitForStart, err := f.store.Reserve(t.Context(), f.teamID, f.sandboxID, uuid.NewString(), 10)
 				require.NoError(t, err)
 				require.NotNil(t, waitForStart)
 				f.setFlag(!startOn)
@@ -931,4 +937,55 @@ func TestStoreCallbacksKeepCallerContext(t *testing.T) {
 		assert.Equal(t, parent.SpanContext().SpanID(), sc.SpanID(), name)
 	}
 	assert.Len(t, storeSpans(parent.SpanContext().TraceID()), 2)
+}
+
+func TestReservationOwnershipAcrossActivation(t *testing.T) {
+	t.Parallel()
+	for _, remote := range []bool{false, true} {
+		for _, call := range []string{"finish", "encoding failure", "remove", "held removal"} {
+			t.Run(fmt.Sprintf("%s/remote=%t", call, remote), func(t *testing.T) {
+				t.Parallel()
+				ctx := t.Context()
+				var active atomic.Bool
+				f := newFixture(t, true, noopCallbacks(), WithReservationOwnership(active.Load))
+				f.setFlag(remote)
+				b := f.pair(remote)
+				b.setOnCall(func(string) { active.Store(true) })
+				for _, enabled := range []bool{false, true} {
+					hold := f.hold()
+					owner := ""
+					if enabled {
+						owner = hold.ExecutionID
+					}
+					first := hold.ExecutionID
+					last := "Release"
+					switch call {
+					case "finish", "encoding failure":
+						first = owner
+						finish, _, err := f.store.Reserve(ctx, f.teamID, f.sandboxID, hold.ExecutionID, 10)
+						require.NoError(t, err)
+						require.NotNil(t, finish)
+						record := f.record()
+						if call == "encoding failure" {
+							record.EndTime = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+						} else {
+							last = "FinishStart"
+						}
+						finish(record, nil)
+					case "remove":
+						f.store.Remove(ctx, f.teamID, f.sandboxID, hold.ExecutionID)
+					case "held removal":
+						_, err := f.store.RemoveHeldExecution(ctx, hold)
+						require.NoError(t, err)
+					}
+					calls := b.recorded()
+					require.GreaterOrEqual(t, len(calls), 2)
+					assert.Equal(t, first, calls[len(calls)-2].executionID)
+					assert.Equal(t, last, calls[len(calls)-1].method)
+					assert.Equal(t, owner, calls[len(calls)-1].executionID)
+				}
+				assert.Empty(t, f.pair(!remote).recorded())
+			})
+		}
+	}
 }

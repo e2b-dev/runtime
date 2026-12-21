@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	sqlcdb "github.com/e2b-dev/infra/packages/api/internal/db/client"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
@@ -95,6 +96,23 @@ func (s *Service) applyProjectLimits(ctx context.Context, projection ProjectLimi
 		return false, fmt.Errorf("lock project: %w", err)
 	}
 
+	applied, err := applyProjectLimitsTx(ctx, txDB, projection)
+	if err != nil {
+		return false, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit project limits projection: %w", err)
+	}
+
+	return applied, nil
+}
+
+// applyProjectLimitsTx advances the limits ledger and writes public.project_limits
+// inside an existing projectDB transaction. A revision recorded without its
+// values would make every retry a duplicate this side drops, leaving the
+// project on the old limits for good.
+func applyProjectLimitsTx(ctx context.Context, txDB *sqlcdb.Client, projection ProjectLimitsProjection) (bool, error) {
 	applied, err := txDB.ApplyProjectLimitsProjection(ctx, queries.ApplyProjectLimitsProjectionParams{
 		ProjectID: projection.ProjectID,
 		Revision:  projection.Revision,
@@ -104,16 +122,9 @@ func (s *Service) applyProjectLimits(ctx context.Context, projection ProjectLimi
 		return false, fmt.Errorf("advance project limits projection: %w", err)
 	}
 	if !applied {
-		if err := tx.Commit(ctx); err != nil {
-			return false, fmt.Errorf("commit stale project limits projection: %w", err)
-		}
-
 		return false, nil
 	}
 
-	// In the same transaction as the ledger above. A revision recorded without
-	// its values would make every retry a duplicate this side drops, leaving the
-	// project on the old limits for good.
 	if err := txDB.UpsertProjectLimits(ctx, queries.UpsertProjectLimitsParams{
 		TeamID:                   projection.ProjectID,
 		MaxLengthHours:           projection.MaxLengthHours,
@@ -136,16 +147,13 @@ func (s *Service) applyProjectLimits(ctx context.Context, projection ProjectLimi
 		return false, fmt.Errorf("upsert project limits: %w", err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return false, fmt.Errorf("commit project limits projection: %w", err)
-	}
-
 	return true, nil
 }
 
-// The floors are the management contract's minimums. Zero is a value only for
-// the default free disk and the list and delete rates, where it disables the
-// limit.
+// The floors are the management contract's minimums. Zero is allowed for
+// concurrent_sandboxes (parks the project with no running sandbox starts),
+// default_free_disk_size_mb, and the list and delete rates (where it disables
+// the limit).
 func validateProjectLimitsProjection(projection ProjectLimitsProjection) error {
 	if projection.ProjectID == uuid.Nil {
 		return fmt.Errorf("%w: project_id is required", ErrInvalidProjectLimits)
@@ -158,7 +166,7 @@ func validateProjectLimitsProjection(projection ProjectLimitsProjection) error {
 	}{
 		{field: "revision", value: projection.Revision, floor: 1},
 		{field: "max_sandbox_length_hours", value: projection.MaxLengthHours, floor: 1},
-		{field: "concurrent_sandboxes", value: projection.ConcurrentSandboxes, floor: 1},
+		{field: "concurrent_sandboxes", value: projection.ConcurrentSandboxes, floor: 0},
 		{field: "concurrent_template_builds", value: projection.ConcurrentTemplateBuilds, floor: 1},
 		{field: "max_vcpu", value: projection.MaxVCPU, floor: 1},
 		{field: "max_ram_mb", value: projection.MaxRAMMB, floor: 1},

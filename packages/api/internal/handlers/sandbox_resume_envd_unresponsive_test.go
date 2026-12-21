@@ -201,11 +201,11 @@ func TestSnapshotsToPaginatedSandboxes_ExposesTheGuestAgentMark(t *testing.T) {
 		}
 	}
 
-	got := snapshotsToPaginatedSandboxes(t.Context(), []queries.GetSnapshotsWithCursorRow{
+	got := mapPaginatedSandboxesToListedSandboxes(snapshotsToPaginatedSandboxes(t.Context(), []queries.GetSnapshotsWithCursorRow{
 		row("marked", new(true)),
 		row("answered", new(false)),
 		row("legacy", nil),
-	})
+	}))
 	require.Len(t, got, 3)
 	require.NotNil(t, got[0].EnvdUnresponsiveAtPause)
 	assert.True(t, *got[0].EnvdUnresponsiveAtPause)

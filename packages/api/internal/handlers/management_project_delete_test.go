@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -215,6 +216,7 @@ func TestDeleteProjectLeavesALateKeyRefusedByAuth(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, auth.Close(context.WithoutCancel(ctx))) })
 	store, _ := newManagementStore(t, db)
 	store.authService = auth
+	store.projectAuthCache = auth
 	projectID := testutils.CreateTestTeam(t, db)
 	require.Equal(t, http.StatusNoContent, callDeleteProject(t, store, projectID).Code)
 	lateKey := addProjectAPIKey(t, db, projectID)
@@ -299,18 +301,141 @@ func TestDeleteProjectEvictsTheDeletedKeysCachedAuth(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, auth.Close(context.WithoutCancel(ctx))) })
 	store, _ := newManagementStore(t, db)
 	store.authService = auth
+	store.projectAuthCache = auth
 	projectID := testutils.CreateTestTeam(t, db)
 	key := addProjectAPIKey(t, db, projectID)
+	memberID := uuid.New()
+	require.NoError(t, db.AuthDB.UpsertPublicUser(ctx, memberID))
+	require.NoError(t, db.AuthDB.CreateTeamMembership(ctx, authqueries.CreateTeamMembershipParams{
+		UserID: memberID, TeamID: projectID,
+	}))
 	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ginCtx.Request = httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 	_, apiErr := auth.ValidateAPIKey(ctx, ginCtx, key.PrefixedRawValue)
 	require.Nil(t, apiErr)
+	_, apiErr = auth.LookupAuthProviderTeam(ctx, memberID, projectID.String())
+	require.Nil(t, apiErr)
+	beforeTeam, err := auth.GetTeamByID(ctx, projectID)
+	require.NoError(t, err)
+	require.False(t, beforeTeam.IsBlocked)
 
 	require.Equal(t, http.StatusNoContent, callDeleteProject(t, store, projectID).Code)
+
+	evictions, err := store.riverClient.JobList(ctx, river.NewJobListParams().Kinds(outbox.EvictDeletedProjectAuthCache{}.Kind()))
+	require.NoError(t, err)
+	require.Len(t, evictions.Jobs, 1)
+	var evictionArgs outbox.EvictDeletedProjectAuthCache
+	require.NoError(t, json.Unmarshal(evictions.Jobs[0].EncodedArgs, &evictionArgs))
+	require.Equal(t, projectID, evictionArgs.TeamID)
+	require.Contains(t, evictionArgs.MemberIDs, memberID)
+	require.Contains(t, evictionArgs.KeyHashes, key.HashedValue)
 
 	_, apiErr = auth.ValidateAPIKey(ctx, ginCtx, key.PrefixedRawValue)
 	require.NotNil(t, apiErr)
 	require.Equal(t, http.StatusUnauthorized, apiErr.Code)
+	_, apiErr = auth.LookupAuthProviderTeam(ctx, memberID, projectID.String())
+	require.NotNil(t, apiErr)
+	require.Equal(t, http.StatusUnauthorized, apiErr.Code)
+	afterTeam, err := auth.GetTeamByID(ctx, projectID)
+	require.NoError(t, err)
+	require.True(t, afterTeam.IsBlocked)
+	require.Error(t, sharedauth.CheckTeamBlocked(afterTeam))
+}
+
+type blockingProjectAuthCache struct {
+	entered   chan struct{}
+	remaining time.Duration
+	hasDL     bool
+	err       error
+}
+
+func (b *blockingProjectAuthCache) TryInvalidateProjectAuthCache(ctx context.Context, _ uuid.UUID, _ []uuid.UUID, _ []string) error {
+	if dl, ok := ctx.Deadline(); ok {
+		b.hasDL = true
+		b.remaining = time.Until(dl)
+	}
+	if b.entered != nil {
+		close(b.entered)
+	}
+	<-ctx.Done()
+	b.err = ctx.Err()
+
+	return b.err
+}
+
+func TestDeleteProjectBoundsInlineEvictionAndKeepsOutboxJob(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stops inline eviction on caller cancel while keeping outbox job", func(t *testing.T) {
+		t.Parallel()
+
+		db := testutils.SetupDatabase(t)
+		store, _ := newManagementStore(t, db)
+		stub := &blockingProjectAuthCache{entered: make(chan struct{})}
+		store.projectAuthCache = stub
+
+		projectID := testutils.CreateTestTeam(t, db)
+		key := addProjectAPIKey(t, db, projectID)
+		memberID := uuid.New()
+		require.NoError(t, db.AuthDB.UpsertPublicUser(t.Context(), memberID))
+		require.NoError(t, db.AuthDB.CreateTeamMembership(t.Context(), authqueries.CreateTeamMembershipParams{
+			UserID: memberID, TeamID: projectID,
+		}))
+
+		reqCtx, cancelReq := context.WithCancel(t.Context())
+		defer cancelReq()
+		go func() {
+			<-stub.entered
+			cancelReq()
+		}()
+
+		recorder := httptest.NewRecorder()
+		ginCtx, _ := gin.CreateTestContext(recorder)
+		ginCtx.Request = httptest.NewRequestWithContext(reqCtx, http.MethodDelete, "/unstable/management/projects/"+projectID.String(), nil)
+
+		start := time.Now()
+		store.ManagementDeleteProject(ginCtx, projectID)
+		elapsed := time.Since(start)
+
+		require.Equal(t, http.StatusNoContent, ginCtx.Writer.Status(), recorder.Body.String())
+		require.True(t, stub.hasDL)
+		require.LessOrEqual(t, stub.remaining, projectDeleteInlineEvictTimeout)
+		require.ErrorIs(t, stub.err, context.Canceled)
+		require.Less(t, elapsed, time.Second)
+
+		evictions, err := store.riverClient.JobList(t.Context(), river.NewJobListParams().Kinds(outbox.EvictDeletedProjectAuthCache{}.Kind()))
+		require.NoError(t, err)
+		require.Len(t, evictions.Jobs, 1)
+		var evictionArgs outbox.EvictDeletedProjectAuthCache
+		require.NoError(t, json.Unmarshal(evictions.Jobs[0].EncodedArgs, &evictionArgs))
+		require.Equal(t, projectID, evictionArgs.TeamID)
+		require.Contains(t, evictionArgs.MemberIDs, memberID)
+		require.Contains(t, evictionArgs.KeyHashes, key.HashedValue)
+	})
+
+	t.Run("returns 204 promptly when inline eviction hits the shared budget", func(t *testing.T) {
+		t.Parallel()
+
+		db := testutils.SetupDatabase(t)
+		store, _ := newManagementStore(t, db)
+		stub := &blockingProjectAuthCache{}
+		store.projectAuthCache = stub
+
+		projectID := testutils.CreateTestTeam(t, db)
+		start := time.Now()
+		response := callDeleteProject(t, store, projectID)
+		elapsed := time.Since(start)
+
+		require.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
+		require.True(t, stub.hasDL)
+		require.LessOrEqual(t, stub.remaining, projectDeleteInlineEvictTimeout)
+		require.ErrorIs(t, stub.err, context.DeadlineExceeded)
+		require.Less(t, elapsed, projectDeleteInlineEvictTimeout+time.Second)
+
+		evictions, err := store.riverClient.JobList(t.Context(), river.NewJobListParams().Kinds(outbox.EvictDeletedProjectAuthCache{}.Kind()))
+		require.NoError(t, err)
+		require.Len(t, evictions.Jobs, 1)
+	})
 }
 
 func callDeleteProject(t *testing.T, store *APIStore, projectID uuid.UUID) *httptest.ResponseRecorder {

@@ -132,6 +132,19 @@ func TestAPIStoreLogsUsesSourceSandboxIdentity(t *testing.T) {
 	}
 }
 
+func TestAPIStoreLogsAcceptsLogsWhenNoCollectorIsConfigured(t *testing.T) {
+	t.Parallel()
+
+	router, sbx := sandboxLogRouter(t, "")
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/logs", strings.NewReader(`{"instanceID":"sandbox-1","message":"hello"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.RemoteAddr = net.JoinHostPort(sbx.Resources.Slot.HostIP.String(), "4321")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	assert.Equal(t, http.StatusOK, response.Code)
+}
+
 func TestAPIStoreLogsOmitsUnknownBuildAndCountsMissingTeam(t *testing.T) { //nolint:paralleltest // swaps package-global metric instrument
 	reader := sdkmetric.NewManualReader()
 	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))

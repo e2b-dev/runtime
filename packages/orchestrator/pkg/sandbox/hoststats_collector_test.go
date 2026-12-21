@@ -175,6 +175,40 @@ func TestHostStatsFinalSampleWaitsForMemory(t *testing.T) {
 	require.Zero(t, testLogObserver.FilterMessage("memory handler wait ended before final host stats sample").FilterField(zap.String("sandbox.id", id)).Len())
 }
 
+// frozenMemory is a backend that knows when its usage stopped changing.
+type frozenMemory struct {
+	*uffd.NoopMemory
+
+	frozen chan struct{}
+	waited atomic.Bool
+}
+
+func (f *frozenMemory) WaitMemoryFrozen(ctx context.Context) error {
+	f.waited.Store(true)
+	select {
+	case <-f.frozen:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// The final sample waits on the backend's own frozen signal when it has one,
+// so a backend that outlives the VMM to write the diff does not hold the
+// sample until its exit; a backend without one is waited on through Exit.
+func TestHostStatsMemoryWaitPrefersAFrozenTotal(t *testing.T) {
+	t.Parallel()
+	backend := &frozenMemory{NoopMemory: uffd.NewNoopMemory(4096, 4096), frozen: make(chan struct{})}
+	close(backend.frozen)
+	require.NoError(t, memoryFrozenWait(backend)(t.Context()))
+	require.True(t, backend.waited.Load())
+
+	plain := uffd.NewNoopMemory(4096, 4096)
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, memoryFrozenWait(plain)(cancelled), context.Canceled, "no frozen signal: the exit is waited for")
+}
+
 func TestHostStatsFinalSampleBoundsMemoryWait(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

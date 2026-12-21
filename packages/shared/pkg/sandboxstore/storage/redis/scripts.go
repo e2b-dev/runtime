@@ -64,24 +64,32 @@ var (
 	`)
 
 	// releaseLockScript deletes a lock key only while it holds the releaser's
-	// value. KEYS[1] = lock key, ARGV[1] = lock value. Replies 1 released, 0
-	// not held.
+	// value, and atomically consumes its same-slot waiter marker.
+	// KEYS[1] = lock key, KEYS[2] = waiter key, ARGV[1] = lock value.
+	// Replies: 0 not held, 1 released with no waiters, 2 released with waiters.
 	releaseLockScript = redis.NewScript(`
-		if redis.call('GET', KEYS[1]) == ARGV[1] then
-			return redis.call('DEL', KEYS[1])
+		if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+			return 0
 		end
-		return 0
+		redis.call('DEL', KEYS[1])
+		if redis.call('DEL', KEYS[2]) > 0 then
+			return 2
+		end
+		return 1
 	`)
 
+	// finishTransitionScript writes the transition result, deletes the marker
+	// when still owned by ARGV[1], and consumes the same-slot waiter marker.
+	// Replies: number of waiter keys removed (0 or 1).
 	finishTransitionScript = redis.NewScript(`
 		redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
 		if ARGV[4] ~= '' then
 			redis.call('SET', KEYS[3], ARGV[4], 'EX', ARGV[3])
 		end
 		if redis.call('GET', KEYS[1]) == ARGV[1] then
-			return redis.call('DEL', KEYS[1])
+			redis.call('DEL', KEYS[1])
 		end
-		return 0
+		return redis.call('DEL', KEYS[4])
 	`)
 
 	// addSandboxScript atomically stores a record; its index entry lives in
@@ -91,9 +99,10 @@ var (
 	// record's slot), which holds the executions removed or replaced under
 	// this sandbox ID for ARGV[4] seconds. A write that replaces another
 	// execution's record puts that execution in the gone set.
-	// KEYS[1] = sandbox key, KEYS[2] = gone set
+	// KEYS[1] = sandbox key, KEYS[2] = gone set, KEYS[3] = optional slot_mode key
 	// ARGV[1] = serialized sandbox data, ARGV[2] = sandbox ID,
-	// ARGV[3] = execution ID, ARGV[4] = gone set TTL in seconds
+	// ARGV[3] = execution ID, ARGV[4] = gone set TTL in seconds,
+	// ARGV[5] = optional slot_mode value to persist alongside the record
 	// Replies: 1 written, 0 already stored for this execution, 2 refused as
 	// gone, 3 refused as held.
 	addSandboxScript = redis.NewScript(isHeldLua + `
@@ -121,6 +130,9 @@ var (
 			redis.call('EXPIRE', KEYS[2], ARGV[4])
 		end
 		redis.call('SET', KEYS[1], ARGV[1])
+		if KEYS[3] and ARGV[5] and ARGV[5] ~= '' then
+			redis.call('SET', KEYS[3], ARGV[5])
+		end
 		return 1
 	`)
 
@@ -141,11 +153,14 @@ var (
 	// removes nothing.
 	// KEYS[1] = sandbox key, KEYS[2] = gone set, both in the record's slot
 	// KEYS[3] = the record's lock key, in the record's slot
+	// KEYS[4] = optional slot_mode key, in the record's slot
 	// ARGV[1] = sandbox ID
 	// ARGV[2] = expected execution ID, or "" to remove any execution
 	// ARGV[3] = gone set TTL in seconds
 	// ARGV[4] = the hold the record must be under, or "" for none
 	// ARGV[5] = lock value (token and metadata), or "" for a caller without one
+	// ARGV[6] = optional transient TTL in seconds for KEYS[4] so in-flight
+	//           Release/FinishStart/WaitForStart keep routing to the original slot
 	// Replies, read by parseRemoveReply: nil, {0, JSON} refused, {1, JSON}
 	// removed, {2, JSON} the lock no longer holds the caller's value.
 	removeSandboxScript = redis.NewScript(isHeldLua + `
@@ -171,11 +186,39 @@ var (
 			return {0, data}
 		end
 		redis.call('DEL', KEYS[1])
+		if KEYS[4] then
+			local mode_ttl = tonumber(ARGV[6])
+			if mode_ttl and mode_ttl > 0 then
+				redis.call('EXPIRE', KEYS[4], mode_ttl)
+			else
+				redis.call('DEL', KEYS[4])
+			end
+		end
 		if ok and decoded['executionID'] then
 			redis.call('SADD', KEYS[2], decoded['executionID'])
 			redis.call('EXPIRE', KEYS[2], ARGV[3])
 		end
 		return {1, data}
+	`)
+
+	// pruneStaleTeamsScript removes candidate members from global:teams only if
+	// their current score is still at or below ARGV[1] (the stale cutoff).
+	// A concurrent Add refreshes the score to now and caches the team in the
+	// pod's debounce cache; re-checking ZSCORE atomically prevents pruning a
+	// newly active team whose subsequent Adds skip ZADD.
+	// KEYS[1] = global:teams sorted set
+	// ARGV[1] = cutoff unix timestamp (seconds)
+	// ARGV[2..N] = candidate team IDs
+	pruneStaleTeamsScript = redis.NewScript(`
+		local cutoff = tonumber(ARGV[1])
+		local removed = 0
+		for i = 2, #ARGV do
+			local score = redis.call('ZSCORE', KEYS[1], ARGV[i])
+			if score and tonumber(score) <= cutoff then
+				removed = removed + redis.call('ZREM', KEYS[1], ARGV[i])
+			end
+		end
+		return removed
 	`)
 
 	// startTransitionScript atomically updates sandbox and sets transition key with UUID.

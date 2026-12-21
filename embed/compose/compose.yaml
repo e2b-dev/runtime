@@ -5,16 +5,19 @@
 # variable. Without it Compose renders a blank image name or a blank kernel
 # version and only warns, and the operator meets either a confusing "neither
 # an image nor a build context" error or a fetch-artifacts failure after the
-# host has already been mutated. The twelve knobs that are genuinely optional
-# and are absent from .env (TEAM_API_KEY, ADMIN_TOKEN,
+# host has already been mutated. The nineteen knobs that are genuinely
+# optional and are absent from .env (TEAM_API_KEY, ADMIN_TOKEN,
 # SANDBOX_ACCESS_TOKEN_HASH_SEED, E2B_DASHBOARD_HOST,
 # E2B_OTEL_COLLECTOR_GRPC_ENDPOINT, MAX_SANDBOXES_PER_NODE,
-# MAX_STARTING_INSTANCES_PER_NODE and NETWORK_REUSED_SLOTS_POOL_SIZE only as
+# MAX_STARTING_INSTANCES_PER_NODE, NETWORK_REUSED_SLOTS_POOL_SIZE,
+# E2B_USAGE_REPORT, E2B_USAGE_ORG_DOMAIN and E2B_USAGE_DISTRIBUTION only as
 # commented lines) keep the ${VAR:-...} form: HUGEPAGES, NBDS_MAX,
 # PF_MIN_FREE_GIB, FORCE_REBUILD, E2B_DASHBOARD_HOST,
-# E2B_OTEL_COLLECTOR_GRPC_ENDPOINT and the three node limits carry a working
-# default (the endpoint an empty one, which exports no telemetry, and the
-# limits one that keeps the orchestrator's own), while TEAM_API_KEY,
+# E2B_OTEL_COLLECTOR_GRPC_ENDPOINT, the three node limits, E2B_USAGE_REPORT,
+# E2B_USAGE_SHAPE, E2B_USAGE_DISTRIBUTION, E2B_USAGE_ORG_DOMAIN,
+# E2B_USAGE_CLOUD, E2B_USAGE_INSTALL_ID and E2B_USAGE_SECRET carry a working
+# default (the endpoint an empty one, which exports no OpenTelemetry data, and
+# the limits one that keeps the orchestrator's own), while TEAM_API_KEY,
 # ADMIN_TOKEN and SANDBOX_ACCESS_TOKEN_HASH_SEED carry none — the stack
 # generates all three per install (seed for the key, api-secrets for the api's
 # two), and a value set in .env or the shell overrides the generated one.
@@ -546,7 +549,8 @@ services:
       start_period: 5s
 
   # Starts once the base template exists and client-proxy is healthy, prints the
-  # SDK variables and idles. It is the always-on dependent that makes
+  # SDK variables, sends the daily usage report when one is due, and otherwise
+  # idles. It is the always-on dependent that makes
   # `docker compose up -d --wait` wait for the template build (Compose waits
   # for a one-shot as "completed" only when an active service depends on it),
   # and the one service whose presence means "the stack is usable".
@@ -564,6 +568,18 @@ services:
         condition: service_healthy
     volumes:
       - seed-state:/run/e2b
+    # What the usage report script reads (docs/REFERENCE.md, Usage report).
+    environment:
+      E2B_USAGE_REPORT: ${E2B_USAGE_REPORT:-}
+      E2B_USAGE_SHAPE: ${E2B_USAGE_SHAPE:-compose}
+      E2B_USAGE_DISTRIBUTION: ${E2B_USAGE_DISTRIBUTION:-e2b}
+      E2B_USAGE_ORG_DOMAIN: ${E2B_USAGE_ORG_DOMAIN:-}
+      E2B_USAGE_CLOUD: ${E2B_USAGE_CLOUD:-}
+      E2B_USAGE_INSTALL_ID: ${E2B_USAGE_INSTALL_ID:-}
+      E2B_USAGE_SECRET: ${E2B_USAGE_SECRET:-}
+      E2B_USAGE_API_IMAGE: ${E2B_API_IMAGE:?fetch the .env that ships beside compose.yaml (README, Install)}
+      E2B_USAGE_BUILD_IMAGE: ${E2B_TOOLS_IMAGE:?fetch the .env that ships beside compose.yaml (README, Install)}
+      MAX_SANDBOXES_PER_NODE: ${MAX_SANDBOXES_PER_NODE:-}
     # /run/e2b/sdk.env holds the four exports for this install, so a shell
     # can take them with: eval "$(docker compose exec ready cat /run/e2b/sdk.env)"
     # It is re-rendered whenever the seed rotates the key (TEAM_API_KEY changed
@@ -588,6 +604,7 @@ services:
           echo "FIX: E2B_SEED_IMAGE must be a release whose seed knows SEED_TEAM_API_KEY_FILE (the published seed images do); run $$LOG_HINT" >&2
           exit 1
         }
+        timeout 20 /bin/bash /opt/e2b/scripts/usage-report.sh init || true
         last=""
         while :; do
           key="$$(cat /run/e2b/team-api-key 2>/dev/null)"
@@ -604,8 +621,19 @@ services:
             fi
             last="$$key"
           fi
+          timeout 60 /bin/bash /opt/e2b/scripts/usage-report.sh run || true
           sleep 5
         done
+    # `up --wait` returns once the SDK file is there, which is also what makes
+    # the pod ready on Kubernetes. With no healthcheck it would return when the
+    # container starts, a moment before the first write.
+    healthcheck:
+      test: ["CMD", "test", "-s", "/run/e2b/sdk.env"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 60s
+      start_interval: 1s
 
   base-template:
     <<: *node-e2b

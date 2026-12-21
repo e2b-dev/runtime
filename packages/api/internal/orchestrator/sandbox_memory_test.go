@@ -303,7 +303,7 @@ func TestCreateSandboxMemoryOverrideRefusesJoin(t *testing.T) {
 			o.featureFlagsClient = sandboxCPUFlags(t, enabled)
 			team := memoryTeam()
 			sandboxID := "sbx-mem-join-" + uuid.NewString()
-			finish, wait, err := o.sandboxStore.Reserve(t.Context(), team.ID, sandboxID, 10)
+			finish, wait, err := o.sandboxStore.Reserve(t.Context(), team.ID, sandboxID, uuid.NewString(), 10)
 			require.NoError(t, err)
 			require.Nil(t, wait)
 			defer finish(sandbox.Sandbox{}, errors.New("test reservation released"))

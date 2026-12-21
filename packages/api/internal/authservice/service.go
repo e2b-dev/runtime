@@ -154,6 +154,19 @@ func (s *AuthService) LookupAPIKey(ctx context.Context, apiKey string) (*types.T
 	return result, nil
 }
 
+func LookupTeamByID(ctx context.Context, s Service, teamID uuid.UUID) (*types.Team, *APIError) {
+	team, err := s.GetTeamByID(ctx, teamID)
+	if err == nil {
+		// The shared admin cache can contain deleted teams.
+		err = checkTeamDeleted(*team.Team)
+	}
+	if err != nil {
+		return nil, teamLookupError(err, "Cannot verify the team, please try again")
+	}
+
+	return team, nil
+}
+
 // GetTeamByID fetches team auth data via cache + store. A banned team is
 // refused with *auth.TeamForbiddenError.
 func (s *AuthService) GetTeamByID(ctx context.Context, teamID uuid.UUID) (*types.Team, error) {
@@ -243,30 +256,22 @@ func (s *AuthService) LookupAuthProviderTeam(ctx context.Context, userID uuid.UU
 		return s.store.GetTeamByIDAndUserID(ctx, userID, canonicalTeamID)
 	})
 	if err != nil {
-		if _, ok := errors.AsType[*auth.TeamForbiddenError](err); ok {
-			return nil, &APIError{
-				Err:       fmt.Errorf("failed getting team: %w", err),
-				ClientMsg: fmt.Sprintf("Forbidden: %s", err.Error()),
-				Code:      http.StatusForbidden,
-			}
-		}
-
-		if dberrors.IsNotFoundError(err) {
-			return nil, &APIError{
-				Err:       fmt.Errorf("failed getting team: %w", err),
-				ClientMsg: "Backend authentication failed",
-				Code:      http.StatusUnauthorized,
-			}
-		}
-
-		return nil, &APIError{
-			Err:       fmt.Errorf("failed getting team: %w", err),
-			ClientMsg: "Cannot verify the team membership, please try again",
-			Code:      http.StatusInternalServerError,
-		}
+		return nil, teamLookupError(err, "Cannot verify the team membership, please try again")
 	}
 
 	return result, nil
+}
+
+func teamLookupError(err error, unavailable string) *APIError {
+	cause := fmt.Errorf("failed getting team: %w", err)
+	if forbidden, ok := errors.AsType[*auth.TeamForbiddenError](err); ok {
+		return &APIError{Err: cause, ClientMsg: "Forbidden: " + forbidden.Error(), Code: http.StatusForbidden}
+	}
+	if dberrors.IsNotFoundError(err) {
+		return &APIError{Err: cause, ClientMsg: "Backend authentication failed", Code: http.StatusUnauthorized}
+	}
+
+	return &APIError{Err: cause, ClientMsg: unavailable, Code: http.StatusInternalServerError}
 }
 
 // InvalidateTeamMemberCache removes the cached auth entry for a specific user-team pair.
@@ -328,6 +333,35 @@ func (s *AuthService) InvalidateTeamCache(ctx context.Context, teamID uuid.UUID)
 
 	if err := errors.Join(evictions...); err != nil {
 		return fmt.Errorf("failed to evict team cache entries: %w", err)
+	}
+
+	return nil
+}
+
+// TryInvalidateProjectAuthCache evicts the cached team entry and the specified
+// deleted member and API key cache entries within ctx, returning any error so
+// callers can log or retry with the exact deleted keys.
+func (s *AuthService) TryInvalidateProjectAuthCache(ctx context.Context, teamID uuid.UUID, memberIDs []uuid.UUID, keyHashes []string) error {
+	keys := make([]string, 0, 1+len(memberIDs)+len(keyHashes))
+	keys = append(keys, teamCacheKey(teamID))
+	teamIDStr := teamID.String()
+	for _, userID := range memberIDs {
+		keys = append(keys, teamMemberCacheKey(userID, teamIDStr))
+	}
+	keys = append(keys, keyHashes...)
+
+	evictions := make([]error, 0, len(keys))
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			evictions = append(evictions, err)
+
+			break
+		}
+		evictions = append(evictions, s.teamCache.TryInvalidate(ctx, key))
+	}
+
+	if err := errors.Join(evictions...); err != nil {
+		return fmt.Errorf("failed to evict deleted project auth cache entries: %w", err)
 	}
 
 	return nil

@@ -44,6 +44,7 @@ ENV LAST_FORCED_UPDATE=2026-10-20
 
 RUN apk upgrade --no-cache
 
+COPY --from=builder /build/auth/licenses/golang.org-x-time.txt /licenses/golang.org-x-time.txt
 COPY --from=builder /build/api/bin/api .
 
 # Set Gin server to the production mode

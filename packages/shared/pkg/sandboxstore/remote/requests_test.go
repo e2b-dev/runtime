@@ -185,15 +185,15 @@ func TestRequestsCarryTheCallersValues(t *testing.T) {
 		},
 		"Reserve": {
 			call: func(ctx context.Context, _ *remote.Storage, r *remote.ReservationStorage) {
-				_, _ = r.Reserve(ctx, teamID, sandboxID, -1)
+				_, _ = r.Reserve(ctx, teamID, sandboxID, sbx.ExecutionID, -1)
 			},
-			want: reservationpb.ReserveRequest_builder{TeamId: teamID.String(), SandboxId: sandboxID, Limit: -1}.Build(),
+			want: reservationpb.ReserveRequest_builder{TeamId: teamID.String(), SandboxId: sandboxID, ExecutionId: sbx.ExecutionID, Limit: -1}.Build(),
 		},
 		"FinishStart": {
 			call: func(ctx context.Context, _ *remote.Storage, r *remote.ReservationStorage) {
-				_ = r.FinishStart(ctx, teamID, sandboxID, []byte("\x00result\xff"))
+				_ = r.FinishStart(ctx, teamID, sandboxID, sbx.ExecutionID, []byte("\x00result\xff"))
 			},
-			want: reservationpb.FinishStartRequest_builder{TeamId: teamID.String(), SandboxId: sandboxID, Result: []byte("\x00result\xff")}.Build(),
+			want: reservationpb.FinishStartRequest_builder{TeamId: teamID.String(), SandboxId: sandboxID, ExecutionId: sbx.ExecutionID, Result: []byte("\x00result\xff")}.Build(),
 		},
 		"WaitForStart": {
 			resp: reservationpb.WaitForStartResponse_builder{Outcome: reservationpb.WaitForStartOutcome_WAIT_FOR_START_OUTCOME_FINISHED}.Build(),
@@ -204,9 +204,9 @@ func TestRequestsCarryTheCallersValues(t *testing.T) {
 		},
 		"Release": {
 			call: func(ctx context.Context, _ *remote.Storage, r *remote.ReservationStorage) {
-				_ = r.Release(ctx, teamID, sandboxID)
+				_ = r.Release(ctx, teamID, sandboxID, sbx.ExecutionID)
 			},
-			want: reservationpb.ReleaseRequest_builder{TeamId: teamID.String(), SandboxId: sandboxID}.Build(),
+			want: reservationpb.ReleaseRequest_builder{TeamId: teamID.String(), SandboxId: sandboxID, ExecutionId: sbx.ExecutionID}.Build(),
 		},
 		"ClaimKill": {
 			call: func(ctx context.Context, _ *remote.Storage, r *remote.ReservationStorage) {

@@ -62,6 +62,34 @@ func TestObjectIDRoundTrip(t *testing.T) {
 	assert.Equal(t, v7, uuid.UUID(secret))
 }
 
+func TestParseProjectHost(t *testing.T) {
+	t.Parallel()
+
+	project := ProjectID(uuid.MustParse("f47ac10b-58cc-4372-a567-0e02b2c3d479"))
+	const host = "7mfb0gpp6c8dsaasre0asc7n3s.prj.e2b.dev"
+	const domain = "prj.e2b.dev"
+	assert.Equal(t, host, project.Host(domain))
+	for _, input := range []string{host, host + ".", host + ":443", strings.ToUpper(host) + ".:443"} {
+		got, err := ParseProjectHost(input, domain)
+		require.NoError(t, err, input)
+		assert.Equal(t, project, got, input)
+	}
+	for _, input := range []string{host + "..", host + ".example.org", "extra." + host, "prj_" + host, "https://" + host} {
+		_, err := ParseProjectHost(input, domain)
+		assert.Error(t, err, input)
+	}
+}
+
+func TestValidateProjectHostDomain(t *testing.T) {
+	t.Parallel()
+
+	assert.NoError(t, ValidateProjectHostDomain("prj.e2b.dev"))
+	assert.NoError(t, ValidateProjectHostDomain("control.example.org"))
+	for _, domain := range []string{"", ".example.org", "example.org.", "Example.org", "https://example.org", "example.org:443", "*.example.org"} {
+		assert.Error(t, ValidateProjectHostDomain(domain), domain)
+	}
+}
+
 func TestObjectIDParseRejectsInvalidInput(t *testing.T) {
 	t.Parallel()
 

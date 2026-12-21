@@ -164,7 +164,14 @@ func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, featur
 	if err != nil {
 		return fmt.Errorf("gRPC listener initialization failed: %w", err)
 	}
-	storage, err := storageredis.NewStorage(redisClient, tel.MeterProvider)
+	teamSlotSharding := func(ctx context.Context, teamID uuid.UUID) bool {
+		return featureFlags.BoolFlag(ctx, featureflags.ValkeyShardedTeamSlotsFlag, featureflags.TeamContext(teamID.String()))
+	}
+	storage, err := storageredis.NewStorage(
+		redisClient,
+		tel.MeterProvider,
+		storageredis.WithFeatureFlags(featureFlags),
+	)
 	if err != nil {
 		_ = listener.Close()
 
@@ -183,7 +190,7 @@ func serve(ctx context.Context, cfg config.Config, tel *telemetry.Client, featur
 		<-storageDone
 	}()
 
-	reservations := reservationsredis.NewReservationStorage(redisClient, storage.Notifier())
+	reservations := reservationsredis.NewReservationStorage(redisClient, storage.Notifier(), reservationsredis.WithTeamSlotSharding(teamSlotSharding))
 	var nodePool *clusters.Pool
 	if nodes != nil {
 		nodePool = nodes.pool
@@ -242,6 +249,7 @@ func newServer(tel *telemetry.Client, tlsConfig mtls.ServerConfig, reservations 
 	healthServer := health.NewServer()
 	healthv1.RegisterHealthServer(grpcServer, healthServer)
 	healthServer.SetServingStatus(reservationpb.ReservationService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
+	healthServer.SetServingStatus(sandboxtypes.ReservationOwnershipHealthService, healthv1.HealthCheckResponse_SERVING)
 	healthServer.SetServingStatus(statepb.StateService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
 	healthServer.SetServingStatus(nodepb.NodeService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
 

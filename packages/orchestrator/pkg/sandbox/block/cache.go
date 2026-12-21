@@ -33,6 +33,8 @@ import (
 const (
 	oomMinBackoff = 100 * time.Millisecond
 	oomMaxJitter  = 100 * time.Millisecond
+
+	leaseWaitWarnAfter = time.Second
 )
 
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block")
@@ -52,6 +54,9 @@ func NewErrCacheClosed(filePath string) *CacheClosedError {
 }
 
 type Cache struct {
+	// A borrower can wait for a fetch that needs mu.RLock. Close must
+	// wait for borrowers before asking for mu, or it can block that fetch.
+	lifetime  sync.RWMutex
 	filePath  string
 	size      int64
 	blockSize int64
@@ -60,6 +65,9 @@ type Cache struct {
 	tracker   *Tracker // Dirty: payload in mmap; Zero: punched, emitted as Empty in the diff
 	dirtyFile bool
 	closed    atomic.Bool
+	// presence mirrors the tracker's readable blocks into a shared bitmap
+	// file for an external handler; see presenceFile.
+	presence *presenceFile
 }
 
 func NewCache(size, blockSize int64, filePath string, dirtyFile bool) (_ *Cache, retErr error) {
@@ -93,10 +101,16 @@ func NewCache(size, blockSize int64, filePath string, dirtyFile bool) (_ *Cache,
 		}, nil
 	}
 
-	// This should create a sparse file on Linux.
-	err = f.Truncate(size)
-	if err != nil {
-		return nil, fmt.Errorf("error allocating file: %w", err)
+	// This should create a sparse file on Linux. A file that already has
+	// the size is left alone: on XFS, ftruncate on a file with buffered
+	// writes past the on-disk EOF first writes those pages out, which for
+	// a diff another process just wrote is the whole diff, 80 to 200 ms
+	// for 140 MB on the dev nodes.
+	if info, statErr := f.Stat(); statErr != nil || info.Size() != size {
+		err = f.Truncate(size)
+		if err != nil {
+			return nil, fmt.Errorf("error allocating file: %w", err)
+		}
 	}
 
 	if size > math.MaxInt {
@@ -107,6 +121,14 @@ func NewCache(size, blockSize int64, filePath string, dirtyFile bool) (_ *Cache,
 	if err != nil {
 		return nil, fmt.Errorf("error mapping file: %w", err)
 	}
+	// A finished diff file is readable everywhere from the start. Nil when
+	// the node has no reader for bitmaps (EnablePresenceFiles).
+	presence, err := newPresenceFile(filePath, (size+blockSize-1)/blockSize, dirtyFile)
+	if err != nil {
+		_ = mm.Unmap()
+
+		return nil, err
+	}
 
 	return &Cache{
 		mmap:      &mm,
@@ -115,7 +137,18 @@ func NewCache(size, blockSize int64, filePath string, dirtyFile bool) (_ *Cache,
 		blockSize: blockSize,
 		dirtyFile: dirtyFile,
 		tracker:   NewTracker(),
+		presence:  presence,
 	}, nil
+}
+
+// PresenceFile is the path of the bitmap that publishes which blocks are
+// readable, "" for a cache without one.
+func (c *Cache) PresenceFile() string {
+	if c.presence == nil {
+		return ""
+	}
+
+	return c.presence.path
 }
 
 func (c *Cache) isClosed() bool {
@@ -530,9 +563,49 @@ func (c *Cache) WriteAt(b []byte, off int64) (int, error) {
 	return c.writeAt(b, off, punchZeroRun)
 }
 
+// A MappingLease keeps a cache mapped, not the build in the store.
+// Copies share one unlock so releasing an alias cannot unlock another reader.
+type MappingLease struct{ owner *atomic.Pointer[Cache] }
+
+func (c *Cache) TryBorrow() MappingLease {
+	// Never wait for Close while holding leases on other mappings.
+	if !c.lifetime.TryRLock() {
+		return MappingLease{}
+	}
+	if c.isClosed() || c.mmap == nil {
+		c.lifetime.RUnlock()
+
+		return MappingLease{}
+	}
+
+	owner := new(atomic.Pointer[Cache])
+	owner.Store(c)
+
+	return MappingLease{owner: owner}
+}
+
+func (l MappingLease) Release() {
+	if l.owner == nil {
+		return
+	}
+	if c := l.owner.Swap(nil); c != nil {
+		c.lifetime.RUnlock()
+	}
+}
+
 // Close records each step it takes: unmap only when there is a mapping, and
 // the file removal on every path, size-zero caches included.
 func (c *Cache) Close() (e error) {
+	if !c.lifetime.TryLock() {
+		start := time.Now()
+		// A stalled fetch can delay reclamation indefinitely. Warn while
+		// the wait is still in progress, before the histogram can record it.
+		warn := warnOnLeaseWait(c.filePath, start)
+		c.lifetime.Lock()
+		warn.Stop()
+		recordClose(start, closeLeaseWait, nil)
+	}
+	defer c.lifetime.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -548,6 +621,10 @@ func (c *Cache) Close() (e error) {
 		if err != nil {
 			e = fmt.Errorf("error unmapping mmap: %w", err)
 		}
+	}
+
+	if perr := c.presence.Close(); perr != nil {
+		e = errors.Join(e, fmt.Errorf("presence file: %w", perr))
 	}
 
 	// TODO: Move to the scope of the caller
@@ -580,10 +657,20 @@ func (c *Cache) Slice(off, length int64) ([]byte, error) {
 		return nil, nil
 	}
 
-	if c.dirtyFile || c.isCached(off, length) {
-		end := min(off+length, c.size)
+	// The range is checked before the fast path: a finished diff takes it
+	// unconditionally, and the tracker answers an empty block range as
+	// present, so an offset past the end (or a negative one) would slice
+	// the mapping out of bounds. The offset comes from the caller, which
+	// may be an external page server, and is not trusted.
+	if off < 0 || off >= c.size || length <= 0 {
+		return nil, BytesNotAvailableError{}
+	}
+	// Clamped to the file before anything is added to the offset: a length
+	// near the top of int64 would wrap off+length to a negative end.
+	length = min(length, c.size-off)
 
-		return (*c.mmap)[off:end], nil
+	if c.dirtyFile || c.isCached(off, length) {
+		return (*c.mmap)[off : off+length], nil
 	}
 
 	return nil, BytesNotAvailableError{}
@@ -610,6 +697,20 @@ func (c *Cache) sliceDirect(off, length int64) ([]byte, error) {
 }
 
 // Zero blocks are treated as cached: the mmap region reads back as zero (punched).
+// IsCached reports whether [off, off+length) is on disk, which for a cache
+// opened over a finished diff file (dirtyFile) is every range. It lets a
+// local diff answer the external page server's layout probe, so the diff's
+// chunks are read directly instead of asked for one by one.
+func (c *Cache) IsCached(_ context.Context, off, length int64) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.isClosed() {
+		return false
+	}
+
+	return c.dirtyFile || c.isCached(off, length)
+}
+
 func (c *Cache) isCached(off, length int64) bool {
 	start := uint32(header.BlockIdx(off, c.blockSize))
 	end := uint32(header.BlockCeilIdx(min(off+length, c.size), c.blockSize))
@@ -622,6 +723,7 @@ func (c *Cache) setIsCached(off, length int64) {
 	end := uint32(header.BlockCeilIdx(off+length, c.blockSize))
 
 	c.tracker.SetRange(start, end, Dirty)
+	c.presence.set(start, end)
 }
 
 var (
@@ -634,9 +736,10 @@ var (
 	punchExport        = newPunchSource("export")
 	punchGrow          = newPunchSource("grow")
 
-	closeDuration = utils.Must(telemetry.GetFloatHistogram(meter, telemetry.OrchestratorBlockCacheCloseDuration))
-	closeUnmap    = newCloseOp("unmap")
-	closeRemove   = newCloseOp("remove")
+	closeDuration  = utils.Must(telemetry.GetFloatHistogram(meter, telemetry.OrchestratorBlockCacheCloseDuration))
+	closeLeaseWait = newCloseOp("lease_wait")
+	closeUnmap     = newCloseOp("unmap")
+	closeRemove    = newCloseOp("remove")
 
 	punchesInFlight atomic.Int64
 	_               = utils.Must(telemetry.GetObservableUpDownCounter(meter, telemetry.OrchestratorBlockCachePunchInflight, observePunchesInFlight))
@@ -696,6 +799,14 @@ func (c *Cache) punchHole(off, length int64, source punchSource) {
 		opts = source.zeroed
 	}
 	recordPunch(punchOps.now().Sub(start), length, opts)
+}
+
+//nolint:contextcheck // Close has no caller context to pass to the warning timer.
+func warnOnLeaseWait(path string, start time.Time) *time.Timer {
+	return time.AfterFunc(leaseWaitWarnAfter, func() {
+		logger.L().Warn(context.Background(), "cache close waiting for mapping leases",
+			zap.String("cache_path", path), zap.Duration("wait", time.Since(start)))
+	})
 }
 
 //nolint:contextcheck // metric recording only; Close has no caller context to pass
@@ -784,6 +895,7 @@ func (c *Cache) writeAt(b []byte, off int64, zeroRunSource punchSource) (int, er
 			copy((*c.mmap)[runStart:runEnd], b[runStart-off:runEnd-off])
 			c.tracker.SetRange(startIdx, endIdx, Dirty)
 		}
+		c.presence.set(startIdx, endIdx)
 	}
 
 	runStart := off
@@ -839,6 +951,7 @@ func (c *Cache) writeZeroesAt(off, length int64, source punchSource) (int, error
 		uint32(header.BlockCeilIdx(end, c.blockSize)),
 		Zero,
 	)
+	c.presence.set(uint32(header.BlockIdx(off, c.blockSize)), uint32(header.BlockCeilIdx(end, c.blockSize)))
 
 	return int(end - off), nil
 }

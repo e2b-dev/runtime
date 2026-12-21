@@ -2,8 +2,8 @@
 // for a team the caller names, with the semantics of the REST API. The caller
 // has verified that it may act for the team: the lifecycle checks no team
 // permissions, except that, as the REST API does, it refuses a banned or
-// blocked team for create, its template check, resume, extend and pause, and
-// serves it for kill and get.
+// blocked team for create, its template check, resume, extend, pause and every
+// update, and serves it for kill, get and list.
 package sandboxes
 
 import (
@@ -24,20 +24,42 @@ import (
 // those refusals, and its ErrorCode names placement failures and idempotency
 // conflicts as REST does. An error whose Err implements
 // RetryAfter() time.Duration is retryable after that delay.
+//
+//nolint:interfacebloat // one method per REST sandbox route, served by one implementation
 type Service interface {
 	// Create answers a keyed retry's recorded error with its status, client
 	// message, error code and retryability, and an Err that wraps the
 	// refusals above, or the request timeout, that the recorded Err wrapped.
 	Create(ctx context.Context, teamID uuid.UUID, req CreateSandboxRequest) (Sandbox, error)
-	// Get leaves EnvdAccessToken empty.
+	// Get answers what the REST API's GET /sandboxes/{sandboxID} answers a
+	// member who may write; the caller withholds EnvdAccessToken and the
+	// network rules' transforms from a member who may only read. sandboxID
+	// may end in a client ID suffix, as the REST path takes it.
 	Get(ctx context.Context, teamID uuid.UUID, sandboxID string) (Sandbox, error)
+	// List answers the page the REST API's GET /v2/sandboxes answers.
+	List(ctx context.Context, teamID uuid.UUID, req ListRequest) (ListPage, error)
 	Kill(ctx context.Context, teamID uuid.UUID, sandboxID string) error
 	Pause(ctx context.Context, teamID uuid.UUID, sandboxID string) error
 	// Resume resumes a paused sandbox; a zero timeout is the REST default.
 	Resume(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (Sandbox, error)
+	// SetTimeout, Refresh, UpdateNetwork and SetPausedRetention take a
+	// sandboxID that may end in a client ID suffix, as their REST paths do.
+	//
 	// SetTimeout makes a running sandbox end timeout from now, capped at its
-	// maximum lifetime, and returns the end time it set.
+	// maximum lifetime, and returns the end time it set, as POST
+	// /sandboxes/{sandboxID}/timeout does. A zero timeout ends it now.
 	SetTimeout(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (time.Time, error)
+	// Refresh extends a running sandbox to end duration from now, as POST
+	// /sandboxes/{sandboxID}/refreshes does: nil or a duration under the REST
+	// default takes the default, the end time never moves earlier, and it is
+	// capped at the maximum lifetime. It returns the sandbox's end time.
+	Refresh(ctx context.Context, teamID uuid.UUID, sandboxID string, duration *time.Duration) (time.Time, error)
+	// UpdateNetwork replaces a running sandbox's egress configuration, as PUT
+	// /sandboxes/{sandboxID}/network does.
+	UpdateNetwork(ctx context.Context, teamID uuid.UUID, sandboxID string, update NetworkUpdate) error
+	// SetPausedRetention replaces the sandbox's paused retention, as PUT
+	// /sandboxes/{sandboxID}/paused-retention does; nil removes it.
+	SetPausedRetention(ctx context.Context, teamID uuid.UUID, sandboxID string, retention *time.Duration) error
 	// CheckTemplate applies a create's template rules to templateRef, as the
 	// create request's templateID, and starts nothing.
 	CheckTemplate(ctx context.Context, teamID uuid.UUID, templateRef string) (Template, error)
@@ -55,8 +77,8 @@ var ErrMaxLifetimeExceeded = errors.New("sandbox max lifetime exceeded")
 // ErrAlreadyRunning marks a resume refused because the sandbox is running.
 var ErrAlreadyRunning = errors.New("sandbox already running")
 
-// ErrTeamBlocked marks a create, template check, resume, extend or pause
-// refused because the team is banned or blocked.
+// ErrTeamBlocked marks a create, template check, resume, extend, pause or
+// update refused because the team is banned or blocked.
 var ErrTeamBlocked = errors.New("team blocked")
 
 type CreateSandboxRequest struct {
@@ -121,6 +143,18 @@ type EgressProxyTLS struct {
 	CACert     *string
 }
 
+// NetworkUpdate is the REST API's network update body. A nil field is one the
+// body leaves out, which clears it; an empty one is sent empty.
+type NetworkUpdate struct {
+	AllowOut *[]string
+	DenyOut  *[]string
+	// DNSServers is nil to allow the default nameserver; empty allows none.
+	DNSServers          *[]string
+	EgressProxy         *EgressProxy
+	Rules               *map[string][]NetworkRuleDetail
+	AllowInternetAccess *bool
+}
+
 type IAMToken struct {
 	Audience  string
 	TokenType string
@@ -131,8 +165,8 @@ type VolumeMount struct {
 	Path string
 }
 
-// Sandbox is a created, read or resumed sandbox. A field the REST API leaves
-// out is empty, except a created sandbox's State and EndTime.
+// Sandbox is a created, read or resumed sandbox, as GET /sandboxes/{sandboxID}
+// answers it. A field the REST API leaves out is empty.
 type Sandbox struct {
 	SandboxID          string
 	TemplateID         string
@@ -141,12 +175,84 @@ type Sandbox struct {
 	TrafficAccessToken string
 	Domain             string
 	State              State
-	EndTime            time.Time
-	Metadata           map[string]string
-	Alias              string
-	CPUCount           int32
-	MemoryMB           int32
+	// EndTime is set while the sandbox runs: when it times out.
+	EndTime  time.Time
+	Metadata map[string]string
+	Alias    string
+	// HasAlias is whether the REST API answers Alias, which may be empty.
+	HasAlias  bool
+	CPUCount  int32
+	MemoryMB  int32
+	ClientID  string
+	StartTime time.Time
+	// Pause is set while the sandbox is paused or pausing.
+	Pause                  *PauseInfo
+	MaxCPUCount            *int32
+	MaxMemoryMB            *int32
+	DiskSizeMB             int32
+	AllowInternetAccess    *bool
+	Network                *NetworkDetail
+	Lifecycle              *Lifecycle
+	PausedRetentionSeconds *int64
+	VolumeMounts           *[]VolumeMount
 }
+
+// Detail is the rest of the REST API's sandbox detail. A nil field is one the
+// REST API leaves out or answers as null. A nil Sandbox.Metadata is one too.
+
+// PauseInfo is the REST API's detail of a paused sandbox.
+type PauseInfo struct {
+	// EndTime is the time the REST API answers as endAt.
+	EndTime time.Time
+	// Mode is empty until the pause has finished.
+	Mode PauseMode
+	// ExpireTime is nil when the paused sandbox is never deleted.
+	ExpireTime *time.Time
+	// EnvdUnresponsive is whether the guest agent did not answer when the
+	// snapshot was taken.
+	EnvdUnresponsive bool
+}
+
+// NetworkDetail is the REST API's network object of a sandbox detail. Its
+// EgressProxy never carries Password or TLS.CACert.
+type NetworkDetail struct {
+	AllowPublicTraffic   *bool
+	AllowOut             *[]string
+	DenyOut              *[]string
+	DNSServers           *[]string
+	EgressProxy          *EgressProxy
+	ExposeLocalhostPorts *bool
+	HTTPSPorts           *[]uint32
+	MaskRequestHost      *string
+	Rules                *map[string][]NetworkRuleDetail
+}
+
+type NetworkRuleDetail struct {
+	Transform *NetworkTransform
+}
+
+type NetworkTransform struct {
+	Headers *map[string]string
+}
+
+type Lifecycle struct {
+	AutoResume bool
+	OnTimeout  OnTimeout
+}
+
+type OnTimeout string
+
+const (
+	OnTimeoutKill  OnTimeout = "kill"
+	OnTimeoutPause OnTimeout = "pause"
+)
+
+type PauseMode string
+
+const (
+	PauseModeFull       PauseMode = "full"
+	PauseModeFilesystem PauseMode = "filesystem"
+)
 
 type State string
 
@@ -154,6 +260,40 @@ const (
 	StateRunning State = "running"
 	StatePaused  State = "paused"
 )
+
+// ListRequest is the query of GET /v2/sandboxes.
+type ListRequest struct {
+	// States are the states to list. Empty lists running and paused sandboxes.
+	States []State
+	// Metadata keeps the sandboxes whose metadata has every key with its
+	// value. Empty sets no filter.
+	Metadata map[string]string
+	// Ascending lists the oldest sandboxes first instead of the newest.
+	Ascending bool
+	// StartedAfter keeps the sandboxes started at or after it. Zero keeps all.
+	StartedAfter time.Time
+	// Template keeps the sandboxes of a template ID or alias. Nil keeps all.
+	Template *string
+	// Limit is the page size, capped at 100. Zero is 100.
+	Limit int32
+	// PageToken is the previous page's NextPageToken. Empty is the first page.
+	PageToken string
+}
+
+// ListPage is a page of listed sandboxes. A listed sandbox carries only what
+// GET /v2/sandboxes answers: no tokens, domain, network, lifecycle or size
+// limits, and its Pause has no Mode.
+type ListPage struct {
+	Sandboxes []Sandbox
+	// NextPageToken continues the list. Empty on the last page.
+	NextPageToken string
+	// PageTokens[i] continues the list after Sandboxes[i], for a caller that
+	// answers only the first i+1 sandboxes.
+	PageTokens []string
+	// TotalRunning counts the running sandboxes the filters match, across all
+	// pages. Nil when running sandboxes are not listed.
+	TotalRunning *int
+}
 
 // Template is the template a create would start.
 type Template struct {

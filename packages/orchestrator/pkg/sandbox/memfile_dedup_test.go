@@ -36,6 +36,7 @@ func TestMemfileDedup(t *testing.T) {
 		useCase   SnapshotUseCase
 		dedupFlag map[string]any
 		layerOff  bool
+		reuse     bool
 		want      block.DedupOptions
 		wantOn    bool
 	}{
@@ -46,6 +47,8 @@ func TestMemfileDedup(t *testing.T) {
 		{name: "asking guest, build layer, layer flag off", profile: layerDedupGuest{guest.Default()}, useCase: SnapshotUseCaseBuild, dedupFlag: off, layerOff: true},
 		{name: "asking guest, sandbox pause, flag off", profile: layerDedupGuest{guest.Default()}, useCase: SnapshotUseCasePause, dedupFlag: off},
 		{name: "asking guest, sandbox pause, flag on", profile: layerDedupGuest{guest.Default()}, useCase: SnapshotUseCasePause, dedupFlag: on, want: block.DedupOptions{DirectIO: true}, wantOn: true},
+		{name: "default guest, sandbox pause, flag on, reuse build handles", useCase: SnapshotUseCasePause, dedupFlag: on, reuse: true, want: block.DedupOptions{DirectIO: true, Budget: block.DedupBudget{ReuseBuildHandles: true}}, wantOn: true},
+		{name: "default guest, sandbox pause, flag off, reuse build handles", useCase: SnapshotUseCasePause, dedupFlag: off, reuse: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -55,6 +58,9 @@ func TestMemfileDedup(t *testing.T) {
 			td.Update(td.Flag(featureflags.MemfileDiffDedupFlag.Key()).ValueForAll(ldvalue.FromJSONMarshal(tt.dedupFlag)))
 			if tt.layerOff {
 				td.Update(td.Flag(featureflags.BuildLayerMemfileDedupFlag.Key()).VariationForAll(false))
+			}
+			if tt.reuse {
+				td.Update(td.Flag(featureflags.MemfileDedupReuseBuildHandlesFlag.Key()).VariationForAll(true))
 			}
 			ff, err := featureflags.NewClientWithDatasource(td)
 			require.NoError(t, err)

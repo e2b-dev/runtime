@@ -552,10 +552,12 @@ func TestMarkSuperseded_ResolvesThePinnedInstance(t *testing.T) {
 	assert.True(t, tmpl.lm.superseded)
 }
 
-func TestReleaseEnabled_NilClientIsOff(t *testing.T) {
+func TestReleaseEnabled_NilClientUsesBothFallbacks(t *testing.T) {
 	t.Parallel()
 
-	assert.False(t, releaseEnabled(t.Context(), nil))
+	want := featureflags.SnapshotCacheReleaseSupersededFlag.Fallback() &&
+		featureflags.SnapshotCacheAncestorStorageFallbackFlag.Fallback()
+	assert.Equal(t, want, releaseEnabled(t.Context(), nil))
 }
 
 func TestSnapshotLineage(t *testing.T) {

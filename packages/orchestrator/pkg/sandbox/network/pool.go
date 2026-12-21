@@ -288,6 +288,8 @@ type Pool struct {
 	slotStorage Storage
 
 	policyFollower *FirewallPolicyFollower
+
+	sizes PoolSizes
 }
 
 type PoolOption func(*Pool)
@@ -301,21 +303,24 @@ func WithFirewallFlags(flags *featureflags.Client) PoolOption {
 
 var ErrClosed = errors.New("cannot read from a closed pool")
 
+// WithPoolSizeFlags lets Populate refresh the configured limits.
+func WithPoolSizeFlags(flags *featureflags.Client) PoolOption {
+	return func(pool *Pool) { pool.sizes.Flags = flags }
+}
+
 // ErrSlotRetained reports a slot kept allocated because its release
 // notification failed. It stays out of reuse and is physically removed by Close.
 var ErrSlotRetained = errors.New("network slot retained after failed release")
 
 func NewPool(newSlotsPoolSize, reusedSlotsPoolSize int, slotStorage Storage, config Config, options ...PoolOption) *Pool {
-	newSlots := make(chan *Slot, newSlotsPoolSize-1)
-	reusedSlots := make(chan *Slot, reusedSlotsPoolSize)
-
 	pool := &Pool{
 		config:         config,
 		done:           make(chan struct{}),
-		newSlots:       newSlots,
-		reusedSlots:    reusedSlots,
 		slotStorage:    slotStorage,
 		policyFollower: NewFirewallPolicyFollower(nil),
+		sizes:          NewPoolSizes(newSlotsPoolSize, reusedSlotsPoolSize),
+		reusedSlots:    make(chan *Slot, max(MaxSlotsPoolSize, reusedSlotsPoolSize)),
+		newSlots:       make(chan *Slot, max(MaxSlotsPoolSize, newSlotsPoolSize)),
 	}
 	for _, option := range options {
 		option(pool)
@@ -348,7 +353,7 @@ func (p *Pool) Populate(ctx context.Context) {
 	stopFollowing := p.policyFollower.Start(ctx)
 	defer stopFollowing()
 
-	for {
+	for p.sizes.WaitForNewSlotRoom(ctx, p.done, p.newSlots, &p.closeMu) {
 		select {
 		case <-p.done:
 			return
@@ -412,6 +417,7 @@ func (p *Pool) Get(ctx context.Context, network *orchestrator.SandboxNetworkConf
 			}
 
 			newSlotsAvailableCounter.Add(ctx, -1)
+			p.sizes.NewSlotTaken()
 			slot = s
 		case s := <-p.reusedSlots:
 			// ReturnAsync may publish a reusable slot after the fast-path miss
@@ -641,16 +647,20 @@ func (p *Pool) recycle(ctx context.Context, slot *Slot) error {
 	return p.cleanupWith(ctx, slot, cause)
 }
 
-// tryReuse attempts to push the slot into the reused pool. The RLock pairs
-// with Close's Lock so a send can never race the drain; cleanup stays
-// outside the lock so Close is never pinned by slow iptables/netlink
-// teardown.
+// tryReuse attempts to push the slot into the reused pool. The lock pairs
+// with Close's so a send can never race the drain, and is exclusive so
+// concurrent returns cannot both pass the size check; cleanup stays outside
+// the lock so Close is never pinned by slow iptables/netlink teardown.
 func (p *Pool) tryReuse(ctx context.Context, slot *Slot) (reused bool, cause error) {
-	p.closeMu.RLock()
-	defer p.closeMu.RUnlock()
+	p.closeMu.Lock()
+	defer p.closeMu.Unlock()
 
 	if p.closed {
 		return false, ErrClosed
+	}
+
+	if len(p.reusedSlots) >= p.sizes.Reused {
+		return false, ctx.Err()
 	}
 
 	select {
@@ -731,6 +741,7 @@ func (p *Pool) Close(ctx context.Context) error {
 		return err
 	}
 	p.closed = true
+	ctx = p.sizes.CloseContext(ctx, len(p.newSlots), len(p.reusedSlots))
 	p.handToClose = HasTeardownDeadline(ctx)
 	p.doneOnce.Do(func() {
 		close(p.done)

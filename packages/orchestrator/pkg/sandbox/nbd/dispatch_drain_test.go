@@ -39,10 +39,15 @@ func (c *countingConn) Write(p []byte) (int, error) {
 func TestDispatch_RefusesCommandsAfterDrain(t *testing.T) {
 	t.Parallel()
 
-	d := NewDispatch(&countingConn{}, nopProv{}, true, logger.L())
-	d.Drain()
+	for _, async := range []bool{false, true} {
+		d := NewDispatch(&countingConn{}, nopProv{}, async, logger.L())
+		d.Drain()
 
-	require.ErrorIs(t, d.cmdRead(t.Context(), command{op: opRead, handle: 1}), ErrShuttingDown)
+		require.ErrorIs(t, d.cmdRead(t.Context(), command{op: opRead, handle: 1}), ErrShuttingDown)
+		require.ErrorIs(t, d.cmdWrite(t.Context(), command{op: opWrite, handle: 2}, nil), ErrShuttingDown)
+		require.ErrorIs(t, d.cmdWriteZeroes(t.Context(), command{op: opWriteZeroes, handle: 3}), ErrShuttingDown)
+		require.ErrorIs(t, d.cmdWriteZeroes(t.Context(), command{op: opTrim, handle: 4}), ErrShuttingDown)
+	}
 }
 
 // A command admitted while Drain runs must have answered by the time Drain

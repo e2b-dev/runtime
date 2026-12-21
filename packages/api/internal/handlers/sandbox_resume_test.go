@@ -9,7 +9,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
-	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
@@ -135,11 +134,6 @@ func TestSnapshotEnvdUnresponsive(t *testing.T) {
 	assert.True(t, snapshotEnvdUnresponsive(queries.EnvBuild{EnvdUnresponsive: new(true)}))
 	assert.False(t, snapshotEnvdUnresponsive(queries.EnvBuild{EnvdUnresponsive: new(false)}))
 	assert.False(t, snapshotEnvdUnresponsive(queries.EnvBuild{}), "a build from before the mark is a memory snapshot like any other")
-
-	assert.Nil(t, envdUnresponsiveAtPause(nil), "the API field is omitted without a mark")
-	assert.Nil(t, envdUnresponsiveAtPause(new(false)))
-	require.NotNil(t, envdUnresponsiveAtPause(new(true)))
-	assert.True(t, *envdUnresponsiveAtPause(new(true)))
 }
 
 func TestSnapshotIsFilesystemOnly(t *testing.T) {

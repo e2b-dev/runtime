@@ -82,6 +82,8 @@ func TestDisableLegacyTeamMutationsFlagFallback(t *testing.T) {
 	})
 
 	assert.False(t, client.BoolFlag(t.Context(), DisableLegacyTeamMutationsFlag))
+	assert.False(t, client.BoolFlag(t.Context(), ValkeyShardedExpirationIndexFlag))
+	assert.False(t, client.BoolFlag(t.Context(), ValkeyShardedTeamSlotsFlag))
 }
 
 // Guards the default map shipped in this package: every entry's key must be

@@ -221,6 +221,7 @@ func (s *Server) restorePaused(
 	buildID, lifecycleID string,
 	startedAt, endAt time.Time,
 	pin templatePin,
+	opts ...sandbox.ResumeOption,
 ) (*sandbox.Sandbox, error) {
 	// A second restore would replace the first VM's route and leave it with
 	// no lifecycle entry. The check and the tracking are not atomic: the
@@ -257,6 +258,7 @@ func (s *Server) restorePaused(
 
 		return nil, err
 	}
+	opts = append(opts, sandbox.WithVMPaused(), sandbox.WithLifecycleID(lifecycleID), sandbox.WithExecutionStartedAt(startedAt))
 	sbx, err := s.sandboxFactory.ResumeSandbox(ctx, template, config,
 		sandboxtypes.RuntimeMetadata{
 			TemplateID:  api.GetTemplateId(),
@@ -271,8 +273,7 @@ func (s *Server) restorePaused(
 				Revision: api.GetWorkloadRevision(),
 			},
 		},
-		startedAt, endAt, api,
-		sandbox.WithVMPaused(), sandbox.WithLifecycleID(lifecycleID), sandbox.WithExecutionStartedAt(startedAt),
+		startedAt, endAt, api, opts...,
 	)
 	if err != nil {
 		releaseTemplate()

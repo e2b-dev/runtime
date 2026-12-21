@@ -255,19 +255,20 @@ func (s *Storage) FinishTransition(ctx context.Context, teamID uuid.UUID, sandbo
 	}
 
 	// Publish the result before waiters can observe completion; expired owners cannot delete a successor's key.
-	err := RunScript(ctx, s.redisClient, "finish_transition", finishTransitionScript, []string{transitionKey, resultKey, refusalClassKey(resultKey)},
-		transitionID, resultValue, int(transitionResultKeyTTL.Seconds()), refusalClass).Err()
+	hadWaiters, err := RunScript(ctx, s.redisClient, "finish_transition", finishTransitionScript,
+		[]string{transitionKey, resultKey, refusalClassKey(resultKey), transitionWaiterKey(resultKey)},
+		transitionID, resultValue, int(transitionResultKeyTTL.Seconds()), refusalClass).Int64()
 	if err != nil {
 		err = fmt.Errorf("failed to run finish-transition script: %w", err)
 	}
 
 	// Notify subscribers that the transition is complete so waitForTransition
 	// goroutines wake up immediately rather than waiting for the next poll tick.
-	// The routing key is published as the payload so the single global channel
-	// can serve all sandboxes across all teams. The publish is handed off to
-	// the shared publisher worker; on overflow the 1s fallback ticker in
-	// waitForTransition covers any dropped notification.
-	s.publisher.Publish(ctx, transitionRoutingKey(resultKey))
+	// Only publish when a waiter registered on this transition (or on script
+	// error) so uncontended transitions avoid cluster-wide PubSub fanout.
+	if err != nil || hadWaiters > 0 {
+		s.publisher.Publish(ctx, transitionRoutingKey(resultKey))
+	}
 
 	return errors.Join(restoreErr, err)
 }
@@ -313,12 +314,23 @@ func (s *Storage) RestoreRunning(ctx context.Context, transition sandboxtypes.St
 		return restored, nil
 	}
 
-	if err := s.redisClient.ZAdd(ctx, globalExpirationSet, redis.Z{
+	retryMember := redis.Z{
 		Score:  float64(restored.RefusedUntil.UnixMilli()),
 		Member: sandboxExpirationMember(restored),
-	}).Err(); err != nil {
+	}
+	expKey := s.expirationWriteKey(ctx, restored.SandboxID)
+	if err := s.redisClient.ZAdd(ctx, expKey, retryMember).Err(); err != nil {
 		// RefusedUntil on the committed record still holds eviction until the retry.
 		logger.L().Warn(ctx, "Failed to index restored sandbox retry window", zap.Error(err), logger.WithSandboxID(restored.SandboxID))
+	}
+	// After a flag change, the old index can still list this sandbox as
+	// due. That entry would consume a sweep slot on every poll until retry.
+	otherKey := globalExpirationSet
+	if expKey == globalExpirationSet {
+		otherKey = ExpirationSetKey(restored.SandboxID)
+	}
+	if err := s.redisClient.ZAddXX(ctx, otherKey, retryMember).Err(); err != nil {
+		logger.L().Warn(ctx, "Failed to update the other expiration index for a restored sandbox", zap.Error(err), logger.WithSandboxID(restored.SandboxID))
 	}
 
 	return restored, nil
@@ -435,6 +447,10 @@ func (s *Storage) waitForTransition(ctx context.Context, sandboxID, transitionID
 	// from other transitions for the same sandbox cannot wake us.
 	ch, cleanup := s.subManager.subscribe(routingKey)
 	defer cleanup()
+
+	// Register waiter before checking transitionKey so a FinishTransition that
+	// runs after we subscribed sees the marker and publishes.
+	_ = s.redisClient.Set(ctx, transitionWaiterKey(resultKey), "1", transitionKeyTTL).Err()
 
 	// Initial check: the transition may have completed before we subscribed.
 	currentID, err := s.redisClient.Get(ctx, transitionKey).Result()

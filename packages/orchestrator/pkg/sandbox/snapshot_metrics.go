@@ -63,11 +63,14 @@ func recordSnapshotDiff(
 
 // recordSnapshotDedup records bytes saved by dedup on the snapshot.diff.*
 // histograms with kind ∈ {none, dedup, best_effort_dedup}; the modes are
-// mutually exclusive per pause so dashboards split cleanly by kind.
+// mutually exclusive per pause so dashboards split cleanly by kind. writer
+// is who wrote the diff the sample is about: this process or the memory
+// backend.
 func recordSnapshotDedup(
 	ctx context.Context,
 	teamID string,
 	fileType string,
+	writer string,
 	pre, post *header.DiffMetadata,
 	bestEffort bool,
 ) {
@@ -92,6 +95,7 @@ func recordSnapshotDedup(
 	attrs := metric.WithAttributes(
 		attribute.String("file_type", fileType),
 		attribute.String("kind", kind),
+		attribute.String("writer", writer),
 		telemetry.WithTeamID(teamID),
 	)
 	snapshotDiffBytes.Record(ctx, savings, attrs)

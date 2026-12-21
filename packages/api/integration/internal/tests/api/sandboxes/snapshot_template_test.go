@@ -442,7 +442,9 @@ func TestSnapshotTemplateFilesystemOnly(t *testing.T) {
 	}
 	sourceBoot := bootID(sbx)
 
-	err := utils.ExecCommand(t, ctx, sbx, envdClient, "/bin/sh", "-c", "echo fs-only > /tmp/fs-only-marker")
+	// A cold boot can mount a fresh tmpfs at /tmp. Write to the persisted rootfs.
+	const markerPath = "/home/user/fs-only-marker"
+	err := utils.ExecCommand(t, ctx, sbx, envdClient, "/bin/sh", "-c", "echo fs-only > "+markerPath)
 	require.NoError(t, err)
 
 	memory := false
@@ -471,7 +473,7 @@ func TestSnapshotTemplateFilesystemOnly(t *testing.T) {
 		utils.WithTemplateID(snapshot.SnapshotID),
 		utils.WithAutoPause(false),
 	)
-	output, err := utils.ExecCommandWithOutput(t, ctx, newSbx, envdClient, nil, "user", "cat", "/tmp/fs-only-marker")
+	output, err := utils.ExecCommandWithOutput(t, ctx, newSbx, envdClient, nil, "user", "cat", markerPath)
 	require.NoError(t, err)
 	assert.Equal(t, "fs-only\n", output)
 	assert.NotEqual(t, sourceBoot, bootID(newSbx), "a sandbox created from a filesystem-only snapshot must cold-boot")

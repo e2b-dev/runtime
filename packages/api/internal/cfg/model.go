@@ -120,6 +120,10 @@ type Config struct {
 
 	PosthogAPIKey string `env:"POSTHOG_API_KEY"`
 
+	SplitExpirationReaders bool   `env:"VALKEY_SPLIT_EXPIRATION_READERS"`
+	PodName                string `env:"POD_NAME"`
+	PodNamespace           string `env:"POD_NAMESPACE"`
+
 	RedisURL         string `env:"REDIS_URL"`
 	RedisClusterURL  string `env:"REDIS_CLUSTER_URL"`
 	RedisTLSCABase64 string `env:"REDIS_TLS_CA_BASE64"`
@@ -148,6 +152,11 @@ type Config struct {
 	// when the backend is absent, so the surface does not depend on the wiring.
 	WebhooksBackendGrpcAddress string `env:"WEBHOOKS_BACKEND_GRPC_ADDRESS"`
 
+	// TrustBindingsBackendGrpcAddress is the trust binding management
+	// backend, which owns a project's keyless access rules. Unset leaves the
+	// trust binding routes registered and answering 503.
+	TrustBindingsBackendGrpcAddress string `env:"TRUST_BINDINGS_BACKEND_GRPC_ADDRESS"`
+
 	// ClusterServiceGrpcAddress is the gRPC target of the cluster service,
 	// which stores the remote clusters. Optional: when empty the API runs on
 	// the local cluster alone and answers the cluster admin and management
@@ -166,6 +175,10 @@ type Config struct {
 	AuthProvider      sharedauth.ProviderConfig `env:"AUTH_PROVIDER_CONFIG"`
 	AdminAuthProvider sharedauth.ProviderConfig `env:"ADMIN_AUTH_PROVIDER_CONFIG"`
 	TelemetryReaderID string                    `env:"TELEMETRY_READER_ID"`
+
+	ProjectTokenBundleURL string `env:"PROJECT_TOKEN_BUNDLE_URL"`
+	ProjectTokenAudience  string `env:"PROJECT_TOKEN_AUDIENCE"`
+	ProjectHostDomain     string `env:"PROJECT_HOST_DOMAIN"`
 
 	DefaultPersistentVolumeType     string `env:"DEFAULT_PERSISTENT_VOLUME_TYPE"`
 	PlaceholderPersistentVolumeType string `env:"PLACEHOLDER_PERSISTENT_VOLUME_TYPE" envDefault:"__DEFAULT_VOLUME_TYPE__"`

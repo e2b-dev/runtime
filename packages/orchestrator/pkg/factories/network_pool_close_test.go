@@ -20,6 +20,7 @@ import (
 )
 
 type recordingNetworkPool struct {
+	sizes                  network.PoolSizes
 	closeCtxErr            error
 	closeDone              chan struct{}
 	teardownDeadlinePassed func() bool
@@ -35,28 +36,27 @@ func (p *recordingNetworkPool) ReturnAsync(context.Context, *network.Slot, netwo
 
 func (p *recordingNetworkPool) Close(ctx context.Context) error {
 	p.closeCtxErr = ctx.Err()
+	ctx = p.sizes.CloseContext(ctx, 0, 0)
 	p.teardownDeadlinePassed = func() bool { return network.TeardownDeadlinePassed(ctx) }
 	close(p.closeDone)
 
 	return nil
 }
 
-// A pool gets a teardown deadline only when its reuse size was raised above
-// the default and the next start reclaims what it leaves. The deadline is the
-// shared one less its last third, however late the pool's turn comes.
+// Only a large pool with startup reclaim gets the early deadline. The last
+// third of the shared budget stays with later closers, however late the pool starts.
 func TestNetworkPoolCloserBoundsSlotTeardown(t *testing.T) {
 	t.Parallel()
 
-	raised := network.Config{ReusedSlotsPoolSize: network.ReusedSlotsPoolSize + 1}
 	for _, tc := range []struct {
 		name            string
-		config          network.Config
+		reusedSize      int
 		reclaimsAtStart bool
 		bounded         bool
 	}{
-		{"raised pool, reclaim at start", raised, true, true},
-		{"default pool", network.Config{}, true, false},
-		{"raised pool, no reclaim at start", raised, false, false},
+		{"raised pool, reclaim at start", network.ReusedSlotsPoolSize + 1, true, true},
+		{"default pool", network.ReusedSlotsPoolSize, true, false},
+		{"raised pool, no reclaim at start", network.ReusedSlotsPoolSize + 1, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -67,8 +67,12 @@ func TestNetworkPoolCloserBoundsSlotTeardown(t *testing.T) {
 				// Earlier closers have used half the budget.
 				time.Sleep(closersDeadline / 2)
 
-				p := &recordingNetworkPool{closeDone: make(chan struct{})}
-				require.NoError(t, networkPoolCloser(p, tc.config, tc.reclaimsAtStart).close(ctx))
+				p := &recordingNetworkPool{
+					closeDone: make(chan struct{}),
+					sizes:     network.NewPoolSizes(network.NewSlotsPoolSize, tc.reusedSize),
+				}
+				registered := networkPoolCloser(p, tc.reclaimsAtStart)
+				require.NoError(t, registered.close(ctx))
 
 				time.Sleep(closersDeadline - closersDeadline/3 - closersDeadline/2 - time.Millisecond)
 				require.False(t, p.teardownDeadlinePassed())
@@ -88,7 +92,7 @@ func TestNetworkPoolCloserDetachesForceStopCancellation(t *testing.T) {
 	cancel()
 
 	p := &recordingNetworkPool{closeDone: make(chan struct{})}
-	registered := networkPoolCloser(p, network.Config{}, false)
+	registered := networkPoolCloser(p, false)
 	require.Equal(t, "network pool", registered.name)
 	require.NoError(t, registered.close(ctx))
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
@@ -174,7 +178,7 @@ func TestNetworkPoolCloserStopsRealProducersAndJoins(t *testing.T) {
 					if mode.forceStop {
 						cancelClose()
 					}
-					registered := networkPoolCloser(pool, network.Config{}, false)
+					registered := networkPoolCloser(pool, false)
 					closeResult := make(chan error, 1)
 					joinResult := make(chan error, 1)
 					go func() {

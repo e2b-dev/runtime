@@ -51,7 +51,12 @@ func (g *AWSRemoteRepository) GetImage(ctx context.Context, tag string, platform
 
 	authToken, err := g.getAuthToken(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("error getting auth token: %w", err)
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("error getting auth token: %w", err)
+		}
+
+		// The token comes from the platform's own identity, so a failure is never the user's.
+		return nil, fmt.Errorf("%w: error getting auth token: %w", ErrRepositoryAccessDenied, err)
 	}
 
 	remoteOpts := []remote.Option{
@@ -65,7 +70,9 @@ func (g *AWSRemoteRepository) GetImage(ctx context.Context, tag string, platform
 
 	img, err := remote.Image(ref, remoteOpts...)
 	if err != nil {
-		return nil, fmt.Errorf("error pulling image: %w", err)
+		// A pull-through cache answers 403 both when its upstream login fails and
+		// when the upstream image does not exist, so only a 401 is the platform's.
+		return nil, wrapPullError(err, http.StatusUnauthorized)
 	}
 
 	return img, nil

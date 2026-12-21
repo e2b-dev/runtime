@@ -156,6 +156,15 @@ func (h *APIStore) Logs(c *gin.Context) {
 		}(shadowURL, logs)
 	}
 
+	// A deployment without a collector does not gather sandbox logs here. A
+	// failed post would answer every envd log batch with an error.
+	if route.PrimaryURL == "" {
+		recordLogForwardWrite(ctx, "primary", "dropped", "no_collector")
+		c.Status(http.StatusOK)
+
+		return
+	}
+
 	if err := logger.PostLog(ctx, h.primaryClient, route.PrimaryURL, logs, route.Timeout); err != nil {
 		recordLogForwardWrite(ctx, "primary", "failure", "send_error")
 		h.sendAPIStoreError(c, http.StatusInternalServerError, "Error when forwarding sandbox logs")

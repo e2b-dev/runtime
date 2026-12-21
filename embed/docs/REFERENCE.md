@@ -31,7 +31,8 @@ when it stops.
 Kubernetes runs 7 of them: there the api's 2 secrets come from a Secret
 instead. `ready` is the marker that everything above worked. It is a
 long-running container, not a one-shot, and its readiness is the whole
-stack's.
+stack's. Its loop also runs the [usage report](#usage-report) script, which
+sends a report when one is due.
 
 The dashboard starts once api is healthy.
 
@@ -121,13 +122,15 @@ api, the orchestrator and client-proxy carry the platform's OpenTelemetry
 instrumentation, and 1 setting points it at a collector:
 `E2B_OTEL_COLLECTOR_GRPC_ENDPOINT` in [`compose/.env`](../compose/.env), a
 `host:port` the 3 services reach over OTLP/gRPC without TLS. It ships
-commented, and empty or absent it exports nothing, which is how the stack runs
-by default. Set, each of the 3 sends its metrics every 15 seconds, its traces
+commented, and empty or absent the 3 services export nothing, which is how
+the stack runs by default.
+Set, each of the 3 sends its metrics every 15 seconds, its traces
 and its logs there. api and the orchestrator also export the `e2b.*` product
 metrics on their own: a team's running and created sandboxes, and each
 sandbox's CPU, memory and disk. With no endpoint those exporters time out and
 log `failed to upload metrics: exporter export timeout`; that line stops once
-the endpoint names a collector that answers.
+the endpoint names a collector that answers. The
+[usage report](#usage-report) does not go through this setting.
 
 ### The built-in collector
 
@@ -192,6 +195,67 @@ collector sits in the pod. Terraform has the `otel_collector_grpc_endpoint` and
 instance's `.env`; the [GCP](../terraform/gcp/README.md#variables),
 [AWS](../terraform/aws/README.md#variables) and
 [Azure](../terraform/azure/README.md#variables) guides list them.
+
+### Usage report
+
+From the release that adds the usage report, an install sends E2B one small report a day: usage counts, the machine's size and the versions it runs. It names no person, team or sandbox, and carries none of your code, data or logs.
+
+**Who sends.** Every install of E2B's own package whose operator has not turned the report off: a new install, and an install upgraded to the release that adds the report, from its first start with that release. An upgraded install reports no day that began before that start, so its numbers begin with the next UTC day. An install packaged under another distribution name sends nothing until it is turned on. Wiping the install's data forgets the choice, and so does replacing a Terraform instance, which starts from an empty disk.
+
+**When.** The first report leaves no sooner than one hour after the report is turned on, then one leaves a day. Each is one `POST` to `https://telemetry.e2b.dev/v1/events`: one attempt, 10 seconds at most, never retried. A host that cannot reach it works as before. The log of the `ready` container (`docker compose logs ready`, or `kubectl -n e2b logs e2b-0 -c ready`) shows a notice at every start and each report as sent.
+
+**What is sent.** One JSON document. Four fields say what kind of message it is: `specversion`, `type`, `source` and `id`, a random ID made for each report. The rest is under `data`, and every field of it is listed here:
+
+| Field | Example | Meaning |
+|-------|---------|---------|
+| `schema` | `1` | revision of this list |
+| `install_id` | `9f1c…e604` | random, made once per install, replaced by a data wipe (on Terraform it is kept in state and survives a new machine) |
+| `embed.build` | `v0.30.202611111922-12a3f24bd8a` | the Embed build, from the tools image pin |
+| `embed.api` | `v0.30.202611111044-03a184d424b` | the API build, from its pin |
+| `embed.shape` | `compose` | `compose`, `kubernetes` or `terraform` |
+| `embed.distribution` | `e2b` | who packaged the install |
+| `embed.org_domain` | `example.com` | only when you set it |
+| `machine.arch` | `amd64` | `amd64`, `arm64` or `other` |
+| `machine.cores` | `33-64` | a size band, never the count |
+| `machine.memory_gib` | `257-512` | a size band, never the amount |
+| `machine.hugepages_gib` | `400` | size of the hugepage pool |
+| `machine.cloud` | `aws` | `aws`, `gcp`, `azure`, `other` or `unknown` |
+| `limits.max_sandboxes` | `200` | the node's sandbox limit, only when set |
+| `days[].day` | `2026-12-02` | the UTC day the numbers are for |
+| `days[].partial` | `false` | `true` while the day is not over |
+| `days[].creates` | `412` | sandboxes created |
+| `days[].resumes` | `37` | sandboxes resumed, each resume counted |
+| `days[].peak_running` | `96` | most sandboxes running at once |
+| `days[].teams` | `3` | teams with a sandbox running, a count |
+| `days[].vcpu_hours` | `1830.5` | vCPU-hours allocated to running sandboxes, not used |
+| `days[].memory_gib_hours` | `3661` | memory GiB-hours allocated, not used |
+
+The numbers are what the machine's own ClickHouse holds for the day. A day on which ClickHouse was down or its disk full reads low or as zeros. Creates and resumes come from sandbox events, kept 7 days by default, so a day sent later than a shortened retention counts fewer.
+
+The request also carries the script's version in its `User-Agent` header, and in its `Authorization` header a random secret that the install made together with its ID.
+
+E2B also sees the public IP address a report comes from, as with any request. It stores that address with the install ID for 90 days, apart from the usage numbers.
+
+#### Turning it off
+
+One command turns it off in place, with no restart. `on` in place of `off` turns it back on. While `E2B_USAGE_REPORT=off` or `usage_report = false` is set, that lasts only until the `ready` container next starts.
+
+- Compose: `docker compose exec ready bash /opt/e2b/scripts/usage-report.sh off`
+- Kubernetes: `kubectl -n e2b exec e2b-0 -c ready -- bash /opt/e2b/scripts/usage-report.sh off`
+- Terraform: the Compose command, on the instance in `/opt/e2b`. It lasts until the instance is next replaced, which the cloud also does on its own after a failed health check. For an off that lasts set `usage_report = false`. On GCP, also replace the instance as the module's guide says under Upgrading: until then, a recreate by the cloud boots the earlier settings.
+
+An off holds for as long as the install's data. The settings below keep an install off after its data is wiped.
+
+#### Settings
+
+| Setting | Compose | Kubernetes | Terraform | What it does |
+|---------|---------|------------|-----------|--------------|
+| `E2B_USAGE_REPORT` | `.env`, shipped as the commented line `#E2B_USAGE_REPORT=off` | the literal of `e2b-settings`, shipped empty | the `usage_report` input: `true` writes `on`, `false` writes `off` | acted on each time the `ready` container starts. Empty leaves a recorded choice alone, and with none recorded an install under the distribution `e2b` reports, a new one and an upgraded one alike. `on` matters only while no choice is recorded: it then turns the report on under any distribution name. Any other value, such as `off`, records off at every start. Set to `off` before an install's first start with the report, it keeps a new install and an upgraded one off |
+| `E2B_USAGE_SHAPE` | `compose`, the default in `compose.yaml` | `kubernetes`, fixed in the manifest | `terraform`, written by the module | `embed.shape` in the report. Each shape sets it for you |
+| `E2B_USAGE_DISTRIBUTION` | `.env`, shipped commented; unset, it is `e2b` | the literal of `e2b-settings`, shipped as `e2b` | no input: the shipped `.env` applies, as on Compose | `embed.distribution`, who packaged the install. Under any name but `e2b` a new install starts off, unless `E2B_USAGE_REPORT=on` is set before its first start |
+| `E2B_USAGE_ORG_DOMAIN` | `.env`, shipped commented | the literal of `e2b-settings`, shipped empty | the `usage_report_org_domain` input | your domain, sent as `embed.org_domain`. Empty, the report carries none |
+
+A changed setting reaches `ready` when its container is created again: `docker compose up -d --wait` on Compose, another `kubectl apply -k` on Kubernetes, which rolls the pod and ends its sandboxes, and on Terraform the instance replacement under Upgrading in its guide.
 
 ## Secrets
 

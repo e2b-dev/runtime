@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bsm/redislock"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -22,7 +23,6 @@ type lockObtainer interface {
 type storageLocker struct {
 	redisClient            redis.UniversalClient
 	client                 lockObtainer
-	option                 *redislock.Options
 	subManager             *subscriptionManager
 	notifier               notifier
 	notificationRetryDelay func() time.Duration
@@ -30,11 +30,8 @@ type storageLocker struct {
 
 func newStorageLocker(redisClient redis.UniversalClient, subManager *subscriptionManager, n notifier) *storageLocker {
 	return &storageLocker{
-		redisClient: redisClient,
-		client:      redislock.New(redisClient),
-		option: &redislock.Options{
-			RetryStrategy: redislock.NoRetry(),
-		},
+		redisClient:            redisClient,
+		client:                 redislock.New(redisClient),
 		subManager:             subManager,
 		notifier:               n,
 		notificationRetryDelay: sampleLockNotificationRetryDelay,
@@ -44,25 +41,49 @@ func newStorageLocker(redisClient redis.UniversalClient, subManager *subscriptio
 type storageLock struct {
 	*redislock.Lock
 
-	notifier notifier
+	redisClient redis.UniversalClient
+	notifier    notifier
 }
 
 func (l *storageLock) Release(ctx context.Context) error {
-	if err := l.Lock.Release(ctx); err != nil {
+	return releaseStorageLock(ctx, l.redisClient, l.notifier, l.Key(), l.Token()+l.Metadata())
+}
+
+// releaseStorageLock atomically releases lockKey if it still holds lockValue,
+// consumes any same-slot waiter marker, and publishes a wakeup only when a
+// waiter was present.
+func releaseStorageLock(ctx context.Context, client redis.UniversalClient, n notifier, lockKey, lockValue string) error {
+	released, err := RunScript(ctx, client, "release_lock", releaseLockScript, []string{lockKey, lockWaiterKey(lockKey)}, lockValue).Int64()
+	if err != nil {
 		return err
 	}
-
-	// Hand off to the shared publisher
-	l.notifier.Publish(ctx, getLockRoutingKey(l.Key()))
+	if released == 0 {
+		return redislock.ErrLockNotHeld
+	}
+	if released == 2 && n != nil {
+		n.Publish(ctx, getLockRoutingKey(lockKey))
+	}
 
 	return nil
+}
+
+func (l *storageLocker) markWaiter(ctx context.Context, lockKey string, timeout time.Duration) {
+	if l.redisClient == nil {
+		return
+	}
+	ttl := max(timeout, time.Second)
+	_ = l.redisClient.Set(ctx, lockWaiterKey(lockKey), "1", ttl).Err()
 }
 
 func (l *storageLocker) Obtain(ctx context.Context, lockKey string, timeout time.Duration) (*storageLock, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	lock, err := l.tryLock(ctx, lockKey, timeout)
+	// Supply a per-Obtain UUID token so bsm/redislock skips its global
+	// randomToken mutex and replays after dropped replies recover ownership.
+	opt := &redislock.Options{Token: uuid.NewString()}
+
+	lock, err := l.tryLock(ctx, lockKey, timeout, opt)
 	if err == nil {
 		return lock, nil
 	}
@@ -73,9 +94,13 @@ func (l *storageLocker) Obtain(ctx context.Context, lockKey string, timeout time
 	ch, cleanup := l.subManager.subscribe(getLockRoutingKey(lockKey))
 	defer cleanup()
 
+	// Set the same-slot waiter marker before rechecking tryLock so any release
+	// that happens after we subscribed sees the marker and publishes.
+	l.markWaiter(ctx, lockKey, timeout)
+
 	// Recheck after subscribing so a release between the first attempt and
 	// registration cannot be missed.
-	lock, err = l.tryLock(ctx, lockKey, timeout)
+	lock, err = l.tryLock(ctx, lockKey, timeout, opt)
 	if err == nil {
 		return lock, nil
 	}
@@ -115,7 +140,11 @@ func (l *storageLocker) Obtain(ctx context.Context, lockKey string, timeout time
 				return nil, err
 			}
 
-			lock, err = l.tryLock(ctx, lockKey, timeout)
+			// Mark before tryLock so a release racing tryLock sees the marker
+			// on both notification and fallback-timer retries.
+			l.markWaiter(ctx, lockKey, timeout)
+
+			lock, err = l.tryLock(ctx, lockKey, timeout, opt)
 			if err == nil {
 				return lock, nil
 			}
@@ -130,13 +159,17 @@ func (l *storageLocker) Obtain(ctx context.Context, lockKey string, timeout time
 	}
 }
 
-func (l *storageLocker) tryLock(ctx context.Context, lockKey string, timeout time.Duration) (*storageLock, error) {
-	lock, err := l.client.Obtain(ctx, lockKey, timeout, l.option)
+func (l *storageLocker) tryLock(ctx context.Context, lockKey string, timeout time.Duration, opt *redislock.Options) (*storageLock, error) {
+	lock, err := l.client.Obtain(ctx, lockKey, timeout, opt)
 	if err != nil {
 		return nil, err
 	}
 
-	return &storageLock{Lock: lock, notifier: l.notifier}, nil
+	return &storageLock{
+		Lock:        lock,
+		redisClient: l.redisClient,
+		notifier:    l.notifier,
+	}, nil
 }
 
 func jitterBackoff(backoff time.Duration) time.Duration {

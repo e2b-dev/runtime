@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -151,7 +152,11 @@ func TestPathDirect_CloseReturnsWhileTheBackendStalls(t *testing.T) {
 
 	releaseHostage()
 	closeStart := time.Now()
-	require.NoError(t, mnt.Close(ctx))
+	closed := make(chan error, 1)
+	go func() { closed <- mnt.Close(ctx) }()
+	assert.Eventually(t, func() bool { return mnt.CloseStage() == CloseStageFlushing },
+		deviceCloseWarnThreshold, 10*time.Millisecond, "Close did not report the descriptor flush while writeback was stalled")
+	require.NoError(t, <-closed)
 	elapsed := time.Since(closeStart)
 	parent.End()
 

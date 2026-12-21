@@ -34,6 +34,17 @@ func TestBlockedTeamAllowlistKeepsSecretsReadsAndDeniesMutations(t *testing.T) {
 	}
 }
 
+// A blocked project can still see and revoke the workloads it trusts, as it
+// can its API keys, but cannot add one or test a token against them.
+func TestBlockedTeamAllowlistKeepsTrustBindingReadsAndRevokes(t *testing.T) {
+	t.Parallel()
+
+	assert.Contains(t, blockedTeamAllowlist[http.MethodGet], "/trust-bindings")
+	assert.Contains(t, blockedTeamAllowlist[http.MethodDelete], "/trust-bindings/:bindingID")
+	assert.NotContains(t, blockedTeamAllowlist[http.MethodPost], "/trust-bindings")
+	assert.NotContains(t, blockedTeamAllowlist[http.MethodPost], "/trust-bindings/check")
+}
+
 func TestBlockedTeamStillReadsItsStatusLimitsAndSandboxRecords(t *testing.T) {
 	t.Parallel()
 

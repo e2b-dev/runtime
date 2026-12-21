@@ -26,6 +26,7 @@ module "e2b" {
   source       = "github.com/e2b-dev/runtime//embed/terraform/gcp?ref=<commit>"
   project_id   = "my-project"
   client_cidrs = ["203.0.113.0/24"]   # where your SDK clients connect from
+  usage_report = true   # or false: the daily usage report, see Usage report
 }
 
 output "api_url" { value = module.e2b.api_url }
@@ -113,12 +114,13 @@ terraform destroy   # the instance and every other resource the module made
 
 ### What it creates
 
-Fourteen resources: a VPC and a subnet; a reserved external address; a
+Sixteen resources: a VPC and a subnet; a reserved external address; a
 service account and its `roles/logging.logWriter` binding; an instance
 template (`n4-standard-4`, a 50 GB Hyperdisk, nested virtualization on, the
 two files in instance metadata); a health check and a zonal managed instance
-group of one that auto-heals on `GET :3000/health`; three firewall rules; and
-the three secrets under Secrets below.
+group of one that auto-heals on `GET :3000/health`; three firewall rules; the
+three secrets under Secrets below; and the [usage report](#usage-report)'s
+install ID and its secret.
 
 The group recreates the instance when it fails its health check. A recreated
 instance starts from a fresh disk, so it rebuilds the `base` template and the
@@ -171,7 +173,9 @@ project can read and which any process on the instance can read from the
 metadata server without authentication. The startup script does not print
 them; read the key with `terraform output -raw e2b_api_key`. Set
 `team_api_key` to choose the key instead; change it and recreate the instance
-to rotate it.
+to rotate it. The [usage report](#usage-report)'s install ID and its secret
+are generated the same way, and sit in the state and in the startup script
+with them.
 
 The dashboard keeps the key you paste in an httpOnly browser cookie for a
 year, not marked Secure because the instance serves plain http; sign-out
@@ -203,6 +207,13 @@ it was created with, which has no dashboard, until that replace.
 commit instead of the files the module ships, for example
 `https://raw.githubusercontent.com/e2b-dev/runtime/<commit>/embed/compose`.
 
+The module needs `usage_report` set: until the module block has that line,
+`terraform plan` stops with `Missing required argument`. An install made with
+a module that does not have that input, and that takes newer Compose files
+through `compose_base_url`, sends the daily [usage report](#usage-report)
+after its next replacement, as a new Docker Compose install does, because
+that module writes no usage setting.
+
 ### Telemetry
 
 `otel_collector = true` runs the built-in OpenTelemetry collector on the
@@ -214,6 +225,35 @@ built-in collector receives nothing, so the dashboard's charts stay empty.
 Both reach the instance's `.env` at first boot only, so changing either later
 takes the replace under Upgrading; the reference's
 [Observability](../../docs/REFERENCE.md#observability) has the rest.
+
+### Usage report
+
+`usage_report = true` lets the install send E2B one small usage report a day:
+usage counts, the machine's size and the versions it runs. It names no person,
+team or sandbox, and carries none of your code, data or logs. `false` sends
+nothing. The reference's [Usage report](../../docs/REFERENCE.md#usage-report)
+lists every field.
+
+The variable reaches the instance's `.env` at first boot only, so changing it
+later takes the replace under Upgrading. A replaced instance keeps its install
+ID, which is in the Terraform state, and its first report leaves no sooner
+than one hour after it first starts. An instance that existed before the
+module had this input sends nothing until that replace, and follows
+`usage_report` after it.
+
+To turn the report off in place, with no restart, run the Compose command on
+the instance:
+
+```bash
+eval "$(terraform output -raw ssh_command)"
+cd /opt/e2b && sudo docker compose exec ready bash /opt/e2b/scripts/usage-report.sh off
+```
+
+It prints `usage-report: off`. On Terraform the in-place off lasts until the
+instance is next replaced, which the cloud also does on its own after a failed
+health check. For an off that lasts set `usage_report = false`. On GCP it
+holds only after the replace under Upgrading: until then, a recreate the
+group makes on its own boots the earlier template, with the report on.
 
 ### Limitations
 
@@ -234,6 +274,8 @@ takes the replace under Upgrading; the reference's
 |-------|---------|------------|
 | `project_id` | required | the GCP project; the Compute Engine and Cloud Resource Manager APIs must be enabled |
 | `client_cidrs` | required | the CIDRs allowed to reach 3000, 3001 and 3002; at least one, and a browser's has to be its public IPv4 address |
+| `usage_report` | required | `true` or `false`: whether the install sends the daily [usage report](#usage-report) |
+| `usage_report_org_domain` | empty | your organisation's domain, sent with the report |
 | `zone` | `us-west1-b` | the zone; the subnet's and the address's region follows from it |
 | `name` | `e2b-embed` | name prefix for every resource |
 | `machine_type` | `n4-standard-4` | 12 GiB RAM recommended; the default has 16 |

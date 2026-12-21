@@ -1130,7 +1130,7 @@ func (c *Cache) AddSnapshot(
 				continue
 			}
 			key := d.CacheKey()
-			c.buildStore.Pin(key)
+			c.buildStore.Pin(key, nil)
 			pinnedKeys = append(pinnedKeys, key)
 		}
 
@@ -1147,7 +1147,7 @@ func (c *Cache) AddSnapshot(
 			}
 			defer func() {
 				for _, key := range pinnedKeys {
-					c.buildStore.Unpin(key)
+					c.buildStore.Unpin(key, nil)
 				}
 			}()
 

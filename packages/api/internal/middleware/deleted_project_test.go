@@ -27,6 +27,7 @@ func TestRefuseDeletedProjectGuardsExactlyTheProjectWrites(t *testing.T) {
 
 	require.Equal(t, map[string]struct{}{
 		"PUT /unstable/management/projects/:projectID":                 {},
+		"PUT /unstable/management/projects/:projectID/provision":       {},
 		"PUT /unstable/management/projects/:projectID/members/:userID": {},
 		"PUT /unstable/management/projects/:projectID/limits":          {},
 		"PUT /unstable/management/projects/:projectID/settings":        {},

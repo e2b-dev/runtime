@@ -12,6 +12,10 @@ components:
       type: apiKey
       in: header
       name: X-API-Key
+    ProjectTokenAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
     # AuthProviderBearerAuth / AuthProviderTeamAuth: B before T in the name
     # so Bearer is validated before Team.
     AuthProviderBearerAuth:
@@ -4479,6 +4483,98 @@ components:
           type: string
           format: uuid
           description: Team identifier associated with the sandbox
+    TrustBindingProvider:
+      type: string
+      enum: [vercel, google, aws]
+      x-enum-varnames: [TrustBindingProviderVercel, TrustBindingProviderGoogle, TrustBindingProviderAws]
+
+    NewTrustBinding:
+      type: object
+      required: [provider, issuer, claims]
+      properties:
+        provider:
+          $ref: "#/components/schemas/TrustBindingProvider"
+        issuer:
+          type: string
+          description: The exact issuer URL from the workload token.
+          minLength: 1
+          maxLength: 2048
+        claims:
+          type: object
+          description: Vercel requires owner_id and project_id. Google and AWS require sub.
+          minProperties: 1
+          maxProperties: 8
+          additionalProperties:
+            type: string
+            minLength: 1
+            maxLength: 2048
+
+    TrustBinding:
+      allOf:
+        - $ref: "#/components/schemas/NewTrustBinding"
+        - type: object
+          required: [id, createdAt]
+          properties:
+            id:
+              type: string
+              description: Opaque binding ID assigned by the service.
+            createdAt:
+              type: string
+              format: date-time
+
+    TrustClaimsCheck:
+      type: object
+      required: [claims]
+      properties:
+        claims:
+          type: object
+          description: A token's top-level string claims, decoded by the caller. Must include iss. Never send the token itself.
+          minProperties: 1
+          maxProperties: 16
+          additionalProperties:
+            type: string
+            maxLength: 2048
+
+    TrustClaimMismatch:
+      type: object
+      required: [claim, expected]
+      properties:
+        claim:
+          type: string
+        expected:
+          type: string
+        actual:
+          type: string
+          description: Omitted when the claims do not carry this claim.
+
+    TrustClaimsCheckCandidate:
+      type: object
+      required: [bindingID, mismatches]
+      properties:
+        bindingID:
+          type: string
+        mismatches:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrustClaimMismatch"
+
+    TrustClaimsCheckResult:
+      type: object
+      description: What an exchange of a valid token with these claims would do.
+      required: [outcome]
+      properties:
+        outcome:
+          type: string
+          enum: [matched, unknown_issuer, no_match]
+        bindingID:
+          type: string
+          description: The binding that matched. Set when the outcome is matched.
+        candidates:
+          type: array
+          description: Each binding with the token's issuer and the claims that differ. Set when the outcome is no_match.
+          items:
+            $ref: "#/components/schemas/TrustClaimsCheckCandidate"
+
     WebhookCreate:
       description: Configuration for registering new webhooks
       required:
@@ -5011,7 +5107,11 @@ components:
         concurrent_sandboxes:
           type: integer
           format: int32
-          minimum: 1
+          minimum: 0
+          description: >-
+            Maximum concurrent running sandboxes allowed for the project. Zero
+            parks the project with no new running sandbox starts while keeping
+            existing running sandboxes and non-sandbox operations available.
         max_sandbox_length_hours:
           type: integer
           format: int32
@@ -5082,6 +5182,30 @@ components:
         decided_at:
           $ref: "#/components/schemas/ManagementDecidedAt"
 
+    ManagementProjectProvisionRequest:
+      type: object
+      description: >-
+        Project metadata and effective limits applied together in a single
+        transaction.
+      required:
+        - project
+        - limits
+      properties:
+        project:
+          $ref: "#/components/schemas/ManagementProjectUpsertRequest"
+        limits:
+          $ref: "#/components/schemas/ManagementProjectLimits"
+
+    ManagementProjectLimitsUsage:
+      type: object
+      required:
+        - concurrent_sandboxes
+      properties:
+        concurrent_sandboxes:
+          type: integer
+          format: int64
+          minimum: 0
+
 tags:
   - name: templates
   - name: sandboxes
@@ -5090,6 +5214,7 @@ tags:
   - name: tags
   - name: volumes
   - name: secrets
+  - name: trust-bindings
 
 paths:
   /health:
@@ -5127,6 +5252,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/teamID"
         - in: query
@@ -5176,6 +5302,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/teamID"
         - in: query
@@ -5296,6 +5423,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - name: metadata
           in: query
@@ -5333,6 +5461,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       requestBody:
         required: true
         content:
@@ -5393,6 +5522,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       requestBody:
         required: true
         content:
@@ -5509,6 +5639,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - name: metadata
           in: query
@@ -5584,6 +5715,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - name: sandbox_ids
           in: query
@@ -5626,6 +5758,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
         - in: query
@@ -5672,6 +5805,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
         - in: query
@@ -5735,6 +5869,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
       responses:
@@ -5766,6 +5901,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
       responses:
@@ -5795,6 +5931,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
         - in: query
@@ -5880,6 +6017,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
       requestBody:
@@ -5925,6 +6063,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
       requestBody:
@@ -5977,6 +6116,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
         - $ref: "#/components/parameters/idempotencyKey"
@@ -6091,6 +6231,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
       requestBody:
@@ -6148,6 +6289,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
       requestBody:
@@ -6198,6 +6340,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       tags: [sandboxes]
       requestBody:
         content:
@@ -6235,6 +6378,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       tags: [sandboxes]
       requestBody:
         required: true
@@ -6272,6 +6416,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       tags: [sandboxes]
       requestBody:
         required: true
@@ -6307,6 +6452,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       tags: [sandboxes]
       requestBody:
         content:
@@ -6338,6 +6484,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
         - $ref: "#/components/parameters/idempotencyKey"
@@ -6439,6 +6586,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - name: sandboxID
           in: query
@@ -6488,6 +6636,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       requestBody:
         required: true
         content:
@@ -6612,6 +6761,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - in: query
           required: false
@@ -6657,6 +6807,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
         - in: path
@@ -6700,6 +6851,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - in: query
           required: false
@@ -6742,6 +6894,7 @@ paths:
         - AuthProviderBearerAuth: []
         - AdminApiKeyAuth: []
         - AdminJWTAuth: []
+        - ProjectTokenAuth: []
       responses:
         "200":
           description: Successfully returned the default templates
@@ -6778,6 +6931,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templatesSearch"
         - $ref: "#/components/parameters/templatesSort"
@@ -6816,6 +6970,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/buildIDOrTemplate"
         - $ref: "#/components/parameters/buildStatuses"
@@ -6854,6 +7009,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/buildIDs"
       responses:
@@ -6889,6 +7045,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/buildID"
       responses:
@@ -6925,6 +7082,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
         - $ref: "#/components/parameters/paginationNextToken"
@@ -6958,6 +7116,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
       responses:
@@ -6982,6 +7141,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
       requestBody:
@@ -7016,6 +7176,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
         - $ref: "#/components/parameters/paginationNextToken"
@@ -7060,6 +7221,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
         - $ref: "#/components/parameters/buildID"
@@ -7162,6 +7324,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
       responses:
@@ -7195,6 +7358,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
       requestBody:
@@ -7232,6 +7396,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
         - $ref: "#/components/parameters/buildID"
@@ -7285,6 +7450,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
         - $ref: "#/components/parameters/buildID"
@@ -7348,6 +7514,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       requestBody:
         required: true
         content:
@@ -7479,6 +7646,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       requestBody:
         required: true
         content:
@@ -7513,6 +7681,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
       responses:
@@ -7551,6 +7720,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
         - $ref: "#/components/parameters/tagAssignmentLimit"
@@ -7593,6 +7763,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
       responses:
@@ -7628,6 +7799,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
         - $ref: "#/components/parameters/tagQuery"
@@ -7666,6 +7838,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
         - $ref: "#/components/parameters/tag"
@@ -7704,6 +7877,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - name: alias
           in: path
@@ -8238,6 +8412,76 @@ paths:
         "500":
           $ref: "#/components/responses/500"
 
+  /admin/teams/{teamID}/trust-bindings:
+    get:
+      summary: List a team's trust bindings as admin
+      description: Lists the trust bindings of a team for internal service workflows. It does not resolve the team, so it also answers for a banned team.
+      tags: [admin]
+      security:
+        - AdminApiKeyAuth: []
+        - AdminJWTAuth: []
+      parameters:
+        - name: teamID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Team ID
+      responses:
+        "200":
+          description: The team's trust bindings, oldest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TrustBinding"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
+
+  /admin/teams/{teamID}/trust-bindings/{bindingID}:
+    delete:
+      summary: Delete a team's trust binding as admin
+      description: Stops new exchanges through the binding, for internal service workflows. Project tokens it already issued stay valid until they expire, at most 15 minutes. An admin caller may list and delete trust bindings, but not add them.
+      tags: [admin]
+      security:
+        - AdminApiKeyAuth: []
+        - AdminJWTAuth: []
+      parameters:
+        - name: teamID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Team ID
+        - name: bindingID
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9._-]{1,128}$"
+      responses:
+        "204":
+          description: The trust binding was deleted.
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
+
   /unstable/management/telemetry/names:
     get:
       operationId: managementTelemetryNames
@@ -8462,6 +8706,64 @@ paths:
         "500":
           $ref: "#/components/responses/500"
 
+  /unstable/management/projects/{projectID}/provision:
+    parameters:
+      - name: projectID
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    put:
+      operationId: managementProvisionProject
+      summary: Create or reconcile a project and its effective limits atomically.
+      description: >-
+        Creates or reconciles a project and applies its effective limits in a
+        single transaction, so a newly created project never serves default
+        limits before its initial limits arrive. Answers 201 when the project
+        was created and 200 when an existing project was reconciled.
+      tags: [admin]
+      security:
+        - AdminJWTAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ManagementProjectProvisionRequest"
+      responses:
+        "200":
+          description: Existing project and limits reconciled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagementProject"
+        "201":
+          description: Project created with initial limits.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagementProject"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "409":
+          $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          description: Cluster admission is unavailable. The project provision can be retried.
+          headers:
+            Should-Retry:
+              $ref: "#/components/headers/ShouldRetry"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /unstable/management/projects/{projectID}/members/{userID}:
     parameters:
       - name: projectID
@@ -8530,6 +8832,34 @@ paths:
           description: Effective limits are synchronized.
         "400":
           $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /unstable/management/projects/{projectID}/limits/usage:
+    parameters:
+      - name: projectID
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: managementGetProjectLimitsUsage
+      summary: Read live consumption against enforced limits for a project.
+      tags: [admin]
+      security:
+        - AdminJWTAuth: []
+      responses:
+        "200":
+          description: Current usage against enforced project limits.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagementProjectLimitsUsage"
         "401":
           $ref: "#/components/responses/401"
         "404":
@@ -9301,6 +9631,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       responses:
         "200":
           description: Successfully listed all team volumes
@@ -9329,6 +9660,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       requestBody:
         required: true
         content:
@@ -9364,6 +9696,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/volumeID"
       responses:
@@ -9394,6 +9727,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/volumeID"
       responses:
@@ -9425,6 +9759,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/paginationNextToken"
         - $ref: "#/components/parameters/paginationLimit"
@@ -9475,6 +9810,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/idempotencyKey"
       requestBody:
@@ -9609,6 +9945,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/secretID"
         - name: includePlaceholder
@@ -9658,6 +9995,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/secretID"
       requestBody:
@@ -9704,6 +10042,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/secretID"
       responses:
@@ -9936,6 +10275,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
         - name: offset
@@ -10001,6 +10341,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - name: offset
           in: query
@@ -10053,6 +10394,125 @@ paths:
         "500":
           $ref: "#/components/responses/500"
 
+  /trust-bindings:
+    get:
+      summary: List the project's trust bindings
+      tags: [trust-bindings]
+      security:
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+      responses:
+        "200":
+          description: Trust bindings, oldest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TrustBinding"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
+    post:
+      summary: Trust an external workload to obtain tokens for this project
+      tags: [trust-bindings]
+      security:
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewTrustBinding"
+      responses:
+        "201":
+          description: The new trust binding.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrustBinding"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "409":
+          $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
+
+  /trust-bindings/check:
+    post:
+      summary: Check claims against the project's trust bindings
+      description: Says which trust binding a valid token with these claims would match, or which claims differ. Nothing is verified, and the token itself must not be sent.
+      tags: [trust-bindings]
+      security:
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrustClaimsCheck"
+      responses:
+        "200":
+          description: The check's result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrustClaimsCheckResult"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
+
+  /trust-bindings/{bindingID}:
+    delete:
+      summary: Delete a trust binding from the project
+      description: Existing tokens remain valid until they expire, at most 15 minutes.
+      tags: [trust-bindings]
+      security:
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+      parameters:
+        - name: bindingID
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9._-]{1,128}$"
+      responses:
+        "204":
+          description: The trust binding was deleted.
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
+
   /events/webhooks:
     post:
       description: Register events webhook.
@@ -10065,6 +10525,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       requestBody:
         required: true
         content:
@@ -10101,6 +10562,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       responses:
         "200":
           description: List of registered webhooks.
@@ -10129,6 +10591,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/webhookID"
       responses:
@@ -10156,6 +10619,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/webhookID"
       requestBody:
@@ -10195,6 +10659,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/webhookID"
       responses:
@@ -10223,6 +10688,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/webhookID"
         - name: cursor
@@ -10309,6 +10775,7 @@ paths:
           AdminTeamAuth: []
         - AdminJWTAuth: []
           AdminTeamAuth: []
+        - ProjectTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/webhookID"
         - name: start

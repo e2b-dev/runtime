@@ -44,13 +44,13 @@ type fakeStorage struct {
 
 var _ sandboxtypes.ReservationStorage = (*fakeStorage)(nil)
 
-func (f *fakeStorage) Reserve(ctx context.Context, teamID uuid.UUID, sandboxID string, limit int) (bool, error) {
+func (f *fakeStorage) Reserve(ctx context.Context, teamID uuid.UUID, sandboxID, _ string, limit int) (bool, error) {
 	f.calls.Add(1)
 
 	return f.reserve(ctx, reserveCall{teamID: teamID, sandboxID: sandboxID, limit: limit})
 }
 
-func (f *fakeStorage) FinishStart(context.Context, uuid.UUID, string, []byte) error {
+func (f *fakeStorage) FinishStart(context.Context, uuid.UUID, string, string, []byte) error {
 	f.calls.Add(1)
 
 	return nil
@@ -62,7 +62,7 @@ func (f *fakeStorage) WaitForStart(ctx context.Context, _ uuid.UUID, _ string) (
 	return f.wait(ctx)
 }
 
-func (f *fakeStorage) Release(context.Context, uuid.UUID, string) error {
+func (f *fakeStorage) Release(context.Context, uuid.UUID, string, string) error {
 	f.calls.Add(1)
 
 	return nil

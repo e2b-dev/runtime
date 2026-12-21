@@ -296,6 +296,39 @@ with that copy through one more entry under `configMapGenerator:`:
       - config.yaml=config/otel-collector.yaml
 ```
 
+### Usage report
+
+An install sends E2B one small usage report a day: usage counts, the
+machine's size and the versions it runs. It names no person, team or
+sandbox, and carries none of your code, data or logs. The reference's
+[Usage report](../docs/REFERENCE.md#usage-report) lists every field. This
+turns it off in place, with no restart:
+
+```bash
+kubectl -n e2b exec e2b-0 -c ready -- bash /opt/e2b/scripts/usage-report.sh off
+```
+
+It prints `usage-report: off`, and `on` in place of `off` turns the report
+back on. An install upgraded to the release that adds the report sends it
+too, from its first start with that release, and nothing about the days
+before.
+
+That off is kept with the install's data on the node, so removing
+`/var/lib/e2b/data` forgets it and the next pod starts a new install, which
+reports again. To keep an install off after a wipe as well, set the
+`E2B_USAGE_REPORT` literal of the `e2b-settings` ConfigMap to `off`: from a
+checkout in [`kustomization.yaml`](kustomization.yaml), and with the URL
+install, which has no file to edit, in an overlay's `e2b-settings` literals,
+the way [Telemetry](#telemetry) sets the collector endpoint. Set before you
+apply a release that has the report, it keeps a new install, or an upgraded
+one, from sending at all. Applying the change rolls the pod onto the changed
+map, which ends its sandboxes. The command above does not.
+
+An overlay that moves the api or the tools image to another tag has to set
+the matching literal of the `e2b-versions` ConfigMap as well,
+`E2B_USAGE_API_IMAGE` or `E2B_USAGE_BUILD_IMAGE`, or the report keeps naming
+the tag the base `kustomization.yaml` pins.
+
 ### Upgrading
 
 The generated ConfigMaps carry a content hash in their names, so changing a
@@ -306,6 +339,9 @@ by name if they bother you. A rolling update waits for the current pod to be
 Ready, so a pod that is not (a crash-looping container, a Pending pod) adopts
 nothing from a re-apply until you delete it: `kubectl -n e2b delete pod
 e2b-0`, and the StatefulSet recreates it from the new template.
+
+An install upgraded from a release without the usage report starts to send
+it: [Usage report](#usage-report) says what is sent and how to keep it off.
 
 ### Hugepages
 

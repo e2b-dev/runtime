@@ -38,9 +38,11 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/ratelimit"
 	"github.com/e2b-dev/infra/packages/api/internal/oauth"
+	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	"github.com/e2b-dev/infra/packages/api/pkg/identity"
 	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
+	"github.com/e2b-dev/infra/packages/api/pkg/templatebuilds"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
@@ -113,10 +115,15 @@ type Options struct {
 	// after the api's gRPC listeners stopped taking requests, nil for
 	// nothing. An error fails the start.
 	Runtime func(ctx context.Context, rt Runtime) (func(context.Context) error, error)
+	// EnrichSandboxEgress can replace the egress and IAM sent at sandbox start.
+	// Network updates use only the resulting egress.
+	EnrichSandboxEgress func(ctx context.Context, sbx *SandboxEgress)
 	// Internal RPC guards run after service mTLS has established the peer.
 	InternalUnaryGuard  grpc.UnaryServerInterceptor
 	InternalStreamGuard grpc.StreamServerInterceptor
 }
+
+type SandboxEgress = orchestrator.SandboxEgress
 
 // Runtime is what Options.Runtime receives: the api's internal gRPC server,
 // for services of its own, and the clients the api runs on.
@@ -136,6 +143,9 @@ type Runtime struct {
 	// Identity resolves the public API's credentials as the REST API
 	// does.
 	Identity identity.Service
+	// TemplateBuilds runs template builds for a team the caller has
+	// verified.
+	TemplateBuilds templatebuilds.Service
 }
 
 func NewGinServer(ctx context.Context, config cfg.Config, tel *telemetry.Client, l logger.Logger, apiStore *handlers.APIStore, adminJWTVerifier *auth.JWKSVerifier, redisClient redis.UniversalClient, ff *featureflags.Client, swagger *openapi3.T) *http.Server {
@@ -227,6 +237,7 @@ func NewGinServer(ctx context.Context, config cfg.Config, tel *telemetry.Client,
 	AuthenticationFunc := auth.CreateAuthenticationFunc(
 		[]auth.Authenticator{
 			auth.NewApiKeyAuthenticator(apiStore.GetTeamFromAPIKey),
+			auth.NewProjectTokenAuthenticator(apiStore.GetTeamFromProjectToken),
 			auth.NewAuthProviderBearerAuthenticator(apiStore.GetUserIDFromAuthProviderToken),
 			auth.NewAuthProviderTeamAuthenticator(apiStore.GetTeamFromAuthProviderToken),
 			auth.NewAdminApiKeyAuthenticator(config.AdminToken),
@@ -537,7 +548,7 @@ func run(opts Options) int {
 	// Create an instance of our handler which satisfies the generated interface
 	//  (use the outer context rather than the signal handling
 	//   context so it doesn't exit first.)
-	apiStore := handlers.NewAPIStore(ctx, tel, redisClient, featureFlags, config, tlsConfig.hops)
+	apiStore := handlers.NewAPIStore(ctx, tel, redisClient, featureFlags, config, tlsConfig.hops, opts.EnrichSandboxEgress)
 	cleanupFns = append(cleanupFns, apiStore.Close)
 
 	riverOutbox, err := apiStore.NewOutbox(l)
@@ -606,6 +617,7 @@ func run(opts Options) int {
 			MTLS:                tlsProcess,
 			Sandboxes:           handlers.NewSandboxesService(apiStore),
 			Identity:            handlers.NewIdentityService(apiStore),
+			TemplateBuilds:      handlers.NewTemplateBuildsService(apiStore),
 		})
 		if err != nil {
 			l.Fatal(ctx, "failed to hand the runtime to the binary", zap.Error(err))

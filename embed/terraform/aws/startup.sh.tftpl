@@ -172,7 +172,7 @@ if [ ! -f .env ]; then
     retry 10 aws_curl s3 "https://${s3_host}/${env_key}" -f -o .env
     echo "${env_sha256}  .env" | sha256sum -c --quiet
   fi
-  sed -i -E '/^#?(ADMIN_TOKEN|SANDBOX_ACCESS_TOKEN_HASH_SEED|TEAM_API_KEY|HUGEPAGES|E2B_DASHBOARD_HOST|E2B_OTEL_COLLECTOR_GRPC_ENDPOINT|COMPOSE_PROFILES)=/d' .env
+  sed -i -E '/^#?(ADMIN_TOKEN|SANDBOX_ACCESS_TOKEN_HASH_SEED|TEAM_API_KEY|HUGEPAGES|E2B_DASHBOARD_HOST|E2B_OTEL_COLLECTOR_GRPC_ENDPOINT|COMPOSE_PROFILES|E2B_USAGE_REPORT|E2B_USAGE_SHAPE|E2B_USAGE_CLOUD|E2B_USAGE_INSTALL_ID|E2B_USAGE_SECRET|E2B_USAGE_ORG_DOMAIN)=/d' .env
   cat >> .env <<EOF
 ADMIN_TOKEN=${admin_token}
 SANDBOX_ACCESS_TOKEN_HASH_SEED=${sandbox_access_token_hash_seed}
@@ -181,6 +181,12 @@ HUGEPAGES=${hugepages}
 E2B_DASHBOARD_HOST=${dashboard_host}
 E2B_OTEL_COLLECTOR_GRPC_ENDPOINT=${otel_endpoint}
 COMPOSE_PROFILES=${compose_profiles}
+E2B_USAGE_REPORT=${usage_report}
+E2B_USAGE_SHAPE=terraform
+E2B_USAGE_CLOUD=${usage_cloud}
+E2B_USAGE_INSTALL_ID=${usage_install_id}
+E2B_USAGE_SECRET=${usage_secret}
+E2B_USAGE_ORG_DOMAIN=${usage_org_domain}
 EOF
   chmod 0600 .env
 fi

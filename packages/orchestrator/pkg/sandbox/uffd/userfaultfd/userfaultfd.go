@@ -852,7 +852,7 @@ func (u *Userfaultfd) resolveWriteProtect(ctx context.Context, addr uintptr, off
 		if outcome == wpResolveDeferred {
 			u.wpDeferred.Add(1)
 		}
-		attrs := wpResolveAttrs[u.balloonMode()][u.genBucket][outcome]
+		attrs := wpResolveAttrs[handlerInProcess][u.balloonMode()][u.genBucket][outcome]
 		wpResolveDuration.Record(ctx, time.Since(start).Microseconds(), attrs)
 		wpResolveCount.Add(ctx, 1, attrs)
 	}()

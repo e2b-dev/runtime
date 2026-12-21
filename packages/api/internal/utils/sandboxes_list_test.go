@@ -7,14 +7,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/e2b-dev/infra/packages/api/internal/api"
+	"github.com/e2b-dev/infra/packages/api/pkg/sandboxes"
 )
 
 func newPaginatedSandbox(id string, startedAt time.Time) PaginatedSandbox {
 	return PaginatedSandbox{
-		ListedSandbox: api.ListedSandbox{
+		Sandbox: sandboxes.Sandbox{
 			SandboxID: id,
-			StartedAt: startedAt,
+			StartTime: startedAt,
 		},
 		PaginationTimestamp: startedAt,
 	}
@@ -140,7 +140,7 @@ func TestFilterSandboxesOnStartedAtAndTemplate_BoundUsesPaginationKey(t *testing
 	aligned := time.Date(2024, 1, 1, 11, 0, 0, 123456000, time.UTC)
 
 	sbx := newPaginatedSandbox("sbx", aligned.Add(600*time.Nanosecond))
-	sbx.PaginationTimestamp = sbx.StartedAt.Truncate(time.Microsecond)
+	sbx.PaginationTimestamp = sbx.StartTime.Truncate(time.Microsecond)
 	require.Equal(t, aligned, sbx.PaginationTimestamp)
 
 	// An off-grid bound is the discriminating case: the keyset value (aligned) is
