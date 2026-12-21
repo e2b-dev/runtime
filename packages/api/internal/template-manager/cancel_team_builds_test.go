@@ -8,9 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
-	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
-	templatemanagergrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
 )
 
 var _ buildCanceller = (*cancelRecorder)(nil)
@@ -31,15 +29,15 @@ type cancelRecorder struct {
 	deleteCtxErr error
 }
 
-func (c *cancelRecorder) SetTerminalStatus(_ context.Context, _ uuid.UUID, _ dbtypes.BuildStatusGroup, reason *templatemanagergrpc.TemplateBuildStatusReason) (bool, error) {
+func (c *cancelRecorder) failBuild(_ context.Context, params queries.FailTemplateBuildAndDeactivateParams) (queries.FailTemplateBuildAndDeactivateRow, error) {
 	c.statusCalls++
-	c.reason = reason.GetMessage()
+	c.reason = params.Reason.Message
 
 	if c.onSetStatus != nil {
 		c.onSetStatus()
 	}
 
-	return !c.lost, c.setStatusErr
+	return queries.FailTemplateBuildAndDeactivateRow{Recorded: !c.lost, ClusterNodeID: new("node-1")}, c.setStatusErr
 }
 
 func (c *cancelRecorder) DeleteBuild(ctx context.Context, _ uuid.UUID, _ string, _ uuid.UUID, _ string) error {
@@ -50,13 +48,9 @@ func (c *cancelRecorder) DeleteBuild(ctx context.Context, _ uuid.UUID, _ string,
 }
 
 func cancellableBuild() queries.GetCancellableTemplateBuildsByTeamRow {
-	nodeID := "node-1"
-
 	return queries.GetCancellableTemplateBuildsByTeamRow{
-		BuildID:       uuid.New(),
-		TemplateID:    "tmpl-1",
-		ClusterID:     nil,
-		ClusterNodeID: &nodeID,
+		BuildID:    uuid.New(),
+		TemplateID: "tmpl-1",
 	}
 }
 

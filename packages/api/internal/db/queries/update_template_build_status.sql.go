@@ -22,12 +22,14 @@ WITH failed AS (
         version = $4
     WHERE id = $5
       AND status_group NOT IN ('ready', 'failed')
-    RETURNING id
+      AND (NOT $6::boolean OR status_group = 'pending')
+    RETURNING id, cluster_node_id
 ), deactivated AS (
     DELETE FROM public.active_template_builds
     WHERE build_id IN (SELECT id FROM failed)
 )
-SELECT EXISTS (SELECT 1 FROM failed) AS recorded
+SELECT EXISTS (SELECT 1 FROM failed) AS recorded,
+       (SELECT cluster_node_id FROM failed) AS cluster_node_id
 `
 
 type FailTemplateBuildAndDeactivateParams struct {
@@ -36,28 +38,37 @@ type FailTemplateBuildAndDeactivateParams struct {
 	Reason      types.BuildReason
 	Version     *string
 	BuildID     uuid.UUID
+	PendingOnly bool
+}
+
+type FailTemplateBuildAndDeactivateRow struct {
+	Recorded      bool
+	ClusterNodeID *string
 }
 
 // Several pollers watch the same build, and it keeps the first terminal outcome
 // recorded. A write that loses must not release the team's concurrency slot
 // either, so the deactivation reads from the update instead of running on its
 // own.
-func (q *Queries) FailTemplateBuildAndDeactivate(ctx context.Context, arg FailTemplateBuildAndDeactivateParams) (bool, error) {
+// Dispatch can assign the node after cancellation lists the team's builds.
+func (q *Queries) FailTemplateBuildAndDeactivate(ctx context.Context, arg FailTemplateBuildAndDeactivateParams) (FailTemplateBuildAndDeactivateRow, error) {
 	row := q.db.QueryRow(ctx, failTemplateBuildAndDeactivate,
 		arg.StatusGroup,
 		arg.FinishedAt,
 		arg.Reason,
 		arg.Version,
 		arg.BuildID,
+		arg.PendingOnly,
 	)
-	var recorded bool
-	err := row.Scan(&recorded)
-	return recorded, err
+	var i FailTemplateBuildAndDeactivateRow
+	err := row.Scan(&i.Recorded, &i.ClusterNodeID)
+	return i, err
 }
 
 const updateEnvBuildStatus = `-- name: UpdateEnvBuildStatus :exec
 UPDATE "public"."env_builds"
 SET status_group = $1,
+    updated_at = NOW(),
     finished_at = $2,
     reason = $3,
     version = $4

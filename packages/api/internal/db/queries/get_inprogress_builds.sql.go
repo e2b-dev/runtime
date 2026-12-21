@@ -12,7 +12,7 @@ import (
 )
 
 const getCancellableTemplateBuildsByTeam = `-- name: GetCancellableTemplateBuildsByTeam :many
-SELECT atb.build_id, atb.template_id, e.cluster_id, b.cluster_node_id
+SELECT atb.build_id, atb.template_id, e.cluster_id
 FROM public.active_template_builds atb
 JOIN public.env_builds b ON b.id = atb.build_id
 JOIN public.envs e ON e.id = atb.template_id
@@ -22,10 +22,9 @@ ORDER BY atb.build_id
 `
 
 type GetCancellableTemplateBuildsByTeamRow struct {
-	BuildID       uuid.UUID
-	TemplateID    string
-	ClusterID     *uuid.UUID
-	ClusterNodeID *string
+	BuildID    uuid.UUID
+	TemplateID string
+	ClusterID  *uuid.UUID
 }
 
 // Relies on active_template_builds table (migration 20260305130000).
@@ -38,12 +37,7 @@ func (q *Queries) GetCancellableTemplateBuildsByTeam(ctx context.Context, teamID
 	var items []GetCancellableTemplateBuildsByTeamRow
 	for rows.Next() {
 		var i GetCancellableTemplateBuildsByTeamRow
-		if err := rows.Scan(
-			&i.BuildID,
-			&i.TemplateID,
-			&i.ClusterID,
-			&i.ClusterNodeID,
-		); err != nil {
+		if err := rows.Scan(&i.BuildID, &i.TemplateID, &i.ClusterID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

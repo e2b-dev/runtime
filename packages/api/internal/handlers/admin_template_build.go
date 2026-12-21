@@ -15,7 +15,6 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
-	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	templatemanager "github.com/e2b-dev/infra/packages/api/internal/template-manager"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
@@ -23,7 +22,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
-	templatemanagergrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/templates"
@@ -175,28 +173,7 @@ func (a *APIStore) startRegisteredManagedBuild(
 func (a *APIStore) failPendingManagedBuild(ctx context.Context, templateID string, buildUUID uuid.UUID, reason string) {
 	failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	row, err := a.sqlcDB.GetTemplateBuildWithTemplate(failCtx, queries.GetTemplateBuildWithTemplateParams{
-		TemplateID: templateID,
-		BuildID:    buildUUID,
-	})
-	if err != nil {
-		logger.L().Warn(ctx, "failed to verify newly registered managed build before failing it",
-			logger.WithTemplateID(templateID),
-			logger.WithBuildID(buildUUID.String()),
-			zap.Error(err),
-		)
-
-		return
-	}
-	if row.EnvBuild.StatusGroup != types.BuildStatusGroupPending {
-		return
-	}
-	if err := a.templateManager.SetStatus(
-		failCtx,
-		buildUUID,
-		types.BuildStatusGroupFailed,
-		&templatemanagergrpc.TemplateBuildStatusReason{Message: reason},
-	); err != nil {
+	if _, err := a.templateManager.FailPendingBuild(failCtx, buildUUID, types.BuildReason{Message: reason}); err != nil {
 		logger.L().Warn(ctx, "failed to mark newly registered managed build as failed",
 			logger.WithTemplateID(templateID),
 			logger.WithBuildID(buildUUID.String()),

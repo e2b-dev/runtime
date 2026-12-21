@@ -13,6 +13,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
 	"github.com/e2b-dev/infra/packages/api/internal/clusters"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	templatemanager "github.com/e2b-dev/infra/packages/api/internal/template-manager"
@@ -368,7 +369,7 @@ func TestManagedImageBuildChecksFreshDBClusterAndFailureHandling(t *testing.T) {
 		assert.Equal(t, dbtypes.BuildStatusGroupFailed, row.EnvBuild.StatusGroup)
 	})
 
-	t.Run("does not overwrite an already in-progress build if reload fails", func(t *testing.T) {
+	t.Run("cleanup cannot fail a build that starts while it waits", func(t *testing.T) {
 		t.Parallel()
 
 		env, client := newManagedImageBuildEnv(t, 0, infogrpc.ServiceInfoStatus_Healthy)
@@ -380,25 +381,31 @@ func TestManagedImageBuildChecksFreshDBClusterAndFailureHandling(t *testing.T) {
 			RequireLocal: true,
 		})
 		require.Nil(t, apiErr)
-		require.NoError(t, env.db.SqlcClient.TestsRawSQL(t.Context(),
-			`UPDATE public.env_builds SET status_group = 'in_progress' WHERE id = $1`,
-			uuid.MustParse(registered.BuildID)))
+		id := uuid.MustParse(registered.BuildID)
+		_, tx, err := env.db.SqlcClient.WithTx(t.Context())
+		require.NoError(t, err)
+		defer tx.Rollback(context.WithoutCancel(t.Context()))
+		_, err = tx.Exec(t.Context(), `UPDATE public.env_builds SET status_group = 'in_progress' WHERE id = $1`, id)
+		require.NoError(t, err)
 
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
 
 		source := templatemanager.ManagedImageSource{Name: "test-disk", Revision: uuid.New()}
-		apiErr = env.store.startRegisteredManagedBuild(canceledCtx, team, registered.TemplateID, uuid.MustParse(registered.BuildID), source)
+		done := make(chan *api.APIError, 1)
+		go func() {
+			done <- env.store.startRegisteredManagedBuild(canceledCtx, team, registered.TemplateID, id, source)
+		}()
+		waitForBlockedBy(t, env.db, int(tx.Conn().PgConn().PID()))
+		require.NoError(t, tx.Commit(t.Context()))
+		apiErr = <-done
 		require.NotNil(t, apiErr)
 		assert.Equal(t, apierrors.NoRetry, apiErr.Retryable)
 		assert.Empty(t, client.createRequests())
-
-		row, err := env.db.SqlcClient.GetTemplateBuildWithTemplate(t.Context(), queries.GetTemplateBuildWithTemplateParams{
-			TemplateID: registered.TemplateID,
-			BuildID:    uuid.MustParse(registered.BuildID),
-		})
+		assert.Equal(t, dbtypes.BuildStatusGroupInProgress, testutils.GetBuildStatusGroup(t, t.Context(), env.db, id))
+		active, err := env.db.SqlcClient.GetInProgressTemplateBuildsByTeam(t.Context(), queries.GetInProgressTemplateBuildsByTeamParams{TeamID: team.ID})
 		require.NoError(t, err)
-		assert.Equal(t, dbtypes.BuildStatusGroupInProgress, row.EnvBuild.StatusGroup)
+		assert.EqualValues(t, 1, active)
 	})
 }
 

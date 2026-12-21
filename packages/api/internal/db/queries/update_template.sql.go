@@ -48,7 +48,8 @@ SET
     cpu_family = $6,
     cpu_model = $7,
     cpu_model_name = $8,
-    cpu_flags = $9
+    cpu_flags = $9,
+    updated_at = NOW()
 WHERE
     id = $10
 `

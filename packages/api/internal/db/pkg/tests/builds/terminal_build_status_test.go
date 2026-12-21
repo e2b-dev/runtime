@@ -46,7 +46,7 @@ func failBuild(t *testing.T, ctx context.Context, db *testutils.Database, buildI
 
 	now := time.Now()
 
-	recorded, err := db.SqlcClient.FailTemplateBuildAndDeactivate(ctx, queries.FailTemplateBuildAndDeactivateParams{
+	result, err := db.SqlcClient.FailTemplateBuildAndDeactivate(ctx, queries.FailTemplateBuildAndDeactivateParams{
 		StatusGroup: types.BuildStatusGroupFailed,
 		FinishedAt:  &now,
 		Reason:      types.BuildReason{Message: message},
@@ -54,7 +54,7 @@ func failBuild(t *testing.T, ctx context.Context, db *testutils.Database, buildI
 	})
 	require.NoError(t, err)
 
-	return recorded
+	return result.Recorded
 }
 
 func finishBuild(t *testing.T, ctx context.Context, db *testutils.Database, buildID uuid.UUID) {
@@ -156,4 +156,65 @@ func TestFailTemplateBuildAndDeactivate_ReleasesTheConcurrencySlotWhenItWins(t *
 	})
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), count, "ending the build releases the team's concurrency slot")
+}
+
+func TestFailTemplateBuildAndDeactivate_PendingOnlyLeavesInProgressIntact(t *testing.T) {
+	t.Parallel()
+
+	db := testutils.SetupDatabase(t)
+	ctx := t.Context()
+
+	teamID := testutils.CreateTestTeam(t, db)
+	templateID := testutils.CreateTestTemplate(t, db, teamID)
+	buildID := testutils.CreateTestBuild(t, ctx, db, templateID, types.BuildStatusGroupInProgress)
+	require.NoError(t, db.SqlcClient.CreateActiveTemplateBuild(ctx, queries.CreateActiveTemplateBuildParams{
+		BuildID:    buildID,
+		TeamID:     teamID,
+		TemplateID: templateID,
+		Tags:       []string{"latest"},
+	}))
+
+	now := time.Now()
+	result, err := db.SqlcClient.FailTemplateBuildAndDeactivate(ctx, queries.FailTemplateBuildAndDeactivateParams{
+		StatusGroup: types.BuildStatusGroupFailed,
+		FinishedAt:  &now,
+		Reason:      types.BuildReason{Message: "pending cleanup"},
+		BuildID:     buildID,
+		PendingOnly: true,
+	})
+	require.NoError(t, err)
+	assert.False(t, result.Recorded)
+	assert.Equal(t, types.BuildStatusGroupInProgress, testutils.GetBuildStatusGroup(t, ctx, db, buildID))
+
+	count, err := db.SqlcClient.GetInProgressTemplateBuildsByTeam(ctx, queries.GetInProgressTemplateBuildsByTeamParams{TeamID: teamID})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, count)
+}
+
+func TestUpdateEnvBuildStatus_AdvancesUpdatedAt(t *testing.T) {
+	t.Parallel()
+
+	db := testutils.SetupDatabase(t)
+	ctx := t.Context()
+
+	teamID := testutils.CreateTestTeam(t, db)
+	templateID := testutils.CreateTestTemplate(t, db, teamID)
+	buildID := testutils.CreateTestBuild(t, ctx, db, templateID, types.BuildStatusGroupPending)
+	testutils.CreateTestBuildAssignment(t, ctx, db, templateID, buildID, "default")
+	stale := time.Now().Add(-10 * time.Minute)
+	require.NoError(t, db.SqlcClient.TestsRawSQL(ctx,
+		`UPDATE public.env_builds SET updated_at = $2 WHERE id = $1`, buildID, stale))
+
+	require.NoError(t, db.SqlcClient.UpdateEnvBuildStatus(ctx, queries.UpdateEnvBuildStatusParams{
+		BuildID:     buildID,
+		StatusGroup: types.BuildStatusGroupInProgress,
+		FinishedAt:  new(time.Now()),
+	}))
+
+	row, err := db.SqlcClient.GetTemplateBuildWithTemplate(ctx, queries.GetTemplateBuildWithTemplateParams{
+		TemplateID: templateID,
+		BuildID:    buildID,
+	})
+	require.NoError(t, err)
+	assert.True(t, row.EnvBuild.UpdatedAt.After(stale.Add(5*time.Minute)), "updated_at should advance when status moves to in_progress")
 }

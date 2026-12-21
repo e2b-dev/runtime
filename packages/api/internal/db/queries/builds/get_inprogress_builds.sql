@@ -21,7 +21,7 @@ WHERE atb.team_id = sqlc.arg(team_id)::uuid
 
 -- name: GetCancellableTemplateBuildsByTeam :many
 -- Relies on active_template_builds table (migration 20260305130000).
-SELECT atb.build_id, atb.template_id, e.cluster_id, b.cluster_node_id
+SELECT atb.build_id, atb.template_id, e.cluster_id
 FROM public.active_template_builds atb
 JOIN public.env_builds b ON b.id = atb.build_id
 JOIN public.envs e ON e.id = atb.template_id

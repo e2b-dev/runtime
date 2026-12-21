@@ -594,3 +594,19 @@ func TestPostV2TemplateBuildStartWithoutIdempotencyRunsEveryRequest(t *testing.T
 		})
 	}
 }
+
+func TestCheckAndCancelConcurrentBuildsFencesPeerBeforeDelete(t *testing.T) {
+	t.Parallel()
+	env := newBuildStartV2Env(t, true, infogrpc.ServiceInfoStatus_Healthy)
+	running := env.registerBuild(t)
+	runningID := uuid.MustParse(running.BuildID)
+	require.NoError(t, env.db.SqlcClient.TestsRawSQL(t.Context(),
+		`UPDATE public.env_builds SET status_group = 'in_progress', cluster_node_id = $2 WHERE id = $1`, runningID, buildStartV2Node))
+	next := env.registerBuild(t)
+
+	cancelled, err := env.store.CheckAndCancelConcurrentBuilds(t.Context(), next.TemplateID, uuid.MustParse(next.BuildID), consts.LocalClusterID)
+	require.NoError(t, err)
+	require.True(t, cancelled)
+	require.Equal(t, dbtypes.BuildStatusGroupFailed, env.buildStatus(t, running))
+	env.requireCounts(t, 0, 1)
+}

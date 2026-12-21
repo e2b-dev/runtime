@@ -74,41 +74,35 @@ func (a *APIStore) CheckAndCancelConcurrentBuilds(ctx context.Context, templateI
 	}
 
 	cancelRequested := false
-	// make sure there is no other build in progress for the same template
-	if len(concurrentBuilds) > 0 {
-		concurrentRunningBuilds := utils.Filter(concurrentBuilds, func(b queries.EnvBuild) bool {
-			return b.StatusGroup == types.BuildStatusGroupInProgress
-		})
-		buildIDs := make([]templatemanager.DeleteBuild, 0, len(concurrentRunningBuilds))
-		for _, b := range concurrentRunningBuilds {
-			clusterNodeID := b.ClusterNodeID
-			if clusterNodeID == nil {
-				continue
-			}
-
-			buildIDs = append(buildIDs, templatemanager.DeleteBuild{
-				TemplateID: templateID,
-				BuildID:    b.ID,
-				ClusterID:  teamClusterID,
-				NodeID:     *clusterNodeID,
-			})
-		}
-		telemetry.ReportEvent(ctx, "canceling running builds", attribute.StringSlice("ids", utils.Map(buildIDs, func(b templatemanager.DeleteBuild) string {
-			return fmt.Sprintf("%s/%s", b.TemplateID, b.BuildID)
-		})))
-
-		cancelRequested = len(buildIDs) > 0
-		deleteJobErr := a.templateManager.DeleteBuilds(ctx, buildIDs)
-		if deleteJobErr != nil {
-			telemetry.ReportErrorByCode(ctx, http.StatusInternalServerError, "Error when canceling running build", deleteJobErr, telemetry.WithTemplateID(templateID), telemetry.WithBuildID(buildID.String()))
-
-			return cancelRequested, fmt.Errorf("error when canceling running build: %w", deleteJobErr)
+	var errs []error
+	for _, b := range concurrentBuilds {
+		if b.StatusGroup != types.BuildStatusGroupInProgress || b.ClusterNodeID == nil {
+			continue
 		}
 
-		telemetry.ReportEvent(ctx, "canceled running builds")
+		nodeID, recorded, err := a.templateManager.CancelDispatchedBuild(ctx, b.ID, "The build was canceled because it was superseded by a newer one.")
+		if err != nil {
+			telemetry.ReportErrorByCode(ctx, http.StatusInternalServerError, "Error when canceling running build", err, telemetry.WithTemplateID(templateID), telemetry.WithBuildID(buildID.String()))
+			errs = append(errs, fmt.Errorf("error when canceling running build %s: %w", b.ID, err))
+
+			continue
+		}
+		if !recorded || nodeID == nil {
+			continue
+		}
+
+		cancelRequested = true
+		telemetry.ReportEvent(ctx, "canceling running build", attribute.String("peer_build_id", b.ID.String()))
+		deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		deleteErr := a.templateManager.DeleteBuild(deleteCtx, b.ID, templateID, teamClusterID, *nodeID)
+		cancel()
+		if deleteErr != nil {
+			telemetry.ReportErrorByCode(ctx, http.StatusInternalServerError, "Error when canceling running build", deleteErr, telemetry.WithTemplateID(templateID), telemetry.WithBuildID(buildID.String()))
+			errs = append(errs, fmt.Errorf("error when canceling running build %s: %w", b.ID, deleteErr))
+		}
 	}
 
-	return cancelRequested, nil
+	return cancelRequested, errors.Join(errs...)
 }
 
 // PostV2TemplatesTemplateIDBuildsBuildID triggers a new build

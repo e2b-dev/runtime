@@ -31,6 +31,11 @@ var (
 	// under a template's name. The request that saves it writes its final
 	// status within about 80 seconds.
 	unfinishedSaveTimeout = 5 * time.Minute
+
+	// dispatchGracePeriod is how long after a build row moves to in_progress
+	// that a builder status error (such as the build not yet being in the
+	// builder's cache while TemplateCreate is in flight) is treated as transient.
+	dispatchGracePeriod = 2 * time.Minute
 )
 
 // errTransientStatus marks a status error worth retrying instead of failing the build.
@@ -73,6 +78,10 @@ func (tm *TemplateManager) BuildStatusSync(ctx context.Context, buildID uuid.UUI
 	}
 
 	envBuild := result.EnvBuild
+	if envBuild.StatusGroup.IsTerminal() {
+		return nil
+	}
+
 	// A build made for another record is a sandbox's save under this
 	// template's name. The save's own request ends it, and no builder holds
 	// it, so it is not polled. One that is still unfinished after
@@ -80,7 +89,7 @@ func (tm *TemplateManager) BuildStatusSync(ctx context.Context, buildID uuid.UUI
 	// The node may still be uploading its files.
 	if envBuild.EnvID != nil && *envBuild.EnvID != templateID {
 		if time.Since(envBuild.CreatedAt) > unfinishedSaveTimeout {
-			err = tm.SetStatus(ctx, buildID, types.BuildStatusGroupFailed, &templatemanagergrpc.TemplateBuildStatusReason{
+			_, err = tm.SetTerminalStatus(ctx, buildID, types.BuildStatusGroupFailed, &templatemanagergrpc.TemplateBuildStatusReason{
 				Message: "the save was left unfinished",
 			})
 			if err != nil {
@@ -96,11 +105,12 @@ func (tm *TemplateManager) BuildStatusSync(ctx context.Context, buildID uuid.UUI
 	if envBuild.StatusGroup == types.BuildStatusGroupPending {
 		// if waiting for too long, fail the build
 		if time.Since(envBuild.CreatedAt) > syncWaitingStateDeadline {
-			err = tm.SetStatus(ctx, buildID, types.BuildStatusGroupFailed, &templatemanagergrpc.TemplateBuildStatusReason{
-				Message: "build is in waiting state for too long",
-			})
+			recorded, err := tm.FailPendingBuild(ctx, buildID, types.BuildReason{Message: "build is in waiting state for too long"})
 			if err != nil {
-				logger.L().Error(ctx, "error when setting build status to failed after waiting for too long", zap.Error(err), logger.WithBuildID(buildID.String()), logger.WithTemplateID(templateID))
+				return fmt.Errorf("failed to end a build that waited too long: %w", err)
+			}
+			if !recorded {
+				return nil
 			}
 
 			return errors.New("build is in waiting state for too long, failing it")
@@ -110,7 +120,11 @@ func (tm *TemplateManager) BuildStatusSync(ctx context.Context, buildID uuid.UUI
 		return nil
 	}
 
-	if nodeID == nil {
+	pollNodeID := nodeID
+	if pollNodeID == nil {
+		pollNodeID = envBuild.ClusterNodeID
+	}
+	if pollNodeID == nil {
 		return errors.New("build is not assigned to a node, but it should be")
 	}
 
@@ -122,7 +136,8 @@ func (tm *TemplateManager) BuildStatusSync(ctx context.Context, buildID uuid.UUI
 		buildID:    buildID,
 
 		clusterID: clusterID,
-		nodeID:    *nodeID,
+		nodeID:    *pollNodeID,
+		claimedAt: envBuild.UpdatedAt,
 	}
 
 	// context for the building phase
@@ -150,6 +165,7 @@ type PollBuildStatus struct {
 
 	clusterID uuid.UUID
 	nodeID    string
+	claimedAt time.Time
 
 	status *templatemanagergrpc.TemplateBuildStatusResponse
 
@@ -302,9 +318,13 @@ func isTransientStatusError(err error) bool {
 	}
 }
 
+func (c *PollBuildStatus) inDispatchGrace() bool {
+	return !c.claimedAt.IsZero() && time.Since(c.claimedAt) < dispatchGracePeriod
+}
+
 func (c *PollBuildStatus) setStatus(ctx context.Context) error {
 	status, err := c.client.GetStatus(ctx, c.buildID, c.templateID, c.clusterID, c.nodeID)
-	if err != nil && isTransientStatusError(err) {
+	if err != nil && (isTransientStatusError(err) || c.inDispatchGrace()) {
 		return fmt.Errorf("%w when polling build status: %w", errTransientStatus, err)
 	} else if err != nil { // retry only on transient errors
 		c.logger.Error(ctx, "terminal error when polling build status", zap.Error(err))
@@ -437,29 +457,49 @@ func (tm *TemplateManager) SetStatus(ctx context.Context, buildID uuid.UUID, sta
 	return err
 }
 
+func (tm *TemplateManager) FailPendingBuild(ctx context.Context, buildID uuid.UUID, reason types.BuildReason) (bool, error) {
+	result, err := tm.failBuild(ctx, queries.FailTemplateBuildAndDeactivateParams{
+		BuildID:     buildID,
+		StatusGroup: types.BuildStatusGroupFailed,
+		Reason:      reason,
+		PendingOnly: true,
+	})
+
+	return result.Recorded, err
+}
+
+func (tm *TemplateManager) CancelDispatchedBuild(ctx context.Context, buildID uuid.UUID, message string) (*string, bool, error) {
+	result, err := tm.failBuild(ctx, queries.FailTemplateBuildAndDeactivateParams{
+		BuildID:     buildID,
+		StatusGroup: types.BuildStatusGroupFailed,
+		Reason:      types.BuildReason{Message: message},
+	})
+
+	return result.ClusterNodeID, result.Recorded, err
+}
+
 // SetTerminalStatus records a build's final outcome and reports whether this
 // write is the one that ended it: several pollers watch the same build, and the
 // build keeps the first outcome recorded.
 func (tm *TemplateManager) SetTerminalStatus(ctx context.Context, buildID uuid.UUID, statusGroup types.BuildStatusGroup, reason *templatemanagergrpc.TemplateBuildStatusReason) (bool, error) {
-	buildReason := buildReasonFrom(reason)
-
-	logger.L().Warn(ctx, "Setting template build status to terminal failure",
-		logger.WithBuildID(buildID.String()),
-		zap.String("reason", buildReason.Message),
-	)
-
-	now := time.Now()
-
-	recorded, err := tm.sqlcDB.FailTemplateBuildAndDeactivate(ctx, queries.FailTemplateBuildAndDeactivateParams{
-		StatusGroup: statusGroup,
-		FinishedAt:  &now,
-		Reason:      buildReason,
+	result, err := tm.failBuild(ctx, queries.FailTemplateBuildAndDeactivateParams{
 		BuildID:     buildID,
+		StatusGroup: statusGroup,
+		Reason:      buildReasonFrom(reason),
 	})
 
-	tm.buildCache.Invalidate(ctx, buildID)
+	return result.Recorded, err
+}
 
-	return recorded, err
+func (tm *TemplateManager) failBuild(ctx context.Context, params queries.FailTemplateBuildAndDeactivateParams) (queries.FailTemplateBuildAndDeactivateRow, error) {
+	params.FinishedAt = new(time.Now())
+	result, err := tm.sqlcDB.FailTemplateBuildAndDeactivate(ctx, params)
+	if result.Recorded {
+		logger.L().Warn(ctx, "Template build failed", logger.WithBuildID(params.BuildID.String()), zap.String("reason", params.Reason.Message))
+	}
+	tm.buildCache.Invalidate(ctx, params.BuildID)
+
+	return result, err
 }
 
 func buildReasonFrom(reason *templatemanagergrpc.TemplateBuildStatusReason) types.BuildReason {

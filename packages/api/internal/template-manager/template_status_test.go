@@ -353,6 +353,64 @@ func TestPollBuildStatus_terminalErrorInMixedRetryBatchFailsBuild(t *testing.T) 
 	})
 }
 
+func TestPollBuildStatus_dispatchGraceKeepsBuildAliveUntilBuilderHasIt(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		script := make([]getStatusResult, 0, 16)
+		for range 15 {
+			script = append(script, getStatusResult{err: grpcstatus.Error(codes.Unknown, "error while getting build info, maybe already expired")})
+		}
+		script = append(script, getStatusResult{resp: completedStatus()})
+
+		client := &scriptedClient{script: script}
+		c := &PollBuildStatus{
+			client:    client,
+			logger:    logger.NewNopLogger(),
+			buildID:   uuid.New(),
+			claimedAt: time.Now(),
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), buildTimeout)
+		defer cancel()
+
+		c.poll(ctx)
+
+		failedReasons, finished, calls := client.snapshot()
+		require.Empty(t, failedReasons, "build was failed during dispatch grace after %d calls", calls)
+		require.True(t, finished, "build should complete once the builder registers it")
+	})
+}
+
+func TestPollBuildStatus_failsOnceDispatchGraceExpires(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		client := &scriptedClient{script: []getStatusResult{
+			{err: grpcstatus.Error(codes.Unknown, "error while getting build info, maybe already expired")},
+		}}
+		c := &PollBuildStatus{
+			client:    client,
+			logger:    logger.NewNopLogger(),
+			buildID:   uuid.New(),
+			claimedAt: time.Now(),
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), buildTimeout)
+		defer cancel()
+
+		start := time.Now()
+		c.poll(ctx)
+		elapsed := time.Since(start)
+
+		failedReasons, finished, _ := client.snapshot()
+		require.Len(t, failedReasons, 1)
+		assert.False(t, finished)
+		assert.GreaterOrEqual(t, elapsed, dispatchGracePeriod)
+		assert.Less(t, elapsed, transientErrorGracePeriod)
+	})
+}
+
 func TestIsTransientStatusError(t *testing.T) {
 	t.Parallel()
 

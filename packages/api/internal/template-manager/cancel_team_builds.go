@@ -13,7 +13,6 @@ import (
 	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
-	templatemanagergrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -25,7 +24,7 @@ const CancelledByAdminReason = "cancelled by admin"
 const buildDeleteTimeout = 30 * time.Second
 
 type buildCanceller interface {
-	SetTerminalStatus(ctx context.Context, buildID uuid.UUID, statusGroup dbtypes.BuildStatusGroup, reason *templatemanagergrpc.TemplateBuildStatusReason) (bool, error)
+	failBuild(ctx context.Context, params queries.FailTemplateBuildAndDeactivateParams) (queries.FailTemplateBuildAndDeactivateRow, error)
 	DeleteBuild(ctx context.Context, buildID uuid.UUID, templateID string, clusterID uuid.UUID, nodeID string) error
 }
 
@@ -86,14 +85,16 @@ func (tm *TemplateManager) CancelTeamBuilds(ctx context.Context, teamID uuid.UUI
 // build: one that finished on its own between the listing and here keeps both
 // its outcome and the artifacts that outcome refers to.
 func cancelBuild(ctx context.Context, tm buildCanceller, build queries.GetCancellableTemplateBuildsByTeamRow, reason string) error {
-	recorded, err := tm.SetTerminalStatus(ctx, build.BuildID, dbtypes.BuildStatusGroupFailed, &templatemanagergrpc.TemplateBuildStatusReason{
-		Message: reason,
+	result, err := tm.failBuild(ctx, queries.FailTemplateBuildAndDeactivateParams{
+		BuildID:     build.BuildID,
+		StatusGroup: dbtypes.BuildStatusGroupFailed,
+		Reason:      dbtypes.BuildReason{Message: reason},
 	})
 	if err != nil {
 		return fmt.Errorf("failed to set build status to failed: %w", err)
 	}
 
-	if !recorded || build.ClusterNodeID == nil {
+	if !result.Recorded || result.ClusterNodeID == nil {
 		return nil
 	}
 
@@ -102,7 +103,7 @@ func cancelBuild(ctx context.Context, tm buildCanceller, build queries.GetCancel
 	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), buildDeleteTimeout)
 	defer cancel()
 
-	err = tm.DeleteBuild(deleteCtx, build.BuildID, build.TemplateID, clusters.WithClusterFallback(build.ClusterID), *build.ClusterNodeID)
+	err = tm.DeleteBuild(deleteCtx, build.BuildID, build.TemplateID, clusters.WithClusterFallback(build.ClusterID), *result.ClusterNodeID)
 	if err != nil {
 		return fmt.Errorf("failed to delete build on node: %w", err)
 	}
