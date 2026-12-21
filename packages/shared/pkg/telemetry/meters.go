@@ -203,6 +203,10 @@ const (
 	// OrchestratorEnvdVsockFallbackCounterName counts envd dials that tried vsock
 	// and went over TCP instead.
 	OrchestratorEnvdVsockFallbackCounterName CounterType = "orchestrator.sandbox.envd.vsock_fallback"
+	// OrchestratorEnvdDialRaceCounterName counts envd dials whose vsock had not
+	// connected within its head start, so TCP was dialed beside it, by the
+	// transport that connected first.
+	OrchestratorEnvdDialRaceCounterName CounterType = "orchestrator.sandbox.envd.dial_race"
 
 	// OrchestratorSnapshotUploadFailedCounterName counts pause-snapshot uploads
 	// that never landed durably (budget exhausted or a non-retryable error).
@@ -1031,7 +1035,8 @@ var counterDesc = map[CounterType]string{
 	OrchestratorFPHStopCounterName:               "Stops of hinting cycles the host stopped waiting for, labeled by outcome (ok, unacked, failed, skipped-exited, skipped-disabled)",
 	OrchestratorFPHFreedCounterName:              "Bytes discarded by completed free-page-hinting drains and runs (FC free_page_hint_freed before the drain and after a metrics flush that follows it), labeled by phase",
 	OrchestratorFPHLatchCounterName:              "Guests the periodic hinter latched as unable to hint after consecutive sat-out runs, released by a completed run, or dropped with the loop that held the latch (state: latched, released, dropped)",
-	OrchestratorEnvdVsockFallbackCounterName:     "Envd dials that tried vsock and fell back to TCP, labeled by reason (refused, timeout, exited, error)",
+	OrchestratorEnvdVsockFallbackCounterName:     "Envd dials that tried vsock and went over TCP instead, labeled by reason (refused, timeout, exited, error, or raced: TCP connected first after vsock did not within its head start)",
+	OrchestratorEnvdDialRaceCounterName:          "Envd dials that raced TCP beside a vsock dial that had not connected within its head start, labeled by the transport that connected first (vsock, tcp)",
 	OrchestratorSnapshotUploadFailedCounterName:  "Number of pause-snapshot uploads that never landed durably",
 	OrchestratorDeadStructureOutcomeCounterName:  "Passes through a per-pause structure's drop site, by structure and outcome",
 	OrchestratorDeadStructureBytesCounterName:    "Bytes of per-pause structures dropped or kept at their drop site, by structure and outcome",
@@ -1149,6 +1154,7 @@ var counterUnits = map[CounterType]string{
 	OrchestratorFPHFreedCounterName:              "By",
 	OrchestratorFPHLatchCounterName:              "{transition}",
 	OrchestratorEnvdVsockFallbackCounterName:     "{dial}",
+	OrchestratorEnvdDialRaceCounterName:          "{dial}",
 	OrchestratorSnapshotUploadFailedCounterName:  "{snapshot}",
 	OrchestratorDeadStructureOutcomeCounterName:  "{pass}",
 	OrchestratorDeadStructureBytesCounterName:    "By",

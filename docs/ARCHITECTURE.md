@@ -884,7 +884,9 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
   device (`envd-vsock-device`, on cold boot; snapshots keep it) and `envd-vsock-transport` is on,
   over Firecracker's vsock socket; a failed vsock dial falls back to the slot IP within the request
   deadline (`orchestrator.sandbox.envd.vsock_fallback`; the first fallback of each sandbox is also
-  logged). A refused vsock dial (the guest runs, envd does not listen on vsock yet, as on a cold
+  logged). A vsock dial that has not connected within 10 ms gets a TCP dial beside it, and the first
+  connection wins (`orchestrator.sandbox.envd.dial_race`, by winner); a TCP win counts as fallback
+  reason `raced` when vsock connects later, else under vsock's own reason. A refused vsock dial (the guest runs, envd does not listen on vsock yet, as on a cold
   boot) keeps trying vsock every 5 ms while the TCP dial connects, until the request's deadline or
   another vsock error; vsock is preferred, and only a request that ends up on TCP counts as a
   fallback. The health check and the metrics poll give each transport their whole 100 ms, so a call

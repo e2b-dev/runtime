@@ -206,6 +206,18 @@ func tcpEnvd(t *testing.T) string {
 	return ln.Addr().String()
 }
 
+// closedTCPAddr is a local TCP address that refuses connections.
+func closedTCPAddr(t *testing.T) string {
+	t.Helper()
+
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	return addr
+}
+
 // fakeBootingVsock is Firecracker's vsock socket for a guest whose envd starts
 // listening on vsock after refusals connections: it closes those, as Firecracker
 // does while nothing in the guest listens, and then answers OK, or with stall
@@ -408,14 +420,242 @@ func TestDialEnvdRetriesVsockAfterRefusal(t *testing.T) {
 	})
 }
 
+// fakeSlowVsock is Firecracker's vsock socket for a guest that answers CONNECT with OK
+// after delay, as one busy faulting its memory in after a restore does.
+func fakeSlowVsock(t *testing.T, delay time.Duration) string {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "v.sock")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				if _, err := bufio.NewReader(conn).ReadString('\n'); err != nil {
+					return
+				}
+				time.Sleep(delay)
+				_, _ = conn.Write([]byte("OK 1\nHTTP"))
+				time.Sleep(time.Second)
+			}()
+		}
+	}()
+
+	return path
+}
+
+func TestDialEnvdRacesTCPWhenVsockIsSlow(t *testing.T) {
+	t.Parallel()
+
+	bounded := func(t *testing.T) context.Context {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		t.Cleanup(cancel)
+
+		return ctx
+	}
+
+	t.Run("vsock that connects within its head start leaves TCP undialed", func(t *testing.T) {
+		t.Parallel()
+
+		path, _ := fakeFirecrackerVsock(t, "OK 1", false)
+		var tcpDials atomic.Int64
+		dialTCP := func(context.Context) (net.Conn, error) {
+			tcpDials.Add(1)
+			c, _ := net.Pipe()
+
+			return c, nil
+		}
+
+		conn, err := dialEnvdWith(bounded(t), vsockTarget{path: path}, dialTCP)
+		require.NoError(t, err)
+		defer conn.Close()
+		assert.Equal(t, "unix", conn.RemoteAddr().Network())
+		assert.Zero(t, tcpDials.Load())
+	})
+
+	t.Run("TCP wins at once over a vsock that never answers, which is still reported as a timeout", func(t *testing.T) {
+		t.Parallel()
+
+		// Every CONNECT is held: vsock alone would wait out its whole budget, 200 ms here.
+		path, _ := fakeBootingVsock(t, 0, true)
+		ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+		defer cancel()
+		reasons := make(chan string, 1)
+		report := func(_ context.Context, reason string, _ error) { reasons <- reason }
+
+		start := time.Now()
+		conn, err := dialEnvdWith(ctx, vsockTarget{path: path, onFallback: report}, pipeAfter(0, nil))
+		require.NoError(t, err)
+		defer conn.Close()
+		assert.Equal(t, "pipe", conn.RemoteAddr().Network())
+		assert.Less(t, time.Since(start), 150*time.Millisecond, "TCP joins after the head start, not after vsock's budget")
+		select {
+		case reason := <-reasons:
+			assert.Equal(t, "timeout", reason)
+		case <-time.After(time.Second):
+			require.Fail(t, "a vsock dial that never answered was not reported")
+		}
+	})
+
+	t.Run("vsock that connects after its head start but before TCP wins, and TCP is cancelled", func(t *testing.T) {
+		t.Parallel()
+
+		path := fakeSlowVsock(t, 40*time.Millisecond)
+		cancelled := make(chan struct{})
+		pendingTCP := func(ctx context.Context) (net.Conn, error) {
+			<-ctx.Done()
+			close(cancelled)
+
+			return nil, ctx.Err()
+		}
+
+		conn, err := dialEnvdWith(bounded(t), vsockTarget{path: path}, pendingTCP)
+		require.NoError(t, err)
+		defer conn.Close()
+		assert.Equal(t, "unix", conn.RemoteAddr().Network())
+		select {
+		case <-cancelled:
+		case <-time.After(time.Second):
+			require.Fail(t, "the TCP dial was not cancelled after vsock connected")
+		}
+	})
+
+	t.Run("a TCP connection that loses the race is closed", func(t *testing.T) {
+		t.Parallel()
+
+		path := fakeSlowVsock(t, 40*time.Millisecond)
+		peer := make(chan net.Conn, 1)
+
+		conn, err := dialEnvdWith(bounded(t), vsockTarget{path: path}, pipeAfter(150*time.Millisecond, peer))
+		require.NoError(t, err)
+		defer conn.Close()
+		require.Equal(t, "unix", conn.RemoteAddr().Network())
+		var p net.Conn
+		select {
+		case p = <-peer:
+		case <-time.After(time.Second):
+			require.Fail(t, "TCP was not dialed after vsock's head start")
+		}
+		read := make(chan error, 1)
+		go func() {
+			_, err := p.Read(make([]byte, 1))
+			read <- err
+		}()
+		select {
+		case err := <-read:
+			require.ErrorIs(t, err, io.EOF)
+		case <-time.After(time.Second):
+			p.Close()
+			require.Fail(t, "the TCP connection that lost to vsock was not closed")
+		}
+	})
+
+	t.Run("a TCP error during the race leaves the dial to vsock", func(t *testing.T) {
+		t.Parallel()
+
+		path := fakeSlowVsock(t, 40*time.Millisecond)
+		errTCP := errors.New("connection refused")
+
+		conn, err := dialEnvdWith(bounded(t), vsockTarget{path: path},
+			func(context.Context) (net.Conn, error) { return nil, errTCP })
+		require.NoError(t, err)
+		defer conn.Close()
+		assert.Equal(t, "unix", conn.RemoteAddr().Network())
+	})
+
+	t.Run("a vsock connection that loses the race is closed and not reported", func(t *testing.T) {
+		t.Parallel()
+
+		reasons := make(chan string, 1)
+		report := func(_ context.Context, reason string, _ error) { reasons <- reason }
+		closed := make(chan struct{})
+		path := filepath.Join(t.TempDir(), "v.sock")
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
+		require.NoError(t, err)
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			r := bufio.NewReader(conn)
+			if _, err := r.ReadString('\n'); err != nil {
+				return
+			}
+			time.Sleep(60 * time.Millisecond)
+			_, _ = conn.Write([]byte("OK 1\n"))
+			if _, err := r.ReadByte(); errors.Is(err, io.EOF) {
+				close(closed)
+			}
+		}()
+
+		conn, err := dialEnvdWith(bounded(t), vsockTarget{path: path, onFallback: report}, pipeAfter(0, nil))
+		require.NoError(t, err)
+		defer conn.Close()
+		require.Equal(t, "pipe", conn.RemoteAddr().Network())
+		select {
+		case <-closed:
+		case <-time.After(time.Second):
+			require.Fail(t, "the vsock connection that lost to TCP was not closed")
+		}
+		select {
+		case reason := <-reasons:
+			require.Fail(t, "a vsock that connected late was reported as a failure", reason)
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
+}
+
+func TestRaceWinnerNamesTheTransport(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		network string
+		addr    func(t *testing.T) string
+		want    string
+	}{
+		"a Unix connection came over vsock": {
+			network: "unix",
+			addr: func(t *testing.T) string {
+				t.Helper()
+				path, _ := fakeFirecrackerVsock(t, "OK 1", false)
+
+				return path
+			},
+			want: "vsock",
+		},
+		"a TCP connection came over TCP": {network: "tcp", addr: tcpEnvd, want: "tcp"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			conn, err := (&net.Dialer{}).DialContext(t.Context(), tc.network, tc.addr(t))
+			require.NoError(t, err)
+			defer conn.Close()
+			assert.Equal(t, tc.want, raceWinner(conn))
+		})
+	}
+}
+
 func TestDialEnvdVia(t *testing.T) {
 	t.Parallel()
 
 	t.Run("vsock", func(t *testing.T) {
 		t.Parallel()
 
+		// TCP is refused: a vsock answer later than the head start cannot lose the race.
 		path, _ := fakeFirecrackerVsock(t, "OK 1", false)
-		conn, err := dialEnvdVia(t.Context(), vsockTarget{path: path}, "tcp", tcpEnvd(t))
+		conn, err := dialEnvdVia(t.Context(), vsockTarget{path: path}, "tcp", closedTCPAddr(t))
 		require.NoError(t, err)
 		defer conn.Close()
 		assert.Equal(t, "unix", conn.RemoteAddr().Network())
@@ -446,22 +686,32 @@ func TestDialEnvdVia(t *testing.T) {
 	t.Run("a fallback reports its reason, a vsock dial nothing", func(t *testing.T) {
 		t.Parallel()
 
-		var reasons []string
+		// A vsock dial that loses the race to TCP is reported after the dial returns.
+		reasons := make(chan string, 2)
 		report := func(_ context.Context, reason string, err error) {
-			require.Error(t, err)
-			reasons = append(reasons, reason)
+			assert.Error(t, err)
+			reasons <- reason
 		}
 		refused, _ := fakeFirecrackerVsock(t, "", false)
 		conn, err := dialEnvdVia(t.Context(), vsockTarget{path: refused, onFallback: report}, "tcp", tcpEnvd(t))
 		require.NoError(t, err)
 		conn.Close()
+		select {
+		case reason := <-reasons:
+			assert.Equal(t, "refused", reason)
+		case <-time.After(time.Second):
+			require.Fail(t, "the refused vsock dial was not reported")
+		}
 
 		served, _ := fakeFirecrackerVsock(t, "OK 1", false)
-		conn, err = dialEnvdVia(t.Context(), vsockTarget{path: served, onFallback: report}, "tcp", tcpEnvd(t))
+		conn, err = dialEnvdVia(t.Context(), vsockTarget{path: served, onFallback: report}, "tcp", closedTCPAddr(t))
 		require.NoError(t, err)
 		conn.Close()
-
-		assert.Equal(t, []string{"refused"}, reasons)
+		select {
+		case reason := <-reasons:
+			require.Fail(t, "a vsock dial was reported as a fallback", reason)
+		case <-time.After(100 * time.Millisecond):
+		}
 	})
 
 	t.Run("no vsock path dials TCP", func(t *testing.T) {

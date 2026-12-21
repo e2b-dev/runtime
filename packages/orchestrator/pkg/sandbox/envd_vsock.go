@@ -46,6 +46,8 @@ var errVsockRefused = errors.New("vsock connect refused")
 
 var envdVsockFallbackCounter = utils.Must(telemetry.GetCounter(meter, telemetry.OrchestratorEnvdVsockFallbackCounterName))
 
+var envdDialRaceCounter = utils.Must(telemetry.GetCounter(meter, telemetry.OrchestratorEnvdDialRaceCounterName))
+
 // envdVsockDeviceFor is whether a cold boot of a template whose metadata
 // templateMeta returns attaches the vsock device. A template still on the v1
 // layout gets none: its snapshots resume with a start script that leaves
@@ -251,28 +253,123 @@ const envdVsockRetryEvery = 5 * time.Millisecond
 // so a held vsock connect delays a TCP connection that is already up by at most 25 ms.
 const envdVsockRetryMax = 50 * time.Millisecond
 
-// dialEnvdWith is dialEnvdVia with the TCP dial passed in. A refused vsock dial keeps
-// trying vsock while dialTCP runs, and only a connection that ends up on TCP counts as a
-// fallback.
+// envdVsockHeadStart is how long a vsock dial runs alone before dialEnvdWith dials TCP
+// beside it. An idle guest answers a vsock CONNECT in a few milliseconds. Right after a
+// restore, while the guest is still faulting its memory in, the answer can take tens of
+// milliseconds, though the guest kernel already completes a TCP connect in a few.
+const envdVsockHeadStart = 10 * time.Millisecond
+
+// errVsockRaced is a vsock dial that had not connected within envdVsockHeadStart when
+// the TCP dial started beside it connected.
+var errVsockRaced = errors.New("vsock dial slower than TCP")
+
+type dialed struct {
+	conn net.Conn
+	err  error
+}
+
+// dialAsync runs dial in a goroutine and returns its result's channel.
+func dialAsync(ctx context.Context, dial func(context.Context) (net.Conn, error)) <-chan dialed {
+	ch := make(chan dialed, 1)
+	go func() {
+		conn, err := dial(ctx)
+		ch <- dialed{conn, err}
+	}()
+
+	return ch
+}
+
+// closeWhenDialed closes the connection of a dial that lost, once it returns.
+func closeWhenDialed(ch <-chan dialed) {
+	go func() {
+		if r := <-ch; r.conn != nil {
+			r.conn.Close()
+		}
+	}()
+}
+
+// dialEnvdWith is dialEnvdVia with the TCP dial passed in. vsock goes first; if it has not
+// connected within envdVsockHeadStart, TCP is dialed beside it and the first connection
+// wins. A refused vsock dial keeps trying vsock while TCP runs. A connection that ends up
+// on TCP counts as a fallback.
 func dialEnvdWith(ctx context.Context, target vsockTarget, dialTCP func(context.Context) (net.Conn, error)) (net.Conn, error) {
 	if target.path == "" {
 		return dialTCP(ctx)
 	}
 
-	conn, err := target.dial(ctx)
-	if err == nil {
-		return conn, nil
-	}
-	if !errors.Is(err, errVsockRefused) {
-		conn, tcpErr := dialTCP(ctx)
-		if tcpErr == nil {
-			target.fellBack(ctx, err)
+	// Cancelled on return: it ends the dial that lost.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	vsock := dialAsync(ctx, target.dial)
+	headStart := time.NewTimer(envdVsockHeadStart)
+	defer headStart.Stop()
+	select {
+	case v := <-vsock:
+		if v.err == nil {
+			return v.conn, nil
 		}
 
-		return conn, tcpErr
+		return dialTCPAfterVsock(ctx, target, v.err, dialAsync(ctx, dialTCP), cancel)
+	case <-headStart.C:
 	}
 
-	conn, vsockErr, tcpErr := dialTCPRetryingVsock(ctx, target, err, dialTCP)
+	conn, err := raceVsockTCP(ctx, target, vsock, dialAsync(ctx, dialTCP), cancel)
+	if err == nil {
+		envdDialRaceCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("winner", raceWinner(conn))))
+	}
+
+	return conn, err
+}
+
+// raceWinner is the transport conn came over.
+func raceWinner(conn net.Conn) string {
+	if conn.RemoteAddr().Network() == "unix" {
+		return "vsock"
+	}
+
+	return "tcp"
+}
+
+// raceVsockTCP waits for whichever of the vsock and TCP dials connects first.
+func raceVsockTCP(ctx context.Context, target vsockTarget, vsock, tcp <-chan dialed, cancel func()) (net.Conn, error) {
+	select {
+	case v := <-vsock:
+		if v.err == nil {
+			closeWhenDialed(tcp)
+
+			return v.conn, nil
+		}
+
+		return dialTCPAfterVsock(ctx, target, v.err, tcp, cancel)
+	case t := <-tcp:
+		if t.err != nil {
+			// vsock may still connect where TCP could not.
+			if v := <-vsock; v.err == nil {
+				return v.conn, nil
+			}
+
+			return nil, t.err
+		}
+		go target.settleRace(context.WithoutCancel(ctx), vsock)
+
+		return t.conn, nil
+	}
+}
+
+// dialTCPAfterVsock waits for the TCP dial in tcp after the vsock dial failed with err;
+// after a refusal it keeps trying vsock meanwhile. A connection that ends up on TCP is a
+// fallback for the last vsock error.
+func dialTCPAfterVsock(ctx context.Context, target vsockTarget, err error, tcp <-chan dialed, cancelTCP func()) (net.Conn, error) {
+	var conn net.Conn
+	var tcpErr error
+	vsockErr := err
+	if errors.Is(err, errVsockRefused) {
+		conn, vsockErr, tcpErr = dialTCPRetryingVsock(ctx, target, err, tcp, cancelTCP)
+	} else {
+		r := <-tcp
+		conn, tcpErr = r.conn, r.err
+	}
 	if vsockErr != nil && tcpErr == nil {
 		target.fellBack(ctx, vsockErr)
 	}
@@ -280,26 +377,14 @@ func dialEnvdWith(ctx context.Context, target vsockTarget, dialTCP func(context.
 	return conn, tcpErr
 }
 
-// dialTCPRetryingVsock runs dialTCP and, while it connects, tries target's vsock every
-// envdVsockRetryEvery, preferring vsock: a vsock connection made by the time TCP's result
-// is read wins, and a TCP connection that loses is closed. It stops trying vsock at the
-// request's deadline, since net/http does not cancel a dial when its request ends, and
-// on a vsock error other than a refusal. vsockErr is the last vsock error when the
-// connection, or the error, comes from TCP; it is nil when vsock won.
-func dialTCPRetryingVsock(ctx context.Context, target vsockTarget, refused error, dialTCP func(context.Context) (net.Conn, error)) (conn net.Conn, vsockErr, err error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	type dialed struct {
-		conn net.Conn
-		err  error
-	}
-	tcp := make(chan dialed, 1)
-	go func() {
-		conn, err := dialTCP(ctx)
-		tcp <- dialed{conn, err}
-	}()
-
+// dialTCPRetryingVsock waits for the TCP dial in tcp and, while it connects, tries
+// target's vsock every envdVsockRetryEvery, preferring vsock: a vsock connection made by
+// the time TCP's result is read wins, and cancelTCP ends the TCP dial, whose connection,
+// if it made one, is closed. It stops trying vsock at the request's deadline, since
+// net/http does not cancel a dial when its request ends, and on a vsock error other than
+// a refusal. vsockErr is the last vsock error when the connection, or the error, comes
+// from TCP; it is nil when vsock won.
+func dialTCPRetryingVsock(ctx context.Context, target vsockTarget, refused error, tcp <-chan dialed, cancelTCP func()) (conn net.Conn, vsockErr, err error) {
 	retryUntil, bounded := ctx.Deadline()
 	if !bounded {
 		retryUntil, bounded = ctx.Value(envdDeadlineKey{}).(time.Time)
@@ -329,7 +414,7 @@ func dialTCPRetryingVsock(ctx context.Context, target vsockTarget, refused error
 
 				continue
 			}
-			cancel()
+			cancelTCP()
 			if r := <-tcp; r.conn != nil {
 				r.conn.Close()
 			}
@@ -368,11 +453,36 @@ func (t vsockTarget) dial(ctx context.Context) (net.Conn, error) {
 // fellBack counts and reports a request that connected over TCP after its vsock dial
 // failed with err. A dial that fails on both, as while a guest boots, is not a fallback.
 func (t vsockTarget) fellBack(ctx context.Context, err error) {
-	reason := vsockFallbackReason(err)
-	envdVsockFallbackCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", reason)))
+	reason := t.counted(ctx, err)
 	if t.onFallback != nil {
 		t.onFallback(ctx, reason, err)
 	}
+}
+
+// settleRace waits for the vsock dial that lost the race to TCP and counts the request by
+// how that dial ended. A vsock that connects late is closed and counts as raced; one that
+// fails (it ignores the cancel and runs to its own deadline) is a fallback like any other,
+// so a vsock that does not answer at all still shows as a timeout.
+func (t vsockTarget) settleRace(ctx context.Context, vsock <-chan dialed) {
+	v := <-vsock
+	if v.err == nil || errors.Is(v.err, context.Canceled) {
+		if v.conn != nil {
+			v.conn.Close()
+		}
+		t.counted(ctx, errVsockRaced)
+
+		return
+	}
+	t.fellBack(ctx, v.err)
+}
+
+// counted counts a request that connected over TCP instead of vsock, by err's reason,
+// and returns the reason. A raced dial is only counted: it is no vsock failure to report.
+func (vsockTarget) counted(ctx context.Context, err error) string {
+	reason := vsockFallbackReason(err)
+	envdVsockFallbackCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", reason)))
+
+	return reason
 }
 
 // dialVsock connects to envd's guest vsock port through Firecracker's Unix
@@ -450,6 +560,8 @@ func vsockFallbackReason(err error) string {
 		return "refused"
 	case errors.Is(err, errVsockReaped):
 		return "exited"
+	case errors.Is(err, errVsockRaced):
+		return "raced"
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
 		return "timeout"
 	default:
