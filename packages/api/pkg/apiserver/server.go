@@ -133,9 +133,14 @@ type Options struct {
 
 type SandboxEgress = orchestrator.SandboxEgress
 
+// APIKeyPublishResult is the durable outcome of a queued key page.
+type APIKeyPublishResult = apikeys.PublishResult
+
 // Runtime is what Options.Runtime receives: the api's internal gRPC server,
 // for services of its own, and the clients the api runs on.
 type Runtime struct {
+	// PublishAPIKeys queues one ordered page of active API key events.
+	PublishAPIKeys func(context.Context, uuid.UUID) (APIKeyPublishResult, error)
 	// LookupActiveAPIKey loads a hash by project ID and key ID from the primary.
 	// It returns pgx.ErrNoRows for absent keys or deleted projects. Never log the hash.
 	LookupActiveAPIKey func(context.Context, uuid.UUID, uuid.UUID) (string, error)
@@ -628,6 +633,7 @@ func run(opts Options) int {
 			FeatureFlags:        featureFlags,
 			LookupAPIKeyProject: apiStore.LookupAPIKeyProject,
 			LookupActiveAPIKey:  apiStore.LookupActiveAPIKey,
+			PublishAPIKeys:      apiStore.PublishAPIKeys,
 			MTLS:                tlsProcess,
 			Sandboxes:           handlers.NewSandboxesService(apiStore),
 			Identity:            handlers.NewIdentityService(apiStore),

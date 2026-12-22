@@ -20,6 +20,8 @@ type Change struct {
 	ProjectID uuid.UUID
 	KeyID     uuid.UUID
 	Operation Operation
+	// Backfill marks a snapshot page event so its job can yield to live changes.
+	Backfill bool
 }
 
 // EventProducer writes a key change through the mutation transaction without network delivery.

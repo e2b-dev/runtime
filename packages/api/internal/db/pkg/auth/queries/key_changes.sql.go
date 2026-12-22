@@ -11,6 +11,43 @@ import (
 	"github.com/google/uuid"
 )
 
+const listActiveAPIKeys = `-- name: ListActiveAPIKeys :many
+SELECT k.id, k.team_id FROM public.team_api_keys k
+JOIN public.teams t ON t.id = k.team_id
+WHERE k.id > $1 AND t.deleted_at IS NULL
+ORDER BY k.id LIMIT $2
+`
+
+type ListActiveAPIKeysParams struct {
+	AfterID  uuid.UUID
+	PageSize int32
+}
+
+type ListActiveAPIKeysRow struct {
+	ID     uuid.UUID
+	TeamID uuid.UUID
+}
+
+func (q *Queries) ListActiveAPIKeys(ctx context.Context, arg ListActiveAPIKeysParams) ([]ListActiveAPIKeysRow, error) {
+	rows, err := q.db.Query(ctx, listActiveAPIKeys, arg.AfterID, arg.PageSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActiveAPIKeysRow
+	for rows.Next() {
+		var i ListActiveAPIKeysRow
+		if err := rows.Scan(&i.ID, &i.TeamID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lookupActiveAPIKey = `-- name: LookupActiveAPIKey :one
 SELECT k.api_key_hash FROM public.team_api_keys k
 JOIN public.teams t ON t.id = k.team_id
