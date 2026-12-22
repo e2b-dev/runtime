@@ -12,7 +12,7 @@ import (
 )
 
 const claimPendingTemplateBuild = `-- name: ClaimPendingTemplateBuild :execrows
-UPDATE "public"."env_builds"
+UPDATE "public"."env_builds" b
 SET
     status_group = 'in_progress',
     start_cmd = $1,
@@ -24,10 +24,20 @@ SET
     cpu_model = $7,
     cpu_model_name = $8,
     cpu_flags = $9,
+    -- Recorded only when the build this one is built from is a sandbox's.
+    -- envs, not the view of live records, so that a deleted sandbox is still
+    -- found.
+    parent_build_id = (
+        SELECT from_build.id
+        FROM "public"."env_builds" from_build
+        JOIN "public"."envs" e ON e.id = from_build.env_id
+        WHERE from_build.id = $10::uuid
+          AND e.source = 'snapshot'
+    ),
     updated_at = NOW()
 WHERE
-    id = $10
-    AND status_group = 'pending'
+    b.id = $11
+    AND b.status_group = 'pending'
 `
 
 type ClaimPendingTemplateBuildParams struct {
@@ -40,6 +50,7 @@ type ClaimPendingTemplateBuildParams struct {
 	CpuModel        *string
 	CpuModelName    *string
 	CpuFlags        []string
+	FromBuildID     *uuid.UUID
 	BuildUuid       uuid.UUID
 }
 
@@ -54,6 +65,7 @@ func (q *Queries) ClaimPendingTemplateBuild(ctx context.Context, arg ClaimPendin
 		arg.CpuModel,
 		arg.CpuModelName,
 		arg.CpuFlags,
+		arg.FromBuildID,
 		arg.BuildUuid,
 	)
 	if err != nil {

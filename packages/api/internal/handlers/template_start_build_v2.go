@@ -435,6 +435,17 @@ func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team,
 		return false, a.failPreparedTemplateBuild(ctx, templateID, buildUUID, prepareErr)
 	}
 
+	// The base that PrepareTemplate resolved for the builder, so that the
+	// claim records that same build when it is a sandbox's.
+	var fromBuildID *uuid.UUID
+	if base := request.GetTemplate().GetFromTemplate().GetBuildID(); base != "" {
+		parsed, err := uuid.Parse(base)
+		if err != nil {
+			return false, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error when starting template build", Err: fmt.Errorf("resolved base build %q: %w", base, err), Retryable: apierrors.NoRetry}
+		}
+		fromBuildID = &parsed
+	}
+
 	minVersion := builderMinVersion(build)
 	builderNode, err := a.templateManager.GetAvailableBuildClient(
 		logger.ContextWithFields(ctx, logger.WithTeamID(team.ID.String()), logger.WithTemplateID(templateID), logger.WithBuildID(buildID)),
@@ -473,6 +484,7 @@ func (a *APIStore) startTemplateBuild(ctx context.Context, team *authtypes.Team,
 		CpuModel:        new(machineInfo.CPUModel),
 		CpuModelName:    new(machineInfo.CPUModelName),
 		CpuFlags:        machineInfo.CPUFlags,
+		FromBuildID:     fromBuildID,
 		BuildUuid:       buildUUID,
 	})
 	if apiErr != nil {

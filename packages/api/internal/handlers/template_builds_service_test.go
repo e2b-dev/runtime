@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -209,6 +210,58 @@ func templateSource(t *testing.T, db *testutils.Database, templateID string) (so
 	}, templateID))
 
 	return source, public, buildCount
+}
+
+// namedSave is a sandbox's build under a named snapshot's record.
+type namedSave struct {
+	buildID  uuid.UUID
+	recordID string
+	// name is the reference that a start resolves to the build.
+	name string
+}
+
+// saveSandbox saves a new sandbox of the team and returns its build.
+func (f buildServiceFixture) saveSandbox(t *testing.T) (sandboxID string, buildID uuid.UUID) {
+	t.Helper()
+
+	sandboxID = id.Generate()
+	saved := testutils.UpsertTestSnapshot(t, t.Context(), f.db, "snapshot-"+sandboxID, sandboxID, f.teamID, testutils.CreateTestTemplate(t, f.db, f.teamID))
+
+	return sandboxID, saved.BuildID
+}
+
+// nameSandboxBuild saves a sandbox of the team and names the save: a named
+// snapshot's record whose default tag points at the sandbox's build.
+func (f buildServiceFixture) nameSandboxBuild(t *testing.T, alias string) namedSave {
+	t.Helper()
+
+	ctx := t.Context()
+	teamSlug := testutils.GetTeamSlug(t, ctx, f.db, f.teamID)
+	sandboxID, buildID := f.saveSandbox(t)
+	recordID, err := f.db.SqlcClient.CreateSnapshotTemplateEnv(ctx, queries.CreateSnapshotTemplateEnvParams{
+		SnapshotID: id.Generate(),
+		TeamID:     f.teamID,
+		SandboxID:  sandboxID,
+		BuildID:    &buildID,
+		Tag:        id.DefaultTag,
+	})
+	require.NoError(t, err)
+	testutils.CreateTestTemplateAliasWithName(t, f.db, recordID, alias, &teamSlug)
+
+	return namedSave{buildID: buildID, recordID: recordID, name: id.WithNamespace(teamSlug, alias)}
+}
+
+func parentBuildID(t *testing.T, ctx context.Context, db *testutils.Database, buildID uuid.UUID) *uuid.UUID {
+	t.Helper()
+
+	var parent *uuid.UUID
+	require.NoError(t, db.SqlcClient.TestsRawSQLQuery(ctx, "SELECT parent_build_id FROM public.env_builds WHERE id = $1", func(rows pgx.Rows) error {
+		require.True(t, rows.Next())
+
+		return rows.Scan(&parent)
+	}, buildID))
+
+	return parent
 }
 
 func TestTemplateBuildsRequestBuild(t *testing.T) {
@@ -439,6 +492,86 @@ func TestTemplateBuildsStartBuild(t *testing.T) {
 		require.NotNil(t, tmpl.GetFromTemplate())
 		assert.Equal(t, fromTemplate, tmpl.GetFromTemplate().GetAlias())
 		assert.Equal(t, baseBuildID.String(), tmpl.GetFromTemplate().GetBuildID())
+	})
+
+	t.Run("a build from a named snapshot records the sandbox's build before a builder is asked", func(t *testing.T) {
+		t.Parallel()
+
+		f := newBuildServiceFixture(t)
+		saved := f.nameSandboxBuild(t, "saved-sandbox")
+		build := f.requestBuild(t, f.teamID, "")
+		var recordedAtCreate *uuid.UUID
+		f.client.onCreate = func(ctx context.Context, _ *templatemanagergrpc.TemplateCreateRequest) error {
+			recordedAtCreate = parentBuildID(t, ctx, f.db, build.BuildID)
+
+			return nil
+		}
+
+		err := f.service.StartBuild(t.Context(), f.teamID, build.TemplateID, build.BuildID, templatebuilds.StartBuildRequest{FromTemplate: saved.name})
+		require.NoError(t, err)
+
+		creates := f.client.createRequests()
+		require.Len(t, creates, 1)
+		assert.Equal(t, saved.buildID.String(), creates[0].GetTemplate().GetFromTemplate().GetBuildID())
+		assert.Equal(t, &saved.buildID, recordedAtCreate)
+	})
+
+	t.Run("the builder is sent the build that was recorded, also when the name moves before the claim", func(t *testing.T) {
+		t.Parallel()
+
+		f := newBuildServiceFixture(t)
+		ctx := t.Context()
+		saved := f.nameSandboxBuild(t, "saved-sandbox")
+		build := f.requestBuild(t, f.teamID, "")
+
+		// The start waits at its claim, which comes after its lookup.
+		_, holdTx, err := f.db.SqlcClient.WithTx(ctx)
+		require.NoError(t, err)
+		defer func() { _ = holdTx.Rollback(context.WithoutCancel(ctx)) }()
+		_, err = holdTx.Exec(ctx, "SELECT 1 FROM public.env_builds WHERE id = $1 FOR UPDATE", build.BuildID)
+		require.NoError(t, err)
+		var startErr error
+		startCtx, stopStart := context.WithCancel(ctx)
+		started := make(chan struct{})
+		go func() {
+			defer close(started)
+
+			startErr = f.service.StartBuild(startCtx, f.teamID, build.TemplateID, build.BuildID, templatebuilds.StartBuildRequest{FromTemplate: saved.name})
+		}()
+		// Whatever check fails, the start has ended before the fixture closes.
+		defer func() {
+			stopStart()
+			<-started
+		}()
+		testutils.WaitForLockWait(t, f.db, "ClaimPendingTemplateBuild")
+
+		_, later := f.saveSandbox(t)
+		testutils.CreateTestBuildAssignment(t, ctx, f.db, saved.recordID, later, id.DefaultTag)
+		teamSlug := testutils.GetTeamSlug(t, ctx, f.db, f.teamID)
+		require.Eventually(t, func() bool {
+			f.api.templateCache.InvalidateSnapshotTemplate(ctx, saved.recordID)
+			request, err := f.api.templateManager.PrepareTemplate(ctx, templatemanager.CreateTemplateInput{
+				TeamID:     f.teamID,
+				TeamSlug:   teamSlug,
+				TemplateID: build.TemplateID,
+				BuildID:    build.BuildID,
+				Source:     templatemanager.TemplateParentSource{Alias: saved.name},
+			})
+
+			return err == nil && request.GetTemplate().GetFromTemplate().GetBuildID() == later.String()
+		}, 5*time.Second, 10*time.Millisecond, "a lookup made now resolves the later save")
+		require.NoError(t, holdTx.Commit(ctx))
+
+		select {
+		case <-started:
+			require.NoError(t, startErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "the start did not finish after the row was released")
+		}
+		creates := f.client.createRequests()
+		require.Len(t, creates, 1)
+		assert.Equal(t, saved.buildID.String(), creates[0].GetTemplate().GetFromTemplate().GetBuildID())
+		assert.Equal(t, &saved.buildID, parentBuildID(t, ctx, f.db, build.BuildID))
 	})
 
 	t.Run("a missing parent fails the base step without dispatch", func(t *testing.T) {

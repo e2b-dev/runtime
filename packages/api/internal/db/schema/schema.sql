@@ -210,6 +210,10 @@ CREATE TABLE public.env_builds (
     -- a checkpoint to the forked sandbox's own builds: the checkpoint reads
     -- the earlier ones, and by default the later ones read it.
     -- forks.sandbox_id names that sandbox.
+    -- On a template's build: the sandbox build it is built from, recorded
+    -- when its start claims the build. A reader keeps that link for good,
+    -- also after the template is deleted: a template built on this template,
+    -- and a sandbox started from it, read the same files and carry no link.
     -- Missing on a build written before the column existed or by an API
     -- release without it, and on builds after a resume, which start from the
     -- sandbox's own build.

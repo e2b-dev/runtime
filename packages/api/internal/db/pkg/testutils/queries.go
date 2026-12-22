@@ -432,3 +432,28 @@ func SnapshotEnvStamp(t *testing.T, ctx context.Context, db *Database, sandboxID
 
 	return stamp
 }
+
+// WaitForLockWait waits until the named query is blocked on a lock.
+func WaitForLockWait(t *testing.T, db *Database, queryName string) {
+	t.Helper()
+
+	require.Eventually(t, func() bool {
+		var blocked bool
+		err := db.SqlcClient.TestsRawSQLQuery(t.Context(), `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_stat_activity
+				WHERE datname = current_database()
+				  AND state = 'active'
+				  AND wait_event_type = 'Lock'
+				  AND query LIKE '%' || $1 || '%'
+			)`, func(rows pgx.Rows) error {
+			if !rows.Next() {
+				return rows.Err()
+			}
+
+			return rows.Scan(&blocked)
+		}, "-- name: "+queryName+" ")
+
+		return err == nil && blocked
+	}, 5*time.Second, 10*time.Millisecond)
+}

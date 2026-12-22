@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -157,31 +156,6 @@ func repauseParams(teamID uuid.UUID, sandboxID, baseTemplateID string) queries.U
 	}
 }
 
-// waitForLockWait waits until the named query is blocked on a lock.
-func waitForLockWait(t *testing.T, db *testutils.Database, queryName string) {
-	t.Helper()
-
-	require.Eventually(t, func() bool {
-		var blocked bool
-		err := db.SqlcClient.TestsRawSQLQuery(t.Context(), `
-			SELECT EXISTS (
-				SELECT 1 FROM pg_stat_activity
-				WHERE datname = current_database()
-				  AND state = 'active'
-				  AND wait_event_type = 'Lock'
-				  AND query LIKE '%' || $1 || '%'
-			)`, func(rows pgx.Rows) error {
-			if !rows.Next() {
-				return rows.Err()
-			}
-
-			return rows.Scan(&blocked)
-		}, "-- name: "+queryName+" ")
-
-		return err == nil && blocked
-	}, 5*time.Second, 10*time.Millisecond)
-}
-
 // A pause that waits on a soft delete reads envs from before the delete
 // committed; it must keep the stamp the delete wrote rather than clear it.
 func TestUpsertSnapshot_KeepsAStampCommittedWhileItWaited(t *testing.T) {
@@ -204,7 +178,7 @@ func TestUpsertSnapshot_KeepsAStampCommittedWhileItWaited(t *testing.T) {
 		_, err := db.SqlcClient.UpsertSnapshot(ctx, repauseParams(teamID, sandboxID, baseTemplateID))
 		upserted <- err
 	}()
-	waitForLockWait(t, db, "UpsertSnapshot")
+	testutils.WaitForLockWait(t, db, "UpsertSnapshot")
 	require.NoError(t, tx.Commit(ctx))
 
 	select {
@@ -238,7 +212,7 @@ func TestSoftDeleteTemplate_StampsARowAPauseHeld(t *testing.T) {
 		_, err := db.SqlcClient.SoftDeleteTemplate(ctx, queries.SoftDeleteTemplateParams{TemplateID: envID, TeamID: teamID})
 		deleted <- err
 	}()
-	waitForLockWait(t, db, "SoftDeleteTemplate")
+	testutils.WaitForLockWait(t, db, "SoftDeleteTemplate")
 	require.NoError(t, tx.Commit(ctx))
 
 	select {
