@@ -112,13 +112,12 @@ func TestProjectBearer(t *testing.T) {
 	r.GET("/sandboxes", func(c *gin.Context) {
 		c.String(http.StatusOK, auth.MustGetTeamID(c).String())
 	})
-	request := func(signingKey *ecdsa.PrivateKey, aud, subject, issuer string) *httptest.ResponseRecorder {
+	request := func(signingKey *ecdsa.PrivateKey, aud, subject string) *httptest.ResponseRecorder {
 		t.Helper()
 		lookups.gotTeamID = ""
 		signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: signingKey}, (&jose.SignerOptions{}).WithHeader("kid", public.KeyID))
 		require.NoError(t, err)
 		token, err := jwt.Signed(signer).Claims(jwt.Claims{
-			Issuer:   issuer,
 			Subject:  subject,
 			Audience: jwt.Audience{aud},
 			Expiry:   jwt.NewNumericDate(time.Now().Add(time.Minute)),
@@ -133,28 +132,27 @@ func TestProjectBearer(t *testing.T) {
 		return rec
 	}
 
-	issuer := "https://" + host
+	projectURL := "https://" + host
 	subject := "spiffe://" + host + "/wif/binding"
-	rec := request(key, audience, subject, issuer)
+	rec := request(key, audience, subject)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Equal(t, teamID.String(), lookups.gotTeamID)
 	require.Equal(t, teamID.String(), rec.Body.String())
 	otherPlane, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	for _, tc := range []struct {
-		key               *ecdsa.PrivateKey
-		aud, subject, iss string
+		key          *ecdsa.PrivateKey
+		aud, subject string
 	}{
-		{otherPlane, audience, subject, issuer},
-		{key, "https://api.e2b.dev", subject, issuer},
-		{key, issuer, subject, issuer},
-		{key, audience, "spiffe://" + host + "/sandbox/binding", issuer},
-		{key, audience, subject + "/extra", issuer},
-		{key, audience, subject, "https://other.control.example.org"},
-		{key, audience, "spiffe://" + productionHost + "/wif/binding", "https://" + productionHost},
-		{key, audience, "spiffe://" + host + "./wif/binding", issuer + "."},
+		{otherPlane, audience, subject},
+		{key, "https://api.e2b.dev", subject},
+		{key, projectURL, subject},
+		{key, audience, "spiffe://" + host + "/sandbox/binding"},
+		{key, audience, subject + "/extra"},
+		{key, audience, "spiffe://" + productionHost + "/wif/binding"},
+		{key, audience, "spiffe://" + host + "./wif/binding"},
 	} {
-		rec := request(tc.key, tc.aud, tc.subject, tc.iss)
+		rec := request(tc.key, tc.aud, tc.subject)
 		require.GreaterOrEqual(t, rec.Code, 400)
 		require.Empty(t, lookups.gotTeamID)
 	}

@@ -102,8 +102,8 @@ func (p *projectTokenVerifier) verify(raw string) (id.ProjectID, error) {
 	}
 	host := svid.ID.TrustDomain().String()
 	project, err := id.ParseProjectHost(host, p.projectHostDomain)
-	if err != nil || host != project.Host(p.projectHostDomain) || svid.Claims["iss"] != "https://"+host {
-		return id.ProjectID{}, errors.New("invalid project issuer")
+	if err != nil || host != project.Host(p.projectHostDomain) {
+		return id.ProjectID{}, errors.New("invalid project trust domain")
 	}
 	binding, ok := strings.CutPrefix(svid.ID.Path(), "/wif/")
 	if !ok || binding == "" || strings.Contains(binding, "/") {
