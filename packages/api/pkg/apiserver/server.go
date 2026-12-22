@@ -304,7 +304,7 @@ func NewGinServer(ctx context.Context, config cfg.Config, tel *telemetry.Client,
 	// Deny blocked teams on every mutating route unless allowlisted in
 	// EnforceBlockedTeam. Must run after auth (which populates team info on
 	// the gin context) and before the handlers.
-	r.Use(customMiddleware.EnforceBlockedTeam())
+	r.Use(apiStore.FailBlockedTemplateStart, customMiddleware.EnforceBlockedTeam())
 	// Deny a read-only member every route that changes something. Same
 	// ordering constraint as above.
 	r.Use(customMiddleware.EnforceReadOnlyMember())

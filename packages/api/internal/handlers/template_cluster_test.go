@@ -21,6 +21,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
+	"github.com/e2b-dev/infra/packages/api/internal/middleware"
 	templateregistration "github.com/e2b-dev/infra/packages/api/internal/template"
 	templatemanager "github.com/e2b-dev/infra/packages/api/internal/template-manager"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
@@ -49,7 +50,7 @@ func templateClusterStore(t *testing.T) (*APIStore, *testutils.Database) {
 		featureFlags:        flags,
 		posthog:             posthog,
 	}
-	store.templateManager, err = templatemanager.New(db.SqlcClient, clusters.NewTestPool(), nil, store.templateCache, flags)
+	store.templateManager, err = templatemanager.New(db.SqlcClient, clusters.NewTestPool(), store.templateBuildsCache, store.templateCache, flags)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		ctx := context.WithoutCancel(t.Context())
@@ -415,4 +416,74 @@ func TestTemplateDefaultVisibility(t *testing.T) {
 			require.Equal(t, tt.want, template.Public)
 		})
 	}
+}
+
+func TestBlockedServiceTemplateStart(t *testing.T) {
+	t.Parallel()
+	store, db := templateClusterStore(t)
+	team := templateClusterTeam(t, db, new(uuid.New()))
+	other := templateClusterTeam(t, db, nil)
+	registered := requestClusterTemplate(t, store, team)
+	require.NotNil(t, registered.JSON202)
+	build := registered.JSON202
+	params := queries.GetTemplateBuildWithTemplateParams{TemplateID: build.TemplateID, BuildID: uuid.MustParse(build.BuildID)}
+	start := func(caller *types.Team, service, optIn bool, templateID string) *httptest.ResponseRecorder {
+		t.Helper()
+		router := gin.New()
+		router.Use(func(c *gin.Context) {
+			auth.SetTeamInfoForTest(t, c, caller)
+			if service {
+				auth.SetServiceIssuerForTest(t, c, "https://issuer.example")
+			}
+		}, store.FailBlockedTemplateStart, middleware.EnforceBlockedTeam())
+		router.POST("/v2/templates/:templateID/builds/:buildID", func(c *gin.Context) {
+			store.PostV2TemplatesTemplateIDBuildsBuildID(c, c.Param("templateID"), c.Param("buildID"), api.PostV2TemplatesTemplateIDBuildsBuildIDParams{})
+		})
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v2/templates/"+templateID+"/builds/"+build.BuildID, strings.NewReader(`{"fromImage":"alpine"}`))
+		req.Header.Set("Content-Type", "application/json")
+		if optIn {
+			req.Header.Set(templates.FailPendingOnBlockHeader, "true")
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		return w
+	}
+	unavailable := start(team, true, true, build.TemplateID)
+	require.Equal(t, http.StatusServiceUnavailable, unavailable.Code)
+	require.Equal(t, "true", unavailable.Header().Get("Should-Retry"))
+	team.IsBlocked = true
+	other.IsBlocked = true
+	require.Equal(t, http.StatusForbidden, start(other, true, true, build.TemplateID).Code)
+	require.Equal(t, http.StatusForbidden, start(team, true, true, "wrong").Code)
+	require.Equal(t, http.StatusForbidden, start(team, false, true, build.TemplateID).Code)
+	require.Equal(t, http.StatusForbidden, start(team, true, false, build.TemplateID).Code)
+	waiting, err := db.SqlcClient.GetTemplateBuildWithTemplate(t.Context(), params)
+	require.NoError(t, err)
+	require.Equal(t, dbtypes.BuildStatusGroupPending, waiting.EnvBuild.StatusGroup)
+	denied := start(team, true, true, build.TemplateID)
+	require.Equal(t, http.StatusForbidden, denied.Code)
+	require.Empty(t, denied.Header().Get("Should-Retry"))
+	failed, err := db.SqlcClient.GetTemplateBuildWithTemplate(t.Context(), params)
+	require.NoError(t, err)
+	require.Equal(t, dbtypes.BuildStatusGroupFailed, failed.EnvBuild.StatusGroup)
+	require.NotNil(t, failed.EnvBuild.FinishedAt)
+	active, err := db.SqlcClient.GetCancellableTemplateBuildsByTeam(t.Context(), team.ID)
+	require.NoError(t, err)
+	require.Empty(t, active)
+
+	team.IsBlocked = false
+	rebuilt := requestClusterTemplate(t, store, team)
+	require.Equal(t, http.StatusAccepted, rebuilt.StatusCode())
+	require.NotNil(t, rebuilt.JSON202)
+	build = rebuilt.JSON202
+	params.BuildID = uuid.MustParse(build.BuildID)
+	claimed, err := db.SqlcClient.ClaimPendingTemplateBuild(t.Context(), queries.ClaimPendingTemplateBuildParams{BuildUuid: params.BuildID, ClusterNodeID: new("node")})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, claimed)
+	team.IsBlocked = true
+	require.Equal(t, http.StatusForbidden, start(team, true, true, build.TemplateID).Code)
+	running, err := db.SqlcClient.GetTemplateBuildWithTemplate(t.Context(), params)
+	require.NoError(t, err)
+	require.Equal(t, dbtypes.BuildStatusGroupInProgress, running.EnvBuild.StatusGroup)
 }

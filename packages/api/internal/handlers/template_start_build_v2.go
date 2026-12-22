@@ -25,6 +25,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/middleware/idempotency"
 	templatemanager "github.com/e2b-dev/infra/packages/api/internal/template-manager"
 	"github.com/e2b-dev/infra/packages/api/pkg/templatebuilds"
+	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
@@ -208,6 +209,37 @@ func (a *APIStore) cancelConcurrentBuilds(ctx context.Context, templateID api.Te
 	}
 
 	return errors.Join(errs...)
+}
+
+func (a *APIStore) FailBlockedTemplateStart(c *gin.Context) {
+	if c.Request.Method != http.MethodPost || c.FullPath() != "/v2/templates/:templateID/builds/:buildID" || c.GetHeader(templates.FailPendingOnBlockHeader) != "true" {
+		return
+	}
+	if _, ok := auth.GetServiceIssuer(c); !ok {
+		return
+	}
+	team, ok := auth.GetTeamInfo(c)
+	if !ok || auth.CheckTeamBlocked(team) == nil {
+		return
+	}
+	buildID, err := uuid.Parse(c.Param("buildID"))
+	if err != nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+	defer cancel()
+	row, err := a.sqlcDB.GetTemplateBuildWithTemplate(ctx, queries.GetTemplateBuildWithTemplateParams{TemplateID: c.Param("templateID"), BuildID: buildID})
+	if dberrors.IsNotFoundError(err) {
+		return
+	}
+	if err == nil && row.ActiveEnv.TeamID == team.ID {
+		_, err = a.templateManager.FailPendingBuild(ctx, buildID, types.BuildReason{Message: "Build could not start because the project is blocked."})
+	}
+	if err != nil {
+		telemetry.ReportCriticalError(ctx, "error recording blocked template start", err, telemetry.WithBuildID(buildID.String()))
+		c.Header(apierrors.ShouldRetryHeader, "true")
+	}
 }
 
 // PostV2TemplatesTemplateIDBuildsBuildID triggers a new build
