@@ -136,7 +136,7 @@ func (s *Server) CaptureRetained(ctx context.Context, sbx *sandbox.Sandbox, buil
 		// A failed Pause resumed the guest, or tore it down when it could
 		// not. After Pause the guest is paused, and resumed here.
 		if errors.Is(err, errRetainedPaused) {
-			err = errors.Join(err, s.resumeRetained(ctx, sbx))
+			err = errors.Join(err, s.ResumeRetained(ctx, sbx))
 		}
 
 		return nil, guestRuns(err)
@@ -155,7 +155,7 @@ func (s *Server) CaptureRetained(ctx context.Context, sbx *sandbox.Sandbox, buil
 		res.abandonUpload(context.WithoutCancel(ctx), err)
 		diskReservation.Release()
 
-		return nil, guestRuns(errors.Join(errRetainedPaused, err, s.resumeRetained(ctx, sbx)))
+		return nil, guestRuns(errors.Join(errRetainedPaused, err, s.ResumeRetained(ctx, sbx)))
 	}
 	checkpoint := newRetainedCheckpoint(buildID, res, s.peerRegistry, release)
 	s.uploadSnapshotAsync(ctx, sbx, res)
@@ -172,9 +172,10 @@ func guestRuns(err error) error {
 	return errors.Join(ErrCaptureGuestRunning, err)
 }
 
-// resumeRetained runs a retained guest again, as WithRetainedPause describes
-// for an abandoned move, or tears it down when it cannot.
-func (s *Server) resumeRetained(ctx context.Context, sbx *sandbox.Sandbox) error {
+// ResumeRetained runs a retained guest again, as WithRetainedPause describes
+// for an abandoned move, or tears it down when it cannot. The caller must
+// first wait for all readers of a post-copy checkpoint to finish.
+func (s *Server) ResumeRetained(ctx context.Context, sbx *sandbox.Sandbox) error {
 	ctx = context.WithoutCancel(ctx)
 	if err := s.sandboxFactory.ResumeVM(ctx, sbx); err != nil {
 		sbx.SetStopReason(sandbox.StopReasonKilled)

@@ -292,7 +292,7 @@ func (s *Server) CapturePostCopy(ctx context.Context, sbx *sandbox.Sandbox, buil
 		files := checkpointFiles(snapshot, nil, nil)
 		err = errors.Join(err, files.Close())
 
-		return nil, guestRuns(errors.Join(errRetainedPaused, err, s.resumeRetained(ctx, sbx)))
+		return nil, guestRuns(errors.Join(errRetainedPaused, err, s.ResumeRetained(ctx, sbx)))
 	}
 	diskReservation.Written()
 
