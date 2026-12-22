@@ -21,6 +21,7 @@ import (
 	authdb "github.com/e2b-dev/infra/packages/api/internal/db/pkg/auth"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/outbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	trustbindingsgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/trustbindings/management"
 	webhooksgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/webhooks/management"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sharedriver"
@@ -63,6 +64,7 @@ type Config struct {
 type Dependencies struct {
 	Configure        func(*river.Workers, map[string]river.QueueConfig) error
 	Webhooks         webhooksgrpc.WebhookManagementServiceClient
+	TrustBindings    trustbindingsgrpc.TrustBindingManagementServiceClient
 	Pool             *pgxpool.Pool
 	Sandboxes        teamSandboxes
 	Containment      teamContainer
@@ -92,9 +94,16 @@ func New(deps Dependencies) (*River, error) {
 		client: deps.Webhooks,
 		steps:  steps.Job(outbox.RetireProjectWebhooks{}.Kind()),
 	})
+	river.AddWorker(workers, &deleteProjectTrustBindingsWorker{
+		client: deps.TrustBindings,
+		steps:  steps.Job(outbox.DeleteProjectTrustBindings{}.Kind()),
+	})
 	queues := map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: deps.Config.MaxWorkers}}
 	if deps.Webhooks != nil {
 		queues[outbox.WebhookRetirementQueue] = river.QueueConfig{MaxWorkers: 1}
+	}
+	if deps.TrustBindings != nil {
+		queues[outbox.TrustBindingDeletionQueue] = river.QueueConfig{MaxWorkers: 1}
 	}
 	if deps.ProjectAuthCache != nil {
 		queues[outbox.ProjectAuthEvictionQueue] = river.QueueConfig{MaxWorkers: deps.Config.MaxWorkers}
@@ -120,6 +129,7 @@ func New(deps Dependencies) (*River, error) {
 		outbox.TeardownTeamResources{}.Kind(),
 		outbox.EvictDeletedProjectAuthCache{}.Kind(),
 		outbox.RetireProjectWebhooks{}.Kind(),
+		outbox.DeleteProjectTrustBindings{}.Kind(),
 		outbox.ContainBannedTeam{}.Kind(),
 	}
 	var periodic []*river.PeriodicJob

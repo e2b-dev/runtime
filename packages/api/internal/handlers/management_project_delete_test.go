@@ -23,6 +23,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/outbox"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	sharedauth "github.com/e2b-dev/infra/packages/auth/pkg/auth"
+	trustbindingsmocks "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/trustbindings/management/clienttests"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/webhooks/management/clienttests"
 	"github.com/e2b-dev/infra/packages/shared/pkg/keys"
 	redisutils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
@@ -46,6 +47,36 @@ func TestDeleteProjectQueuesOneWebhookRetirementWithoutCallingBackend(t *testing
 	require.Len(t, got.Jobs, 1)
 	require.JSONEq(t, `{"project_id":"`+project.String()+`"}`, string(got.Jobs[0].EncodedArgs))
 	require.Equal(t, 1, teardownJobs(t, db, project))
+}
+
+func TestDeleteProjectQueuesOneTrustBindingDeletion(t *testing.T) {
+	t.Parallel()
+
+	db := testutils.SetupDatabase(t)
+	store, _ := newManagementStore(t, db)
+	project := testutils.CreateTestTeam(t, db)
+	store.trustBindings = trustbindingsmocks.NewMockTrustBindingManagementServiceClient(t)
+	for range 2 {
+		require.Equal(t, http.StatusNoContent, callDeleteProject(t, store, project).Code)
+	}
+
+	got, err := store.riverClient.JobList(t.Context(), river.NewJobListParams().Kinds(outbox.DeleteProjectTrustBindings{}.Kind()))
+	require.NoError(t, err)
+	require.Len(t, got.Jobs, 1)
+	require.JSONEq(t, `{"project_id":"`+project.String()+`"}`, string(got.Jobs[0].EncodedArgs))
+}
+
+func TestDeleteProjectWithoutTrustBindingsBackendQueuesNoDeletion(t *testing.T) {
+	t.Parallel()
+
+	db := testutils.SetupDatabase(t)
+	store, _ := newManagementStore(t, db)
+	project := testutils.CreateTestTeam(t, db)
+	require.Equal(t, http.StatusNoContent, callDeleteProject(t, store, project).Code)
+
+	got, err := store.riverClient.JobList(t.Context(), river.NewJobListParams().Kinds(outbox.DeleteProjectTrustBindings{}.Kind()))
+	require.NoError(t, err)
+	require.Empty(t, got.Jobs)
 }
 
 func TestWebhookEnqueueFailureRollsBackProjectDeletion(t *testing.T) {

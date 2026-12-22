@@ -345,6 +345,8 @@ image, which E2B Embed runs on port 3001 against the API alone.
   the project's feature flag is off. The routes accept a login token only, never an API key.
   `POST /trust-bindings/check` takes a token's decoded claims, never the token, and answers which
   binding an exchange would match. Without the address every route answers `503`.
+  A project deletion queues the deletion of the project's bindings in its own transaction. A
+  move to another workspace keeps them, as it keeps the project's API keys.
 - **Sandbox events and webhooks**: `/events/sandboxes` reads a team's sandbox lifecycle events,
   and `/events/webhooks` manages the webhook subscriptions those events are delivered to, along
   with each subscription's delivery attempts and delivery statistics. The API stores none of

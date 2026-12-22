@@ -483,6 +483,7 @@ func (a *APIStore) NewOutbox(l logger.Logger, configure func(*river.Workers, map
 		Configure:        configure,
 		Pool:             a.sqlcDB.Pool(),
 		Webhooks:         a.webhookManagement,
+		TrustBindings:    a.trustBindings,
 		Sandboxes:        a.orchestrator,
 		Containment:      a.teamService,
 		TeamCache:        a.authService,

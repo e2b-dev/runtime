@@ -111,6 +111,11 @@ func (a *APIStore) deleteProject(ctx context.Context, projectID uuid.UUID) (dele
 			return deletedProjectAuth{}, fmt.Errorf("enqueue webhook retirement: %w", err)
 		}
 	}
+	if a.trustBindings != nil {
+		if _, err := a.riverClient.InsertTx(ctx, tx, outbox.DeleteProjectTrustBindings{ProjectID: projectID}, nil); err != nil {
+			return deletedProjectAuth{}, fmt.Errorf("enqueue trust binding deletion: %w", err)
+		}
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return deletedProjectAuth{}, fmt.Errorf("commit project deletion: %w", err)
