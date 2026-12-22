@@ -12,7 +12,7 @@ WITH fork_env AS (
         vcpu, ram_mb, free_disk_size_mb, total_disk_size_mb,
         kernel_version, firecracker_version, envd_version,
         cpu_architecture, cpu_family, cpu_model, cpu_model_name, cpu_flags,
-        max_vcpu, max_ram_mb, start_memory_mb
+        max_vcpu, max_ram_mb, start_memory_mb, parent_build_id
     )
     SELECT
         @build_id, e.id, e.team_id, 'in_progress', now(), @origin_node_id,
@@ -21,9 +21,24 @@ WITH fork_env AS (
         b.cpu_architecture, b.cpu_family, b.cpu_model, b.cpu_model_name, b.cpu_flags,
         COALESCE(b.max_vcpu, NULLIF(@max_vcpu::bigint, 0)),
         COALESCE(b.max_ram_mb, NULLIF(@max_ram_mb::bigint, 0)),
-        @start_memory_mb
+        @start_memory_mb,
+        -- The checkpoint reads the files this run of the sandbox was started
+        -- from. That build is recorded when it is another sandbox's save or
+        -- another fork's checkpoint: a sandbox that never saved has no other
+        -- row that says so. The sandbox's own saves, earlier and later, are
+        -- tied to the checkpoint by forks.sandbox_id. envs, not the view of
+        -- live records, so that a deleted sandbox's record is still found.
+        CASE
+            WHEN source_env.source = 'fork' THEN b.id
+            WHEN source_env.source = 'snapshot'
+             AND b.env_id IS DISTINCT FROM (
+                 SELECT s.env_id FROM public.snapshots s WHERE s.sandbox_id = @sandbox_id
+             )
+            THEN b.id
+        END
     FROM fork_env e
     LEFT JOIN public.env_builds b ON b.id = @source_build_id
+    LEFT JOIN public.envs source_env ON source_env.id = b.env_id
     RETURNING id, env_id, max_ram_mb
 ), fork AS (
     INSERT INTO public.forks (env_id, build_id, sandbox_id, origin_node_id)

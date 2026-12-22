@@ -237,7 +237,7 @@ func fetchPausedPage(
 		read += len(batch)
 
 		for _, row := range batch {
-			id := row.Snapshot.SandboxID
+			id := row.SandboxID
 			if _, excluded := exclude[id]; excluded {
 				met[id] = struct{}{}
 
@@ -256,7 +256,7 @@ func fetchPausedPage(
 			return kept[:min(len(kept), need)], nil, nil
 		}
 
-		last := batch[len(batch)-1].Snapshot
+		last := batch[len(batch)-1]
 		params.CursorTime = last.SandboxStartedAt
 		params.CursorID = last.SandboxID
 	}
@@ -623,40 +623,38 @@ func snapshotsToPaginatedSandboxes(ctx context.Context, snapshots []queries.GetS
 
 	// Add snapshots to results
 	for _, record := range snapshots {
-		snapshot := record.Snapshot
-
 		diskSize := int32(0)
 		if record.BuildTotalDiskSizeMb != nil {
 			diskSize = int32(*record.BuildTotalDiskSizeMb)
 		} else {
-			logger.L().Error(ctx, "disk size is not set for the sandbox", logger.WithSandboxID(snapshot.SandboxID))
+			logger.L().Error(ctx, "disk size is not set for the sandbox", logger.WithSandboxID(record.SandboxID))
 		}
 
 		envdVersion := ""
 		if record.BuildEnvdVersion != nil {
 			envdVersion = *record.BuildEnvdVersion
 		} else {
-			logger.L().Error(ctx, "envd version is not set for the sandbox", logger.WithSandboxID(snapshot.SandboxID))
+			logger.L().Error(ctx, "envd version is not set for the sandbox", logger.WithSandboxID(record.SandboxID))
 		}
 
 		paused := utils.PaginatedSandbox{
 			Sandbox: sandboxes.Sandbox{
 				ClientID:   consts.ClientID, // for backwards compatibility we need to return a client id
-				TemplateID: snapshot.BaseEnvID,
-				SandboxID:  snapshot.SandboxID,
-				StartTime:  snapshot.SandboxStartedAt.Time,
+				TemplateID: record.BaseEnvID,
+				SandboxID:  record.SandboxID,
+				StartTime:  record.SandboxStartedAt.Time,
 				CPUCount:   int32(record.BuildVcpu),
 				MemoryMB:   pausedSandboxMemoryMB(record.BuildRamMb, record.BuildMaxRamMb, record.BuildStartMemoryMb),
 				DiskSizeMB: diskSize,
 				State:      sandboxes.StatePaused,
 				Pause: &sandboxes.PauseInfo{
 					EndTime:          record.BuildCreatedAt,
-					ExpireTime:       snapshot.ExpiresAt,
+					ExpireTime:       record.ExpiresAt,
 					EnvdUnresponsive: sharedUtils.DerefOrDefault(record.BuildEnvdUnresponsive, false),
 				},
 				EnvdVersion: envdVersion,
 			},
-			PaginationTimestamp: snapshot.SandboxStartedAt.Time,
+			PaginationTimestamp: record.SandboxStartedAt.Time,
 		}
 
 		if len(record.Aliases) > 0 {
@@ -664,13 +662,13 @@ func snapshotsToPaginatedSandboxes(ctx context.Context, snapshots []queries.GetS
 			paused.HasAlias = true
 		}
 
-		if snapshot.Config != nil {
-			paused.VolumeMounts = mapDBMountsToVolumeMounts(snapshot.Config.VolumeMounts)
-			paused.PausedRetentionSeconds = snapshot.Config.PausedTTL
+		if record.Config != nil {
+			paused.VolumeMounts = mapDBMountsToVolumeMounts(record.Config.VolumeMounts)
+			paused.PausedRetentionSeconds = record.Config.PausedTTL
 		}
 
-		if snapshot.Metadata != nil {
-			paused.Metadata = snapshot.Metadata
+		if record.Metadata != nil {
+			paused.Metadata = record.Metadata
 		}
 
 		listed = append(listed, paused)

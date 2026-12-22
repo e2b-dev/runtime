@@ -364,9 +364,9 @@ func TestListedSandboxes_PausedTTL(t *testing.T) {
 		t.Parallel()
 
 		listed := mapPaginatedSandboxesToListedSandboxes(snapshotsToPaginatedSandboxes(t.Context(), []queries.GetSnapshotsWithCursorRow{
-			{Snapshot: queries.Snapshot{SandboxID: "ttl", Config: &dbtypes.PausedSandboxConfig{PausedTTL: new(int64(7200))}, ExpiresAt: &expiresAt}},
-			{Snapshot: queries.Snapshot{SandboxID: "nottl", Config: &dbtypes.PausedSandboxConfig{}}},
-			{Snapshot: queries.Snapshot{SandboxID: "legacy"}},
+			{SandboxID: "ttl", Config: &dbtypes.PausedSandboxConfig{PausedTTL: new(int64(7200))}, ExpiresAt: &expiresAt},
+			{SandboxID: "nottl", Config: &dbtypes.PausedSandboxConfig{}},
+			{SandboxID: "legacy"},
 		}))
 		require.Len(t, listed, 3)
 

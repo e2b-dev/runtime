@@ -194,7 +194,8 @@ func TestSnapshotsToPaginatedSandboxes_ExposesTheGuestAgentMark(t *testing.T) {
 	diskSize := int64(1024)
 	row := func(sandboxID string, mark *bool) queries.GetSnapshotsWithCursorRow {
 		return queries.GetSnapshotsWithCursorRow{
-			Snapshot:              queries.Snapshot{SandboxID: sandboxID, SandboxStartedAt: pgtype.Timestamptz{Time: time.Now(), Valid: true}},
+			SandboxID:             sandboxID,
+			SandboxStartedAt:      pgtype.Timestamptz{Time: time.Now(), Valid: true},
 			BuildEnvdVersion:      &envdVersion,
 			BuildTotalDiskSizeMb:  &diskSize,
 			BuildEnvdUnresponsive: mark,

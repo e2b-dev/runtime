@@ -371,14 +371,12 @@ func TestListedSandboxesBody(t *testing.T) {
 	})
 	paused := snapshotsToPaginatedSandboxes(t.Context(), []queries.GetSnapshotsWithCursorRow{
 		{
-			Snapshot: queries.Snapshot{
-				SandboxID: "ipaused", BaseEnvID: "base", SandboxStartedAt: pgtype.Timestamptz{Time: start, Valid: true}, ExpiresAt: &expires,
-				Metadata: dbtypes.JSONBStringMap{"owner": "test"}, Config: &dbtypes.PausedSandboxConfig{PausedTTL: new(int64(3600))},
-			},
+			SandboxID: "ipaused", BaseEnvID: "base", SandboxStartedAt: pgtype.Timestamptz{Time: start, Valid: true}, ExpiresAt: &expires,
+			Metadata: dbtypes.JSONBStringMap{"owner": "test"}, Config: &dbtypes.PausedSandboxConfig{PausedTTL: new(int64(3600))},
 			Aliases: []string{"alias", "other"}, BuildEnvdVersion: &envdVersion, BuildTotalDiskSizeMb: &disk, BuildVcpu: 2, BuildRamMb: 512,
 			BuildCreatedAt: end, BuildEnvdUnresponsive: new(true),
 		},
-		{Snapshot: queries.Snapshot{SandboxID: "ilegacy", BaseEnvID: "base"}, BuildEnvdVersion: &envdVersion, BuildTotalDiskSizeMb: &disk},
+		{SandboxID: "ilegacy", BaseEnvID: "base", BuildEnvdVersion: &envdVersion, BuildTotalDiskSizeMb: &disk},
 	})
 
 	body, err := json.Marshal(mapPaginatedSandboxesToListedSandboxes(append(live, paused...)))

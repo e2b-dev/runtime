@@ -313,9 +313,20 @@ func TestUpsertSnapshot_CopiesMaxVcpuFromSourceBuild(t *testing.T) {
 	tests := []struct {
 		name      string
 		sourceMax *int64
+		detach    string
 	}{
 		{name: "source with max_vcpu", sourceMax: new(int64(8))},
 		{name: "source without max_vcpu", sourceMax: nil},
+		{
+			name:      "source with max_vcpu and no record",
+			sourceMax: new(int64(8)),
+			detach:    "UPDATE public.env_builds SET env_id = NULL WHERE id = $1",
+		},
+		{
+			name:      "source with max_vcpu and a record that is gone",
+			sourceMax: new(int64(8)),
+			detach:    "UPDATE public.env_builds SET env_id = 'gone' WHERE id = $1",
+		},
 	}
 
 	for _, tt := range tests {
@@ -332,6 +343,9 @@ func TestUpsertSnapshot_CopiesMaxVcpuFromSourceBuild(t *testing.T) {
 			err := client.SqlcClient.TestsRawSQL(ctx,
 				"UPDATE public.env_builds SET max_vcpu = $1 WHERE id = $2", tt.sourceMax, sourceBuildID)
 			require.NoError(t, err)
+			if tt.detach != "" {
+				require.NoError(t, client.SqlcClient.TestsRawSQL(ctx, tt.detach, sourceBuildID))
+			}
 
 			totalDiskSize := int64(1024)
 			params := queries.UpsertSnapshotParams{
@@ -579,4 +593,105 @@ func TestUpsertSnapshot_MaxRamMbHealsAfterAnOlderWriter(t *testing.T) {
 	assert.Equal(t, healed.BuildID, last.EnvBuild.ID)
 	assert.Equal(t, new(int64(4096)), last.EnvBuild.MaxRamMb)
 	assert.Nil(t, last.EnvBuild.StartMemoryMb, "the size stays unknown; the start reports it and bounds it by the maximum")
+}
+
+// saveParams is one save of sandboxID whose run was started on sourceBuildID.
+func saveParams(teamID uuid.UUID, baseTemplateID, sandboxID string, sourceBuildID uuid.UUID) queries.UpsertSnapshotParams {
+	totalDiskSize := int64(1024)
+
+	return queries.UpsertSnapshotParams{
+		TemplateID:         "test-template-" + uuid.New().String(),
+		TeamID:             teamID,
+		SandboxID:          sandboxID,
+		BaseTemplateID:     baseTemplateID,
+		StartedAt:          pgtype.Timestamptz{Time: time.Now(), Valid: true},
+		Vcpu:               2,
+		RamMb:              2048,
+		TotalDiskSizeMb:    &totalDiskSize,
+		Metadata:           types.JSONBStringMap{},
+		KernelVersion:      "6.1.0",
+		FirecrackerVersion: "1.4.0",
+		Config:             &types.PausedSandboxConfig{Version: types.PausedSandboxConfigVersion},
+		OriginNodeID:       "node-1",
+		SourceBuildID:      sourceBuildID,
+		StatusGroup:        types.BuildStatusGroupReady,
+	}
+}
+
+func TestUpsertSnapshot_ParentBuildID(t *testing.T) {
+	t.Parallel()
+
+	client := testutils.SetupDatabase(t)
+	ctx := t.Context()
+
+	teamID := testutils.CreateTestTeam(t, client)
+	baseTemplateID := testutils.CreateTestTemplate(t, client, teamID)
+	templateBuildID := testutils.CreateTestBuild(t, ctx, client, baseTemplateID, types.BuildStatusGroupReady)
+
+	save := func(sandboxID string, sourceBuildID uuid.UUID) uuid.UUID {
+		t.Helper()
+
+		result, err := client.SqlcClient.UpsertSnapshot(ctx, saveParams(teamID, baseTemplateID, sandboxID, sourceBuildID))
+		require.NoError(t, err)
+
+		return result.BuildID
+	}
+	parentBuild := func(buildID uuid.UUID) *uuid.UUID {
+		t.Helper()
+
+		var got *uuid.UUID
+		err := client.SqlcClient.TestsRawSQLQuery(ctx,
+			"SELECT parent_build_id FROM public.env_builds WHERE id = $1",
+			func(rows pgx.Rows) error {
+				require.True(t, rows.Next())
+
+				return rows.Scan(&got)
+			},
+			buildID,
+		)
+		require.NoError(t, err)
+
+		return got
+	}
+
+	parent := "sandbox-" + uuid.New().String()
+	child := "sandbox-" + uuid.New().String()
+
+	parentSave := save(parent, templateBuildID)
+	assert.Nil(t, parentBuild(parentSave), "a save made on a template's build records nothing")
+
+	childFirstSave := save(child, parentSave)
+	assert.Equal(t, &parentSave, parentBuild(childFirstSave), "a save made on another sandbox's save records that save")
+
+	childSameRun := save(child, parentSave)
+	assert.Equal(t, &parentSave, parentBuild(childSameRun), "a later save of the same run records it again")
+
+	childSecondSave := save(child, childFirstSave)
+	assert.Nil(t, parentBuild(childSecondSave), "a save made on the sandbox's own earlier save records nothing")
+
+	withoutSource := save("sandbox-"+uuid.New().String(), uuid.New())
+	assert.Nil(t, parentBuild(withoutSource), "a save whose source build has no row records nothing")
+
+	for _, detach := range []string{
+		"UPDATE public.env_builds SET env_id = NULL WHERE id = $1",
+		"UPDATE public.env_builds SET env_id = 'gone' WHERE id = $1",
+	} {
+		detached := testutils.CreateTestBuild(t, ctx, client, baseTemplateID, types.BuildStatusGroupReady)
+		require.NoError(t, client.SqlcClient.TestsRawSQL(ctx, detach, detached))
+		assert.Nil(t, parentBuild(save("sandbox-"+uuid.New().String(), detached)), "a source build without a readable record is not known to be a sandbox's")
+	}
+
+	named := testutils.CreateTestTemplate(t, client, teamID)
+	require.NoError(t, client.SqlcClient.TestsRawSQL(ctx, "UPDATE public.envs SET source = 'snapshot_template' WHERE id = $1", named))
+	underNamed := testutils.CreateTestBuild(t, ctx, client, named, types.BuildStatusGroupReady)
+	assert.Nil(t, parentBuild(save("sandbox-"+uuid.New().String(), underNamed)), "a source build under a named snapshot's record is not a sandbox's own")
+
+	_, forkCheckpoint := testutils.CreateTestForkCheckpoint(t, client, teamID, baseTemplateID, parent)
+	forkChild := "sandbox-" + uuid.New().String()
+	assert.Equal(t, &forkCheckpoint, parentBuild(save(forkChild, forkCheckpoint)), "a save made on a fork's checkpoint records that checkpoint")
+
+	_, err := client.SqlcClient.SoftDeleteSnapshot(ctx, queries.SoftDeleteSnapshotParams{TeamID: teamID, SandboxID: parent})
+	require.NoError(t, err)
+	afterDelete := save("sandbox-"+uuid.New().String(), parentSave)
+	assert.Equal(t, &parentSave, parentBuild(afterDelete), "a save made on a deleted sandbox's save still records it")
 }

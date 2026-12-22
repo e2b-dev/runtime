@@ -84,7 +84,7 @@ func TestSnapshotCursorMetadataFilter(t *testing.T) {
 			require.Len(t, byTemplateAsc, tc.count)
 			for _, row := range desc {
 				if len(tc.metadata) > 0 {
-					require.Equal(t, "alice", row.Snapshot.Metadata["owner"])
+					require.Equal(t, "alice", row.Metadata["owner"])
 				}
 			}
 		})
@@ -255,9 +255,9 @@ func TestGetSnapshotsWithCursorAsc_OrdersOldestFirstAndPaginates(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, all, 3)
 	assert.Equal(t, []string{
-		all[0].Snapshot.SandboxID,
-		all[1].Snapshot.SandboxID,
-		all[2].Snapshot.SandboxID,
+		all[0].SandboxID,
+		all[1].SandboxID,
+		all[2].SandboxID,
 	}, oldestToNewest, "ascending query should return oldest sandbox first")
 
 	// Walk the pages with limit 2: page one is the two oldest...
@@ -266,10 +266,10 @@ func TestGetSnapshotsWithCursorAsc_OrdersOldestFirstAndPaginates(t *testing.T) {
 	page1, err := db.SqlcClient.GetSnapshotsWithCursorAsc(ctx, page1Cursor)
 	require.NoError(t, err)
 	require.Len(t, page1, 2)
-	assert.Equal(t, []string{page1[0].Snapshot.SandboxID, page1[1].Snapshot.SandboxID}, oldestToNewest[:2])
+	assert.Equal(t, []string{page1[0].SandboxID, page1[1].SandboxID}, oldestToNewest[:2])
 
 	// ...and the next page (cursor = last returned row) is the newest, with no overlap.
-	last := page1[1].Snapshot
+	last := page1[1]
 	page2, err := db.SqlcClient.GetSnapshotsWithCursorAsc(ctx, queries.GetSnapshotsWithCursorAscParams{
 		TeamID:     teamID,
 		Metadata:   types.JSONBStringMap{},
@@ -279,7 +279,7 @@ func TestGetSnapshotsWithCursorAsc_OrdersOldestFirstAndPaginates(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, page2, 1)
-	assert.Equal(t, oldestToNewest[2], page2[0].Snapshot.SandboxID)
+	assert.Equal(t, oldestToNewest[2], page2[0].SandboxID)
 
 	// The ascending query must return the same active set as the descending query.
 	// Soft-deleting the oldest snapshot template leaves its snapshot row behind, so
@@ -294,8 +294,8 @@ func TestGetSnapshotsWithCursorAsc_OrdersOldestFirstAndPaginates(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, active, 2)
 	activeIDs := []string{
-		active[0].Snapshot.SandboxID,
-		active[1].Snapshot.SandboxID,
+		active[0].SandboxID,
+		active[1].SandboxID,
 	}
 	assert.Equal(t, oldestToNewest[1:], activeIDs)
 }
@@ -346,8 +346,8 @@ func TestGetSnapshotsByTemplateWithCursor_FiltersTemplateAndStartedAfter(t *test
 	require.NoError(t, err)
 	require.Len(t, desc, 2)
 	assert.Equal(t, []string{"template-a-new", "template-a-at-bound"}, []string{
-		desc[0].Snapshot.SandboxID,
-		desc[1].Snapshot.SandboxID,
+		desc[0].SandboxID,
+		desc[1].SandboxID,
 	})
 
 	asc, err := db.SqlcClient.GetSnapshotsByTemplateWithCursorAsc(ctx, queries.GetSnapshotsByTemplateWithCursorAscParams{
@@ -362,8 +362,8 @@ func TestGetSnapshotsByTemplateWithCursor_FiltersTemplateAndStartedAfter(t *test
 	require.NoError(t, err)
 	require.Len(t, asc, 2)
 	assert.Equal(t, []string{"template-a-at-bound", "template-a-new"}, []string{
-		asc[0].Snapshot.SandboxID,
-		asc[1].Snapshot.SandboxID,
+		asc[0].SandboxID,
+		asc[1].SandboxID,
 	})
 }
 

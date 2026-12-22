@@ -71,6 +71,11 @@ snapshot as (
 
 source_build as (
     SELECT
+        eb.id,
+        eb.env_id,
+        -- Reads envs so that a deleted sandbox's record is still found: a
+        -- sandbox started from its build keeps the link.
+        (SELECT e.source FROM "public"."envs" e WHERE e.id = eb.env_id) AS env_source,
         eb.cpu_architecture,
         eb.cpu_family,
         eb.cpu_model,
@@ -104,7 +109,8 @@ new_build as (
         max_vcpu,
         max_ram_mb,
         start_memory_mb,
-        filesystem_only
+        filesystem_only,
+        parent_build_id
     )
     SELECT
         snapshot.template_id,
@@ -137,7 +143,17 @@ new_build as (
               LIMIT 1)
         ),
         $22,
-        $23
+        $23,
+        -- The source build is the one this run of the sandbox started from,
+        -- also after a snapshot has moved the sandbox onto its own new
+        -- build. It is recorded only when it is another sandbox's save or a
+        -- fork's checkpoint: a template's build and the sandbox's own leave
+        -- NULL.
+        CASE
+            WHEN source_build.env_source IN ('snapshot', 'fork')
+             AND source_build.env_id IS DISTINCT FROM snapshot.template_id
+            THEN source_build.id
+        END
     FROM snapshot
     LEFT JOIN source_build ON TRUE
     RETURNING id as build_id, max_ram_mb

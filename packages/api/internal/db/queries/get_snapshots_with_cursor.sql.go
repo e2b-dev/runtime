@@ -16,7 +16,7 @@ import (
 
 const getSnapshotsByTemplateWithCursor = `-- name: GetSnapshotsByTemplateWithCursor :many
 SELECT COALESCE(ea.aliases, ARRAY[]::text[])::text[] AS aliases, COALESCE(ea.names, ARRAY[]::text[])::text[] AS names,
-    s.created_at, s.env_id, s.sandbox_id, s.id, s.metadata, s.base_env_id, s.sandbox_started_at, s.env_secure, s.origin_node_id, s.allow_internet_access, s.auto_pause, s.team_id, s.config, s.env_deleted_at, s.expires_at,
+    s.sandbox_id, s.base_env_id, s.sandbox_started_at, s.metadata, s.config, s.expires_at,
     eb.id AS build_id,
     eb.vcpu AS build_vcpu,
     eb.max_vcpu AS build_max_vcpu,
@@ -75,7 +75,12 @@ type GetSnapshotsByTemplateWithCursorParams struct {
 type GetSnapshotsByTemplateWithCursorRow struct {
 	Aliases               []string
 	Names                 []string
-	Snapshot              Snapshot
+	SandboxID             string
+	BaseEnvID             string
+	SandboxStartedAt      pgtype.Timestamptz
+	Metadata              types.JSONBStringMap
+	Config                *types.PausedSandboxConfig
+	ExpiresAt             *time.Time
 	BuildID               uuid.UUID
 	BuildVcpu             int64
 	BuildMaxVcpu          *int64
@@ -108,21 +113,12 @@ func (q *Queries) GetSnapshotsByTemplateWithCursor(ctx context.Context, arg GetS
 		if err := rows.Scan(
 			&i.Aliases,
 			&i.Names,
-			&i.Snapshot.CreatedAt,
-			&i.Snapshot.EnvID,
-			&i.Snapshot.SandboxID,
-			&i.Snapshot.ID,
-			&i.Snapshot.Metadata,
-			&i.Snapshot.BaseEnvID,
-			&i.Snapshot.SandboxStartedAt,
-			&i.Snapshot.EnvSecure,
-			&i.Snapshot.OriginNodeID,
-			&i.Snapshot.AllowInternetAccess,
-			&i.Snapshot.AutoPause,
-			&i.Snapshot.TeamID,
-			&i.Snapshot.Config,
-			&i.Snapshot.EnvDeletedAt,
-			&i.Snapshot.ExpiresAt,
+			&i.SandboxID,
+			&i.BaseEnvID,
+			&i.SandboxStartedAt,
+			&i.Metadata,
+			&i.Config,
+			&i.ExpiresAt,
 			&i.BuildID,
 			&i.BuildVcpu,
 			&i.BuildMaxVcpu,
@@ -146,7 +142,7 @@ func (q *Queries) GetSnapshotsByTemplateWithCursor(ctx context.Context, arg GetS
 
 const getSnapshotsByTemplateWithCursorAsc = `-- name: GetSnapshotsByTemplateWithCursorAsc :many
 SELECT COALESCE(ea.aliases, ARRAY[]::text[])::text[] AS aliases, COALESCE(ea.names, ARRAY[]::text[])::text[] AS names,
-    s.created_at, s.env_id, s.sandbox_id, s.id, s.metadata, s.base_env_id, s.sandbox_started_at, s.env_secure, s.origin_node_id, s.allow_internet_access, s.auto_pause, s.team_id, s.config, s.env_deleted_at, s.expires_at,
+    s.sandbox_id, s.base_env_id, s.sandbox_started_at, s.metadata, s.config, s.expires_at,
     eb.id AS build_id,
     eb.vcpu AS build_vcpu,
     eb.max_vcpu AS build_max_vcpu,
@@ -208,7 +204,12 @@ type GetSnapshotsByTemplateWithCursorAscParams struct {
 type GetSnapshotsByTemplateWithCursorAscRow struct {
 	Aliases               []string
 	Names                 []string
-	Snapshot              Snapshot
+	SandboxID             string
+	BaseEnvID             string
+	SandboxStartedAt      pgtype.Timestamptz
+	Metadata              types.JSONBStringMap
+	Config                *types.PausedSandboxConfig
+	ExpiresAt             *time.Time
 	BuildID               uuid.UUID
 	BuildVcpu             int64
 	BuildMaxVcpu          *int64
@@ -241,21 +242,12 @@ func (q *Queries) GetSnapshotsByTemplateWithCursorAsc(ctx context.Context, arg G
 		if err := rows.Scan(
 			&i.Aliases,
 			&i.Names,
-			&i.Snapshot.CreatedAt,
-			&i.Snapshot.EnvID,
-			&i.Snapshot.SandboxID,
-			&i.Snapshot.ID,
-			&i.Snapshot.Metadata,
-			&i.Snapshot.BaseEnvID,
-			&i.Snapshot.SandboxStartedAt,
-			&i.Snapshot.EnvSecure,
-			&i.Snapshot.OriginNodeID,
-			&i.Snapshot.AllowInternetAccess,
-			&i.Snapshot.AutoPause,
-			&i.Snapshot.TeamID,
-			&i.Snapshot.Config,
-			&i.Snapshot.EnvDeletedAt,
-			&i.Snapshot.ExpiresAt,
+			&i.SandboxID,
+			&i.BaseEnvID,
+			&i.SandboxStartedAt,
+			&i.Metadata,
+			&i.Config,
+			&i.ExpiresAt,
 			&i.BuildID,
 			&i.BuildVcpu,
 			&i.BuildMaxVcpu,
@@ -279,7 +271,7 @@ func (q *Queries) GetSnapshotsByTemplateWithCursorAsc(ctx context.Context, arg G
 
 const getSnapshotsWithCursor = `-- name: GetSnapshotsWithCursor :many
 SELECT COALESCE(ea.aliases, ARRAY[]::text[])::text[] AS aliases, COALESCE(ea.names, ARRAY[]::text[])::text[] AS names,
-    s.created_at, s.env_id, s.sandbox_id, s.id, s.metadata, s.base_env_id, s.sandbox_started_at, s.env_secure, s.origin_node_id, s.allow_internet_access, s.auto_pause, s.team_id, s.config, s.env_deleted_at, s.expires_at,
+    s.sandbox_id, s.base_env_id, s.sandbox_started_at, s.metadata, s.config, s.expires_at,
     eb.id AS build_id,
     eb.vcpu AS build_vcpu,
     eb.max_vcpu AS build_max_vcpu,
@@ -340,7 +332,12 @@ type GetSnapshotsWithCursorParams struct {
 type GetSnapshotsWithCursorRow struct {
 	Aliases               []string
 	Names                 []string
-	Snapshot              Snapshot
+	SandboxID             string
+	BaseEnvID             string
+	SandboxStartedAt      pgtype.Timestamptz
+	Metadata              types.JSONBStringMap
+	Config                *types.PausedSandboxConfig
+	ExpiresAt             *time.Time
 	BuildID               uuid.UUID
 	BuildVcpu             int64
 	BuildMaxVcpu          *int64
@@ -353,6 +350,10 @@ type GetSnapshotsWithCursorRow struct {
 	BuildCreatedAt        time.Time
 }
 
+// The four queries in this file run on the read replica, which lacks a
+// migration's column until it has replayed the migration. So they name each
+// column they read, of snapshots and of env_builds, and never a whole row. A
+// column that a migration adds must not be read here in the same release.
 func (q *Queries) GetSnapshotsWithCursor(ctx context.Context, arg GetSnapshotsWithCursorParams) ([]GetSnapshotsWithCursorRow, error) {
 	rows, err := q.db.Query(ctx, getSnapshotsWithCursor,
 		arg.Limit,
@@ -372,21 +373,12 @@ func (q *Queries) GetSnapshotsWithCursor(ctx context.Context, arg GetSnapshotsWi
 		if err := rows.Scan(
 			&i.Aliases,
 			&i.Names,
-			&i.Snapshot.CreatedAt,
-			&i.Snapshot.EnvID,
-			&i.Snapshot.SandboxID,
-			&i.Snapshot.ID,
-			&i.Snapshot.Metadata,
-			&i.Snapshot.BaseEnvID,
-			&i.Snapshot.SandboxStartedAt,
-			&i.Snapshot.EnvSecure,
-			&i.Snapshot.OriginNodeID,
-			&i.Snapshot.AllowInternetAccess,
-			&i.Snapshot.AutoPause,
-			&i.Snapshot.TeamID,
-			&i.Snapshot.Config,
-			&i.Snapshot.EnvDeletedAt,
-			&i.Snapshot.ExpiresAt,
+			&i.SandboxID,
+			&i.BaseEnvID,
+			&i.SandboxStartedAt,
+			&i.Metadata,
+			&i.Config,
+			&i.ExpiresAt,
 			&i.BuildID,
 			&i.BuildVcpu,
 			&i.BuildMaxVcpu,
@@ -410,7 +402,7 @@ func (q *Queries) GetSnapshotsWithCursor(ctx context.Context, arg GetSnapshotsWi
 
 const getSnapshotsWithCursorAsc = `-- name: GetSnapshotsWithCursorAsc :many
 SELECT COALESCE(ea.aliases, ARRAY[]::text[])::text[] AS aliases, COALESCE(ea.names, ARRAY[]::text[])::text[] AS names,
-    s.created_at, s.env_id, s.sandbox_id, s.id, s.metadata, s.base_env_id, s.sandbox_started_at, s.env_secure, s.origin_node_id, s.allow_internet_access, s.auto_pause, s.team_id, s.config, s.env_deleted_at, s.expires_at,
+    s.sandbox_id, s.base_env_id, s.sandbox_started_at, s.metadata, s.config, s.expires_at,
     eb.id AS build_id,
     eb.vcpu AS build_vcpu,
     eb.max_vcpu AS build_max_vcpu,
@@ -470,7 +462,12 @@ type GetSnapshotsWithCursorAscParams struct {
 type GetSnapshotsWithCursorAscRow struct {
 	Aliases               []string
 	Names                 []string
-	Snapshot              Snapshot
+	SandboxID             string
+	BaseEnvID             string
+	SandboxStartedAt      pgtype.Timestamptz
+	Metadata              types.JSONBStringMap
+	Config                *types.PausedSandboxConfig
+	ExpiresAt             *time.Time
 	BuildID               uuid.UUID
 	BuildVcpu             int64
 	BuildMaxVcpu          *int64
@@ -505,21 +502,12 @@ func (q *Queries) GetSnapshotsWithCursorAsc(ctx context.Context, arg GetSnapshot
 		if err := rows.Scan(
 			&i.Aliases,
 			&i.Names,
-			&i.Snapshot.CreatedAt,
-			&i.Snapshot.EnvID,
-			&i.Snapshot.SandboxID,
-			&i.Snapshot.ID,
-			&i.Snapshot.Metadata,
-			&i.Snapshot.BaseEnvID,
-			&i.Snapshot.SandboxStartedAt,
-			&i.Snapshot.EnvSecure,
-			&i.Snapshot.OriginNodeID,
-			&i.Snapshot.AllowInternetAccess,
-			&i.Snapshot.AutoPause,
-			&i.Snapshot.TeamID,
-			&i.Snapshot.Config,
-			&i.Snapshot.EnvDeletedAt,
-			&i.Snapshot.ExpiresAt,
+			&i.SandboxID,
+			&i.BaseEnvID,
+			&i.SandboxStartedAt,
+			&i.Metadata,
+			&i.Config,
+			&i.ExpiresAt,
 			&i.BuildID,
 			&i.BuildVcpu,
 			&i.BuildMaxVcpu,

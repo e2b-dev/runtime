@@ -58,15 +58,15 @@ func newFakeSnapshotQuery(order utils.SortDirection, rows []queries.GetSnapshots
 
 func (f *fakeSnapshotQuery) sort() {
 	slices.SortFunc(f.rows, func(a, b queries.GetSnapshotsWithCursorRow) int {
-		return compareKeyset(f.order, a.Snapshot.SandboxStartedAt.Time, a.Snapshot.SandboxID, b.Snapshot.SandboxStartedAt.Time, b.Snapshot.SandboxID)
+		return compareKeyset(f.order, a.SandboxStartedAt.Time, a.SandboxID, b.SandboxStartedAt.Time, b.SandboxID)
 	})
 }
 
 // move rewrites one row's start time, as a pause does, and keeps the rows in walk order.
 func (f *fakeSnapshotQuery) move(id string, startedAt time.Time) {
 	for i := range f.rows {
-		if f.rows[i].Snapshot.SandboxID == id {
-			f.rows[i].Snapshot.SandboxStartedAt.Time = startedAt
+		if f.rows[i].SandboxID == id {
+			f.rows[i].SandboxStartedAt.Time = startedAt
 		}
 	}
 
@@ -76,7 +76,7 @@ func (f *fakeSnapshotQuery) move(id string, startedAt time.Time) {
 // timeBetween returns a start time that falls strictly between two rows in walk order.
 // Their start times must differ.
 func timeBetween(a, b queries.GetSnapshotsWithCursorRow) time.Time {
-	from, to := a.Snapshot.SandboxStartedAt.Time, b.Snapshot.SandboxStartedAt.Time
+	from, to := a.SandboxStartedAt.Time, b.SandboxStartedAt.Time
 
 	return from.Add(to.Sub(from) / 2)
 }
@@ -93,7 +93,7 @@ func (f *fakeSnapshotQuery) fetch(_ context.Context, params queries.GetSnapshots
 			break
 		}
 
-		if compareKeyset(f.order, row.Snapshot.SandboxStartedAt.Time, row.Snapshot.SandboxID, params.CursorTime.Time, params.CursorID) > 0 {
+		if compareKeyset(f.order, row.SandboxStartedAt.Time, row.SandboxID, params.CursorTime.Time, params.CursorID) > 0 {
 			out = append(out, row)
 		}
 	}
@@ -122,10 +122,10 @@ func snapshotRows(n int) []queries.GetSnapshotsWithCursorRow {
 	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	rows := make([]queries.GetSnapshotsWithCursorRow, 0, n)
 	for i := range n {
-		rows = append(rows, queries.GetSnapshotsWithCursorRow{Snapshot: queries.Snapshot{
+		rows = append(rows, queries.GetSnapshotsWithCursorRow{
 			SandboxID:        fmt.Sprintf("sbx-%03d", i),
 			SandboxStartedAt: pgtype.Timestamptz{Time: base.Add(time.Duration(i/2) * time.Second), Valid: true},
-		}})
+		})
 	}
 
 	return rows
@@ -133,7 +133,7 @@ func snapshotRows(n int) []queries.GetSnapshotsWithCursorRow {
 
 func rowIDs(rows []queries.GetSnapshotsWithCursorRow) []string {
 	return sharedutils.Map(rows, func(row queries.GetSnapshotsWithCursorRow) string {
-		return row.Snapshot.SandboxID
+		return row.SandboxID
 	})
 }
 
@@ -215,7 +215,7 @@ func TestFetchPausedPage_ContinuesFromTheLastReturnedRow(t *testing.T) {
 			start := firstPage(dir.order, 4)
 
 			page, walkedTo, err := fetchPausedPage(t.Context(), fake.fetch, start,
-				excludeSetOf(sorted[1].Snapshot.SandboxID, sorted[3].Snapshot.SandboxID), true, 0)
+				excludeSetOf(sorted[1].SandboxID, sorted[3].SandboxID), true, 0)
 			require.NoError(t, err)
 			assert.Nil(t, walkedTo)
 
@@ -226,8 +226,8 @@ func TestFetchPausedPage_ContinuesFromTheLastReturnedRow(t *testing.T) {
 
 			second := fake.calls[1]
 			assert.Equal(t, int32(2), second.Limit, "every excluded ID was met, so the rows still missing finish the page")
-			assert.Equal(t, sorted[3].Snapshot.SandboxID, second.CursorID)
-			assert.Equal(t, sorted[3].Snapshot.SandboxStartedAt, second.CursorTime)
+			assert.Equal(t, sorted[3].SandboxID, second.CursorID)
+			assert.Equal(t, sorted[3].SandboxStartedAt, second.CursorTime)
 		})
 	}
 }
@@ -270,7 +270,7 @@ func TestFetchPausedPage_AsksForTheBoundAfterTheEstimatedRequests(t *testing.T) 
 			metBefore := readBefore - (need - 1)
 			assert.Equal(t, int32(1+len(excluded)-metBefore), final.Limit)
 
-			lastRead := sorted[readBefore-1].Snapshot
+			lastRead := sorted[readBefore-1]
 			assert.Equal(t, lastRead.SandboxID, final.CursorID)
 			assert.Equal(t, lastRead.SandboxStartedAt, final.CursorTime)
 		})
@@ -294,9 +294,9 @@ func TestFetchPausedPage_DenseExclusionsReadCloseToThePage(t *testing.T) {
 	var want []string
 	for i, row := range sorted {
 		if i%2 == 0 && len(excluded) < live {
-			excluded = append(excluded, row.Snapshot.SandboxID)
+			excluded = append(excluded, row.SandboxID)
 		} else if len(want) < need {
-			want = append(want, row.Snapshot.SandboxID)
+			want = append(want, row.SandboxID)
 		}
 	}
 
@@ -334,7 +334,7 @@ func TestFetchPausedPage_ExcludedRowMetAgainStillFillsThePage(t *testing.T) {
 
 			fake.beforeFetch = func(call int, _ queries.GetSnapshotsWithCursorParams) {
 				if call == 2 {
-					fake.move(sorted[0].Snapshot.SandboxID, timeBetween(sorted[run-1], sorted[run]))
+					fake.move(sorted[0].SandboxID, timeBetween(sorted[run-1], sorted[run]))
 				}
 			}
 
@@ -366,11 +366,11 @@ func TestFetchPausedPage_KeptRowMetAgainIsListedOnce(t *testing.T) {
 
 			fake.beforeFetch = func(call int, _ queries.GetSnapshotsWithCursorParams) {
 				if call == 2 {
-					fake.move(sorted[0].Snapshot.SandboxID, timeBetween(sorted[need-1], sorted[need]))
+					fake.move(sorted[0].SandboxID, timeBetween(sorted[need-1], sorted[need]))
 				}
 			}
 
-			page, walkedTo, err := fetchPausedPage(t.Context(), fake.fetch, firstPage(dir.order, need), excludeSetOf(sorted[1].Snapshot.SandboxID), true, 0)
+			page, walkedTo, err := fetchPausedPage(t.Context(), fake.fetch, firstPage(dir.order, need), excludeSetOf(sorted[1].SandboxID), true, 0)
 			require.NoError(t, err)
 			assert.Nil(t, walkedTo)
 
@@ -410,7 +410,7 @@ func TestFetchPausedPage_ReturnsWhereItStoppedWhenRowsKeepMoving(t *testing.T) {
 			t.Parallel()
 
 			fake := newFakeSnapshotQuery(dir.order, snapshotRows(20))
-			moving := fake.rows[0].Snapshot.SandboxID
+			moving := fake.rows[0].SandboxID
 			fake.beforeFetch = moveJustPastTheCursor(fake, moving, pausedPageMaxFetches)
 
 			page, walkedTo, err := fetchPausedPage(t.Context(), fake.fetch, firstPage(dir.order, 2), excludeSetOf(moving), true, 0)
@@ -429,8 +429,8 @@ func TestFetchPausedPage_ReturnsWhereItStoppedWhenRowsKeepMoving(t *testing.T) {
 
 			var want []string
 			for _, row := range fake.rows {
-				if row.Snapshot.SandboxID != moving {
-					want = append(want, row.Snapshot.SandboxID)
+				if row.SandboxID != moving {
+					want = append(want, row.SandboxID)
 				}
 			}
 			assert.Equal(t, want, append(rowIDs(page), rowIDs(rest)...))
@@ -451,7 +451,7 @@ func TestFetchPausedPage_LastRequestRunningOutEndsThePage(t *testing.T) {
 
 			fake := newFakeSnapshotQuery(dir.order, snapshotRows(2))
 			sorted := slices.Clone(fake.rows)
-			moving := sorted[0].Snapshot.SandboxID
+			moving := sorted[0].SandboxID
 			fake.beforeFetch = moveJustPastTheCursor(fake, moving, pausedPageMaxFetches-1)
 
 			page, walkedTo, err := fetchPausedPage(t.Context(), fake.fetch, firstPage(dir.order, 2), excludeSetOf(moving), true, 0)
@@ -472,7 +472,7 @@ func TestFetchPausedPage_StopsWhenTheQueryRunsOut(t *testing.T) {
 		fake := newFakeSnapshotQuery(utils.SortDesc, snapshotRows(5))
 		sorted := fake.rows
 
-		page, walkedTo, err := fetchPausedPage(t.Context(), fake.fetch, firstPage(utils.SortDesc, 10), excludeSetOf(sorted[1].Snapshot.SandboxID), true, 0)
+		page, walkedTo, err := fetchPausedPage(t.Context(), fake.fetch, firstPage(utils.SortDesc, 10), excludeSetOf(sorted[1].SandboxID), true, 0)
 		require.NoError(t, err)
 		assert.Nil(t, walkedTo)
 
@@ -486,14 +486,14 @@ func TestFetchPausedPage_StopsWhenTheQueryRunsOut(t *testing.T) {
 		fake := newFakeSnapshotQuery(utils.SortAsc, snapshotRows(5))
 		sorted := fake.rows
 
-		page, walkedTo, err := fetchPausedPage(t.Context(), fake.fetch, firstPage(utils.SortAsc, 5), excludeSetOf(sorted[0].Snapshot.SandboxID), true, 0)
+		page, walkedTo, err := fetchPausedPage(t.Context(), fake.fetch, firstPage(utils.SortAsc, 5), excludeSetOf(sorted[0].SandboxID), true, 0)
 		require.NoError(t, err)
 		assert.Nil(t, walkedTo)
 
 		assert.Equal(t, rowIDs(sorted[1:]), rowIDs(page))
 		require.Len(t, fake.calls, 2)
 		assert.Equal(t, int32(1), fake.calls[1].Limit)
-		assert.Equal(t, sorted[4].Snapshot.SandboxID, fake.calls[1].CursorID)
+		assert.Equal(t, sorted[4].SandboxID, fake.calls[1].CursorID)
 	})
 }
 
@@ -582,7 +582,7 @@ func TestFetchPausedPage_ReturnsTheFetchError(t *testing.T) {
 		return fake.fetch(ctx, params)
 	}
 
-	page, walkedTo, err := fetchPausedPage(t.Context(), fetch, firstPage(utils.SortDesc, 4), excludeSetOf(fake.rows[0].Snapshot.SandboxID), true, 0)
+	page, walkedTo, err := fetchPausedPage(t.Context(), fetch, firstPage(utils.SortDesc, 4), excludeSetOf(fake.rows[0].SandboxID), true, 0)
 	require.ErrorIs(t, err, errRead)
 	assert.Nil(t, walkedTo)
 	assert.Nil(t, page)
@@ -626,8 +626,8 @@ func TestFetchPausedPage_PagesEveryRowOnce(t *testing.T) {
 
 					var want []string
 					for _, row := range fake.rows {
-						if _, skip := exclude[row.Snapshot.SandboxID]; !skip {
-							want = append(want, row.Snapshot.SandboxID)
+						if _, skip := exclude[row.SandboxID]; !skip {
+							want = append(want, row.SandboxID)
 						}
 					}
 
@@ -656,7 +656,7 @@ func TestFetchPausedPage_PagesEveryRowOnce(t *testing.T) {
 							return
 						}
 
-						last := shown[len(shown)-1].Snapshot
+						last := shown[len(shown)-1]
 						params.CursorTime = last.SandboxStartedAt
 						params.CursorID = last.SandboxID
 					}

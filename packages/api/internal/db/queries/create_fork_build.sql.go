@@ -23,7 +23,7 @@ WITH fork_env AS (
         vcpu, ram_mb, free_disk_size_mb, total_disk_size_mb,
         kernel_version, firecracker_version, envd_version,
         cpu_architecture, cpu_family, cpu_model, cpu_model_name, cpu_flags,
-        max_vcpu, max_ram_mb, start_memory_mb
+        max_vcpu, max_ram_mb, start_memory_mb, parent_build_id
     )
     SELECT
         $4, e.id, e.team_id, 'in_progress', now(), $5,
@@ -32,13 +32,28 @@ WITH fork_env AS (
         b.cpu_architecture, b.cpu_family, b.cpu_model, b.cpu_model_name, b.cpu_flags,
         COALESCE(b.max_vcpu, NULLIF($12::bigint, 0)),
         COALESCE(b.max_ram_mb, NULLIF($13::bigint, 0)),
-        $14
+        $14,
+        -- The checkpoint reads the files this run of the sandbox was started
+        -- from. That build is recorded when it is another sandbox's save or
+        -- another fork's checkpoint: a sandbox that never saved has no other
+        -- row that says so. The sandbox's own saves, earlier and later, are
+        -- tied to the checkpoint by forks.sandbox_id. envs, not the view of
+        -- live records, so that a deleted sandbox's record is still found.
+        CASE
+            WHEN source_env.source = 'fork' THEN b.id
+            WHEN source_env.source = 'snapshot'
+             AND b.env_id IS DISTINCT FROM (
+                 SELECT s.env_id FROM public.snapshots s WHERE s.sandbox_id = $15
+             )
+            THEN b.id
+        END
     FROM fork_env e
-    LEFT JOIN public.env_builds b ON b.id = $15
+    LEFT JOIN public.env_builds b ON b.id = $16
+    LEFT JOIN public.envs source_env ON source_env.id = b.env_id
     RETURNING id, env_id, max_ram_mb
 ), fork AS (
     INSERT INTO public.forks (env_id, build_id, sandbox_id, origin_node_id)
-    SELECT env_id, id, $16, $5 FROM fork_build
+    SELECT env_id, id, $15, $5 FROM fork_build
     RETURNING env_id, build_id
 ), assignment AS (
     INSERT INTO public.env_build_assignments (env_id, build_id, tag)
@@ -50,7 +65,7 @@ SELECT b.id AS build_id, b.max_ram_mb
 FROM public.forks f
 JOIN public.env_builds b ON b.id = f.build_id AND b.env_id = f.env_id
 WHERE f.env_id = $1 AND f.build_id = $4
-  AND f.sandbox_id = $16 AND b.team_id = $2
+  AND f.sandbox_id = $15 AND b.team_id = $2
   AND b.status_group = 'in_progress'
 `
 
@@ -69,8 +84,8 @@ type CreateForkBuildParams struct {
 	MaxVcpu            int64
 	MaxRamMb           int64
 	StartMemoryMb      *int64
-	SourceBuildID      uuid.UUID
 	SandboxID          string
+	SourceBuildID      uuid.UUID
 }
 
 type CreateForkBuildRow struct {
@@ -96,8 +111,8 @@ func (q *Queries) CreateForkBuild(ctx context.Context, arg CreateForkBuildParams
 		arg.MaxVcpu,
 		arg.MaxRamMb,
 		arg.StartMemoryMb,
-		arg.SourceBuildID,
 		arg.SandboxID,
+		arg.SourceBuildID,
 	)
 	var i CreateForkBuildRow
 	err := row.Scan(&i.BuildID, &i.MaxRamMb)

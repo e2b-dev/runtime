@@ -1,6 +1,10 @@
 -- name: GetSnapshotsWithCursor :many
+-- The four queries in this file run on the read replica, which lacks a
+-- migration's column until it has replayed the migration. So they name each
+-- column they read, of snapshots and of env_builds, and never a whole row. A
+-- column that a migration adds must not be read here in the same release.
 SELECT COALESCE(ea.aliases, ARRAY[]::text[])::text[] AS aliases, COALESCE(ea.names, ARRAY[]::text[])::text[] AS names,
-    sqlc.embed(s),
+    s.sandbox_id, s.base_env_id, s.sandbox_started_at, s.metadata, s.config, s.expires_at,
     eb.id AS build_id,
     eb.vcpu AS build_vcpu,
     eb.max_vcpu AS build_max_vcpu,
@@ -53,7 +57,7 @@ LIMIT $1;
 -- (started_at ASC, sandbox_id DESC) which maps onto a backward scan of the
 -- idx_snapshots_team_time_id_live (team_id, sandbox_started_at DESC, sandbox_id) index.
 SELECT COALESCE(ea.aliases, ARRAY[]::text[])::text[] AS aliases, COALESCE(ea.names, ARRAY[]::text[])::text[] AS names,
-    sqlc.embed(s),
+    s.sandbox_id, s.base_env_id, s.sandbox_started_at, s.metadata, s.config, s.expires_at,
     eb.id AS build_id,
     eb.vcpu AS build_vcpu,
     eb.max_vcpu AS build_max_vcpu,
@@ -102,7 +106,7 @@ LIMIT $1;
 
 -- name: GetSnapshotsByTemplateWithCursor :many
 SELECT COALESCE(ea.aliases, ARRAY[]::text[])::text[] AS aliases, COALESCE(ea.names, ARRAY[]::text[])::text[] AS names,
-    sqlc.embed(s),
+    s.sandbox_id, s.base_env_id, s.sandbox_started_at, s.metadata, s.config, s.expires_at,
     eb.id AS build_id,
     eb.vcpu AS build_vcpu,
     eb.max_vcpu AS build_max_vcpu,
@@ -149,7 +153,7 @@ LIMIT $1;
 
 -- name: GetSnapshotsByTemplateWithCursorAsc :many
 SELECT COALESCE(ea.aliases, ARRAY[]::text[])::text[] AS aliases, COALESCE(ea.names, ARRAY[]::text[])::text[] AS names,
-    sqlc.embed(s),
+    s.sandbox_id, s.base_env_id, s.sandbox_started_at, s.metadata, s.config, s.expires_at,
     eb.id AS build_id,
     eb.vcpu AS build_vcpu,
     eb.max_vcpu AS build_max_vcpu,

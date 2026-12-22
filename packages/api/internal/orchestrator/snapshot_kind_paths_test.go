@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
@@ -245,4 +246,91 @@ func TestCreateForkCheckpoint_CapturesSourceConfig(t *testing.T) {
 	assert.Equal(t, parent.PausedTTL, got.PausedTTL)
 	assert.Equal(t, parent.VolumeMounts, got.VolumeMounts)
 	assert.Equal(t, parent.Iam, got.Iam)
+}
+
+// The build a sandbox was started from stays its source for the whole run: a
+// snapshot moves the sandbox onto a new build of its own, and the next save
+// still records the build of the other sandbox.
+func TestSaves_OfASandboxStartedFromAnotherSandboxRecordThatBuild(t *testing.T) {
+	t.Parallel()
+
+	f := newKindFixture(t, nil)
+	ctx := t.Context()
+	parent := testutils.UpsertTestSnapshot(t, ctx, f.db, "snapshot-"+uuid.NewString(), "sbx-"+uuid.NewString()[:8], f.sbx.TeamID, f.sbx.BaseTemplateID)
+	child := f.sbx
+	child.SandboxID = "sbx-" + uuid.NewString()[:8]
+	child.ExecutionID = uuid.NewString()
+	child.BuildID = parent.BuildID
+	require.NoError(t, f.o.sandboxStore.Add(ctx, child, nil))
+
+	for range 2 {
+		_, err := f.o.CreateSnapshotTemplate(ctx, child.TeamID, child.SandboxID, SnapshotTemplateOpts{Tag: id.DefaultTag})
+		require.NoError(t, err)
+	}
+
+	var parents []*uuid.UUID
+	require.NoError(t, f.db.SqlcClient.TestsRawSQLQuery(ctx,
+		`SELECT eb.parent_build_id
+		   FROM public.env_builds eb
+		   JOIN public.snapshots s ON s.env_id = eb.env_id
+		  WHERE s.sandbox_id = $1`,
+		func(rows pgx.Rows) error {
+			for rows.Next() {
+				var link *uuid.UUID
+				if err := rows.Scan(&link); err != nil {
+					return err
+				}
+				parents = append(parents, link)
+			}
+
+			return rows.Err()
+		},
+		child.SandboxID,
+	))
+	assert.Equal(t, []*uuid.UUID{&parent.BuildID, &parent.BuildID}, parents)
+}
+
+func parentBuildOf(t *testing.T, db *testutils.Database, buildID uuid.UUID) *uuid.UUID {
+	t.Helper()
+
+	var parent *uuid.UUID
+	require.NoError(t, db.SqlcClient.TestsRawSQLQuery(t.Context(),
+		"SELECT parent_build_id FROM public.env_builds WHERE id = $1",
+		func(rows pgx.Rows) error {
+			require.True(t, rows.Next())
+
+			return rows.Scan(&parent)
+		},
+		buildID,
+	))
+
+	return parent
+}
+
+// A fork's checkpoint is a build under the fork's own record. A child started
+// from it records it at each save of that run. A fork of that child, taken
+// before the child ever saved, records it on its own checkpoint.
+func TestSaves_OfAForkChildRecordTheForkCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	f := newKindFixture(t, nil)
+	ctx := t.Context()
+	first, err := f.o.CreateForkCheckpoint(ctx, f.sbx.TeamID, f.sbx.SandboxID)
+	require.NoError(t, err)
+	assert.Nil(t, parentBuildOf(t, f.db, first.BuildID), "the forked sandbox was started from a template's build")
+
+	child := f.sbx
+	child.SandboxID = "sbx-" + uuid.NewString()[:8]
+	child.ExecutionID = uuid.NewString()
+	child.BaseTemplateID = first.EnvID
+	child.BuildID = first.BuildID
+	require.NoError(t, f.o.sandboxStore.Add(ctx, child, nil))
+
+	second, err := f.o.CreateForkCheckpoint(ctx, child.TeamID, child.SandboxID)
+	require.NoError(t, err)
+	assert.Equal(t, &first.BuildID, parentBuildOf(t, f.db, second.BuildID), "a fork of a child that never saved")
+
+	saved, err := f.o.CreateSnapshotTemplate(ctx, child.TeamID, child.SandboxID, SnapshotTemplateOpts{Tag: id.DefaultTag})
+	require.NoError(t, err)
+	assert.Equal(t, &first.BuildID, parentBuildOf(t, f.db, saved.BuildID), "a save of the child")
 }

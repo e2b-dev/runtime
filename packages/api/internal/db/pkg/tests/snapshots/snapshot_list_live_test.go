@@ -25,7 +25,7 @@ type cursorRow interface {
 func sandboxIDs[Row cursorRow](rows []Row) []string {
 	ids := make([]string, 0, len(rows))
 	for _, row := range rows {
-		ids = append(ids, queries.GetSnapshotsWithCursorRow(row).Snapshot.SandboxID)
+		ids = append(ids, queries.GetSnapshotsWithCursorRow(row).SandboxID)
 	}
 
 	return ids
@@ -108,5 +108,37 @@ func TestSnapshotCursorQueries_NeverListDeletedEnvs(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, []string{live}, listed, "%s with metadata %v", name, metadata)
 		}
+	}
+}
+
+// The list runs on a read replica, which lacks a migration's column until it
+// has replayed the migration. So the four queries read only these columns of
+// snapshots, and not the newest column of env_builds: with the others gone,
+// they still answer.
+func TestSnapshotCursorQueries_ReadOnlyTheColumnsTheyNeed(t *testing.T) {
+	t.Parallel()
+	db := testutils.SetupDatabase(t)
+	teamID, templateID, live := listFixture(t, db)
+
+	require.NoError(t, db.SqlcClient.TestsRawSQL(t.Context(), `
+		DO $$
+		DECLARE col text;
+		BEGIN
+			FOR col IN
+				SELECT column_name FROM information_schema.columns
+				WHERE table_schema = 'public' AND table_name = 'snapshots'
+					AND column_name <> ALL (ARRAY[
+						'sandbox_id', 'base_env_id', 'sandbox_started_at', 'metadata', 'config', 'expires_at',
+						'env_id', 'team_id', 'env_deleted_at'])
+			LOOP
+				EXECUTE format('ALTER TABLE public.snapshots DROP COLUMN %I CASCADE', col);
+			END LOOP;
+		END $$`))
+	require.NoError(t, db.SqlcClient.TestsRawSQL(t.Context(), "ALTER TABLE public.env_builds DROP COLUMN parent_build_id"))
+
+	for name, list := range cursorQueries {
+		listed, err := list(t.Context(), db.SqlcClient.Queries, teamID, templateID, nil)
+		require.NoError(t, err, name)
+		assert.Equal(t, []string{live}, listed, name)
 	}
 }

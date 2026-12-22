@@ -201,7 +201,19 @@ CREATE TABLE public.env_builds (
     envd_unresponsive boolean,
     max_vcpu bigint,
     max_ram_mb bigint,
-    start_memory_mb bigint
+    start_memory_mb bigint,
+    -- The build its sandbox was started from, when that build is another
+    -- sandbox's save or a fork's checkpoint. Every build of that run carries
+    -- it, until the next resume, so a reader takes the links of all of a
+    -- sandbox's builds. On a fork's checkpoint: what the forked sandbox was
+    -- started from, under the same rule. The link does not record what ties
+    -- a checkpoint to the forked sandbox's own builds: the checkpoint reads
+    -- the earlier ones, and by default the later ones read it.
+    -- forks.sandbox_id names that sandbox.
+    -- Missing on a build written before the column existed or by an API
+    -- release without it, and on builds after a resume, which start from the
+    -- sandbox's own build.
+    parent_build_id uuid
 ) WITH (autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.01);
 
 ALTER TABLE public.env_builds ALTER COLUMN status SET STATISTICS 2000;

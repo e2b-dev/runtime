@@ -127,6 +127,7 @@ func TestForkBuildReplayKeepsOnePrivateAssignment(t *testing.T) {
 		row, err := q.CreateForkBuild(ctx, params)
 		require.NoError(t, err)
 		require.Equal(t, params.BuildID, row.BuildID)
+		require.Equal(t, new(int64(4096)), row.MaxRamMb)
 	}
 	requirePrivateForkRows(t, db, params.SandboxID, 1)
 
