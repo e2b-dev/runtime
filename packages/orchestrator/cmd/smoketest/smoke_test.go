@@ -63,10 +63,10 @@ const (
 // Firecracker version the fallback map serves, env overrides included. It requires root, Docker,
 // the envd binary, KVM, NBD, and hugepages.
 func TestSmokeAllFCVersions(t *testing.T) { //nolint:paralleltest // subtests share infra and must run sequentially
-	checkPrerequisites(t)
+	checkPrerequisites(t, skipWhenMissing)
 
 	dataDir := t.TempDir()
-	envdPath := findOrBuildEnvd(t)
+	envdPath := findOrBuildEnvd(t, skipWhenMissing)
 
 	setupLocalDirs(t, dataDir)
 	setupEnvVars(t, dataDir, envdPath)
@@ -89,7 +89,6 @@ func TestSmokeAllFCVersions(t *testing.T) { //nolint:paralleltest // subtests sh
 		t.Run("fc-"+fcMajor, func(t *testing.T) {
 			buildID := uuid.New().String()
 
-			// Phase 1: create build
 			t.Logf("creating build %s with FC %s", buildID, fcVersion)
 			force := true
 			buildCtx, cancelBuild := context.WithTimeout(ctx, smokeBuildTimeout)
@@ -115,74 +114,83 @@ func TestSmokeAllFCVersions(t *testing.T) { //nolint:paralleltest // subtests sh
 			require.NoError(t, err, "create build failed for FC %s", fcVersion)
 			t.Logf("build %s done", buildID)
 
-			// Phase 2: resume from the build
-			t.Logf("resuming build %s", buildID)
-			tmpl, releaseTmpl, err := infra.templateCache.GetTemplatePinned(ctx, buildID, false, false)
-			require.NoError(t, err, "load template for FC %s", fcVersion)
-			t.Cleanup(releaseTmpl)
-
-			meta, err := tmpl.Metadata()
-			require.NoError(t, err)
-
-			// A hugepage start stops counting toward the node's admission once
-			// its guest memory is reported reserved: the pool must show it by then.
-			var reported bool
-			var committedBytes uint64
-			memoryReserved := sandbox.WithGuestMemoryReserved(func() {
-				reported = true
-				if m, err := hostmetrics.NewHostMetrics().GetMemoryMetrics(ctx); err == nil {
-					committedBytes = (m.HugePagesUsed + m.HugePagesReserved) * m.HugePageSizeBytes
-				}
-			})
-
-			token := "smoke-test"
-			t0 := time.Now()
-			sbx, err := infra.factory.ResumeSandbox(
-				ctx,
-				tmpl,
-				sandbox.NewConfig(sandbox.Config{
-					BaseTemplateID: "smoke-" + fcMajor,
-					Vcpu:           2,
-					RamMB:          512,
-					HugePages:      true,
-					Envd: sandbox.EnvdMetadata{
-						Vars:        map[string]string{},
-						AccessToken: &token,
-						Version:     "1.0.0",
-					},
-					FirecrackerConfig: fc.Config{
-						KernelVersion:      meta.Template.KernelVersion,
-						FirecrackerVersion: meta.Template.FirecrackerVersion,
-					},
-				}),
-				sandboxtypes.RuntimeMetadata{
-					TemplateID:  "smoke-" + fcMajor,
-					TeamID:      "smoke",
-					SandboxID:   fmt.Sprintf("sbx-smoke-%s-%d", fcMajor, time.Now().UnixNano()),
-					ExecutionID: uuid.NewString(),
-				},
-				t0,
-				t0.Add(10*time.Minute),
-				nil,
-				memoryReserved,
-			)
-			require.NoError(t, err, "resume failed for FC %s", fcVersion)
-			t.Logf("resumed in %s", time.Since(t0))
-
-			// Only a Firecracker that passes its memory file has it mapped.
-			require.Equal(t, fc.FCSupportsMemfd(fcVersion), reported, "guest memory reported reserved")
-			if reported {
-				require.GreaterOrEqual(t, committedBytes, uint64(512<<20), "the hugepage pool shows the 512 MiB guest once its memory is reported reserved")
-			}
-
-			// Phase 3: freeze and thaw the live guest rootfs. (envd readiness
-			// is already guaranteed: ResumeSandbox runs WaitForEnvd before
-			// returning unless SkipEnvdWait is set.)
-			assertFsFreezeQuiescesRootfs(t, ctx, sbx, token)
-
-			sbx.Close(context.WithoutCancel(ctx))
+			resumeBuiltTemplate(t, ctx, infra, buildID, "smoke-"+fcMajor, fcVersion)
 		})
 	}
+}
+
+// resumeBuiltTemplate resumes a sandbox from the template a build just wrote,
+// checks that its guest memory is accounted for, and freezes and thaws the
+// live guest rootfs.
+func resumeBuiltTemplate(tb testing.TB, ctx context.Context, infra *testInfra, buildID, templateID, fcVersion string) {
+	tb.Helper()
+
+	tb.Logf("resuming build %s", buildID)
+	tmpl, releaseTmpl, err := infra.templateCache.GetTemplatePinned(ctx, buildID, false, false)
+	require.NoError(tb, err, "load template for FC %s", fcVersion)
+	tb.Cleanup(releaseTmpl)
+
+	meta, err := tmpl.Metadata()
+	require.NoError(tb, err)
+
+	// A hugepage start stops counting toward the node's admission once
+	// its guest memory is reported reserved: the pool must show it by then.
+	var reported bool
+	var committedBytes uint64
+	memoryReserved := sandbox.WithGuestMemoryReserved(func() {
+		reported = true
+		if m, err := hostmetrics.NewHostMetrics().GetMemoryMetrics(ctx); err == nil {
+			committedBytes = (m.HugePagesUsed + m.HugePagesReserved) * m.HugePageSizeBytes
+		}
+	})
+
+	token := "smoke-test"
+	t0 := time.Now()
+	sbx, err := infra.factory.ResumeSandbox(
+		ctx,
+		tmpl,
+		sandbox.NewConfig(sandbox.Config{
+			BaseTemplateID: templateID,
+			Vcpu:           2,
+			RamMB:          512,
+			HugePages:      true,
+			Envd: sandbox.EnvdMetadata{
+				Vars:        map[string]string{},
+				AccessToken: &token,
+				Version:     "1.0.0",
+			},
+			FirecrackerConfig: fc.Config{
+				KernelVersion:      meta.Template.KernelVersion,
+				FirecrackerVersion: meta.Template.FirecrackerVersion,
+			},
+		}),
+		sandboxtypes.RuntimeMetadata{
+			TemplateID:  templateID,
+			TeamID:      "smoke",
+			SandboxID:   fmt.Sprintf("sbx-%s-%d", templateID, time.Now().UnixNano()),
+			ExecutionID: uuid.NewString(),
+		},
+		t0,
+		t0.Add(10*time.Minute),
+		nil,
+		memoryReserved,
+	)
+	require.NoError(tb, err, "resume failed for FC %s", fcVersion)
+	// A failed assertion below must not leave the guest up: nothing else ends
+	// it, and the caller's next guest would run beside its hugepages.
+	defer sbx.Close(context.WithoutCancel(ctx))
+	tb.Logf("resumed in %s", time.Since(t0))
+
+	// Only a Firecracker that passes its memory file has it mapped.
+	require.Equal(tb, fc.FCSupportsMemfd(fcVersion), reported, "guest memory reported reserved")
+	if reported {
+		require.GreaterOrEqual(tb, committedBytes, uint64(512<<20), "the hugepage pool shows the 512 MiB guest once its memory is reported reserved")
+	}
+
+	// Freeze and thaw the live guest rootfs. (envd readiness is already
+	// guaranteed: ResumeSandbox runs WaitForEnvd before returning unless
+	// SkipEnvdWait is set.)
+	assertFsFreezeQuiescesRootfs(tb, ctx, sbx, token)
 }
 
 // testInfra holds the shared infrastructure used across all FC version sub-tests.
@@ -288,79 +296,100 @@ func newTestInfra(t *testing.T, ctx context.Context) *testInfra {
 
 // --- prerequisites ----------------------------------------------------------
 
-func checkPrerequisites(t *testing.T) {
-	t.Helper()
+// onMissing says what a test does about a prerequisite its host lacks.
+type onMissing int
+
+const (
+	// skipWhenMissing is for a test that runs wherever it can.
+	skipWhenMissing onMissing = iota
+	// failWhenMissing is for a test whose skip would be read as a pass.
+	failWhenMissing
+)
+
+// missingf ends the test over a missing prerequisite, the way the mode says.
+func (m onMissing) missingf(tb testing.TB, format string, args ...any) {
+	tb.Helper()
+
+	if m == failWhenMissing {
+		require.Failf(tb, "missing prerequisite", format, args...)
+	}
+
+	tb.Skipf(format, args...)
+}
+
+func checkPrerequisites(tb testing.TB, mode onMissing) {
+	tb.Helper()
 
 	if os.Geteuid() != 0 {
-		t.Skip("requires root")
+		mode.missingf(tb, "requires root")
 	}
 
 	if _, err := os.Stat("/dev/kvm"); err != nil {
-		t.Skip("/dev/kvm not available")
+		mode.missingf(tb, "/dev/kvm not available")
 	}
 
 	// Without forwarding the guest has no route out, and every build fails late
 	// in apt's DNS lookups instead of here.
 	forward, err := os.ReadFile("/proc/sys/net/ipv4/ip_forward")
-	require.NoError(t, err)
-	require.Equal(t, "1", strings.TrimSpace(string(forward)), "net.ipv4.ip_forward must be 1 for sandbox NAT")
+	require.NoError(tb, err)
+	require.Equal(tb, "1", strings.TrimSpace(string(forward)), "net.ipv4.ip_forward must be 1 for sandbox NAT")
 
 	// Firecracker host assets, shipped with the orchestrator host image.
 	builderConfig, err := cfg.ParseBuilder()
-	require.NoError(t, err)
+	require.NoError(tb, err)
 
 	busybox := filepath.Join(builderConfig.HostBusyboxDir, builderConfig.BusyboxVersion, runtime.GOARCH, "busybox")
 	if _, err := os.Stat(busybox); err != nil {
-		t.Skipf("busybox binary %q not available; set HOST_BUSYBOX_DIR/BUSYBOX_VERSION", busybox)
+		mode.missingf(tb, "busybox binary %q not available; set HOST_BUSYBOX_DIR/BUSYBOX_VERSION", busybox)
 	}
 }
 
 // --- envd -------------------------------------------------------------------
 
-func findOrBuildEnvd(t *testing.T) string {
-	t.Helper()
+func findOrBuildEnvd(tb testing.TB, mode onMissing) string {
+	tb.Helper()
 
 	if p := os.Getenv("HOST_ENVD_PATH"); p != "" {
 		if _, err := os.Stat(p); err == nil {
-			t.Logf("using envd from HOST_ENVD_PATH: %s", p)
+			tb.Logf("using envd from HOST_ENVD_PATH: %s", p)
 
 			return p
 		}
 	}
 
-	envdDir := locateEnvdSource(t)
+	envdDir := locateEnvdSource(tb)
 	if envdDir == "" {
-		t.Skip("cannot locate envd source directory")
+		mode.missingf(tb, "cannot locate envd source directory")
 	}
 
 	binPath := filepath.Join(envdDir, "bin", "envd")
 	if _, err := os.Stat(binPath); err == nil {
-		t.Logf("using existing envd binary: %s", binPath)
+		tb.Logf("using existing envd binary: %s", binPath)
 
 		return binPath
 	}
 
-	t.Logf("building envd from %s", envdDir)
-	require.NoError(t, os.MkdirAll(filepath.Join(envdDir, "bin"), 0o755))
+	tb.Logf("building envd from %s", envdDir)
+	require.NoError(tb, os.MkdirAll(filepath.Join(envdDir, "bin"), 0o755))
 
-	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", binPath, ".") //nolint:gosec // trusted input
+	cmd := exec.CommandContext(tb.Context(), "go", "build", "-o", binPath, ".") //nolint:gosec // trusted input
 	cmd.Dir = envdDir
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+runtime.GOARCH)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Skipf("failed to build envd: %v\n%s", err, out)
+		mode.missingf(tb, "failed to build envd: %v\n%s", err, out)
 	}
 
-	t.Logf("built envd: %s", binPath)
+	tb.Logf("built envd: %s", binPath)
 
 	return binPath
 }
 
-func locateEnvdSource(t *testing.T) string {
-	t.Helper()
+func locateEnvdSource(tb testing.TB) string {
+	tb.Helper()
 
 	wd, err := os.Getwd()
-	require.NoError(t, err)
+	require.NoError(tb, err)
 
 	// The monorepo keeps envd at go/oss/envd, the public layout at
 	// packages/envd.
@@ -523,18 +552,18 @@ const (
 // observed exactly as a caller would experience one. That envd serves them at all
 // while its own root filesystem is frozen is the other half of the claim: it is
 // what lets envd answer the thaw on the pause-failure rollback path.
-func assertFsFreezeQuiescesRootfs(t *testing.T, ctx context.Context, sbx *sandbox.Sandbox, accessToken string) {
-	t.Helper()
+func assertFsFreezeQuiescesRootfs(tb testing.TB, ctx context.Context, sbx *sandbox.Sandbox, accessToken string) {
+	tb.Helper()
 
-	assertFsFreezeQuiescesRootfsAt(t, ctx, fmt.Sprintf("http://%s:%d", sbx.Slot.HostIPString(), consts.DefaultEnvdServerPort), accessToken)
+	assertFsFreezeQuiescesRootfsAt(tb, ctx, fmt.Sprintf("http://%s:%d", sbx.Slot.HostIPString(), consts.DefaultEnvdServerPort), accessToken)
 }
 
 // assertFsFreezeQuiescesRootfsAt is the body of assertFsFreezeQuiescesRootfs
 // against an arbitrary envd address, so the probe's own control flow — detecting
 // a write that never returns, and releasing it on every exit path — is testable
 // without a guest. See fsfreeze_probe_test.go.
-func assertFsFreezeQuiescesRootfsAt(t *testing.T, ctx context.Context, envdURL, accessToken string) {
-	t.Helper()
+func assertFsFreezeQuiescesRootfsAt(tb testing.TB, ctx context.Context, envdURL, accessToken string) {
+	tb.Helper()
 
 	// Outlasts the blocked write so the client does not give up before the thaw
 	// releases it, which would look like a completion.
@@ -552,12 +581,12 @@ func assertFsFreezeQuiescesRootfsAt(t *testing.T, ctx context.Context, envdURL, 
 	status, err := retryTransportErrors(ctx, envdRequestTimeout, func() (int, error) {
 		return writeGuestFile(ctx, client, envdURL, accessToken, readable, "before freeze")
 	})
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, status, "a rootfs write should succeed before the freeze")
+	require.NoError(tb, err)
+	require.Equal(tb, http.StatusOK, status, "a rootfs write should succeed before the freeze")
 
 	status, err = postEnvd(ctx, client, envdURL, accessToken, "/fsfreeze")
-	require.NoError(t, err)
-	require.Equal(t, http.StatusNoContent, status, "freezing the guest rootfs should succeed")
+	require.NoError(tb, err)
+	require.Equal(tb, http.StatusNoContent, status, "freezing the guest rootfs should succeed")
 
 	// A write to a frozen filesystem blocks in the kernel and cannot be
 	// interrupted, so it is left running and collected after the thaw. Closing
@@ -570,7 +599,7 @@ func assertFsFreezeQuiescesRootfsAt(t *testing.T, ctx context.Context, envdURL, 
 
 		blockedStatus, blockedErr := writeGuestFile(ctx, client, envdURL, accessToken, rootfsProbeDir+"/smoke-while-frozen", "released by thaw")
 		if blockedErr != nil {
-			t.Logf("write released by the thaw failed: %v", blockedErr)
+			tb.Logf("write released by the thaw failed: %v", blockedErr)
 		}
 
 		blocked <- blockedStatus
@@ -590,19 +619,19 @@ func assertFsFreezeQuiescesRootfsAt(t *testing.T, ctx context.Context, envdURL, 
 			defer cancel()
 
 			_, err := postEnvd(cleanupCtx, client, envdURL, accessToken, "/fsthaw")
-			assert.NoError(t, err, "thawing the guest rootfs during cleanup") //nolint:testifylint // keep waiting for the blocked write below even if the thaw failed
+			assert.NoError(tb, err, "thawing the guest rootfs during cleanup") //nolint:testifylint // keep waiting for the blocked write below even if the thaw failed
 		}
 
 		select {
 		case <-blocked:
 		case <-time.After(thawedWriteTimeout):
-			assert.Fail(t, "the write blocked by the freeze never completed after the thaw")
+			assert.Fail(tb, "the write blocked by the freeze never completed after the thaw")
 		}
 	}()
 
 	select {
 	case blockedStatus := <-blocked:
-		require.Failf(t, "a write to the frozen rootfs completed; the freeze did not take", "HTTP %d", blockedStatus)
+		require.Failf(tb, "a write to the frozen rootfs completed; the freeze did not take", "HTTP %d", blockedStatus)
 	case <-time.After(frozenWriteWindow):
 	}
 
@@ -618,20 +647,20 @@ func assertFsFreezeQuiescesRootfsAt(t *testing.T, ctx context.Context, envdURL, 
 	status, err = retryTransportErrors(ctx, envdRequestTimeout, func() (int, error) {
 		return readGuestFile(ctx, client, envdURL, accessToken, readable)
 	})
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, status, "reads should still work while the rootfs is frozen")
+	require.NoError(tb, err)
+	require.Equal(tb, http.StatusOK, status, "reads should still work while the rootfs is frozen")
 
 	status, err = postEnvd(ctx, client, envdURL, accessToken, "/fsthaw")
-	require.NoError(t, err)
-	require.Equal(t, http.StatusNoContent, status, "thawing the guest rootfs should succeed")
+	require.NoError(tb, err)
+	require.Equal(tb, http.StatusNoContent, status, "thawing the guest rootfs should succeed")
 
 	thawed = true
 
 	select {
 	case blockedStatus := <-blocked:
-		require.Equal(t, http.StatusOK, blockedStatus, "the write blocked by the freeze should succeed once thawed")
+		require.Equal(tb, http.StatusOK, blockedStatus, "the write blocked by the freeze should succeed once thawed")
 	case <-time.After(thawedWriteTimeout):
-		require.Fail(t, "the write blocked by the freeze did not complete after the thaw")
+		require.Fail(tb, "the write blocked by the freeze did not complete after the thaw")
 	}
 }
 
