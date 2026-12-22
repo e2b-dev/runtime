@@ -107,6 +107,11 @@ type Orchestrator struct {
 	snapshotUpsertSem *utils.AdjustableSemaphore
 	redisStorage      *redisbackend.Storage
 
+	// sandboxDataDeletionClusters is cfg.Config.SandboxDataDeletionClusters:
+	// a sandbox on one of them is refused a save into a deleted record or
+	// project.
+	sandboxDataDeletionClusters []uuid.UUID
+
 	// background runs the evictor and the node sync, and the evictions the
 	// sync starts. They use Redis, so Drain stops them and waits before
 	// shutdown closes it.
@@ -251,6 +256,8 @@ func New(
 		createdCounter: createdCounter,
 
 		snapshotUpsertSem: snapshotUpsertSem,
+
+		sandboxDataDeletionClusters: config.SandboxDataDeletionClusters,
 
 		// Without the node discovery loop, the local clusters registry is the
 		// only source of orchestrator nodes.

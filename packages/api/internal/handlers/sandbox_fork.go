@@ -144,6 +144,10 @@ func (a *APIStore) PostSandboxesSandboxIDFork(c *gin.Context, sandboxID api.Sand
 				checkpoint.Build.TeamID == nil || *checkpoint.Build.TeamID != teamID {
 				return &apierrors.APIError{Code: http.StatusInternalServerError, ClientMsg: "Invalid fork checkpoint"}
 			}
+		// The sandbox was ended and nothing was written. Before the not-found
+		// case, whose snapshot lookup may still answer that it is paused.
+		case errors.Is(err, orchestrator.ErrSandboxDeleted):
+			return &apierrors.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxDeletedMsg(sandboxID), Retryable: apierrors.NoRetry}
 		case errors.Is(err, sandbox.ErrNotFound):
 			return forkHandleNotRunningSandbox(ctx, a, sandboxID, teamID)
 		case errors.As(err, &transErr):

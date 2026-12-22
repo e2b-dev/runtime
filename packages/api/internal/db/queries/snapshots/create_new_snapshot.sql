@@ -1,12 +1,36 @@
 -- name: UpsertSnapshot :one
-WITH new_template AS (
+-- With refuse_deleted, a save whose record is deleted, or whose project is
+-- deleted when the sandbox has no snapshots row yet, inserts no record, build
+-- or assignment and returns no row.
+WITH live_project AS (
+    -- The project's row, for a first save only: a later save reads and locks
+    -- nothing here. FOR KEY SHARE is the lock the foreign key of the record
+    -- takes when it is inserted. A project deletion holds the row FOR UPDATE,
+    -- so this read waits for it and then tests the deleted_at it committed.
+    SELECT t.id
+    FROM "public"."teams" t
+    WHERE t.id = @team_id
+      AND t.deleted_at IS NULL
+      AND NOT EXISTS (
+          SELECT id
+          FROM "public"."snapshots" s
+          WHERE s.sandbox_id = @sandbox_id
+      )
+    FOR KEY SHARE
+),
+
+new_template AS (
     INSERT INTO "public"."envs" (id, public, created_by, team_id, updated_at, source, cluster_id)
     SELECT @template_id, FALSE, NULL, @team_id, now(), 'snapshot', @cluster_id
-    WHERE NOT EXISTS (
-        SELECT id
-        FROM "public"."snapshots" s
-        WHERE s.sandbox_id = @sandbox_id
-    ) RETURNING id
+    WHERE CASE
+        WHEN @refuse_deleted::boolean THEN EXISTS (SELECT 1 FROM live_project)
+        ELSE NOT EXISTS (
+            SELECT id
+            FROM "public"."snapshots" s
+            WHERE s.sandbox_id = @sandbox_id
+        )
+    END
+    RETURNING id
 ),
 
 -- Create a new snapshot or update an existing one
@@ -25,7 +49,7 @@ snapshot as (
        config,
        created_at
     )
-    VALUES (
+    SELECT
             @sandbox_id,
             @base_template_id,
             @team_id,
@@ -39,7 +63,9 @@ snapshot as (
             @auto_pause,
             @config,
             now()
-   )
+    -- A refused first save has neither a new record nor a row of its own.
+    WHERE EXISTS (SELECT 1 FROM new_template)
+       OR EXISTS (SELECT 1 FROM "public"."snapshots" s WHERE s.sandbox_id = @sandbox_id)
     ON CONFLICT (sandbox_id) DO UPDATE SET
         -- Keep the last ready build's settings until FinishSnapshotBuild
         -- publishes the new capture. The first insert has no ready build yet.
@@ -52,7 +78,7 @@ snapshot as (
             snapshots.env_deleted_at,
             (SELECT e.deleted_at FROM "public"."envs" e WHERE e.id = snapshots.env_id)
         )
-    RETURNING env_id as template_id
+    RETURNING env_id as template_id, env_deleted_at
 ),
 
 -- Look up source build once so CPU compatibility and limits stay pinned to the
@@ -145,17 +171,17 @@ new_build as (
         END
     FROM snapshot
     LEFT JOIN source_build ON TRUE
+    -- The delete time is the one the update above just wrote back, so it
+    -- includes a delete that committed while this statement waited for the row.
+    WHERE NOT @refuse_deleted::boolean OR snapshot.env_deleted_at IS NULL
     RETURNING id as build_id, max_ram_mb
 ),
 
 -- Create the build assignment edge (explicit, not relying on trigger)
 build_assignment as (
     INSERT INTO "public"."env_build_assignments" (env_id, build_id, tag)
-    VALUES (
-        (SELECT template_id FROM snapshot),
-        (SELECT build_id FROM new_build),
-        'default'
-    )
+    SELECT snapshot.template_id, new_build.build_id, 'default'
+    FROM snapshot, new_build
     RETURNING build_id, env_id as template_id
 )
 

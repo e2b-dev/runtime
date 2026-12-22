@@ -197,6 +197,21 @@ func TestPause_WrappedRetryableRefusalMapsTo503(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
 }
 
+// A pause refused because the sandbox or its project is deleted is a final
+// 404 with its own message: not the 409 that released SDKs read as already
+// paused. The store here has no snapshot cache, so an answer that read it, as
+// the not-found case does, would panic.
+func TestPause_DeletedMapsTo404(t *testing.T) {
+	t.Parallel()
+
+	recorder := postPause(t, orchestrator.ErrSandboxDeleted)
+
+	require.Equal(t, http.StatusNotFound, recorder.Code)
+	var apiErr api.Error
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &apiErr))
+	assert.Contains(t, apiErr.Message, "or its project was deleted")
+}
+
 // Every other failure keeps today's generic 500.
 func TestPause_GenericFailureStays500(t *testing.T) {
 	t.Parallel()

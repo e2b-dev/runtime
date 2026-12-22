@@ -14,14 +14,35 @@ import (
 )
 
 const upsertSnapshot = `-- name: UpsertSnapshot :one
-WITH new_template AS (
+WITH live_project AS (
+    -- The project's row, for a first save only: a later save reads and locks
+    -- nothing here. FOR KEY SHARE is the lock the foreign key of the record
+    -- takes when it is inserted. A project deletion holds the row FOR UPDATE,
+    -- so this read waits for it and then tests the deleted_at it committed.
+    SELECT t.id
+    FROM "public"."teams" t
+    WHERE t.id = $1
+      AND t.deleted_at IS NULL
+      AND NOT EXISTS (
+          SELECT id
+          FROM "public"."snapshots" s
+          WHERE s.sandbox_id = $2
+      )
+    FOR KEY SHARE
+),
+
+new_template AS (
     INSERT INTO "public"."envs" (id, public, created_by, team_id, updated_at, source, cluster_id)
-    SELECT $1, FALSE, NULL, $2, now(), 'snapshot', $3
-    WHERE NOT EXISTS (
-        SELECT id
-        FROM "public"."snapshots" s
-        WHERE s.sandbox_id = $4
-    ) RETURNING id
+    SELECT $3, FALSE, NULL, $1, now(), 'snapshot', $4
+    WHERE CASE
+        WHEN $5::boolean THEN EXISTS (SELECT 1 FROM live_project)
+        ELSE NOT EXISTS (
+            SELECT id
+            FROM "public"."snapshots" s
+            WHERE s.sandbox_id = $2
+        )
+    END
+    RETURNING id
 ),
 
 snapshot as (
@@ -39,21 +60,23 @@ snapshot as (
        config,
        created_at
     )
-    VALUES (
-            $4,
-            $5,
+    SELECT
             $2,
+            $6,
+            $1,
             -- If snapshot already exists, new_template id will be null, env_id can't be null, so use placeholder ''
             COALESCE((SELECT id FROM new_template), ''),
-            $6,
             $7,
             $8,
             $9,
             $10,
             $11,
             $12,
+            $13,
             now()
-   )
+    -- A refused first save has neither a new record nor a row of its own.
+    WHERE EXISTS (SELECT 1 FROM new_template)
+       OR EXISTS (SELECT 1 FROM "public"."snapshots" s WHERE s.sandbox_id = $2)
     ON CONFLICT (sandbox_id) DO UPDATE SET
         -- Keep the last ready build's settings until FinishSnapshotBuild
         -- publishes the new capture. The first insert has no ready build yet.
@@ -66,7 +89,7 @@ snapshot as (
             snapshots.env_deleted_at,
             (SELECT e.deleted_at FROM "public"."envs" e WHERE e.id = snapshots.env_id)
         )
-    RETURNING env_id as template_id
+    RETURNING env_id as template_id, env_deleted_at
 ),
 
 source_build as (
@@ -84,7 +107,7 @@ source_build as (
         eb.max_vcpu,
         eb.max_ram_mb
     FROM "public"."env_builds" eb
-    WHERE eb.id = $13
+    WHERE eb.id = $14
 ),
 
 new_build as (
@@ -114,16 +137,16 @@ new_build as (
     )
     SELECT
         snapshot.template_id,
-        $2,
-        $14,
+        $1,
         $15,
         $16,
         $17,
         $18,
         $19,
         $20,
-        $10,
         $21,
+        $11,
+        $22,
         now(),
         source_build.cpu_architecture,
         source_build.cpu_family,
@@ -142,8 +165,8 @@ new_build as (
               ORDER BY eb.created_at DESC
               LIMIT 1)
         ),
-        $22,
         $23,
+        $24,
         -- The source build is the one this run of the sandbox started from,
         -- also after a snapshot has moved the sandbox onto its own new
         -- build. It is recorded only when it is another sandbox's save or a
@@ -156,16 +179,16 @@ new_build as (
         END
     FROM snapshot
     LEFT JOIN source_build ON TRUE
+    -- The delete time is the one the update above just wrote back, so it
+    -- includes a delete that committed while this statement waited for the row.
+    WHERE NOT $5::boolean OR snapshot.env_deleted_at IS NULL
     RETURNING id as build_id, max_ram_mb
 ),
 
 build_assignment as (
     INSERT INTO "public"."env_build_assignments" (env_id, build_id, tag)
-    VALUES (
-        (SELECT template_id FROM snapshot),
-        (SELECT build_id FROM new_build),
-        'default'
-    )
+    SELECT snapshot.template_id, new_build.build_id, 'default'
+    FROM snapshot, new_build
     RETURNING build_id, env_id as template_id
 )
 
@@ -174,10 +197,11 @@ FROM build_assignment, new_build
 `
 
 type UpsertSnapshotParams struct {
-	TemplateID          string
 	TeamID              uuid.UUID
-	ClusterID           *uuid.UUID
 	SandboxID           string
+	TemplateID          string
+	ClusterID           *uuid.UUID
+	RefuseDeleted       bool
 	BaseTemplateID      string
 	Metadata            types.JSONBStringMap
 	StartedAt           pgtype.Timestamptz
@@ -205,6 +229,9 @@ type UpsertSnapshotRow struct {
 	MaxRamMb   *int64
 }
 
+// With refuse_deleted, a save whose record is deleted, or whose project is
+// deleted when the sandbox has no snapshots row yet, inserts no record, build
+// or assignment and returns no row.
 // Create a new snapshot or update an existing one
 // Look up source build once so CPU compatibility and limits stay pinned to the
 // original build instead of the node the pause ran on. LEFT JOIN keeps the
@@ -214,10 +241,11 @@ type UpsertSnapshotRow struct {
 // pause that records no start_memory_mb for one can be reported.
 func (q *Queries) UpsertSnapshot(ctx context.Context, arg UpsertSnapshotParams) (UpsertSnapshotRow, error) {
 	row := q.db.QueryRow(ctx, upsertSnapshot,
-		arg.TemplateID,
 		arg.TeamID,
-		arg.ClusterID,
 		arg.SandboxID,
+		arg.TemplateID,
+		arg.ClusterID,
+		arg.RefuseDeleted,
 		arg.BaseTemplateID,
 		arg.Metadata,
 		arg.StartedAt,

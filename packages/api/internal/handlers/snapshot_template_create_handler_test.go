@@ -117,6 +117,21 @@ func TestSnapshotTemplate_MalformedBodyIs400WithoutRetry(t *testing.T) {
 	assert.Empty(t, backend.created)
 }
 
+// A snapshot refused because the sandbox or its project is deleted is a final
+// 404 with its own message, not the one of a sandbox that was never there.
+func TestSnapshotTemplate_DeletedIs404WithoutRetry(t *testing.T) {
+	t.Parallel()
+
+	backend := &snapshotBackendStub{createErr: orchestrator.ErrSandboxDeleted}
+	recorder := postSnapshot(t, backend, true, `{}`, nil)
+
+	require.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
+	assert.Equal(t, "false", recorder.Header().Get(apierrors.ShouldRetryHeader))
+	var apiErr api.Error
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &apiErr))
+	assert.Contains(t, apiErr.Message, "or its project was deleted")
+}
+
 // A tag in the snapshot name follows the rules of every other tag: a UUID would
 // read as a build ID wherever the snapshot is referenced.
 func TestSnapshotTemplate_UUIDTagIs400BeforeTransition(t *testing.T) {

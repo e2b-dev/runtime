@@ -10,6 +10,11 @@ func SandboxNotFoundMsg(sandboxID string) string {
 	return fmt.Sprintf("Sandbox %q doesn't exist or you don't have access to it", sandboxID)
 }
 
+// SandboxDeletedMsg answers a pause, snapshot or fork that was refused.
+func SandboxDeletedMsg(sandboxID string) string {
+	return fmt.Sprintf("Sandbox %q or its project was deleted, so the sandbox was ended and nothing was saved", sandboxID)
+}
+
 func SandboxLifecycleHeldMsg(sandboxID string) string {
 	return fmt.Sprintf("Sandbox %q is busy with another operation, please retry later", sandboxID)
 }

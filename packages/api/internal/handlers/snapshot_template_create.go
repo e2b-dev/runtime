@@ -216,6 +216,11 @@ func (a *APIStore) createSnapshotTemplate(c *gin.Context, sandboxID api.SandboxI
 		a.templateCache.InvalidateAlias(context.WithoutCancel(ctx), opts.Namespace, *opts.Alias)
 	}
 	if err != nil {
+		// The sandbox was ended and nothing was saved.
+		if errors.Is(err, orchestrator.ErrSandboxDeleted) {
+			return &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxDeletedMsg(sandboxID), Retryable: apierrors.NoRetry}
+		}
+
 		if errors.Is(err, sandbox.ErrNotFound) {
 			logger.L().Debug(ctx, "Sandbox not found for snapshot", logger.WithSandboxID(sandboxID))
 

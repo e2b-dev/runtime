@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,6 +13,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 )
 
 // ForkCheckpoint pins the private environment and ready build shared by
@@ -58,7 +60,7 @@ func (o *Orchestrator) beginForkBuild(ctx context.Context, cp checkpointSession)
 	}
 
 	memory := snapshotStartMemoryMB(sbx)
-	row, err := o.sqlcDB.CreateForkBuild(ctx, queries.CreateForkBuildParams{
+	params := queries.CreateForkBuildParams{
 		ForkEnvID:          key.ForkEnvID,
 		BuildID:            key.BuildID,
 		SandboxID:          key.SandboxID,
@@ -75,7 +77,19 @@ func (o *Orchestrator) beginForkBuild(ctx context.Context, cp checkpointSession)
 		KernelVersion:      sbx.KernelVersion,
 		FirecrackerVersion: sbx.FirecrackerVersion,
 		EnvdVersion:        &sbx.EnvdVersion,
-	})
+		RefuseDeleted:      slices.Contains(o.sandboxDataDeletionClusters, sbx.ClusterID),
+	}
+	row, err := o.sqlcDB.CreateForkBuild(ctx, params)
+	// No row is a refusal, or a repeat of the statement that overlapped its
+	// first attempt. That attempt has committed by then, so a second run
+	// returns its fork, and only a refusal returns no row twice. The second
+	// run decides nothing else: a fork that was not refused fails on the
+	// first run's answer.
+	if params.RefuseDeleted && dberrors.IsNotFoundError(err) {
+		if _, secondErr := o.sqlcDB.CreateForkBuild(ctx, params); dberrors.IsNotFoundError(secondErr) {
+			return queries.GetForkBuildParams{}, ErrSandboxDeleted
+		}
+	}
 	if err != nil {
 		return queries.GetForkBuildParams{}, fmt.Errorf("create fork build: %w", err)
 	}

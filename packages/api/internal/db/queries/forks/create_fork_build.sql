@@ -1,9 +1,38 @@
 -- name: CreateForkBuild :one
 -- The caller supplies both IDs so a retry after a lost commit reply
 -- can recover the same fork without appending a second assignment.
-WITH fork_env AS (
+-- With refuse_deleted, a fork whose project is deleted, or whose sandbox's
+-- record is deleted, inserts nothing and returns no row. With or without it,
+-- so does a repeat that started before an earlier attempt committed: it
+-- inserts nothing and cannot see that attempt's rows. So no row is a refusal
+-- only when a second run returns none either.
+WITH live_project AS (
+    -- FOR KEY SHARE is the lock the foreign key of the record takes when it
+    -- is inserted. A project deletion holds the row FOR UPDATE, so this read
+    -- waits for it and then tests the deleted_at it committed.
+    SELECT t.id
+    FROM public.teams t
+    WHERE t.id = @team_id
+      AND t.deleted_at IS NULL
+    FOR KEY SHARE
+), fork_env AS (
     INSERT INTO public.envs (id, team_id, cluster_id, public, source, updated_at)
-    VALUES (@fork_env_id, @team_id, @cluster_id, FALSE, 'fork', now())
+    SELECT @fork_env_id, @team_id, @cluster_id, FALSE, 'fork', now()
+    WHERE CASE
+        WHEN @refuse_deleted::boolean THEN
+            EXISTS (SELECT 1 FROM live_project)
+            -- A sandbox that never saved has no row and passes. The record's
+            -- own delete time is tested too: a row the backfill has not
+            -- reached does not carry it.
+            AND NOT EXISTS (
+                SELECT 1
+                FROM public.snapshots s
+                JOIN public.envs e ON e.id = s.env_id
+                WHERE s.sandbox_id = @sandbox_id
+                  AND (s.env_deleted_at IS NOT NULL OR e.deleted_at IS NOT NULL)
+            )
+        ELSE TRUE
+    END
     ON CONFLICT (id) DO NOTHING
     RETURNING id, team_id
 ), fork_build AS (

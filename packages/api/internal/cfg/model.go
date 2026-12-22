@@ -11,6 +11,7 @@ import (
 
 	"github.com/caarlos0/env/v11"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 
 	sharedauth "github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
@@ -203,6 +204,12 @@ type Config struct {
 	// creates it. Templates that already exist keep their stored visibility.
 	// Self-hosted deployments whose teams start each other's templates set it true.
 	TemplatesDefaultPublic bool `env:"TEMPLATES_DEFAULT_PUBLIC"`
+
+	// SandboxDataDeletionClusters lists the clusters on which a pause, snapshot
+	// or fork of a sandbox is refused, and the sandbox ended, once its record
+	// or its project is deleted. The all-zero ID is this API's own cluster.
+	// Empty enrols no cluster.
+	SandboxDataDeletionClusters []uuid.UUID `env:"SANDBOX_DATA_DELETION_CLUSTERS"`
 
 	// OutboxMaxWorkers limits concurrent jobs on the default queue per replica.
 	OutboxMaxWorkers int `env:"OUTBOX_MAX_WORKERS" envDefault:"10"`

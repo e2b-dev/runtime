@@ -31,6 +31,7 @@ type (
 	PauseRefusedCheckpointInProgressError = sandboxtypes.PauseRefusedCheckpointInProgressError
 	PauseUnsupportedError                 = sandboxtypes.PauseUnsupportedError
 	RestoredTransitionError               = sandboxtypes.RestoredTransitionError
+	TransitionFailedError                 = sandboxtypes.TransitionFailedError
 	RestoreOpts                           = sandboxtypes.RestoreOpts
 	PauseRefusedEnvdUnresponsiveError     = sandboxtypes.PauseRefusedEnvdUnresponsiveError
 	PauseRefusedGuestPoweredOffError      = sandboxtypes.PauseRefusedGuestPoweredOffError
@@ -60,6 +61,7 @@ const (
 	KillReasonTeamDeleted         = sandboxtypes.KillReasonTeamDeleted
 	KillReasonGuestPowerOff       = sandboxtypes.KillReasonGuestPowerOff
 	KillReasonEndedOnNode         = sandboxtypes.KillReasonEndedOnNode
+	KillReasonSaveIntoDeleted     = sandboxtypes.KillReasonSaveIntoDeleted
 )
 
 // Errors and pre-defined state actions / transition tables.

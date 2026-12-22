@@ -153,6 +153,13 @@ func (a *APIStore) pauseSandbox(ctx context.Context, teamID uuid.UUID, sandboxID
 		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonStateChanged, filesystemOnly)
 
 		return &api.APIError{Err: err, Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox '%s' was resumed while it was being paused, please retry", sandboxID)}
+	// The sandbox was ended, not paused. Not 409, which released SDKs read as
+	// already paused, and not through the snapshot cache, which may still hold
+	// the deleted record.
+	case errors.Is(err, orchestrator.ErrSandboxDeleted):
+		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonNotFound, filesystemOnly)
+
+		return &api.APIError{Err: err, Code: http.StatusNotFound, ClientMsg: utils.SandboxDeletedMsg(sandboxID)}
 	case errors.Is(err, orchestrator.ErrSandboxNotFound):
 		apiErr := pauseHandleNotRunningSandbox(ctx, a.snapshotCache, sandboxID, teamID)
 		switch apiErr.Code {

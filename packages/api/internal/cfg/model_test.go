@@ -6,6 +6,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -177,6 +178,19 @@ func TestParse(t *testing.T) {
 		config, err := Parse()
 		require.NoError(t, err)
 		assert.Equal(t, TLSConfig{}, config.TLS)
+	})
+
+	t.Run("sandbox data deletion clusters are a list of IDs and empty when unset", func(t *testing.T) {
+		config, err := Parse()
+		require.NoError(t, err)
+		assert.Empty(t, config.SandboxDataDeletionClusters)
+
+		cluster := uuid.New()
+		t.Setenv("SANDBOX_DATA_DELETION_CLUSTERS", uuid.Nil.String()+","+cluster.String())
+
+		config, err = Parse()
+		require.NoError(t, err)
+		assert.Equal(t, []uuid.UUID{uuid.Nil, cluster}, config.SandboxDataDeletionClusters)
 	})
 }
 

@@ -16,6 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
+	snapshotcache "github.com/e2b-dev/infra/packages/api/internal/cache/snapshots"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
@@ -23,6 +25,7 @@ import (
 	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
+	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 	sharedutils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -43,7 +46,7 @@ func (s forkBackendStub) CreateSandbox(context.Context, string, string, *authtyp
 	return sandbox.Sandbox{}, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "unexpected fork"}
 }
 
-func postFork(t *testing.T, checkpointErr error) *httptest.ResponseRecorder {
+func postFork(t *testing.T, checkpointErr error, cache *snapshotcache.SnapshotCache) *httptest.ResponseRecorder {
 	t.Helper()
 
 	sandboxID := "i" + id.Generate()
@@ -57,7 +60,7 @@ func postFork(t *testing.T, checkpointErr error) *httptest.ResponseRecorder {
 	})
 
 	backend := forkBackendStub{checkpointErr: checkpointErr}
-	store := &APIStore{forkBackendOverride: backend, createBackendOverride: backend}
+	store := &APIStore{forkBackendOverride: backend, createBackendOverride: backend, snapshotCache: cache}
 	store.PostSandboxesSandboxIDFork(ginCtx, sandboxID, api.PostSandboxesSandboxIDForkParams{})
 
 	return recorder
@@ -77,7 +80,7 @@ func forkErrorMessage(t *testing.T, recorder *httptest.ResponseRecorder) string 
 func TestFork_CheckpointInProgressMapsTo503(t *testing.T) {
 	t.Parallel()
 
-	recorder := postFork(t, orchestrator.PauseRefusedCheckpointInProgressError{})
+	recorder := postFork(t, orchestrator.PauseRefusedCheckpointInProgressError{}, nil)
 
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
 	assert.Contains(t, forkErrorMessage(t, recorder), "being snapshotted, please retry")
@@ -89,7 +92,7 @@ func TestFork_CheckpointInProgressMapsTo503(t *testing.T) {
 func TestFork_EnvdUnresponsiveMapsTo503(t *testing.T) {
 	t.Parallel()
 
-	recorder := postFork(t, orchestrator.PauseRefusedEnvdUnresponsiveError{})
+	recorder := postFork(t, orchestrator.PauseRefusedEnvdUnresponsiveError{}, nil)
 
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
 	assert.Contains(t, forkErrorMessage(t, recorder), "guest agent is not responding, please retry")
@@ -100,18 +103,35 @@ func TestFork_EnvdUnresponsiveMapsTo503(t *testing.T) {
 func TestFork_RetryableRefusalMapsTo503(t *testing.T) {
 	t.Parallel()
 
-	recorder := postFork(t, orchestrator.PauseQueueExhaustedError{})
+	recorder := postFork(t, orchestrator.PauseQueueExhaustedError{}, nil)
 
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
 	assert.Contains(t, forkErrorMessage(t, recorder), "node is busy, please retry")
 	assert.Empty(t, recorder.Header().Values(apierrors.ShouldRetryHeader), "the refusal can clear, so retry stays undefined")
 }
 
+// A fork refused because the sandbox or its project is deleted is a final 404
+// with its own message. The refusal is sandbox.ErrNotFound too, so the store
+// has a snapshot cache: the not-found case reads it, and would answer that the
+// sandbox was not found.
+func TestFork_DeletedMapsTo404WithoutRetry(t *testing.T) {
+	t.Parallel()
+
+	db := testutils.SetupDatabase(t)
+	cache := snapshotcache.NewSnapshotCache(db.SqlcClient, redis_utils.SetupInstance(t))
+
+	recorder := postFork(t, orchestrator.ErrSandboxDeleted, cache)
+
+	require.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
+	assert.Equal(t, []string{"false"}, recorder.Header().Values(apierrors.ShouldRetryHeader))
+	assert.Contains(t, forkErrorMessage(t, recorder), "or its project was deleted")
+}
+
 // Anything else is still the generic failure.
 func TestFork_GenericFailureStays500(t *testing.T) {
 	t.Parallel()
 
-	recorder := postFork(t, errors.New("node exploded"))
+	recorder := postFork(t, errors.New("node exploded"), nil)
 
 	require.Equal(t, http.StatusInternalServerError, recorder.Code, recorder.Body.String())
 }

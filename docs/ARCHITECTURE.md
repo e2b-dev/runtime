@@ -608,7 +608,9 @@ entries refresh or expire on their own. Repeating the call answers 204 and runs 
 keeping only the first deletion's time. That undoes a block reason, rename or cluster assignment
 written by a delivery that passed its deleted-project check just before the first call committed;
 deletes memberships, keys and envs created since (a sandbox that paused before the teardown killed
-it leaves a snapshot); and enqueues the teardown again, which is a no-op while one is still open.
+it leaves a snapshot, unless its cluster is listed in `SANDBOX_DATA_DELETION_CLUSTERS`: there the
+pause is refused and the sandbox killed); and enqueues the teardown again, which is a no-op while
+one is still open.
 
 Afterwards the API's deleted-project middleware, running after authentication, answers 404 to every
 non-GET route under `/unstable/management/` that names `{projectID}`: the upsert, provision, member,
@@ -1423,6 +1425,20 @@ sequenceDiagram
     `auto-pause-filesystem-only-envd-kill-milliseconds`, the sweep kills the sandbox. On the wire the node is strict unless the API says it can
     persist the mark, so an API from before the mark keeps today's refusal against a newer
     node.
+- **Saves into a deleted record or project**: `SANDBOX_DATA_DELETION_CLUSTERS` lists cluster IDs,
+  separated by commas with no spaces; the all-zero ID is the API's own cluster, and the list is
+  empty by default. For a sandbox that runs on a listed cluster, the statement that records a
+  pause or a snapshot and the statement that records a fork insert nothing when the sandbox's
+  record is deleted (the delete time on the record or on its `snapshots` row), or, for a sandbox
+  that has not saved yet and for every fork, when its project is. A sandbox's first save and every
+  fork read the project's `teams` row `FOR KEY SHARE`, the lock their foreign key takes,
+  so they wait for a project deletion, which holds the row `FOR UPDATE`, and then see it.
+  A later save takes no lock on that row. The node is not asked to capture anything: the API
+  kills the sandbox with reason `save_into_deleted` and answers 404, and the eviction sweep
+  counts the sandbox as gone, not as a failed pause. The name a snapshot is saved under is not
+  tested. The API reads the list when it starts. Both statements name the `FOR KEY SHARE` lock
+  in their text, so the API's database role needs `UPDATE` on `teams` on every cluster, also
+  with an empty list: without it every pause, snapshot and fork fails.
 - **Resume**: same path as creation, but placement prefers the **origin node** — if the snapshot
   is still in its local cache, resume avoids any object-storage reads. The origin node gets
   the same hugepage-limit check as any other node, so a full origin is skipped. A resume may

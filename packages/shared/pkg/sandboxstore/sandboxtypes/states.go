@@ -60,6 +60,9 @@ const (
 	// KillReasonEndedOnNode ends the record of a sandbox its node reports
 	// ended without being asked to.
 	KillReasonEndedOnNode KillReason = "ended_on_node"
+	// KillReasonSaveIntoDeleted ends a sandbox whose pause, snapshot or fork
+	// was refused because its record or its project is deleted.
+	KillReasonSaveIntoDeleted KillReason = "save_into_deleted"
 )
 
 // String returns the reason as a string, normalizing the empty value to

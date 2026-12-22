@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -20,6 +22,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
@@ -86,6 +89,15 @@ func pauseRefusalOf(err error) error {
 	}
 }
 
+// waitedForSandboxDeleted reports whether err is the failure of a transition
+// its starter ended with ErrSandboxDeleted. A request that waited for the
+// transition reads the failure back from the store, which keeps only its text.
+func waitedForSandboxDeleted(err error) bool {
+	failed, ok := errors.AsType[*sandbox.TransitionFailedError](err)
+
+	return ok && strings.Contains(failed.Message, ErrSandboxDeleted.Error())
+}
+
 // pauseSandbox takes the snapshot opts asks for: its kind, and whether the
 // node must refuse it when the guest agent does not answer.
 func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node, sbx sandbox.Sandbox, opts sandbox.RemoveOpts) error {
@@ -96,7 +108,9 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node,
 
 	result, err := o.beginSnapshotBuild(ctx, sbx, node, filesystemOnly)
 	if err != nil {
-		telemetry.ReportCriticalError(ctx, "error inserting snapshot for env", err)
+		if !errors.Is(err, ErrSandboxDeleted) {
+			telemetry.ReportCriticalError(ctx, "error inserting snapshot for env", err)
+		}
 
 		return err
 	}
@@ -279,8 +293,14 @@ func (o *Orchestrator) beginSnapshotBuild(ctx context.Context, sbx sandbox.Sandb
 	defer o.snapshotUpsertSem.Release(1)
 
 	params := buildUpsertSnapshotParams(sbx, node, filesystemOnly)
+	params.RefuseDeleted = slices.Contains(o.sandboxDataDeletionClusters, sbx.ClusterID)
 	row, err := o.sqlcDB.UpsertSnapshot(ctx, params)
 	if err != nil {
+		// With RefuseDeleted the statement returns no row only when it refused.
+		if params.RefuseDeleted && dberrors.IsNotFoundError(err) {
+			return pendingSnapshot{}, ErrSandboxDeleted
+		}
+
 		return pendingSnapshot{}, fmt.Errorf("error upserting snapshot: %w", err)
 	}
 

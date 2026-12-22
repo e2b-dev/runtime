@@ -12,9 +12,33 @@ import (
 )
 
 const createForkBuild = `-- name: CreateForkBuild :one
-WITH fork_env AS (
+WITH live_project AS (
+    -- FOR KEY SHARE is the lock the foreign key of the record takes when it
+    -- is inserted. A project deletion holds the row FOR UPDATE, so this read
+    -- waits for it and then tests the deleted_at it committed.
+    SELECT t.id
+    FROM public.teams t
+    WHERE t.id = $1
+      AND t.deleted_at IS NULL
+    FOR KEY SHARE
+), fork_env AS (
     INSERT INTO public.envs (id, team_id, cluster_id, public, source, updated_at)
-    VALUES ($1, $2, $3, FALSE, 'fork', now())
+    SELECT $2, $1, $3, FALSE, 'fork', now()
+    WHERE CASE
+        WHEN $4::boolean THEN
+            EXISTS (SELECT 1 FROM live_project)
+            -- A sandbox that never saved has no row and passes. The record's
+            -- own delete time is tested too: a row the backfill has not
+            -- reached does not carry it.
+            AND NOT EXISTS (
+                SELECT 1
+                FROM public.snapshots s
+                JOIN public.envs e ON e.id = s.env_id
+                WHERE s.sandbox_id = $5
+                  AND (s.env_deleted_at IS NOT NULL OR e.deleted_at IS NOT NULL)
+            )
+        ELSE TRUE
+    END
     ON CONFLICT (id) DO NOTHING
     RETURNING id, team_id
 ), fork_build AS (
@@ -26,13 +50,13 @@ WITH fork_env AS (
         max_vcpu, max_ram_mb, start_memory_mb, parent_build_id
     )
     SELECT
-        $4, e.id, e.team_id, 'in_progress', now(), $5,
-        $6, $7, 0, $8,
-        $9, $10, $11,
+        $6, e.id, e.team_id, 'in_progress', now(), $7,
+        $8, $9, 0, $10,
+        $11, $12, $13,
         b.cpu_architecture, b.cpu_family, b.cpu_model, b.cpu_model_name, b.cpu_flags,
-        COALESCE(b.max_vcpu, NULLIF($12::bigint, 0)),
-        COALESCE(b.max_ram_mb, NULLIF($13::bigint, 0)),
-        $14,
+        COALESCE(b.max_vcpu, NULLIF($14::bigint, 0)),
+        COALESCE(b.max_ram_mb, NULLIF($15::bigint, 0)),
+        $16,
         -- The checkpoint reads the files this run of the sandbox was started
         -- from. That build is recorded when it is another sandbox's save or
         -- another fork's checkpoint: a sandbox that never saved has no other
@@ -43,17 +67,17 @@ WITH fork_env AS (
             WHEN source_env.source = 'fork' THEN b.id
             WHEN source_env.source = 'snapshot'
              AND b.env_id IS DISTINCT FROM (
-                 SELECT s.env_id FROM public.snapshots s WHERE s.sandbox_id = $15
+                 SELECT s.env_id FROM public.snapshots s WHERE s.sandbox_id = $5
              )
             THEN b.id
         END
     FROM fork_env e
-    LEFT JOIN public.env_builds b ON b.id = $16
+    LEFT JOIN public.env_builds b ON b.id = $17
     LEFT JOIN public.envs source_env ON source_env.id = b.env_id
     RETURNING id, env_id, max_ram_mb
 ), fork AS (
     INSERT INTO public.forks (env_id, build_id, sandbox_id, origin_node_id)
-    SELECT env_id, id, $15, $5 FROM fork_build
+    SELECT env_id, id, $5, $7 FROM fork_build
     RETURNING env_id, build_id
 ), assignment AS (
     INSERT INTO public.env_build_assignments (env_id, build_id, tag)
@@ -64,15 +88,17 @@ UNION ALL
 SELECT b.id AS build_id, b.max_ram_mb
 FROM public.forks f
 JOIN public.env_builds b ON b.id = f.build_id AND b.env_id = f.env_id
-WHERE f.env_id = $1 AND f.build_id = $4
-  AND f.sandbox_id = $15 AND b.team_id = $2
+WHERE f.env_id = $2 AND f.build_id = $6
+  AND f.sandbox_id = $5 AND b.team_id = $1
   AND b.status_group = 'in_progress'
 `
 
 type CreateForkBuildParams struct {
-	ForkEnvID          string
 	TeamID             uuid.UUID
+	ForkEnvID          string
 	ClusterID          *uuid.UUID
+	RefuseDeleted      bool
+	SandboxID          string
 	BuildID            uuid.UUID
 	OriginNodeID       *string
 	Vcpu               int64
@@ -84,7 +110,6 @@ type CreateForkBuildParams struct {
 	MaxVcpu            int64
 	MaxRamMb           int64
 	StartMemoryMb      *int64
-	SandboxID          string
 	SourceBuildID      uuid.UUID
 }
 
@@ -95,11 +120,18 @@ type CreateForkBuildRow struct {
 
 // The caller supplies both IDs so a retry after a lost commit reply
 // can recover the same fork without appending a second assignment.
+// With refuse_deleted, a fork whose project is deleted, or whose sandbox's
+// record is deleted, inserts nothing and returns no row. With or without it,
+// so does a repeat that started before an earlier attempt committed: it
+// inserts nothing and cannot see that attempt's rows. So no row is a refusal
+// only when a second run returns none either.
 func (q *Queries) CreateForkBuild(ctx context.Context, arg CreateForkBuildParams) (CreateForkBuildRow, error) {
 	row := q.db.QueryRow(ctx, createForkBuild,
-		arg.ForkEnvID,
 		arg.TeamID,
+		arg.ForkEnvID,
 		arg.ClusterID,
+		arg.RefuseDeleted,
+		arg.SandboxID,
 		arg.BuildID,
 		arg.OriginNodeID,
 		arg.Vcpu,
@@ -111,7 +143,6 @@ func (q *Queries) CreateForkBuild(ctx context.Context, arg CreateForkBuildParams
 		arg.MaxVcpu,
 		arg.MaxRamMb,
 		arg.StartMemoryMb,
-		arg.SandboxID,
 		arg.SourceBuildID,
 	)
 	var i CreateForkBuildRow

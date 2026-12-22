@@ -131,6 +131,17 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 				return errKillRefused
 			}
 
+			// A kill that waited for a pause refused for a deleted record or
+			// project finds the sandbox ended by that refusal.
+			if waitedForSandboxDeleted(err) {
+				logger.L().Info(ctx, "Sandbox was ended by a pause refused for a deleted record or project",
+					logger.WithSandboxID(sandboxID),
+					zap.String("kill_reason", opts.Reason.String()),
+				)
+
+				return nil
+			}
+
 			switch sbx.State {
 			case sandbox.StateKilling:
 				logger.L().Info(ctx, "Sandbox is already killed",
@@ -169,6 +180,12 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 			// it rode got: the retryable refusal, or the permanent unsupported one.
 			if refusal := pauseRefusalOf(err); refusal != nil {
 				return refusal
+			}
+
+			// A pause that joined one refused for a deleted record or project
+			// gets that pause's answer.
+			if waitedForSandboxDeleted(err) {
+				return ErrSandboxDeleted
 			}
 
 			if errors.Is(err, sandbox.ErrExecutionMismatch) {
@@ -280,6 +297,10 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 			}
 
 			return refusal
+		}
+
+		if errors.Is(err, ErrSandboxDeleted) {
+			return ErrSandboxDeleted
 		}
 
 		fields := []zap.Field{
@@ -418,6 +439,27 @@ func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx sandbox.Sa
 				)
 
 				return fmt.Errorf("failed to pause sandbox '%s': base template no longer exists: %w", sbx.SandboxID, err)
+			}
+
+			// Nothing was saved and the record is about to leave the store,
+			// so the VM goes now instead of waiting for the orphan reconciler.
+			if errors.Is(err, ErrSandboxDeleted) {
+				killErr := o.killSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), sandbox.KillReasonSaveIntoDeleted)
+				level := zap.InfoLevel
+				if killErr != nil {
+					level = zap.WarnLevel
+				}
+				logger.L().Log(ctx, level, "Pause refused for a deleted sandbox or project, killing the sandbox",
+					logger.WithSandboxID(sbx.SandboxID),
+					logger.WithTeamID(sbx.TeamID.String()),
+					zap.String("kill_reason", sandbox.KillReasonSaveIntoDeleted.String()),
+					zap.NamedError("kill_error", killErr),
+				)
+				// The cached snapshot may still hold the deleted record, which
+				// would answer a later pause or fork as already paused.
+				o.snapshotCache.Invalidate(context.WithoutCancel(ctx), sbx.SandboxID)
+
+				return err
 			}
 
 			return fmt.Errorf("failed to auto pause sandbox '%s': %w", sbx.SandboxID, err)
