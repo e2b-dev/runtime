@@ -46,37 +46,6 @@ func (a *APIStore) createBackend() sandboxCreator {
 	return a.orchestrator
 }
 
-func (a *APIStore) startSandbox(
-	ctx context.Context,
-	sandboxID string,
-	timeout time.Duration,
-	team *typesteam.Team,
-	getSandboxData orchestrator.SandboxDataFetcher,
-	requestHeader *http.Header,
-	isResume bool,
-	demandFilesystemBoot bool,
-	mcp api.Mcp,
-	options ...orchestrator.CreateOption,
-) (*api.Sandbox, *api.APIError) {
-	sbx, apiErr := a.startSandboxInternal(
-		ctx,
-		sandboxID,
-		timeout,
-		team,
-		getSandboxData,
-		requestHeader,
-		isResume,
-		demandFilesystemBoot,
-		mcp,
-		options...,
-	)
-	if apiErr != nil {
-		return nil, apiErr
-	}
-
-	return toAPISandbox(sbx), nil
-}
-
 // startSandboxInternal starts the sandbox and returns the internal sandbox model (includes routing info).
 func (a *APIStore) startSandboxInternal(
 	ctx context.Context,

@@ -1105,7 +1105,7 @@ func TestSandboxesTeam(t *testing.T) {
 		"banned":  {"UPDATE public.teams SET is_banned = true WHERE id = $1", "team is banned"},
 		"blocked": {"UPDATE public.teams SET is_blocked = true, blocked_reason = 'unpaid' WHERE id = $1", "team is blocked: unpaid"},
 	} {
-		t.Run("a "+name+" team is refused to start, extend, pause or update a sandbox as REST refuses it", func(t *testing.T) {
+		t.Run("a "+name+" team is refused to start, extend, connect, pause or update a sandbox as REST refuses it", func(t *testing.T) {
 			t.Parallel()
 
 			f := newKillFixture(t)
@@ -1163,6 +1163,16 @@ func TestSandboxesTeam(t *testing.T) {
 				}},
 				{http.MethodPut, "/sandboxes/:sandboxID/paused-retention", "/sandboxes/" + paused + "/paused-retention", func() error {
 					return service.SetPausedRetention(t.Context(), f.teamID, paused, nil)
+				}},
+				{http.MethodPost, "/v2/sandboxes/:sandboxID/connect", "/v2/sandboxes/" + paused + "/connect", func() error {
+					_, _, err := service.Connect(t.Context(), f.teamID, paused, sandboxes.ConnectRequest{})
+
+					return err
+				}},
+				{http.MethodPost, "/v2/sandboxes/:sandboxID/connect", "/v2/sandboxes/" + running + "/connect", func() error {
+					_, _, err := service.Connect(t.Context(), f.teamID, running, sandboxes.ConnectRequest{})
+
+					return err
 				}},
 			} {
 				recorder := restTeamRequest(t, f, call.method, call.route, call.path)

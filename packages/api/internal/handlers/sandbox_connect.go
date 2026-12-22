@@ -18,6 +18,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
+	typesteam "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/ginutils"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -63,7 +64,7 @@ func (a *APIStore) PostSandboxesSandboxIDConnect(c *gin.Context, sandboxID api.S
 		return
 	}
 
-	a.connectSandbox(c, sandboxID, timeout, body.Memory, nil, nil)
+	a.answerConnect(c, sandboxID, connectSandboxParams{timeout: timeout, memory: body.Memory})
 }
 
 // PostV2SandboxesSandboxIDConnect accepts an optional body; an omitted timeout falls back to SandboxTimeoutDefaultV2.
@@ -88,32 +89,59 @@ func (a *APIStore) PostV2SandboxesSandboxIDConnect(c *gin.Context, sandboxID api
 		return
 	}
 
-	a.connectSandbox(c, sandboxID, timeout, body.Memory, body.MemoryMB, body.CpuCount)
+	a.answerConnect(c, sandboxID, connectSandboxParams{timeout: timeout, memory: body.Memory, memoryMB: body.MemoryMB, cpuCount: body.CpuCount})
 }
 
-// connectSandbox extends a running sandbox's TTL or resumes a paused one from its last snapshot.
+// connectSandboxParams holds a connect's parsed timeout and the fields that,
+// like memory, apply only when the connect resumes the sandbox.
+type connectSandboxParams struct {
+	timeout  time.Duration
+	memory   *bool
+	memoryMB *int32
+	cpuCount *int32
+
+	request requestHooks
+}
+
+func (a *APIStore) answerConnect(c *gin.Context, sandboxID api.SandboxID, params connectSandboxParams) {
+	ctx := c.Request.Context()
+
+	traceID := trace.SpanFromContext(ctx).SpanContext().TraceID().String()
+	c.Set("traceID", traceID)
+
+	params.request = requestHooks{header: c.Request.Header, setKey: c.Set}
+	sbx, resumed, apiErr := a.connectSandbox(ctx, auth.MustGetTeamInfo(c), sandboxID, params)
+	if apiErr != nil {
+		apierrors.SendAPIError(c, apiErr)
+
+		return
+	}
+
+	status := http.StatusOK
+	if resumed {
+		status = http.StatusCreated
+	}
+	c.JSON(status, toAPISandbox(sbx))
+}
+
+// connectSandbox extends a running sandbox's TTL or resumes a paused one from
+// its last snapshot, and reports whether it resumed it.
 // memoryMB and cpuCount, like memory, apply only when this connect resumes the
 // sandbox: a running sandbox, or one another request is already starting, keeps
 // its size and count. For a paused sandbox, a size or count its snapshot or the
 // team cannot take is refused first, as resume refuses it.
-func (a *APIStore) connectSandbox(c *gin.Context, sandboxID api.SandboxID, timeout time.Duration, memory *bool, memoryMB, cpuCount *int32) {
-	ctx := orchestrator.WithMemoryRoute(c.Request.Context(), orchestrator.MemoryRouteConnect)
-
-	teamInfo := auth.MustGetTeamInfo(c)
+func (a *APIStore) connectSandbox(ctx context.Context, team *typesteam.Team, sandboxID string, params connectSandboxParams) (sandbox.Sandbox, bool, *api.APIError) {
+	ctx = orchestrator.WithMemoryRoute(ctx, orchestrator.MemoryRouteConnect)
 
 	span := trace.SpanFromContext(ctx)
-	traceID := span.SpanContext().TraceID().String()
-	c.Set("traceID", traceID)
 
 	telemetry.ReportEvent(ctx, "Parsed body")
 
-	teamID := teamInfo.Team.ID
+	teamID := team.Team.ID
 
 	sandboxID, err := utils.ShortID(sandboxID)
 	if err != nil {
-		a.sendAPIStoreError(c, http.StatusBadRequest, "Invalid sandbox ID")
-
-		return
+		return sandbox.Sandbox{}, false, &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Invalid sandbox ID", Err: err}
 	}
 
 	span.SetAttributes(telemetry.WithSandboxID(sandboxID))
@@ -122,26 +150,25 @@ func (a *APIStore) connectSandbox(c *gin.Context, sandboxID api.SandboxID, timeo
 	const maxConnectRetries = 3
 
 	for attempt := range maxConnectRetries {
-		sbx, apiErr := a.connectBackend().KeepAliveFor(ctx, teamID, sandboxID, timeout, false)
+		sbx, apiErr := a.connectBackend().KeepAliveFor(ctx, teamID, sandboxID, params.timeout, false)
 		if apiErr == nil {
-			if memoryMB != nil {
+			if params.memoryMB != nil {
 				a.connectBackend().RecordConnectMemoryIgnored(ctx)
 			}
-			if cpuCount != nil {
+			if params.cpuCount != nil {
 				a.connectBackend().RecordConnectCPUCountIgnored(ctx)
 			}
-			apiSbx := toAPISandbox(*sbx)
+			running := *sbx
 			// A cluster can move to a new domain while its sandboxes keep
 			// running. Answer with the cluster's current domain, as sandbox get
 			// does, not the one recorded when the sandbox was created.
-			if teamInfo.Team.ClusterID != nil {
-				if cluster, ok := a.clusters.GetClusterById(*teamInfo.Team.ClusterID); ok {
-					apiSbx.Domain = cluster.SandboxDomain
+			if team.Team.ClusterID != nil {
+				if cluster, ok := a.clusters.GetClusterById(*team.Team.ClusterID); ok {
+					running.Domain = cluster.SandboxDomain
 				}
 			}
-			c.JSON(http.StatusOK, apiSbx)
 
-			return
+			return running, false, nil
 		}
 
 		// Sandbox not in store at all → fall through to snapshot resume.
@@ -156,15 +183,12 @@ func (a *APIStore) connectSandbox(c *gin.Context, sandboxID api.SandboxID, timeo
 				telemetry.WithSandboxID(sandboxID),
 				telemetry.WithTeamID(teamID.String()),
 			)
-			a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
 
-			return
+			return sandbox.Sandbox{}, false, apiErr
 		}
 
 		if notRunningErr.State == sandbox.StateKilling {
-			a.sendAPIStoreError(c, http.StatusConflict, utils.SandboxChangingStateMsg(sandboxID, notRunningErr.State))
-
-			return
+			return sandbox.Sandbox{}, false, &api.APIError{Code: http.StatusConflict, ClientMsg: utils.SandboxChangingStateMsg(sandboxID, notRunningErr.State), Err: fmt.Errorf("%w: %w", sandbox.ErrSandboxKilled, apiErr.Err)}
 		}
 
 		logger.L().Info(ctx, "Sandbox not running, waiting for state change",
@@ -179,10 +203,8 @@ func (a *APIStore) connectSandbox(c *gin.Context, sandboxID api.SandboxID, timeo
 				telemetry.WithSandboxID(sandboxID),
 				telemetry.WithTeamID(teamID.String()),
 			)
-			a.sendAPIStoreError(c, http.StatusInternalServerError,
-				"Error waiting for sandbox state change")
 
-			return
+			return sandbox.Sandbox{}, false, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error waiting for sandbox state change", Err: err}
 		}
 
 		continue
@@ -193,22 +215,19 @@ func (a *APIStore) connectSandbox(c *gin.Context, sandboxID api.SandboxID, timeo
 	if err != nil {
 		if errors.Is(err, snapshotcache.ErrSnapshotNotFound) {
 			logger.L().Debug(ctx, "Snapshot not found", logger.WithSandboxID(sandboxID))
-			a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(sandboxID))
 
-			return
+			return sandbox.Sandbox{}, false, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(sandboxID), Err: err}
 		}
 
 		telemetry.ReportCriticalError(ctx, "Error getting last snapshot", err, telemetry.WithSandboxID(sandboxID), telemetry.WithTeamID(teamID.String()))
-		a.sendAPIStoreError(c, http.StatusInternalServerError, "Error when getting snapshot")
 
-		return
+		return sandbox.Sandbox{}, false, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error when getting snapshot", Err: err}
 	}
 
 	if lastSnapshot.Snapshot.TeamID != teamID {
 		telemetry.ReportError(ctx, fmt.Sprintf("snapshot for sandbox '%s' doesn't belong to team '%s'", sandboxID, teamID.String()), nil)
-		a.sendAPIStoreError(c, http.StatusNotFound, utils.SandboxNotFoundMsg(sandboxID))
 
-		return
+		return sandbox.Sandbox{}, false, &api.APIError{Code: http.StatusNotFound, ClientMsg: utils.SandboxNotFoundMsg(sandboxID)}
 	}
 
 	// A paused filesystem-only snapshot resumes by cold-booting (reboot) from its
@@ -220,54 +239,51 @@ func (a *APIStore) connectSandbox(c *gin.Context, sandboxID api.SandboxID, timeo
 
 	// Pre-flight of the fetcher's authoritative gate so a disabled flag answers
 	// 400 even when the start would otherwise join an in-flight one (409).
-	if _, apiErr := resolveFilesystemBoot(ctx, a.featureFlags, memory, lastSnapshot.Snapshot, lastSnapshot.EnvBuild); apiErr != nil {
-		setMemoryOverrideOutcome(c.Set, memory, apiErr)
-		setResumeGateOutcome(c.Set, memory, lastSnapshot.EnvBuild, apiErr)
-		apierrors.SendAPIError(c, apiErr)
+	if _, apiErr := resolveFilesystemBoot(ctx, a.featureFlags, params.memory, lastSnapshot.Snapshot, lastSnapshot.EnvBuild); apiErr != nil {
+		setMemoryOverrideOutcome(params.request.set, params.memory, apiErr)
+		setResumeGateOutcome(params.request.set, params.memory, lastSnapshot.EnvBuild, apiErr)
 
-		return
+		return sandbox.Sandbox{}, false, apiErr
 	}
 
 	// As resume does; the check under the start stays for what changes in
 	// between.
-	if apiErr := a.validateResumeSize(ctx, teamInfo, lastSnapshot.EnvBuild, cpuCount, memoryMB); apiErr != nil {
-		setMemoryOverrideOutcome(c.Set, memory, apiErr)
-		apierrors.SendAPIError(c, apiErr)
+	if apiErr := a.validateResumeSize(ctx, team, lastSnapshot.EnvBuild, params.cpuCount, params.memoryMB); apiErr != nil {
+		setMemoryOverrideOutcome(params.request.set, params.memory, apiErr)
 
-		return
+		return sandbox.Sandbox{}, false, apiErr
 	}
 
 	sbxlogger.E(resumeLoggerMetadata(sandboxID, teamID, lastSnapshot.Snapshot)).Debug(ctx, "Started resuming sandbox")
 
-	sbx, createErr := a.startSandbox(
+	sbx, createErr := a.startSandboxInternal(
 		ctx,
 		sandboxID,
-		timeout,
-		teamInfo,
-		a.buildResumeSandboxData(sandboxID, nil, memory),
-		&c.Request.Header,
+		params.timeout,
+		team,
+		a.buildResumeSandboxData(sandboxID, nil, params.memory),
+		&params.request.header,
 		true,
-		demandsFilesystemBoot(memory, lastSnapshot.Snapshot),
+		demandsFilesystemBoot(params.memory, lastSnapshot.Snapshot),
 		nil, // mcp
-		orchestrator.WithMemoryMB(memoryMB),
-		orchestrator.WithCPUCount(cpuCount),
+		orchestrator.WithMemoryMB(params.memoryMB),
+		orchestrator.WithCPUCount(params.cpuCount),
 		// A valid size and count apply only if this connect holds the start;
 		// joining another request's start of the sandbox, they are ignored and
 		// the connect's own timeout applied. A demanded cold boot is still
 		// refused rather than ride a memory restore.
 		orchestrator.Connect(),
 	)
-	setMemoryOverrideOutcome(c.Set, memory, createErr)
-	setResumeGateOutcome(c.Set, memory, lastSnapshot.EnvBuild, createErr)
+	setMemoryOverrideOutcome(params.request.set, params.memory, createErr)
+	setResumeGateOutcome(params.request.set, params.memory, lastSnapshot.EnvBuild, createErr)
 	if createErr != nil {
 		responseErr := *createErr
 		if !orchestrator.StartErrorKeepsRetryHint(createErr) {
 			responseErr.Retryable = apierrors.UndefinedRetry
 		}
-		apierrors.SendAPIError(c, &responseErr)
 
-		return
+		return sandbox.Sandbox{}, false, &responseErr
 	}
 
-	c.JSON(http.StatusCreated, &sbx)
+	return sbx, true, nil
 }

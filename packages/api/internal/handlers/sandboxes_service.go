@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -320,6 +321,52 @@ func (s SandboxesService) loadUnblockedTeamSandbox(ctx context.Context, teamID u
 	telemetry.SetAttributes(ctx, telemetry.WithSandboxID(shortID))
 
 	return ctx, shortID, nil
+}
+
+func (s SandboxesService) Connect(ctx context.Context, teamID uuid.UUID, sandboxID string, req sandboxes.ConnectRequest) (sandboxes.Sandbox, bool, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, team, apiErr := s.loadTeam(ctx, teamID)
+	if apiErr != nil {
+		return sandboxes.Sandbox{}, false, asError(ctx, apiErr)
+	}
+	if apiErr = refuseBlockedTeam(team); apiErr != nil {
+		return sandboxes.Sandbox{}, false, asError(ctx, apiErr)
+	}
+	var rawTimeout *int32
+	if req.Timeout != nil {
+		rawTimeout = new(timeoutSeconds(*req.Timeout))
+	}
+	timeout, apiErr := validateAndParseTimeoutWithDefault(rawTimeout, team.Limits.MaxLengthHours, sandbox.SandboxTimeoutDefaultV2)
+	if apiErr != nil {
+		return sandboxes.Sandbox{}, false, asError(ctx, apiErr)
+	}
+	sbx, resumed, apiErr := s.store.connectSandbox(ctx, team, sandboxID, connectSandboxParams{
+		timeout:  timeout,
+		memory:   req.Memory,
+		memoryMB: req.MemoryMB,
+		cpuCount: req.CPUCount,
+	})
+	if apiErr != nil {
+		return sandboxes.Sandbox{}, false, asError(ctx, apiErr)
+	}
+
+	return mapRecordToSandbox(sbx, sbx.Domain, sandboxes.StateRunning), resumed, nil
+}
+
+// timeoutSeconds rounds a positive timeout up to whole seconds, capped at the
+// REST field's range. A timeout of zero or less is zero, which the REST
+// validation refuses.
+func timeoutSeconds(d time.Duration) int32 {
+	if d <= 0 {
+		return 0
+	}
+	seconds := d / time.Second
+	if d%time.Second != 0 {
+		seconds++
+	}
+
+	return int32(min(seconds, math.MaxInt32))
 }
 
 func (s SandboxesService) CheckTemplate(ctx context.Context, teamID uuid.UUID, templateRef string) (sandboxes.Template, error) {

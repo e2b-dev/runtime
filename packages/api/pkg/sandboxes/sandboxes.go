@@ -2,8 +2,8 @@
 // for a team the caller names, with the semantics of the REST API. The caller
 // has verified that it may act for the team: the lifecycle checks no team
 // permissions, except that, as the REST API does, it refuses a banned or
-// blocked team for create, its template check, resume, extend, pause and every
-// update, and serves it for kill, get and list.
+// blocked team for create, its template check, resume, connect, extend, pause
+// and every update, and serves it for kill, get and list.
 package sandboxes
 
 import (
@@ -62,6 +62,12 @@ type Service interface {
 	// SetPausedRetention replaces the sandbox's paused retention, as PUT
 	// /sandboxes/{sandboxID}/paused-retention does; nil removes it.
 	SetPausedRetention(ctx context.Context, teamID uuid.UUID, sandboxID string, retention *time.Duration) error
+	// Connect extends a running sandbox's timeout, never shortening it, or
+	// resumes a paused one, as POST /v2/sandboxes/{sandboxID}/connect does.
+	// sandboxID may end in a client ID suffix, as the REST path takes it.
+	// resumed is whether this call resumed the sandbox, which REST answers
+	// with 201 instead of 200.
+	Connect(ctx context.Context, teamID uuid.UUID, sandboxID string, req ConnectRequest) (sbx Sandbox, resumed bool, err error)
 	// CheckTemplate applies a create's template rules to templateRef, as the
 	// create request's templateID, and starts nothing.
 	CheckTemplate(ctx context.Context, teamID uuid.UUID, templateRef string) (Template, error)
@@ -79,8 +85,8 @@ var ErrMaxLifetimeExceeded = errors.New("sandbox max lifetime exceeded")
 // ErrAlreadyRunning marks a resume refused because the sandbox is running.
 var ErrAlreadyRunning = errors.New("sandbox already running")
 
-// ErrTeamBlocked marks a create, template check, resume, extend, pause or
-// update refused because the team is banned or blocked.
+// ErrTeamBlocked marks a create, template check, resume, connect, extend,
+// pause or update refused because the team is banned or blocked.
 var ErrTeamBlocked = errors.New("team blocked")
 
 type CreateSandboxRequest struct {
@@ -113,6 +119,18 @@ type CreateSandboxRequest struct {
 	WorkloadType     string `json:",omitempty"`
 	WorkloadID       string `json:",omitempty"`
 	WorkloadRevision string `json:",omitempty"`
+}
+
+// ConnectRequest is the body of POST /v2/sandboxes/{sandboxID}/connect.
+// Memory, MemoryMB and CPUCount apply only when the connect resumes the
+// sandbox.
+type ConnectRequest struct {
+	// Timeout is nil for the REST default. It counts in whole seconds, rounded
+	// up; zero or less is refused as REST refuses a timeout under 1.
+	Timeout  *time.Duration
+	Memory   *bool
+	MemoryMB *int32
+	CPUCount *int32
 }
 
 // Network has no AllowPublicTraffic: it is CreateSandboxRequest.AllowPublicTraffic.
