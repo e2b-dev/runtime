@@ -8,6 +8,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/e2b-dev/infra/packages/api/internal/cfg"
+	clickhouse "github.com/e2b-dev/infra/packages/clickhouse/pkg"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters/instances"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters/pool"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/secretsstore/management"
@@ -36,6 +38,12 @@ func NewTestCluster(id uuid.UUID, sandboxDomain *string) *Cluster {
 		ID:            id,
 		SandboxDomain: sandboxDomain,
 	}
+}
+
+// NewTestMetricsCluster builds a Cluster whose resources read sandbox metrics
+// from metrics as the local cluster does, for tests.
+func NewTestMetricsCluster(id uuid.UUID, metrics clickhouse.SandboxQueriesProvider) *Cluster {
+	return &Cluster{ID: id, resources: newLocalClusterResourceProvider(metrics, nil, nil, nil, nil, cfg.Config{})}
 }
 
 func NewTestSecretStoreCluster(record Record, client management.SecretManagementServiceClient) *Cluster {

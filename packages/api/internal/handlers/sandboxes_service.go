@@ -387,6 +387,58 @@ func (s SandboxesService) CheckTemplate(ctx context.Context, teamID uuid.UUID, t
 	return sandboxes.Template{ID: tmpl.TemplateID, EnvdVersion: *build.EnvdVersion}, nil
 }
 
+func (s SandboxesService) ListMetrics(ctx context.Context, teamID uuid.UUID, sandboxIDs []string) (map[string]sandboxes.Metric, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, team, apiErr := s.loadTeam(ctx, teamID)
+	if apiErr != nil {
+		return nil, asError(ctx, apiErr)
+	}
+	listed, apiErr := s.store.listSandboxesMetrics(ctx, team, slices.Clone(sandboxIDs), nil)
+	if apiErr != nil {
+		return nil, asError(ctx, apiErr)
+	}
+	metrics := make(map[string]sandboxes.Metric, len(listed))
+	for sandboxID, metric := range listed {
+		metrics[sandboxID] = mapMetric(metric)
+	}
+
+	return metrics, nil
+}
+
+func (s SandboxesService) GetMetrics(ctx context.Context, teamID uuid.UUID, sandboxID string, start, end *int64) ([]sandboxes.Metric, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, team, apiErr := s.loadTeam(ctx, teamID)
+	if apiErr != nil {
+		return nil, asError(ctx, apiErr)
+	}
+	got, apiErr := s.store.getSandboxMetrics(ctx, team, sandboxID, start, end)
+	if apiErr != nil {
+		return nil, asError(ctx, apiErr)
+	}
+	metrics := make([]sandboxes.Metric, 0, len(got))
+	for _, metric := range got {
+		metrics = append(metrics, mapMetric(metric))
+	}
+
+	return metrics, nil
+}
+
+func mapMetric(m api.SandboxMetric) sandboxes.Metric {
+	return sandboxes.Metric{
+		Timestamp:     m.Timestamp,
+		TimestampUnix: m.TimestampUnix,
+		CPUCount:      m.CpuCount,
+		CPUUsedPct:    m.CpuUsedPct,
+		MemUsed:       m.MemUsed,
+		MemTotal:      m.MemTotal,
+		MemCache:      m.MemCache,
+		DiskUsed:      m.DiskUsed,
+		DiskTotal:     m.DiskTotal,
+	}
+}
+
 // requestContext bounds a call as the REST API bounds a request.
 func requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return requestContextWithin(ctx, cfg.RequestTimeout)

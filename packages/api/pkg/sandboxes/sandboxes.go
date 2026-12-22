@@ -3,7 +3,7 @@
 // has verified that it may act for the team: the lifecycle checks no team
 // permissions, except that, as the REST API does, it refuses a banned or
 // blocked team for create, its template check, resume, connect, extend, pause
-// and every update, and serves it for kill, get and list.
+// and every update, and serves it for kill, get, list and metrics.
 package sandboxes
 
 import (
@@ -71,6 +71,15 @@ type Service interface {
 	// CheckTemplate applies a create's template rules to templateRef, as the
 	// create request's templateID, and starts nothing.
 	CheckTemplate(ctx context.Context, teamID uuid.UUID, templateRef string) (Template, error)
+	// ListMetrics answers the latest metric of each of sandboxIDs that has
+	// one, keyed by sandbox ID without its client ID suffix, as GET
+	// /sandboxes/metrics does. Each ID may end in a client ID suffix.
+	ListMetrics(ctx context.Context, teamID uuid.UUID, sandboxIDs []string) (map[string]Metric, error)
+	// GetMetrics answers the sandbox's metrics from start to end, in Unix
+	// seconds, as GET /sandboxes/{sandboxID}/metrics does: a nil start or end
+	// is the sandbox's first or last metric. sandboxID may end in a client ID
+	// suffix.
+	GetMetrics(ctx context.Context, teamID uuid.UUID, sandboxID string, start, end *int64) ([]Metric, error)
 }
 
 // ErrTemplateRefused marks a create refused for its template: not found, not
@@ -330,4 +339,18 @@ type ListPage struct {
 type Template struct {
 	ID          string
 	EnvdVersion string
+}
+
+// Metric is the REST API's SandboxMetric. TimestampUnix is the REST field as
+// the cluster reports it.
+type Metric struct {
+	Timestamp     time.Time
+	TimestampUnix int64
+	CPUCount      int32
+	CPUUsedPct    float32
+	MemUsed       int64
+	MemTotal      int64
+	MemCache      int64
+	DiskUsed      int64
+	DiskTotal     int64
 }

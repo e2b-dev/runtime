@@ -1193,7 +1193,7 @@ func TestSandboxesTeam(t *testing.T) {
 			assert.True(t, after.EndTime.Equal(before.EndTime))
 		})
 
-		t.Run("a "+name+" team is served to kill and read a sandbox", func(t *testing.T) {
+		t.Run("a "+name+" team is served to kill and read a sandbox and its metrics", func(t *testing.T) {
 			t.Parallel()
 
 			f := newKillFixture(t)
@@ -1206,6 +1206,14 @@ func TestSandboxesTeam(t *testing.T) {
 			sbx, err := service.Get(t.Context(), f.teamID, running)
 			require.NoError(t, err)
 			assert.Equal(t, running, sbx.SandboxID)
+
+			f.withMetrics(t)
+			assert.Equal(t, http.StatusNoContent, restTeamRequest(t, f, http.MethodGet, "/sandboxes/metrics", "/sandboxes/metrics").Code)
+			_, err = service.ListMetrics(t.Context(), f.teamID, []string{running})
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusNoContent, restTeamRequest(t, f, http.MethodGet, "/sandboxes/:sandboxID/metrics", "/sandboxes/"+running+"/metrics").Code)
+			_, err = service.GetMetrics(t.Context(), f.teamID, running, nil, nil)
+			require.NoError(t, err)
 
 			assert.Equal(t, http.StatusNoContent, restTeamRequest(t, f, http.MethodDelete, "/sandboxes/:sandboxID", "/sandboxes/"+paused).Code)
 			require.NoError(t, service.Kill(t.Context(), f.teamID, paused))

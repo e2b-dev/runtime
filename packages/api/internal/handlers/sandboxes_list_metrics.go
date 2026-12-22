@@ -13,6 +13,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
+	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -67,29 +68,43 @@ func (a *APIStore) getSandboxesMetrics(
 
 func (a *APIStore) GetSandboxesMetrics(c *gin.Context, params api.GetSandboxesMetricsParams) {
 	ctx := c.Request.Context()
-	telemetry.ReportEvent(ctx, "list running instances with metrics")
 
 	team := auth.MustGetTeamInfo(c)
 
-	if len(params.SandboxIds) > maxSandboxMetricsCount {
-		logger.L().Error(ctx, "Too many sandboxes requested", zap.Int("requested_count", len(params.SandboxIds)), zap.Int("max_count", maxSandboxMetricsCount), logger.WithTeamID(team.ID.String()))
-		telemetry.ReportError(ctx, "too many sandboxes requested", fmt.Errorf("requested %d, max %d", len(params.SandboxIds), maxSandboxMetricsCount), telemetry.WithTeamID(team.ID.String()))
-		a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("Too many sandboxes requested, maximum is %d", maxSandboxMetricsCount))
-
-		return
-	}
-
-	a.posthog.IdentifyAnalyticsTeam(ctx, team.ID.String(), team.Name)
-	properties := a.posthog.GetPackageToPosthogProperties(&c.Request.Header)
-	a.posthog.CreateAnalyticsTeamEvent(ctx, team.ID.String(), "listed running instances with metrics", properties)
-
-	sandboxesWithMetrics, apiErr := a.getSandboxesMetrics(ctx, team.ID, clusters.WithClusterFallback(team.ClusterID), params.SandboxIds)
+	sandboxesWithMetrics, apiErr := a.listSandboxesMetrics(ctx, team, params.SandboxIds, c.Request.Header)
 	if apiErr != nil {
-		telemetry.ReportCriticalError(ctx, "error fetching sandboxes metrics", apiErr.Err)
 		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
 
 		return
 	}
 
 	c.JSON(http.StatusOK, &api.SandboxesWithMetrics{Sandboxes: sandboxesWithMetrics})
+}
+
+// listSandboxesMetrics answers the latest metrics of the team's sandboxes, as
+// GET /sandboxes/metrics does. It shortens sandboxIDs in place. header is the
+// request's, for analytics; nil when there is none.
+func (a *APIStore) listSandboxesMetrics(ctx context.Context, team *types.Team, sandboxIDs []string, header http.Header) (map[string]api.SandboxMetric, *api.APIError) {
+	telemetry.ReportEvent(ctx, "list running instances with metrics")
+
+	if len(sandboxIDs) > maxSandboxMetricsCount {
+		logger.L().Error(ctx, "Too many sandboxes requested", zap.Int("requested_count", len(sandboxIDs)), zap.Int("max_count", maxSandboxMetricsCount), logger.WithTeamID(team.ID.String()))
+		err := fmt.Errorf("requested %d, max %d", len(sandboxIDs), maxSandboxMetricsCount)
+		telemetry.ReportError(ctx, "too many sandboxes requested", err, telemetry.WithTeamID(team.ID.String()))
+
+		return nil, &api.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Too many sandboxes requested, maximum is %d", maxSandboxMetricsCount), Err: err}
+	}
+
+	a.posthog.IdentifyAnalyticsTeam(ctx, team.ID.String(), team.Name)
+	properties := a.posthog.GetPackageToPosthogProperties(&header)
+	a.posthog.CreateAnalyticsTeamEvent(ctx, team.ID.String(), "listed running instances with metrics", properties)
+
+	sandboxesWithMetrics, apiErr := a.getSandboxesMetrics(ctx, team.ID, clusters.WithClusterFallback(team.ClusterID), sandboxIDs)
+	if apiErr != nil {
+		telemetry.ReportCriticalError(ctx, "error fetching sandboxes metrics", apiErr.Err)
+
+		return nil, apiErr
+	}
+
+	return sandboxesWithMetrics, nil
 }
