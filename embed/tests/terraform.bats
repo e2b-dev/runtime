@@ -65,7 +65,7 @@ check_no_secret_printing() {
 # compose.yaml never interpolates; what has to exist for it is the profile the
 # module writes into it.
 check_env_keys() {
-  keys="$(awk '/^  cat >> \.env <<EOF$/ { f = 1; next } f && /^EOF$/ { exit } f' \
+  keys="$(awk '/^  cat >> \.env\.new <<EOF$/ { f = 1; next } f && /^EOF$/ { exit } f' \
     startup.sh.tftpl | sed -n 's/^\([A-Z_][A-Z0-9_]*\)=.*/\1/p')"
   # An anchor that stopped matching would pass the test vacuously.
   [ -n "$keys" ]
@@ -100,6 +100,110 @@ check_env_keys() {
       return 1
     }
   done <<<"$keys"
+}
+
+# The startup script skips a file that exists, so whatever one run leaves
+# under compose.yaml or .env is what every later run starts the stack on, and
+# on gcp every boot is a run. A .env kept from before the module's values were
+# appended runs the install without them: on secrets the state does not know,
+# reporting usage even when usage_report is false, at the default sizing. So a
+# run that stops part-way must leave neither file. Run rather than read: the
+# template's two blocks after `cd /opt/e2b`, in an empty directory, under the
+# shell its shebang names. Every ${...} there is Terraform's, so the
+# environment fills it in and nothing is rendered. The fetches are stubs that
+# write the shipped file, or part of it with curl's status for a transfer that
+# was cut, and sha256sum itself checks the shipped files' own hashes. Three
+# runs in the one directory, for each place the files can come from: the
+# download of compose.yaml is cut, then the download of .env, then neither.
+check_first_boot_files() {
+  local dir=$BATS_TEST_TMPDIR files shell compose_sha256 env_sha256 blocks base
+  files="$(cd ../../compose && pwd)"
+  compose_sha256="$(sha256sum < "$files/compose.yaml" | cut -d' ' -f1)"
+  env_sha256="$(sha256sum < "$files/.env" | cut -d' ' -f1)"
+  shell="$(head -n 1 startup.sh.tftpl)"
+  shell=${shell#'#!/bin/'}
+  # /bin/sh on the instance is dash.
+  if [ "$shell" = sh ] && command -v dash >/dev/null 2>&1; then
+    shell=dash
+  fi
+  cat > "$dir/boot.sh" <<'EOF'
+fetch() {
+  prev=
+  for arg; do
+    [ "$prev" != -o ] || out=$arg
+    prev=$arg
+  done
+  case $out in
+    compose.yaml*) file=compose.yaml ;;
+    *) file=.env ;;
+  esac
+  if [ "$file" = "$CUT" ]; then
+    head -c 100 "$FILES/$file" > "$out"
+    return 18
+  fi
+  cat "$FILES/$file" > "$out"
+}
+curl() { fetch "$@"; }
+aws_curl() { fetch "$@"; }
+az_curl() { fetch "$@"; }
+retry() { shift; "$@"; }
+# No run here can show a flush, and the sync on macOS flushes every disk
+# whatever it is given. So this one only fails as GNU's does: when the file
+# is not there.
+sync() { [ -f "$1" ] || { echo "sync: $1 is not there" >&2; return 1; }; }
+EOF
+  # The script pipes the list to check into sha256sum. GNU's, which Ubuntu has,
+  # reads it from standard input; the one on macOS wants - for that.
+  if ! echo "$compose_sha256  $files/compose.yaml" | sha256sum -c --quiet 2>/dev/null; then
+    cat >> "$dir/boot.sh" <<'EOF'
+sha256sum() { command sha256sum "$@" -; }
+EOF
+  fi
+  # The two blocks, which end at the second `fi` at the margin. awk prints
+  # them only once it has found that line, so a template whose shape changed
+  # fails here: it cannot pass on no lines, and the rest of the script, which
+  # starts the stack, cannot run on this machine.
+  blocks="$(awk '$0 == "cd /opt/e2b" { f = 1; next } f { b = b $0 "\n" }
+    f && /^fi$/ && ++n == 2 { printf "%s", b; exit }' startup.sh.tftpl)"
+  [ -n "$blocks" ]
+  printf '%s\n' "$blocks" >> "$dir/boot.sh"
+  mkdir "$dir/e2b"
+  cd "$dir/e2b" || return 1
+  # boot [file]: one run, with the download of that file cut.
+  boot() {
+    run env CUT="${1-}" FILES="$files" MD=http://metadata.invalid compose_base_url="$base" \
+      s3_host=s3.invalid compose_key=compose.yaml env_key=.env \
+      blob_host=blob.invalid container=e2b compose_blob=compose.yaml env_blob=.env \
+      compose_sha256="$compose_sha256" env_sha256="$env_sha256" \
+      admin_token=admin-token sandbox_access_token_hash_seed=hash-seed team_api_key=team-key \
+      hugepages=2048 dashboard_host=203.0.113.10 otel_endpoint= compose_profiles= \
+      usage_report=off usage_cloud=cloud usage_install_id=install-id usage_secret=usage-secret \
+      usage_org_domain=example.com \
+      "$shell" -eu "$dir/boot.sh"
+  }
+
+  # Once for each place the files can come from: an empty compose_base_url is
+  # the default, which is the bucket, the container or the metadata server.
+  # The echo shows only when the test fails, to say which of the two failed.
+  for base in '' https://files.invalid; do
+    echo "compose_base_url='$base'"
+    rm -f compose.yaml .env
+    boot compose.yaml
+    [ "$status" -eq 18 ] || { echo "the run did not stop at the cut download of compose.yaml: $status $output"; return 1; }
+    [ ! -e compose.yaml ] || { echo "the cut download left a compose.yaml, which the next run keeps"; return 1; }
+    boot .env
+    [ "$status" -eq 18 ] || { echo "the run did not stop at the cut download of .env: $status $output"; return 1; }
+    [ ! -e .env ] || { echo "the cut download left a .env without the module's values, which the next run keeps"; return 1; }
+    boot
+    [ "$status" -eq 0 ] || { echo "the run after those fails: $output"; return 1; }
+    cmp compose.yaml "$files/compose.yaml"
+    grep -qxF 'ADMIN_TOKEN=admin-token' .env
+    grep -qxF 'E2B_USAGE_REPORT=off' .env
+    # find prints the file only when its mode is exactly 600, GNU's and BSD's alike.
+    [ "$(find .env -perm 600)" = .env ]
+    [ ! -e compose.yaml.new ]
+    [ ! -e .env.new ]
+  done
 }
 
 # Two variables, one setting: an endpoint of the operator's own wins, and the
@@ -200,6 +304,10 @@ check_firewall_header() {
 
 @test "gcp: the startup script writes only .env keys the compose project reads" {
   check_env_keys
+}
+
+@test "gcp: a first boot that stops part-way leaves no compose.yaml or .env for a later run to keep" {
+  check_first_boot_files
 }
 
 @test "gcp: the collector variables reach the instance's .env" {
@@ -522,14 +630,18 @@ check_firewall_header() {
   check_env_keys
 }
 
+@test "aws: a first boot that stops part-way leaves no compose.yaml or .env for a later run to keep" {
+  check_first_boot_files
+}
+
 @test "aws: the endpoint variable takes host:port and refuses a URL" {
   check_endpoint_regex
 }
 
-# env_block <template>: the lines from the sed that strips the shipped keys
-# through the chmod that closes the .env, inclusive.
+# env_block <template>: the lines from the chmod that closes the fetched file
+# through the rename that makes it the .env, inclusive.
 env_block() {
-  awk '/^  sed -i -E / { f = 1 } f { print } f && /^  chmod 0600 \.env$/ { exit }' "$1"
+  awk '/^  chmod 0600 \.env\.new$/ { f = 1 } f { print } f && /^  mv \.env\.new \.env$/ { exit }' "$1"
 }
 
 # The modules put the same install on the same Compose files, so they write
@@ -768,13 +880,13 @@ EOF
 # here too, and referencing them orders the upload before any launch.
 @test "aws: the compose files come from the two objects unless compose_base_url is set" {
   # shellcheck disable=SC2016
-  grep -qF 'retry 10 aws_curl s3 "https://${s3_host}/${compose_key}" -f -o compose.yaml' startup.sh.tftpl
+  grep -qF 'retry 10 aws_curl s3 "https://${s3_host}/${compose_key}" -f -o compose.yaml.new' startup.sh.tftpl
   # shellcheck disable=SC2016
-  grep -qF 'retry 10 aws_curl s3 "https://${s3_host}/${env_key}" -f -o .env' startup.sh.tftpl
+  grep -qF 'retry 10 aws_curl s3 "https://${s3_host}/${env_key}" -f -o .env.new' startup.sh.tftpl
   # shellcheck disable=SC2016
-  grep -qF 'echo "${compose_sha256}  compose.yaml" | sha256sum -c --quiet' startup.sh.tftpl
+  grep -qF 'echo "${compose_sha256}  compose.yaml.new" | sha256sum -c --quiet' startup.sh.tftpl
   # shellcheck disable=SC2016
-  grep -qF 'echo "${env_sha256}  .env" | sha256sum -c --quiet' startup.sh.tftpl
+  grep -qF 'echo "${env_sha256}  .env.new" | sha256sum -c --quiet' startup.sh.tftpl
   # shellcheck disable=SC2016
   [ "$(grep -cF 'if [ -n "${compose_base_url}" ]; then' startup.sh.tftpl)" -eq 2 ]
   squeezed="$(tr -s ' ' < main.tf)"
@@ -1156,6 +1268,10 @@ install_block() {
 
 @test "azure: the startup script writes only .env keys the compose project reads" {
   check_env_keys
+}
+
+@test "azure: a first boot that stops part-way leaves no compose.yaml or .env for a later run to keep" {
+  check_first_boot_files
 }
 
 @test "azure: the collector variables reach the instance's .env" {
@@ -1581,9 +1697,9 @@ render_azure_template() {
 # too, and referencing them orders the upload before any launch.
 @test "azure: the compose files come from the two blobs unless compose_base_url is set" {
   # shellcheck disable=SC2016
-  grep -qF 'echo "${compose_sha256}  compose.yaml" | sha256sum -c --quiet' startup.sh.tftpl
+  grep -qF 'echo "${compose_sha256}  compose.yaml.new" | sha256sum -c --quiet' startup.sh.tftpl
   # shellcheck disable=SC2016
-  grep -qF 'echo "${env_sha256}  .env" | sha256sum -c --quiet' startup.sh.tftpl
+  grep -qF 'echo "${env_sha256}  .env.new" | sha256sum -c --quiet' startup.sh.tftpl
   # shellcheck disable=SC2016
   grep -qF 'https://${blob_host}/${container}/${compose_blob}' startup.sh.tftpl
   # shellcheck disable=SC2016

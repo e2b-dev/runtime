@@ -157,23 +157,33 @@ retry 20 has_address "${dashboard_host}"
 
 install -d -m 0755 /opt/e2b
 cd /opt/e2b
+# Fetched under another name and renamed last, so a run that stops part-way
+# leaves no compose.yaml for a later run to keep. Flushed first, so a power
+# loss just after the rename cannot leave the file empty or short.
 if [ ! -f compose.yaml ]; then
   if [ -n "${compose_base_url}" ]; then
-    retry 10 curl -fsSL -o compose.yaml "${compose_base_url}/compose.yaml"
+    retry 10 curl -fsSL -o compose.yaml.new "${compose_base_url}/compose.yaml"
   else
-    retry 10 aws_curl s3 "https://${s3_host}/${compose_key}" -f -o compose.yaml
-    echo "${compose_sha256}  compose.yaml" | sha256sum -c --quiet
+    retry 10 aws_curl s3 "https://${s3_host}/${compose_key}" -f -o compose.yaml.new
+    echo "${compose_sha256}  compose.yaml.new" | sha256sum -c --quiet
   fi
+  sync compose.yaml.new
+  mv compose.yaml.new compose.yaml
 fi
+# Built under another name, flushed and renamed last too, so a run that
+# stops before the values below are appended leaves no .env for a later run
+# to keep. Its mode is set first, so those values are never in a file
+# others can read.
 if [ ! -f .env ]; then
   if [ -n "${compose_base_url}" ]; then
-    retry 10 curl -fsSL -o .env "${compose_base_url}/.env"
+    retry 10 curl -fsSL -o .env.new "${compose_base_url}/.env"
   else
-    retry 10 aws_curl s3 "https://${s3_host}/${env_key}" -f -o .env
-    echo "${env_sha256}  .env" | sha256sum -c --quiet
+    retry 10 aws_curl s3 "https://${s3_host}/${env_key}" -f -o .env.new
+    echo "${env_sha256}  .env.new" | sha256sum -c --quiet
   fi
-  sed -i -E '/^#?(ADMIN_TOKEN|SANDBOX_ACCESS_TOKEN_HASH_SEED|TEAM_API_KEY|HUGEPAGES|E2B_DASHBOARD_HOST|E2B_OTEL_COLLECTOR_GRPC_ENDPOINT|COMPOSE_PROFILES|E2B_USAGE_REPORT|E2B_USAGE_SHAPE|E2B_USAGE_CLOUD|E2B_USAGE_INSTALL_ID|E2B_USAGE_SECRET|E2B_USAGE_ORG_DOMAIN)=/d' .env
-  cat >> .env <<EOF
+  chmod 0600 .env.new
+  sed -i -E '/^#?(ADMIN_TOKEN|SANDBOX_ACCESS_TOKEN_HASH_SEED|TEAM_API_KEY|HUGEPAGES|E2B_DASHBOARD_HOST|E2B_OTEL_COLLECTOR_GRPC_ENDPOINT|COMPOSE_PROFILES|E2B_USAGE_REPORT|E2B_USAGE_SHAPE|E2B_USAGE_CLOUD|E2B_USAGE_INSTALL_ID|E2B_USAGE_SECRET|E2B_USAGE_ORG_DOMAIN)=/d' .env.new
+  cat >> .env.new <<EOF
 ADMIN_TOKEN=${admin_token}
 SANDBOX_ACCESS_TOKEN_HASH_SEED=${sandbox_access_token_hash_seed}
 TEAM_API_KEY=${team_api_key}
@@ -188,7 +198,8 @@ E2B_USAGE_INSTALL_ID=${usage_install_id}
 E2B_USAGE_SECRET=${usage_secret}
 E2B_USAGE_ORG_DOMAIN=${usage_org_domain}
 EOF
-  chmod 0600 .env
+  sync .env.new
+  mv .env.new .env
 fi
 
 systemctl enable e2b-embed.service
