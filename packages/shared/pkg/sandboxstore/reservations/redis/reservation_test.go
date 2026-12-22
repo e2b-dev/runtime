@@ -730,3 +730,122 @@ func TestCountActiveIncludesRunningAndLivePendingAcrossLegacyAndShardedLayouts(t
 	require.NoError(t, err)
 	assert.EqualValues(t, 5, shardedCount)
 }
+
+func TestCountActiveCountsEachStartOnce(t *testing.T) {
+	t.Parallel()
+
+	for _, layout := range []teamindex.Layout{teamindex.LayoutLegacy, teamindex.LayoutSharded} {
+		t.Run(string(layout), func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			client := redis_utils.SetupInstance(t)
+			storage := newTestSandboxStorage(t, client)
+			t.Cleanup(func() { storage.Close(context.WithoutCancel(ctx)) })
+			teamID := uuid.New()
+			sbx := reserveUsageSandbox(t, client, teamID, usageSandboxOpts{
+				sharded: layout == teamindex.LayoutSharded,
+				limit:   defaultMinShardedTeamLimit,
+				want:    layout,
+			})
+			count, err := CountActive(ctx, client, teamID)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, count)
+
+			require.NoError(t, storage.Add(ctx, sbx))
+			count, err = CountActive(ctx, client, teamID)
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, count, "the running sandbox and its unfinished reservation occupy one slot")
+
+			rs := NewReservationStorage(client, noopNotifier{})
+			require.NoError(t, rs.FinishStart(ctx, teamID, sbx.SandboxID, sbx.ExecutionID, testResult))
+			count, err = CountActive(ctx, client, teamID)
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, count)
+		})
+	}
+}
+
+func TestCountActiveAcrossShardingRollout(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	client := redis_utils.SetupInstance(t)
+	teamID := uuid.New()
+	const limit = defaultMinShardedTeamLimit
+	reserveUsageSandbox(t, client, teamID, usageSandboxOpts{sharded: false, limit: limit, want: teamindex.LayoutLegacy})
+	reserveUsageSandbox(t, client, teamID, usageSandboxOpts{sharded: true, limit: limit - 1, want: teamindex.LayoutLegacy})
+	reserveUsageSandbox(t, client, teamID, usageSandboxOpts{sharded: true, limit: limit, want: teamindex.LayoutSharded})
+	reserveUsageSandbox(t, client, teamID, usageSandboxOpts{sharded: false, limit: limit, want: teamindex.LayoutLegacy})
+
+	rs := NewReservationStorage(client, noopNotifier{})
+	reserved, err := rs.Reserve(ctx, teamID, uuid.NewString(), testExecutionID, 0)
+	require.ErrorAs(t, err, new(*sandboxtypes.LimitExceededError))
+	require.False(t, reserved)
+	count, err := CountActive(ctx, client, teamID)
+	require.NoError(t, err)
+	assert.EqualValues(t, 4, count)
+}
+
+func TestCountActiveAfterShardedMarkerLoss(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	client := redis_utils.SetupInstance(t)
+	storage := newTestSandboxStorage(t, client)
+	t.Cleanup(func() { storage.Close(context.WithoutCancel(ctx)) })
+	teamID := uuid.New()
+	sbx := reserveUsageSandbox(t, client, teamID, usageSandboxOpts{
+		sharded: true,
+		limit:   defaultMinShardedTeamLimit,
+		want:    teamindex.LayoutSharded,
+	})
+	require.NoError(t, storage.Add(ctx, sbx))
+	rs := NewReservationStorage(client, noopNotifier{})
+	require.NoError(t, rs.FinishStart(ctx, teamID, sbx.SandboxID, sbx.ExecutionID, testResult))
+	count, err := CountActive(ctx, client, teamID)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+
+	// The team slot can lose the marker while a running sandbox survives in another slot.
+	removed, err := client.Del(ctx, teamindex.ShardedUsedKey(teamID.String())).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, removed)
+	count, err = CountActive(ctx, client, teamID)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, count)
+}
+
+type usageSandboxOpts struct {
+	sharded bool
+	limit   int
+	want    teamindex.Layout
+}
+
+func reserveUsageSandbox(t *testing.T, client goredis.UniversalClient, teamID uuid.UUID, opts usageSandboxOpts) sandboxtypes.Sandbox {
+	t.Helper()
+
+	ctx := t.Context()
+	rs := NewReservationStorage(client, noopNotifier{}, WithTeamSlotSharding(func(context.Context, uuid.UUID) bool {
+		return opts.sharded
+	}))
+	id := uuid.NewString()
+	reserved, err := rs.Reserve(ctx, teamID, id, testExecutionID, opts.limit)
+	require.NoError(t, err)
+	require.True(t, reserved)
+	layout, ok, err := teamindex.ReadLayout(ctx, client, id)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, opts.want, layout)
+
+	now := time.Now()
+
+	return sandboxtypes.Sandbox{
+		SandboxID:   id,
+		TeamID:      teamID,
+		ExecutionID: testExecutionID,
+		State:       sandboxtypes.StateRunning,
+		StartTime:   now,
+		EndTime:     now.Add(time.Hour),
+	}
+}

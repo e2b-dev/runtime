@@ -1,7 +1,9 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,10 +11,16 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric/noop"
 
+	"github.com/e2b-dev/infra/packages/api/internal/authservice"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
+	"github.com/e2b-dev/infra/packages/api/internal/management"
+	sharedauth "github.com/e2b-dev/infra/packages/auth/pkg/auth"
+	redisutils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 )
 
 const validLimitsBody = `{
@@ -260,6 +268,55 @@ func TestUpsertProjectLimitsAcceptsZeroConcurrency(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 0, row.ConcurrentSandboxes)
 	require.Equal(t, []uuid.UUID{teamID}, *auth.invalidatedTeamIDs)
+}
+
+type projectLimitsRedis struct {
+	redis.UniversalClient
+
+	failDelete bool
+}
+
+func (r *projectLimitsRedis) Del(ctx context.Context, keys ...string) *redis.IntCmd {
+	if r.failDelete {
+		return redis.NewIntResult(0, errors.New("cache eviction failed"))
+	}
+
+	return r.UniversalClient.Del(ctx, keys...)
+}
+
+func TestParkingProjectRetriesFailedCacheEviction(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db := testutils.SetupDatabase(t)
+	teamID := testutils.CreateTestTeam(t, db)
+	key := addProjectAPIKey(t, db, teamID)
+	client := &projectLimitsRedis{UniversalClient: redisutils.SetupInstance(t)}
+	auth, err := authservice.NewAuthService(ctx, client, db.AuthDB, sharedauth.ProviderConfig{}, http.DefaultClient)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, auth.Close(context.WithoutCancel(ctx))) })
+	store, _ := newManagementStore(t, db)
+	store.managementService = management.NewService(db.AuthDB, db.SqlcClient, auth, store.clusterService, noop.NewMeterProvider())
+
+	require.Equal(t, http.StatusNoContent, callUpsertProjectLimits(t, store, teamID, validLimitsBody).Code)
+	team, apiErr := auth.LookupAPIKey(ctx, key.PrefixedRawValue)
+	require.Nil(t, apiErr)
+	require.EqualValues(t, 40, team.Limits.SandboxConcurrency)
+
+	park := strings.NewReplacer(`"revision": 2`, `"revision": 3`, `"concurrent_sandboxes": 40`, `"concurrent_sandboxes": 0`).Replace(validLimitsBody)
+	client.failDelete = true
+	response := callUpsertProjectLimits(t, store, teamID, park)
+	client.failDelete = false
+	require.Zero(t, readTeamLimits(t, db, teamID)["concurrent_sandboxes"])
+	team, apiErr = auth.LookupAPIKey(ctx, key.PrefixedRawValue)
+	require.Nil(t, apiErr)
+	assert.Equal(t, http.StatusInternalServerError, response.Code, "the API key still has a limit of %d", team.Limits.SandboxConcurrency)
+
+	retry := callUpsertProjectLimits(t, store, teamID, park)
+	require.Equal(t, http.StatusNoContent, retry.Code, retry.Body.String())
+	team, apiErr = auth.LookupAPIKey(ctx, key.PrefixedRawValue)
+	require.Nil(t, apiErr)
+	assert.Zero(t, team.Limits.SandboxConcurrency)
 }
 
 func TestUpsertProjectLimitsRejectsNegativeConcurrency(t *testing.T) {

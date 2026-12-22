@@ -230,4 +230,24 @@ var (
 		end
 		return 1
 	`)
+
+	// countPrefixActiveScript atomically counts running sandboxes plus live
+	// pending starts not yet present in the running index for one team prefix.
+	// Because it executes one SISMEMBER per live pending ID, it is intended for
+	// low-QPS usage reporting rather than the hot sandbox admission path.
+	//
+	// KEYS[1] = storage index key
+	// KEYS[2] = pending zset key
+	// ARGV[1] = exclusive stale cutoff score (e.g. "(1700000000")
+	countPrefixActiveScript = redis.NewScript(`
+		local running = redis.call('SCARD', KEYS[1])
+		local pending = redis.call('ZRANGEBYSCORE', KEYS[2], ARGV[1], '+inf')
+		local unindexed = 0
+		for _, id in ipairs(pending) do
+			if redis.call('SISMEMBER', KEYS[1], id) == 0 then
+				unindexed = unindexed + 1
+			end
+		end
+		return running + unindexed
+	`)
 )

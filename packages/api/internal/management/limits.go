@@ -7,11 +7,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"go.uber.org/zap"
 
 	sqlcdb "github.com/e2b-dev/infra/packages/api/internal/db/client"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
-	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 )
 
@@ -68,12 +66,9 @@ func (s *Service) ApplyProjectLimits(ctx context.Context, projection ProjectLimi
 		s.applyLag.stored(ctx, projectionProjectLimits, projection.DecidedAt)
 	}
 
-	// Logged rather than returned, as the sibling writes do: the row is
-	// committed, and a caller told the delivery failed would repeat a revision
-	// this side already has.
+	// Duplicate deliveries retry eviction after a committed write's cache failure.
 	if err := s.cache.InvalidateTeamCache(ctx, projection.ProjectID); err != nil {
-		logger.L().Error(ctx, "invalidating team cache after limits update",
-			logger.WithTeamID(projection.ProjectID.String()), zap.Error(err))
+		return fmt.Errorf("invalidate team cache after limits update: %w", err)
 	}
 
 	return nil

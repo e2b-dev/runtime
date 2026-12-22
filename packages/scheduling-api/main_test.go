@@ -24,6 +24,7 @@ import (
 	statepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/scheduling/state"
 	"github.com/e2b-dev/infra/packages/shared/pkg/mtls"
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
+	redisreservations "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/reservations/redis"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
@@ -96,6 +97,9 @@ func testServe(t *testing.T, sharded bool, wantLayout string) {
 	reserved, err := client.Reserve(callCtx, reservationpb.ReserveRequest_builder{TeamId: teamID.String(), SandboxId: sandbox, ExecutionId: execution, Limit: 1000}.Build())
 	require.NoError(t, err)
 	require.Equal(t, reservationpb.ReserveOutcome_RESERVE_OUTCOME_RESERVED, reserved.GetOutcome())
+	usage, err := redisreservations.CountActive(callCtx, redisClient, teamID)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, usage, "management usage must include the scheduler's pending start")
 	_, err = client.FinishStart(callCtx, reservationpb.FinishStartRequest_builder{TeamId: teamID.String(), SandboxId: sandbox, ExecutionId: uuid.NewString(), Result: []byte("stale")}.Build())
 	require.NoError(t, err)
 	_, err = client.FinishStart(callCtx, reservationpb.FinishStartRequest_builder{TeamId: teamID.String(), SandboxId: sandbox, ExecutionId: execution, Result: []byte("result")}.Build())
@@ -122,6 +126,9 @@ func testServe(t *testing.T, sharded bool, wantLayout string) {
 	layout, err := redisClient.Get(callCtx, "sandbox:storage:{"+sandbox+"}:slot_mode").Result()
 	require.NoError(t, err)
 	require.Equal(t, wantLayout, layout)
+	usage, err = redisreservations.CountActive(callCtx, redisClient, teamID)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, usage, "management usage must include the running sandbox")
 	got, err := state.Get(callCtx, statepb.GetRequest_builder{TeamId: teamID.String(), SandboxId: sandbox}.Build())
 	require.NoError(t, err)
 	require.Equal(t, statepb.StateOutcome_STATE_OUTCOME_OK, got.GetOutcome())
