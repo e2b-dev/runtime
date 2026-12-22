@@ -4,6 +4,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -732,11 +733,13 @@ func TestRestoreWaitsForCapacityUntilItsDeadline(t *testing.T) {
 	t.Parallel()
 	short := error(&buildDiskShortError{})
 	for name, tc := range map[string]struct {
-		failure  error // of every attempt in the first three seconds
+		failure  error // of every attempt until freeAfter
 		timeout  time.Duration
 		cancel   time.Duration
 		attempts int
 		wantErr  error
+		// freeAfter is when the shortage passes, three seconds by default.
+		freeAfter time.Duration
 	}{
 		// Attempts at 0, 0.1, 0.3, 0.7, 1.5 and 3.1 s.
 		"a shortage that passes":        {failure: short, timeout: 10 * time.Second, attempts: 6},
@@ -744,6 +747,9 @@ func TestRestoreWaitsForCapacityUntilItsDeadline(t *testing.T) {
 		"an attempt that is cancelled":  {failure: short, timeout: time.Second, cancel: 50 * time.Millisecond, attempts: 1, wantErr: context.Canceled},
 		"a failure that is no shortage": {failure: unix.EACCES, timeout: time.Second, attempts: 1, wantErr: unix.EACCES},
 		"a context with no deadline":    {failure: short, attempts: 1, wantErr: short},
+		// Attempts at 0, 0.1, 0.3, 0.7, 1.5, 3.1 and 6.3 s. The next
+		// backoff would exceed the budget, so the guest need not wait.
+		"a shortage that outlasts the wait": {failure: short, timeout: 10 * time.Minute, freeAfter: time.Minute, attempts: 7, wantErr: context.DeadlineExceeded},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -757,16 +763,21 @@ func TestRestoreWaitsForCapacityUntilItsDeadline(t *testing.T) {
 				if tc.cancel > 0 {
 					time.AfterFunc(tc.cancel, cancel)
 				}
-				restored, attempts, freeAt := &postCopyRestore{}, 0, time.Now().Add(3*time.Second)
+				restored, attempts, freeAt := &postCopyRestore{}, 0, time.Now().Add(cmp.Or(tc.freeAfter, 3*time.Second))
+				var lastAttempt time.Time
 				got, err := waitForCapacity(ctx, isCheckpointAllocationShortage, func() (*postCopyRestore, error) {
 					attempts++
-					if time.Now().Before(freeAt) {
+					lastAttempt = time.Now()
+					if lastAttempt.Before(freeAt) {
 						return nil, tc.failure
 					}
 
 					return restored, nil
 				})
 				assert.Equal(t, tc.attempts, attempts)
+				if tc.freeAfter > 0 {
+					assert.Equal(t, lastAttempt, time.Now(), "no idle wait after the last possible retry")
+				}
 				if tc.wantErr == nil {
 					require.NoError(t, err)
 					require.Same(t, restored, got)

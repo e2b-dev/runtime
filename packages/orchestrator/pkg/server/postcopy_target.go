@@ -44,6 +44,9 @@ const (
 	// copyRetryMax caps the wait between retries for capacity, a missing
 	// chunk, or delivery of a confirmation.
 	copyRetryMax = 5 * time.Second
+	// Give a stopping sandbox time to free disk space or huge pages
+	// without keeping the source paused for the whole restore attempt.
+	capacityWait = 10 * time.Second
 )
 
 // confirmRetryPolicy bounds the delivery of a confirmation to the source,
@@ -193,6 +196,7 @@ func (s *Server) RestorePostCopy(ctx context.Context, api *orchestrator.SandboxC
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrPostCopyNotRestored, err)
 	}
+	trace.SpanFromContext(ctx).AddEvent("checkpoint installed")
 	release := func() { r.close(ctx) }
 	pin := func(ctx context.Context) (sbxtemplate.Template, metadata.Template, guest.Profile, func(), error) {
 		meta, profile, err := s.templateProfile(ctx, r.template)
@@ -219,21 +223,26 @@ func (s *Server) RestorePostCopy(ctx context.Context, api *orchestrator.SandboxC
 	return sbx, r.start, nil
 }
 
-// waitForCapacity runs attempt again while it fails for a shortage, until
-// ctx's deadline. The source's guest stays paused meanwhile, so it waits only
-// for what is expected to free up, and never under a context without a
-// deadline. Both shortages are found before the restore receives the
-// template, so a repeated attempt starts from the same place.
+// waitForCapacity retries a shortage while the next retry fits within
+// capacityWait and ctx is live. The source's guest stays paused meanwhile,
+// so it waits only for what is expected to free up, and never under a
+// context without a deadline. Both shortages are found before the restore
+// receives the template, so a repeated attempt starts from the same place.
 func waitForCapacity[T any](ctx context.Context, shortage func(error) bool, attempt func() (T, error)) (T, error) {
 	_, bounded := ctx.Deadline()
+	retryUntil := time.Now().Add(capacityWait)
 	backoff := retry.Backoff{Initial: 100 * time.Millisecond, Max: copyRetryMax, Multiplier: 2}
 	for {
 		value, err := attempt()
 		if !bounded || !shortage(err) {
 			return value, err
 		}
+		delay := backoff.Next()
+		if delay >= time.Until(retryUntil) && ctx.Err() == nil {
+			return value, errors.Join(err, context.DeadlineExceeded)
+		}
 		logger.L().Warn(ctx, "post-copy restore waits for capacity on this node", zap.Error(err))
-		if !sleepCtx(ctx, backoff.Next()) {
+		if !sleepCtx(ctx, delay) {
 			return value, errors.Join(err, ctx.Err())
 		}
 	}
