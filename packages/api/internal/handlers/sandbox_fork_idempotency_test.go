@@ -23,7 +23,6 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	snapshotcache "github.com/e2b-dev/infra/packages/api/internal/cache/snapshots"
-	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
@@ -45,7 +44,7 @@ const forkIdempotencyTeamHeader = "X-Fork-Test-Team"
 
 // forkIdempotencyBackend counts every orchestrator call the fork handler makes.
 type forkIdempotencyBackend struct {
-	snapshots     map[uuid.UUID]orchestrator.SnapshotTemplateResult
+	forks         map[uuid.UUID]orchestrator.ForkCheckpoint
 	mu            sync.Mutex
 	sourceGone    bool
 	getErr        error
@@ -80,14 +79,7 @@ func (b *forkIdempotencyBackend) GetSandbox(context.Context, uuid.UUID, string) 
 	return sandbox.Sandbox{State: sandbox.StateRunning, TemplateID: "base", EnvdVersion: sharedutils.MinEnvdVersionForSnapshot}, nil
 }
 
-func (b *forkIdempotencyBackend) EnsureSnapshotSupport(context.Context, sandbox.Sandbox, orchestrator.SnapshotTemplateOpts) error {
-	return nil
-}
-
-func (b *forkIdempotencyBackend) CreateSnapshotTemplate(_ context.Context, teamID uuid.UUID, _ string, opts orchestrator.SnapshotTemplateOpts) (orchestrator.SnapshotTemplateResult, error) {
-	if opts.Tag != id.DefaultTag || opts.FilesystemOnly || opts.Alias != nil || opts.ExistingTemplateID != nil {
-		return orchestrator.SnapshotTemplateResult{}, errors.New("expected an unnamed memory snapshot")
-	}
+func (b *forkIdempotencyBackend) CreateForkCheckpoint(_ context.Context, teamID uuid.UUID, _ string) (orchestrator.ForkCheckpoint, error) {
 	b.checkpoints.Add(1)
 	b.mu.Lock()
 	gate, started, err := b.checkpointGate, b.checkpointStarted, b.checkpointErr
@@ -99,7 +91,7 @@ func (b *forkIdempotencyBackend) CreateSnapshotTemplate(_ context.Context, teamI
 		<-gate
 	}
 
-	return b.snapshots[teamID], err
+	return b.forks[teamID], err
 }
 
 func (b *forkIdempotencyBackend) CreateSandbox(ctx context.Context, sandboxID, _ string, team *authtypes.Team, fetch orchestrator.SandboxDataFetcher, _, _ time.Time, _ time.Duration, isResume, _ bool, _ sandbox.CreationMetadata, _ ...orchestrator.CreateOption) (sandbox.Sandbox, *api.APIError) {
@@ -111,8 +103,8 @@ func (b *forkIdempotencyBackend) CreateSandbox(ctx context.Context, sandboxID, _
 	if apiErr != nil {
 		return sandbox.Sandbox{}, apiErr
 	}
-	expected := b.snapshots[team.ID]
-	if data.Build.ID != expected.BuildID || data.BaseTemplateID != expected.TemplateID || data.TemplateID != expected.TemplateID {
+	expected := b.forks[team.ID]
+	if data.Build.ID != expected.BuildID || data.BaseTemplateID != expected.EnvID || data.TemplateID != expected.EnvID {
 		return sandbox.Sandbox{}, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "unexpected fork origin"}
 	}
 	b.mu.Lock()
@@ -137,11 +129,12 @@ func (b *forkIdempotencyBackend) counts() [3]int32 {
 }
 
 type forkIdempotencyHarness struct {
-	t        *testing.T
-	backend  *forkIdempotencyBackend
-	store    *APIStore
-	router   *gin.Engine
-	sourceID string
+	primaryFork queries.GetForkBuildParams
+	t           *testing.T
+	backend     *forkIdempotencyBackend
+	store       *APIStore
+	router      *gin.Engine
+	sourceID    string
 }
 
 func newForkIdempotencyHarness(t *testing.T, routeEnabled bool) *forkIdempotencyHarness {
@@ -160,21 +153,19 @@ func newForkIdempotencyHarness(t *testing.T, routeEnabled bool) *forkIdempotency
 
 	h := &forkIdempotencyHarness{
 		t:        t,
-		backend:  &forkIdempotencyBackend{snapshots: make(map[uuid.UUID]orchestrator.SnapshotTemplateResult)},
+		backend:  &forkIdempotencyBackend{forks: make(map[uuid.UUID]orchestrator.ForkCheckpoint)},
 		sourceID: InstanceIDPrefix + id.Generate(),
 	}
-	templates := templatecache.NewTemplateCache(db.SqlcClient, client)
-	t.Cleanup(func() { require.NoError(t, templates.Close(context.WithoutCancel(t.Context()))) })
 	tokens, err := sandbox.NewAccessTokenGenerator("test-seed")
 	require.NoError(t, err)
 	h.store = &APIStore{
-		featureFlags:            flags,
-		templateCache:           templates,
-		accessTokenGenerator:    tokens,
-		snapshotBackendOverride: h.backend,
-		createBackendOverride:   h.backend,
-		snapshotCache:           cache,
-		templateSpawnCounter:    apiutils.NewTemplateSpawnCounter(t.Context(), time.Hour, db.SqlcClient),
+		sqlcDB:                db.SqlcClient,
+		featureFlags:          flags,
+		accessTokenGenerator:  tokens,
+		forkBackendOverride:   h.backend,
+		createBackendOverride: h.backend,
+		snapshotCache:         cache,
+		templateSpawnCounter:  apiutils.NewTemplateSpawnCounter(t.Context(), time.Hour, db.SqlcClient),
 	}
 
 	teams := map[string]*authtypes.Team{}
@@ -188,16 +179,19 @@ func newForkIdempotencyHarness(t *testing.T, routeEnabled bool) *forkIdempotency
 		// still exercise the missing-sandbox path.
 		baseID := testutils.CreateTestTemplate(t, db, team.ID)
 		sourceID := InstanceIDPrefix + id.Generate()
-		build := testutils.UpsertTestSnapshot(t, t.Context(), db, id.Generate(), sourceID, team.ID, baseID)
-		templateID, err := db.SqlcClient.CreateSnapshotTemplateEnv(t.Context(), queries.CreateSnapshotTemplateEnvParams{
-			TeamID: team.ID, SnapshotID: id.Generate(), SandboxID: sourceID, BuildID: &build.BuildID, Tag: id.DefaultTag,
-		})
+		forkID, buildID := testutils.CreateTestForkCheckpoint(t, db, team.ID, baseID, sourceID)
+		key := queries.GetForkBuildParams{ForkEnvID: forkID, BuildID: buildID, TeamID: team.ID, SandboxID: sourceID}
+		ready, err := db.SqlcClient.GetForkBuild(t.Context(), key)
 		require.NoError(t, err)
 
-		// A newer assignment must not change the build used for these children.
-		newer := testutils.CreateTestBuild(t, t.Context(), db, templateID, types.BuildStatusGroupReady)
-		testutils.CreateTestBuildAssignment(t, t.Context(), db, templateID, newer, id.DefaultTag)
-		h.backend.snapshots[team.ID] = orchestrator.SnapshotTemplateResult{TemplateID: templateID, BuildID: build.BuildID}
+		// A newer resume point must not change the build used for these children.
+		testutils.UpsertTestSnapshot(t, t.Context(), db, id.Generate(), sourceID, team.ID, baseID)
+		h.backend.forks[team.ID] = orchestrator.ForkCheckpoint{
+			EnvID: forkID, BuildID: buildID, Build: &ready,
+		}
+		if name == "a" {
+			h.primaryFork = key
+		}
 	}
 
 	h.router = gin.New()
@@ -272,6 +266,79 @@ func decodeForkResults(t *testing.T, w *httptest.ResponseRecorder) (sandboxIDs [
 	return sandboxIDs, failures
 }
 
+func TestCreateRejectsPrivateForkID(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	start := &coreCreateStart{}
+	store, team, db, baseID, _ := newCoreCreateStoreWithDB(t, start)
+	sourceID := InstanceIDPrefix + id.Generate()
+	envID, buildID := testutils.CreateTestForkCheckpoint(t, db, team.ID, baseID, sourceID)
+	build, err := db.SqlcClient.GetForkBuild(ctx, queries.GetForkBuildParams{
+		ForkEnvID: envID, TeamID: team.ID, SandboxID: sourceID, BuildID: buildID,
+	})
+	require.NoError(t, err)
+
+	// A successful child start must not make its private build reusable.
+	child, apiErr := store.startSandboxFromBuild(ctx, team, createSandboxParams{}, sandboxSource{
+		envID: envID, build: &build, forkConfig: &orchestrator.ForkConfig{},
+	})
+	require.Nil(t, apiErr)
+	require.Equal(t, envID, child.BaseTemplateID)
+	require.Equal(t, buildID, start.data.Build.ID)
+
+	for _, ref := range []string{envID, id.WithTag(envID, id.DefaultTag), id.WithTag(envID, buildID.String())} {
+		_, _, checkErr := store.checkTemplate(ctx, team, ref)
+		require.NotNil(t, checkErr, ref)
+		assert.Equal(t, http.StatusNotFound, checkErr.Code, ref)
+
+		_, createErr := store.createSandbox(ctx, team, createSandboxParams{NewSandbox: api.NewSandbox{TemplateID: ref}})
+		require.NotNil(t, createErr, ref)
+		assert.Equal(t, http.StatusNotFound, createErr.Code, ref)
+	}
+	assert.Equal(t, 1, start.calls)
+}
+
+func TestTemplateRoutesRejectPrivateForkID(t *testing.T) {
+	t.Parallel()
+
+	f := newListFixture(t)
+	forkID, _ := testutils.CreateTestForkCheckpoint(t, f.db, f.teamID, f.base, id.Generate())
+	path := "/templates/" + forkID
+	for _, teamID := range []uuid.UUID{f.teamID, testutils.CreateTestTeam(t, f.db)} {
+		get, ctx := newTeamRequest(t, teamID, http.MethodGet, path)
+		f.api.GetTemplatesTemplateID(ctx, forkID, api.GetTemplatesTemplateIDParams{})
+		require.Equal(t, http.StatusNotFound, get.Code)
+
+		tags, ctx := newTeamRequest(t, teamID, http.MethodGet, path+"/tags")
+		f.api.GetTemplatesTemplateIDTags(ctx, forkID)
+		require.Equal(t, http.StatusNotFound, tags.Code)
+
+		remove, ctx := newTeamRequest(t, teamID, http.MethodDelete, path)
+		f.api.DeleteTemplatesTemplateID(ctx, forkID)
+		require.Equal(t, http.StatusNotFound, remove.Code)
+	}
+}
+
+func TestForkReturnsSharedEnvironmentID(t *testing.T) {
+	t.Parallel()
+
+	h := newForkIdempotencyHarness(t, true)
+	body := `{"count":2}`
+	resp := h.post(h.path(), body, "siblings")
+	require.Equal(t, http.StatusCreated, resp.Code)
+	var results []api.SandboxForkResult
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &results))
+	require.Len(t, results, 2)
+	for _, child := range results {
+		require.NotNil(t, child.Sandbox)
+		assert.Equal(t, h.primaryFork.ForkEnvID, child.Sandbox.TemplateID)
+	}
+	assert.NotEqual(t, results[0].Sandbox.SandboxID, results[1].Sandbox.SandboxID)
+	requireForkReplay(t, resp, h.post(h.path(), body, "siblings"))
+	require.Equal(t, [3]int32{1, 1, 2}, h.backend.counts())
+}
+
 // GetSandbox reports a bare sandbox. Checkpoint admission can observe newer
 // settings and those are the ones the child must inherit.
 func TestForkInheritsCheckpointSettings(t *testing.T) {
@@ -298,9 +365,9 @@ func TestForkInheritsCheckpointSettings(t *testing.T) {
 		VolumeMounts: []*types.SandboxVolumeMountConfig{nil, {ID: "vol-1", Name: "data", Path: "/data", Type: "nfs"}},
 		Iam:          &types.SandboxIam{Tokens: map[string]types.SandboxIamToken{"test": {Audience: "service", TokenType: "jwt-svid"}}},
 	}
-	for teamID, snapshot := range h.backend.snapshots {
-		snapshot.ForkConfig = config
-		h.backend.snapshots[teamID] = snapshot
+	for teamID, checkpoint := range h.backend.forks {
+		checkpoint.Config = config
+		h.backend.forks[teamID] = checkpoint
 	}
 
 	response := h.post(h.path(), `{"timeout":30}`, "inherit")
@@ -343,6 +410,9 @@ func TestPostSandboxesSandboxIDForkReplaysPartialSuccess(t *testing.T) {
 	require.Equal(t, 2, failed)
 	require.Equal(t, [3]int32{1, 1, 4}, h.backend.counts())
 
+	_, err := h.store.sqlcDB.GetForkBuild(t.Context(), h.primaryFork)
+	require.NoError(t, err)
+
 	for name, retry := range map[string]func() *httptest.ResponseRecorder{
 		"identical": func() *httptest.ResponseRecorder { return h.post(h.path(), `{"count":4,"timeout":300}`, "partial") },
 		"reordered": func() *httptest.ResponseRecorder {
@@ -381,6 +451,8 @@ func TestPostSandboxesSandboxIDForkKeepsKeyWhenEveryForkFails(t *testing.T) {
 	h.backend.set(func(b *forkIdempotencyBackend) { b.failFork = nil })
 	requireForkReplay(t, first, h.post(h.path(), `{"count":3}`, "allfailed"))
 	require.Equal(t, [3]int32{1, 1, 3}, h.backend.counts())
+	_, err := h.store.sqlcDB.GetForkBuild(t.Context(), h.primaryFork)
+	require.NoError(t, err)
 }
 
 func TestPostSandboxesSandboxIDForkRejectsChangedRequest(t *testing.T) {
@@ -627,4 +699,33 @@ func TestPostSandboxesSandboxIDForkScopesKeysToTeam(t *testing.T) {
 	fresh := h.post(h.path(), `{"count":2}`, "other", forkIdempotencyTeamHeader, "a")
 	require.Equal(t, http.StatusCreated, fresh.Code, fresh.Body.String())
 	require.Equal(t, [3]int32{3, 3, 6}, h.backend.counts())
+}
+
+func TestForkRefusesMismatchedCheckpoint(t *testing.T) {
+	t.Parallel()
+	for _, reason := range []string{"team", "build", "cluster", "missing fork env", "build owner"} {
+		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
+			h := newForkIdempotencyHarness(t, true)
+			for teamID, checkpoint := range h.backend.forks {
+				switch reason {
+				case "team":
+					checkpoint.Build.TeamID = new(uuid.New())
+				case "build":
+					checkpoint.BuildID = uuid.New()
+				case "build owner":
+					checkpoint.Build.EnvID = new(id.Generate())
+				case "missing fork env":
+					checkpoint.EnvID = ""
+				case "cluster":
+					checkpoint.ClusterID = uuid.New()
+				}
+				h.backend.forks[teamID] = checkpoint
+			}
+
+			resp := h.post(h.path(), "{}", "mismatch")
+			require.Equal(t, http.StatusInternalServerError, resp.Code)
+			assert.Zero(t, h.backend.creates.Load())
+		})
+	}
 }

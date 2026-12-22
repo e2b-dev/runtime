@@ -17,6 +17,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
+	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	sharedUtils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -102,6 +103,56 @@ func TestListBuilds_FiltersByBuildIDTemplateIDOrAlias(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuilds_ForkCheckpointVisibleOnlyToOwningTeam(t *testing.T) {
+	t.Parallel()
+
+	db := testutils.SetupDatabase(t)
+	team := testutils.CreateTestTeam(t, db)
+	other := testutils.CreateTestTeam(t, db)
+	base := testutils.CreateTestTemplate(t, db, team)
+	forkID, buildID := testutils.BeginTestForkCheckpoint(t, db, team, base, "parent")
+
+	building := api.GetUnstableBuildsParams{Statuses: &api.BuildStatuses{api.BuildStatusBuilding}}
+	builds, _ := listBuilds(t, db, team, building)
+	require.Equal(t, []uuid.UUID{buildID}, buildIDs(builds))
+	assert.Equal(t, forkID, builds[0].TemplateId)
+	builds, _ = listBuilds(t, db, other, building)
+	assert.Empty(t, builds)
+
+	require.NoError(t, db.SqlcClient.FinishForkBuild(t.Context(), queries.FinishForkBuildParams{
+		ForkEnvID: forkID, BuildID: buildID,
+	}))
+
+	for _, filter := range []*string{nil, &forkID, new(buildID.String())} {
+		params := api.GetUnstableBuildsParams{BuildIdOrTemplate: filter}
+		builds, _ = listBuilds(t, db, team, params)
+		require.Equal(t, []uuid.UUID{buildID}, buildIDs(builds))
+		assert.Equal(t, api.BuildStatusSuccess, builds[0].Status)
+		builds, _ = listBuilds(t, db, other, params)
+		assert.Empty(t, builds)
+	}
+
+	assert.Equal(t, http.StatusOK, serveGetBuild(t, db, team, buildID.String()).Code)
+	assert.Equal(t, http.StatusNotFound, serveGetBuild(t, db, other, buildID.String()).Code)
+
+	statuses := func(teamID uuid.UUID) []api.BuildStatusItem {
+		t.Helper()
+		recorder := serveBuildsHandler(t, &APIStore{sqlcDB: db.SqlcClient}, teamTestCaller(teamID, nil), func(store *APIStore, c *gin.Context) {
+			store.GetUnstableBuildsStatuses(c, api.GetUnstableBuildsStatusesParams{BuildIds: []uuid.UUID{buildID}})
+		})
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		var response api.BuildsStatusesResponse
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+
+		return response.BuildStatuses
+	}
+	items := statuses(team)
+	require.Len(t, items, 1)
+	assert.Equal(t, buildID, items[0].Id)
+	assert.Equal(t, api.BuildStatusSuccess, items[0].Status)
+	assert.Empty(t, statuses(other))
 }
 
 func TestListBuilds_FiltersByStatus(t *testing.T) {

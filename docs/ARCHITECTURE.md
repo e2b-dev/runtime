@@ -262,7 +262,7 @@ image, which E2B Embed runs on port 3001 against the API alone.
   orchestrator in `SandboxConfig.iam`. The API mints no credential and delivers nothing into the
   sandbox; file-based delivery is rejected at admission. Definitions are persisted in the
   running-sandbox (Redis) and paused-snapshot (Postgres) state so they survive pause/resume and
-  orchestrator re-sync. A fork inherits them from the original's snapshot as a resume does, but
+  orchestrator re-sync. A fork inherits them from the running source at checkpoint time and
   runs under its own sandbox ID and a fresh execution ID, so its tokens name the fork, never the
   original.
 - **Placement**: keeps a live map of orchestrator nodes (discovered via Nomad, Kubernetes, or a
@@ -1031,7 +1031,7 @@ answers 408.
 
 | Store | Owner packages | What lives there |
 |---|---|---|
-| **PostgreSQL** | `packages/api/internal/db` (goose migrations, sqlc) | Durable control-plane state: `teams`, `users`, `default_limits` (the one row of quota defaults), `project_limits` (per-team quota overrides pushed in by the owning service; the team lookups read it in preference to `default_limits`), `envs` (templates), `env_builds` (build rows: vcpu, max_vcpu, ram_mb, max_ram_mb, start_memory_mb, status, versions; `max_vcpu` is NULL for a fixed-size build, else the VM capacity, while `vcpu` is the online count at start; `max_ram_mb` is NULL for a build whose memory cannot grow, else the most memory its sandboxes can grow to, while `ram_mb` is the boot RAM; `start_memory_mb` is the memory a start from the build runs at when it names none, boot RAM for a template build and the paused sandbox's whole size for a snapshot build, NULL when unknown), `env_aliases`, `snapshots` (sandbox resume points), `snapshot_templates` (reusable snapshots), `team_api_keys`, `volumes`, `clusters` (remote cluster records, which the API reaches only through the cluster service) |
+| **PostgreSQL** | `packages/api/internal/db` (goose migrations, sqlc) | Durable control-plane state: `teams`, `users`, `default_limits` (the one row of quota defaults), `project_limits` (per-team quota overrides pushed in by the owning service; the team lookups read it in preference to `default_limits`), `envs` (templates), `env_builds` (build rows: vcpu, max_vcpu, ram_mb, max_ram_mb, start_memory_mb, status, versions; `max_vcpu` is NULL for a fixed-size build, else the VM capacity, while `vcpu` is the online count at start; `max_ram_mb` is NULL for a build whose memory cannot grow, else the most memory its sandboxes can grow to, while `ram_mb` is the boot RAM; `start_memory_mb` is the memory a start from the build runs at when it names none, boot RAM for a template build and the paused sandbox's whole size for a snapshot build, NULL when unknown), `env_aliases`, `snapshots` (sandbox resume points), `snapshot_templates` (reusable snapshots), `forks` (private environment, checkpoint build and source sandbox per fork request), `team_api_keys`, `volumes`, `clusters` (remote cluster records, which the API reaches only through the cluster service) |
 | **Redis** | API, client-proxy, orchestrator | Ephemeral runtime state: running-sandbox store (source of truth), sandbox→node routing catalog, team/template/snapshot caches, rate limiting, P2P chunk peer registry |
 | **ClickHouse** | `packages/clickhouse` | Time-series/analytics: `metrics_gauge`/`metrics_sum` (written by the OTel collector), `sandbox_events`, `sandbox_host_stats` (written by orchestrator), team metrics, and optionally `sandbox_logs` during the log migration. Read by the API |
 | **Object storage** (GCS/S3/Azure Blob/local, `packages/shared/pkg/storage`) | orchestrator, template-manager | Template & snapshot artifacts, keyed by build ID: `{buildID}/memfile`, `{buildID}/rootfs.ext4`, `{buildID}/snapfile`, `{buildID}/metadata.json` + `.header` index files |
@@ -1486,10 +1486,35 @@ sequenceDiagram
   A caller timeout therefore no longer means the snapshot or the VM creation stopped, only that
   the build row records a failure the node may have gone on to complete.
 - **Snapshots and forks.** Creating a snapshot updates the running sandbox's resume point
-  and saves a reusable snapshot template for the same build. A fork creates one unnamed
-  memory snapshot and starts independent sandboxes from that exact build in parallel.
-  The snapshot appears in `GET /snapshots` and stays until deleted, even if a child fails
-  to start. Each child reports the snapshot template ID. It inherits the source's metadata,
+  and saves a reusable snapshot template for the same build.
+  Each fork request creates a private environment with `source = 'fork'`. One
+  statement inserts the environment, its own build, one internal `default`
+  assignment in `env_build_assignments` and the source sandbox and build in
+  `forks`. The API marks only that build ready after the node captures memory.
+  Forking leaves the parent's stored resume point and settings unchanged, even
+  when the parent has never paused. It writes neither `snapshots` nor
+  `snapshot_templates`. The API looks up the fork environment by ID once, checking the source
+  sandbox, exact ready build, team and cluster. The fork handler passes that build
+  directly to the same startup code that ordinary creates use after template
+  resolution. Forks bypass the template resolver and its cache.
+  The children boot in parallel and report the same
+  `forks.env_id` as their `templateID` and keep it as `base_env_id` across pauses.
+  Another fork gets a new environment. The owning team can filter
+  `GET /v2/sandboxes` by the fork ID to find running and paused siblings.
+  The owning team can inspect the checkpoint in the dashboard's build list,
+  details and status queries. The internal assignment has no public alias or tag
+  route. Forks stay out of template lookup and `GET /snapshots`.
+  The API passes the private environment ID as `template_id` in the checkpoint
+  metadata. The node forwards that ID and stamps its usual `snapshot_template`
+  origin for both kinds of checkpoint. A failed checkpoint retains a failed build,
+  so its record alone cannot authorize a start.
+  Fork records and any checkpoint files have no automatic expiry. They remain
+  after the last child exits or even if no child starts. Users cannot delete them
+  through the template API. The running parent can still read the checkpoint
+  after a node resumes it from that build. Cleanup must account for the parent,
+  pending starts and descendants before removing a fork
+  row, then remove the private environment and any unreferenced build.
+  Each child inherits the source's metadata,
   internet access, ingress and egress settings, header transforms, workload-token definitions,
   volume mounts, auto-pause policy, auto-resume settings and paused retention at checkpoint
   time. Each child gets the requested timeout, a new sandbox ID and execution ID, and its
@@ -1505,7 +1530,7 @@ sequenceDiagram
   `snapshot_filesystem_only_unsupported_node`, the placement feature floor
   `filesystem-only-checkpoint`; a checkpoint cannot move to another node, so the options are a
   full snapshot or a pause and resume). The request is never downgraded to a memory snapshot.
-  Pause, snapshot and fork publish the sandbox's resume settings and the captured kind in
+  Pauses and explicit snapshots publish the sandbox's resume settings and the captured kind in
   the same database statement that marks the build ready. The API first locks the source
   template in the same transaction as publication. If an admin restore commits while the
   capture waits, publication sees the newer assignment and keeps the restored kind and

@@ -20,8 +20,8 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
+	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
 	"github.com/e2b-dev/infra/packages/shared/pkg/ginutils"
-	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -32,7 +32,20 @@ import (
 // bounding the parallel boots (and the result allocation) per request.
 const maxForkCount = 100
 
-// PostSandboxesSandboxIDFork creates one unnamed snapshot template. Each
+type forkOrchestrator interface {
+	GetSandbox(ctx context.Context, teamID uuid.UUID, sandboxID string) (sandbox.Sandbox, error)
+	CreateForkCheckpoint(ctx context.Context, teamID uuid.UUID, sandboxID string) (orchestrator.ForkCheckpoint, error)
+}
+
+func (a *APIStore) forkBackend() forkOrchestrator {
+	if a.forkBackendOverride != nil {
+		return a.forkBackendOverride
+	}
+
+	return a.orchestrator
+}
+
+// PostSandboxesSandboxIDFork creates one private checkpoint. Each
 // child starts independently from that build with the source's settings.
 func (a *APIStore) PostSandboxesSandboxIDFork(c *gin.Context, sandboxID api.SandboxID, _ api.PostSandboxesSandboxIDForkParams) {
 	ctx := c.Request.Context()
@@ -95,7 +108,7 @@ func (a *APIStore) PostSandboxesSandboxIDFork(c *gin.Context, sandboxID api.Sand
 			return &apierrors.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Count must be lower than the maximum number of concurrent sandboxes (%d)", teamInfo.Limits.SandboxConcurrency), Retryable: apierrors.NoRetry}
 		}
 
-		backend := a.snapshotBackend()
+		backend := a.forkBackend()
 
 		original, err := backend.GetSandbox(ctx, teamID, sandboxID)
 		if err != nil {
@@ -115,21 +128,27 @@ func (a *APIStore) PostSandboxesSandboxIDFork(c *gin.Context, sandboxID api.Sand
 		// Checkpoint the sandbox in place: it is briefly paused on its node,
 		// snapshotted, and resumed under the same execution ID, so the original
 		// keeps its ID, expiration, and concurrency slot.
-		// Node refusals follow a committed snapshot build, so only a new request
+		// Node refusals follow a committed fork build, so only a new request
 		// may run again: they leave retry undefined, which keeps a key replay-only.
 		// Untyped checkpoint errors span both sides of that write, so their
 		// outcome is unknown.
-		snapshot, err := backend.CreateSnapshotTemplate(ctx, teamID, sandboxID, orchestrator.SnapshotTemplateOpts{Tag: id.DefaultTag})
+		checkpoint, err := backend.CreateForkCheckpoint(ctx, teamID, sandboxID)
 		var transErr *sandbox.InvalidStateTransitionError
 
 		switch {
 		case err == nil:
-			a.templateCache.InvalidateSnapshotTemplate(context.WithoutCancel(ctx), snapshot.TemplateID)
+			// Validate the checkpoint before granting its children access.
+			if checkpoint.EnvID == "" || checkpoint.ClusterID != clusters.WithClusterFallback(teamInfo.Team.ClusterID) ||
+				checkpoint.Build == nil || checkpoint.Build.ID != checkpoint.BuildID ||
+				checkpoint.Build.EnvID == nil || *checkpoint.Build.EnvID != checkpoint.EnvID ||
+				checkpoint.Build.TeamID == nil || *checkpoint.Build.TeamID != teamID {
+				return &apierrors.APIError{Code: http.StatusInternalServerError, ClientMsg: "Invalid fork checkpoint"}
+			}
 		case errors.Is(err, sandbox.ErrNotFound):
 			return forkHandleNotRunningSandbox(ctx, a, sandboxID, teamID)
 		case errors.As(err, &transErr):
 			return &apierrors.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be forked while in '%s' state", sandboxID, transErr.CurrentState), Retryable: apierrors.NoRetry}
-		// The hold and the lost lock both precede any snapshot write.
+		// The hold and the lost lock both precede any fork write.
 		case errors.Is(err, sandbox.ErrLifecycleHeld), errors.Is(err, sandbox.ErrLockLost):
 			return &apierrors.APIError{Code: http.StatusConflict, ClientMsg: utils.SandboxLifecycleHeldMsg(sandboxID), Retryable: apierrors.CanRetry}
 		// The sandbox is back in Running; the checkpoint that refused this one
@@ -154,16 +173,16 @@ func (a *APIStore) PostSandboxesSandboxIDFork(c *gin.Context, sandboxID api.Sand
 			return &apierrors.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error forking sandbox", Retryable: apierrors.UndefinedRetry}
 		}
 
-		sbxlogger.E(original.LoggerMetadata()).Debug(ctx, "Creating forked sandboxes from snapshot", zap.Int("count", forkCount))
+		sbxlogger.E(original.LoggerMetadata()).Debug(ctx, "Creating forked sandboxes from checkpoint", zap.Int("count", forkCount))
 
-		// Pin the exact build even if the template's default tag moves between starts.
+		source := sandboxSource{
+			envID:      checkpoint.EnvID,
+			build:      checkpoint.Build,
+			forkConfig: &checkpoint.Config,
+		}
 		params := createSandboxParams{
-			NewSandbox: api.NewSandbox{
-				TemplateID: id.WithTag(snapshot.TemplateID, snapshot.BuildID.String()),
-				Timeout:    body.Timeout,
-			},
-			fork:    &snapshot.ForkConfig,
-			request: requestHooks{header: c.Request.Header},
+			NewSandbox: api.NewSandbox{Timeout: body.Timeout},
+			request:    requestHooks{header: c.Request.Header},
 		}
 		results := make([]api.SandboxForkResult, forkCount)
 		forkNodeIDs := make([]string, forkCount)
@@ -171,7 +190,7 @@ func (a *APIStore) PostSandboxesSandboxIDFork(c *gin.Context, sandboxID api.Sand
 		wg := errgroup.Group{}
 		for i := range forkCount {
 			wg.Go(func() error {
-				forkedSbx, createErr := a.startNewSandbox(ctx, teamInfo, params)
+				forkedSbx, createErr := a.startSandboxFromBuild(ctx, teamInfo, params, source)
 				if createErr != nil {
 					telemetry.ReportError(ctx, "error creating forked sandbox", createErr.Err, telemetry.WithSandboxID(sandboxID))
 					results[i] = api.SandboxForkResult{Error: &api.Error{Code: int32(createErr.Code), Message: createErr.ClientMsg}}

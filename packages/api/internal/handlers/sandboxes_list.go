@@ -435,6 +435,27 @@ func (a *APIStore) GetV2Sandboxes(c *gin.Context, params api.GetV2SandboxesParam
 	c.JSON(http.StatusOK, sharedUtils.Map(page.Sandboxes, mapSandboxToListedSandbox))
 }
 
+func (a *APIStore) resolveSandboxListTemplateID(ctx context.Context, identifier string, team *dbtypes.Team) (string, templateFilterOutcome, *api.APIError) {
+	templateID, outcome, apiErr := a.resolveTemplateFilterID(ctx, identifier, team.Slug, "error resolving sandbox list template")
+	if outcome != templateFilterNoMatch || strings.Contains(identifier, id.NamespaceSeparator) {
+		return templateID, outcome, apiErr
+	}
+
+	// A child reports its fork ID as templateID. Keep this fallback out of
+	// the shared alias cache so it cannot make the fork launchable.
+	isFork, err := a.sqlcDB.IsTeamFork(ctx, queries.IsTeamForkParams{EnvID: identifier, TeamID: team.ID})
+	if err != nil {
+		telemetry.ReportCriticalError(ctx, "error resolving sandbox list fork", err)
+
+		return "", templateFilterFailed, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error resolving sandbox list template", Err: err}
+	}
+	if !isFork {
+		return "", templateFilterNoMatch, nil
+	}
+
+	return identifier, templateFilterResolved, nil
+}
+
 // listSandboxes returns the page of the team's sandboxes GET /v2/sandboxes
 // answers. Its TotalRunning is set only when running sandboxes were requested,
 // as the X-Total-Running header is documented.
@@ -491,7 +512,7 @@ func (a *APIStore) listSandboxes(ctx context.Context, teamInfo *authtypes.Team, 
 			return sandboxes.ListPage{}, &api.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Invalid template: %s", err), Err: err}
 		}
 
-		templateID, outcome, apiErr := a.resolveTemplateFilterID(ctx, identifier, team.Slug, "error resolving sandbox list template")
+		templateID, outcome, apiErr := a.resolveSandboxListTemplateID(ctx, identifier, team)
 		switch outcome {
 		case templateFilterResolved:
 			templateIDFilter = &templateID

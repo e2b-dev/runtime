@@ -194,6 +194,37 @@ func TestSandboxesList(t *testing.T) {
 		}
 	})
 
+	t.Run("a private fork ID selects its running and paused children", func(t *testing.T) {
+		t.Parallel()
+
+		f := newListFixture(t)
+		parent, _ := f.runWith(t, nil, nil)
+		forkID, _ := testutils.CreateTestForkCheckpoint(t, f.db, f.teamID, f.base, parent)
+		f.base = forkID
+		running, _ := f.runWith(t, nil, nil)
+		paused := f.pausedWithExpiry(t, time.Hour)
+
+		req := sandboxes.ListRequest{Template: &forkID}
+		page := requireListAnswersAsREST(t, f, req)
+		require.ElementsMatch(t, []string{running, paused}, listedIDs(page))
+		assert.Equal(t, new(1), page.TotalRunning)
+		for _, child := range page.Sandboxes {
+			assert.Equal(t, forkID, child.TemplateID)
+		}
+
+		_, _, checkErr := f.api.checkTemplate(t.Context(), f.team, forkID)
+		require.NotNil(t, checkErr)
+		assert.Equal(t, http.StatusNotFound, checkErr.Code)
+
+		other, err := NewSandboxesService(f.api).List(t.Context(), testutils.CreateTestTeam(t, f.db), req)
+		require.NoError(t, err)
+		assert.Empty(t, other.Sandboxes)
+
+		qualified := f.team.Slug + "/" + forkID
+		page = requireListAnswersAsREST(t, f, sandboxes.ListRequest{Template: &qualified})
+		assert.Empty(t, page.Sandboxes)
+	})
+
 	t.Run("a template that matches nothing lists nothing", func(t *testing.T) {
 		t.Parallel()
 

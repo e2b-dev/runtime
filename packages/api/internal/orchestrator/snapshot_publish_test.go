@@ -34,7 +34,14 @@ func TestCheckpointPublishesNetworkOnlyOnSuccess(t *testing.T) {
 				require.Nil(t, f.o.UpdateSandboxNetworkConfig(ctx, team, source, []string{domain}, nil, nil, new(false), nil, nil))
 			}
 			setNetwork("first.example")
-			require.NoError(t, caller.call(ctx, f.o, team, source))
+			// Forks leave an existing resume point intact, even after
+			// changes to the running sandbox's network policy.
+			if name == "fork" {
+				_, err := f.o.CreateSnapshotTemplate(ctx, team, source, SnapshotTemplateOpts{Tag: id.DefaultTag})
+				require.NoError(t, err)
+			} else {
+				require.NoError(t, caller.call(ctx, f.o, team, source))
+			}
 			first, err := f.o.sqlcDB.GetLastSnapshot(ctx, source)
 			require.NoError(t, err)
 			require.Equal(t, []string{"first.example"}, first.Snapshot.Config.Network.Egress.AllowedAddresses)
@@ -57,6 +64,11 @@ func TestCheckpointPublishesNetworkOnlyOnSuccess(t *testing.T) {
 
 			node.checkpoint = func(context.Context) error { return nil }
 			require.NoError(t, caller.call(ctx, f.o, team, source))
+			if name == "fork" {
+				checkFirst()
+
+				return
+			}
 			next, err := f.o.sqlcDB.GetLastSnapshot(ctx, source)
 			require.NoError(t, err)
 			assert.NotEqual(t, first.EnvBuild.ID, next.EnvBuild.ID)

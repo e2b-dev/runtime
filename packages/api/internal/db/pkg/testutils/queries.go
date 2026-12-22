@@ -14,6 +14,7 @@ import (
 	testqueries "github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
+	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 )
 
 // CreateTestTeam creates a test team in the database.
@@ -193,6 +194,43 @@ func CreateSnapshotRecord(t *testing.T, ctx context.Context, db *Database, templ
 		sandboxID, templateID, teamID, baseTemplateID,
 	)
 	require.NoError(t, err, "Failed to create snapshot record")
+}
+
+// BeginTestForkCheckpoint creates a fork with an in-progress build and its private assignment.
+func BeginTestForkCheckpoint(t *testing.T, db *Database, teamID uuid.UUID, baseTemplateID, sandboxID string) (string, uuid.UUID) {
+	t.Helper()
+
+	ctx := t.Context()
+	forkID := id.Generate()
+	build, err := db.SqlcClient.CreateForkBuild(ctx, queries.CreateForkBuildParams{
+		ForkEnvID:          forkID,
+		BuildID:            uuid.New(),
+		TeamID:             teamID,
+		SandboxID:          sandboxID,
+		SourceBuildID:      CreateTestBuild(t, ctx, db, baseTemplateID, types.BuildStatusGroupReady),
+		OriginNodeID:       new("test-node"),
+		Vcpu:               2,
+		RamMb:              2048,
+		TotalDiskSizeMb:    new(int64(1024)),
+		KernelVersion:      "6.1.0",
+		FirecrackerVersion: "1.4.0",
+		EnvdVersion:        new("v1.0.0"),
+	})
+	require.NoError(t, err)
+
+	return forkID, build.BuildID
+}
+
+// CreateTestForkCheckpoint creates a ready fork through the same writes as the API.
+func CreateTestForkCheckpoint(t *testing.T, db *Database, teamID uuid.UUID, baseTemplateID, sandboxID string) (string, uuid.UUID) {
+	t.Helper()
+
+	forkID, buildID := BeginTestForkCheckpoint(t, db, teamID, baseTemplateID, sandboxID)
+	require.NoError(t, db.SqlcClient.FinishForkBuild(t.Context(), queries.FinishForkBuildParams{
+		ForkEnvID: forkID, BuildID: buildID,
+	}))
+
+	return forkID, buildID
 }
 
 // UpsertTestSnapshot creates/updates a snapshot for testing with success status

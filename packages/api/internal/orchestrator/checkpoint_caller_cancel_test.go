@@ -92,6 +92,13 @@ type checkpointCaller struct {
 }
 
 var checkpointCallers = map[string]checkpointCaller{
+	"fork": {
+		call: func(ctx context.Context, o *Orchestrator, teamID uuid.UUID, sandboxID string) error {
+			_, err := o.CreateForkCheckpoint(ctx, teamID, sandboxID)
+
+			return err
+		},
+	},
 	"memory snapshot": {
 		call: func(ctx context.Context, o *Orchestrator, teamID uuid.UUID, sandboxID string) error {
 			_, err := o.CreateSnapshotTemplate(ctx, teamID, sandboxID, SnapshotTemplateOpts{Tag: "default"})
@@ -122,7 +129,7 @@ func checkpointFixture(t *testing.T, checkpoint func(context.Context) error, hoo
 
 // A checkpoint the node refuses because another is in flight comes back as
 // its own retryable refusal, with the sandbox restored to Running and its VM
-// untouched, for both snapshot kinds.
+// untouched, for snapshots and forks.
 func TestCheckpoint_InProgressRefusalRestores(t *testing.T) {
 	t.Parallel()
 
@@ -152,7 +159,7 @@ func TestCheckpoint_InProgressRefusalRestores(t *testing.T) {
 // A checkpoint the node refuses because the guest agent did not answer its
 // health probe comes back as its own retryable refusal, apart from the
 // in-progress one, with the sandbox restored to Running and its VM untouched,
-// for both snapshot kinds.
+// for snapshots and forks.
 func TestCheckpoint_EnvdUnresponsiveRefusalRestores(t *testing.T) {
 	t.Parallel()
 

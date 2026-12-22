@@ -182,7 +182,7 @@ func TestCreateSnapshotTemplate_RecordsRequestedKind(t *testing.T) {
 	memory, err := f.o.CreateSnapshotTemplate(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, SnapshotTemplateOpts{Tag: id.DefaultTag})
 	require.NoError(t, err)
 
-	// Fork uses this same unnamed memory snapshot. The template and the
+	// The explicit snapshot template and the
 	// parent resume point must both refer to the checkpoint the node took.
 	template, err := f.o.sqlcDB.GetTemplateWithBuildByTag(t.Context(), queries.GetTemplateWithBuildByTagParams{TemplateID: memory.TemplateID})
 	require.NoError(t, err)
@@ -213,7 +213,7 @@ func TestCreateSnapshotTemplate_RefusedKeepsCurrentKind(t *testing.T) {
 	assert.Equal(t, sandbox.StateRunning, f.state(t))
 }
 
-func TestCreateSnapshotTemplate_CapturesForkConfig(t *testing.T) {
+func TestCreateForkCheckpoint_CapturesSourceConfig(t *testing.T) {
 	t.Parallel()
 
 	f := newKindFixture(t, nil)
@@ -233,9 +233,9 @@ func TestCreateSnapshotTemplate_CapturesForkConfig(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	snapshot, err := f.o.CreateSnapshotTemplate(ctx, parent.TeamID, parent.SandboxID, SnapshotTemplateOpts{Tag: id.DefaultTag})
+	checkpoint, err := f.o.CreateForkCheckpoint(ctx, parent.TeamID, parent.SandboxID)
 	require.NoError(t, err)
-	got := snapshot.ForkConfig
+	got := checkpoint.Config
 	assert.Equal(t, parent.Metadata, got.Metadata)
 	assert.Equal(t, parent.AllowInternetAccess, got.AllowInternetAccess)
 	assert.Equal(t, parent.Network, got.Network)

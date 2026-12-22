@@ -11,8 +11,9 @@
 //
 // Per template it inserts: envs (public, source='template') + env_aliases (bare +
 // namespaced) + env_builds (status_group='ready') +
-// env_build_assignments (tag='default') + env_defaults. All idempotent; templates
-// owned by the e2b team but no longer listed are reconciled away on re-run.
+// env_build_assignments (tag='default') + env_defaults. Reseeding removes
+// retired templates from the defaults but keeps their environments while
+// a sandbox still references them for resume.
 package main
 
 import (
@@ -81,21 +82,24 @@ ON CONFLICT (id) DO UPDATE SET slug = EXCLUDED.slug, name = EXCLUDED.name;
 		return fmt.Errorf("upsert e2b owner team: %w", err)
 	}
 
-	// Reconcile: drop e2b-owned templates no longer in the list. Scoped strictly
-	// by team_id, so it can't touch the real base or user templates. env_defaults
-	// must go first (FK to envs has no cascade); envs delete cascades the rest.
+	// Forks and resume points share the owner team with its templates.
+	// Remove defaults first because their foreign key does not cascade.
 	wanted := make([]string, len(templates))
 	for i, t := range templates {
 		wanted[i] = t.id
 	}
 	if err := db.TestsRawSQL(ctx, `
 DELETE FROM public.env_defaults
-WHERE env_id IN (SELECT id FROM public.envs WHERE team_id = $1) AND env_id <> ALL($2);
+WHERE env_id IN (SELECT id FROM public.envs WHERE team_id = $1 AND source = 'template')
+  AND env_id <> ALL($2);
 `, e2bTeamID, wanted); err != nil {
 		return fmt.Errorf("reconcile env_defaults: %w", err)
 	}
+	// Deleting a retired base cascades to every snapshot that references it.
 	if err := db.TestsRawSQL(ctx, `
-DELETE FROM public.envs WHERE team_id = $1 AND id <> ALL($2);
+DELETE FROM public.envs AS e
+WHERE e.team_id = $1 AND e.source = 'template' AND e.id <> ALL($2)
+  AND NOT EXISTS (SELECT 1 FROM public.snapshots s WHERE s.base_env_id = e.id);
 `, e2bTeamID, wanted); err != nil {
 		return fmt.Errorf("reconcile envs: %w", err)
 	}

@@ -1,0 +1,49 @@
+-- name: CreateForkBuild :one
+-- The caller supplies both IDs so a retry after a lost commit reply
+-- can recover the same fork without appending a second assignment.
+WITH fork_env AS (
+    INSERT INTO public.envs (id, team_id, cluster_id, public, source, updated_at)
+    VALUES (@fork_env_id, @team_id, @cluster_id, FALSE, 'fork', now())
+    ON CONFLICT (id) DO NOTHING
+    RETURNING id, team_id
+), fork_build AS (
+    INSERT INTO public.env_builds (
+        id, env_id, team_id, status_group, updated_at, cluster_node_id,
+        vcpu, ram_mb, free_disk_size_mb, total_disk_size_mb,
+        kernel_version, firecracker_version, envd_version,
+        cpu_architecture, cpu_family, cpu_model, cpu_model_name, cpu_flags,
+        max_vcpu, max_ram_mb, start_memory_mb
+    )
+    SELECT
+        @build_id, e.id, e.team_id, 'in_progress', now(), @origin_node_id,
+        @vcpu, @ram_mb, 0, @total_disk_size_mb,
+        @kernel_version, @firecracker_version, @envd_version,
+        b.cpu_architecture, b.cpu_family, b.cpu_model, b.cpu_model_name, b.cpu_flags,
+        COALESCE(b.max_vcpu, NULLIF(@max_vcpu::bigint, 0)),
+        COALESCE(b.max_ram_mb, NULLIF(@max_ram_mb::bigint, 0)),
+        @start_memory_mb
+    FROM fork_env e
+    LEFT JOIN public.env_builds b ON b.id = @source_build_id
+    RETURNING id, env_id, max_ram_mb
+), fork AS (
+    INSERT INTO public.forks (env_id, build_id, sandbox_id, origin_node_id)
+    SELECT env_id, id, @sandbox_id, @origin_node_id FROM fork_build
+    RETURNING env_id, build_id
+), assignment AS (
+    INSERT INTO public.env_build_assignments (env_id, build_id, tag)
+    SELECT env_id, build_id, 'default' FROM fork
+)
+SELECT id AS build_id, max_ram_mb FROM fork_build
+UNION ALL
+SELECT b.id AS build_id, b.max_ram_mb
+FROM public.forks f
+JOIN public.env_builds b ON b.id = f.build_id AND b.env_id = f.env_id
+WHERE f.env_id = @fork_env_id AND f.build_id = @build_id
+  AND f.sandbox_id = @sandbox_id AND b.team_id = @team_id
+  AND b.status_group = 'in_progress';
+
+-- name: FinishForkBuild :exec
+-- Retrying publication must never turn a failed checkpoint into a ready build.
+UPDATE public.env_builds
+SET status_group = 'ready', updated_at = now(), finished_at = now()
+WHERE id = @build_id AND env_id = @fork_env_id::text AND status_group = 'in_progress';

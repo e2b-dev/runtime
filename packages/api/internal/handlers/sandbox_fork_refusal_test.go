@@ -35,12 +35,8 @@ func (s forkBackendStub) GetSandbox(context.Context, uuid.UUID, string) (sandbox
 	return sandbox.Sandbox{State: sandbox.StateRunning, EnvdVersion: sharedutils.MinEnvdVersionForSnapshot}, nil
 }
 
-func (s forkBackendStub) EnsureSnapshotSupport(context.Context, sandbox.Sandbox, orchestrator.SnapshotTemplateOpts) error {
-	return nil
-}
-
-func (s forkBackendStub) CreateSnapshotTemplate(context.Context, uuid.UUID, string, orchestrator.SnapshotTemplateOpts) (orchestrator.SnapshotTemplateResult, error) {
-	return orchestrator.SnapshotTemplateResult{}, s.checkpointErr
+func (s forkBackendStub) CreateForkCheckpoint(context.Context, uuid.UUID, string) (orchestrator.ForkCheckpoint, error) {
+	return orchestrator.ForkCheckpoint{}, s.checkpointErr
 }
 
 func (s forkBackendStub) CreateSandbox(context.Context, string, string, *authtypes.Team, orchestrator.SandboxDataFetcher, time.Time, time.Time, time.Duration, bool, bool, sandbox.CreationMetadata, ...orchestrator.CreateOption) (sandbox.Sandbox, *api.APIError) {
@@ -61,7 +57,7 @@ func postFork(t *testing.T, checkpointErr error) *httptest.ResponseRecorder {
 	})
 
 	backend := forkBackendStub{checkpointErr: checkpointErr}
-	store := &APIStore{snapshotBackendOverride: backend, createBackendOverride: backend}
+	store := &APIStore{forkBackendOverride: backend, createBackendOverride: backend}
 	store.PostSandboxesSandboxIDFork(ginCtx, sandboxID, api.PostSandboxesSandboxIDForkParams{})
 
 	return recorder
@@ -136,7 +132,7 @@ func TestFork_ParkedAtZeroReturnsNonRetryable429(t *testing.T) {
 		},
 	})
 
-	store := &APIStore{snapshotBackendOverride: forkBackendStub{}, createBackendOverride: forkBackendStub{}}
+	store := &APIStore{forkBackendOverride: forkBackendStub{}, createBackendOverride: forkBackendStub{}}
 	store.PostSandboxesSandboxIDFork(ginCtx, sandboxID, api.PostSandboxesSandboxIDForkParams{})
 
 	require.Equal(t, http.StatusTooManyRequests, recorder.Code, recorder.Body.String())
@@ -160,7 +156,7 @@ func TestFork_LegacyConcurrencyPreCheckStays400(t *testing.T) {
 		Limits: &authtypes.TeamLimits{MaxLengthHours: 24, SandboxConcurrency: 1},
 	})
 
-	store := &APIStore{snapshotBackendOverride: forkBackendStub{}, createBackendOverride: forkBackendStub{}}
+	store := &APIStore{forkBackendOverride: forkBackendStub{}, createBackendOverride: forkBackendStub{}}
 	store.PostSandboxesSandboxIDFork(ginCtx, sandboxID, api.PostSandboxesSandboxIDForkParams{})
 
 	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())

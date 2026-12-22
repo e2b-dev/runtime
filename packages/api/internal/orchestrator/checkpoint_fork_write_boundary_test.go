@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -17,25 +16,30 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 )
 
-func forkCheckpointSnapshotBuilds(t *testing.T, db *testutils.Database, sandboxID string) int {
+// Count the underlying rows too. A failed build, or a resume environment
+// without a ready assignment, is invisible to the public list queries.
+func requirePrivateForkRows(t *testing.T, db *testutils.Database, sandboxID string, want int) {
 	t.Helper()
 
-	var count int
-	err := db.SqlcClient.TestsRawSQLQuery(t.Context(),
-		`SELECT count(*)
-		 FROM public.snapshots s
-		 JOIN public.env_build_assignments eba ON eba.env_id = s.env_id
-		 WHERE s.sandbox_id = $1`,
-		func(rows pgx.Rows) error {
-			rows.Next()
-
-			return rows.Scan(&count)
-		},
-		sandboxID,
-	)
+	var forks, assignments, resumes, templates, resumeEnvs int
+	err := db.SqlcClient.Pool().QueryRow(t.Context(), `
+		SELECT
+		    (SELECT count(*) FROM public.forks WHERE sandbox_id = $1),
+		    (SELECT count(*) FROM public.forks f
+		     JOIN public.envs e ON e.id = f.env_id AND e.source = 'fork' AND NOT e.public
+		     JOIN public.env_builds b ON b.id = f.build_id AND b.env_id = e.id AND b.team_id = e.team_id
+		     JOIN public.env_build_assignments a ON a.env_id = e.id AND a.build_id = b.id
+		     WHERE f.sandbox_id = $1 AND a.tag = 'default'),
+		    (SELECT count(*) FROM public.snapshots WHERE sandbox_id = $1),
+		    (SELECT count(*) FROM public.snapshot_templates WHERE sandbox_id = $1),
+		    (SELECT count(*) FROM public.envs WHERE source = 'snapshot')`, sandboxID).
+		Scan(&forks, &assignments, &resumes, &templates, &resumeEnvs)
 	require.NoError(t, err)
-
-	return count
+	require.Equal(t, want, forks)
+	require.Equal(t, want, assignments)
+	require.Zero(t, resumes)
+	require.Zero(t, templates)
+	require.Zero(t, resumeEnvs)
 }
 
 func forkCheckpointRefusal(t *testing.T, code codes.Code, userCode orchestrator.UserErrorCode) error {
@@ -48,10 +52,9 @@ func forkCheckpointRefusal(t *testing.T, code codes.Code, userCode orchestrator.
 }
 
 // The fork handler may only let an idempotency key retry a checkpoint failure
-// that wrote nothing. A node refusal arrives after the snapshot row and its
-// build were committed, so those stay recorded; a draining replica refuses
-// before any write.
-func TestCreateSnapshotTemplate_ForkRefusalsFollowCommittedBuild(t *testing.T) {
+// that wrote nothing. A node refusal leaves a failed private build. A
+// draining replica refuses before any write.
+func TestCreateForkCheckpoint_RefusalsFollowCommittedBuild(t *testing.T) {
 	t.Parallel()
 
 	for name, test := range map[string]struct {
@@ -75,13 +78,18 @@ func TestCreateSnapshotTemplate_ForkRefusalsFollowCommittedBuild(t *testing.T) {
 			t.Parallel()
 
 			f := newKindFixture(t, test.err)
-			require.Zero(t, forkCheckpointSnapshotBuilds(t, f.db, f.sbx.SandboxID))
+			requirePrivateForkRows(t, f.db, f.sbx.SandboxID, 0)
 
-			_, err := f.o.CreateSnapshotTemplate(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, SnapshotTemplateOpts{Tag: "default"})
+			_, err := f.o.CreateForkCheckpoint(t.Context(), f.sbx.TeamID, f.sbx.SandboxID)
 			require.ErrorIs(t, err, test.want)
 
-			require.Equal(t, 1, forkCheckpointSnapshotBuilds(t, f.db, f.sbx.SandboxID))
-			buildStatus, finished := snapshotBuildStatus(t, f.db, f.sbx.SandboxID)
+			requirePrivateForkRows(t, f.db, f.sbx.SandboxID, 1)
+			buildID := uuid.MustParse(f.client.lastRequest(t).GetBuildId())
+			var buildStatus types.BuildStatusGroup
+			var finished bool
+			require.NoError(t, f.db.SqlcClient.Pool().QueryRow(t.Context(),
+				"SELECT status_group, finished_at IS NOT NULL FROM public.env_builds WHERE id = $1", buildID).
+				Scan(&buildStatus, &finished))
 			assert.Equal(t, types.BuildStatusGroupFailed, buildStatus)
 			assert.True(t, finished)
 			assert.Equal(t, sandbox.StateRunning, f.state(t))
@@ -94,10 +102,10 @@ func TestCreateSnapshotTemplate_ForkRefusalsFollowCommittedBuild(t *testing.T) {
 		f := newKindFixture(t, nil)
 		require.NoError(t, f.o.Drain(t.Context()))
 
-		_, err := f.o.CreateSnapshotTemplate(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, SnapshotTemplateOpts{Tag: "default"})
+		_, err := f.o.CreateForkCheckpoint(t.Context(), f.sbx.TeamID, f.sbx.SandboxID)
 		require.ErrorIs(t, err, ErrDraining)
 
-		assert.Zero(t, forkCheckpointSnapshotBuilds(t, f.db, f.sbx.SandboxID))
+		requirePrivateForkRows(t, f.db, f.sbx.SandboxID, 0)
 		assert.Empty(t, f.client.requests)
 		assert.Equal(t, sandbox.StateRunning, f.state(t))
 	})
@@ -109,9 +117,9 @@ func TestCreateSnapshotTemplate_ForkRefusalsFollowCommittedBuild(t *testing.T) {
 			TeamID: f.sbx.TeamID, SandboxID: f.sbx.SandboxID, ExecutionID: f.sbx.ExecutionID,
 			SourceNodeID: f.sbx.NodeID, ID: uuid.NewString(),
 		}, time.Now().Add(time.Minute).Truncate(time.Millisecond)))
-		_, err := f.o.CreateSnapshotTemplate(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, SnapshotTemplateOpts{Tag: "default"})
+		_, err := f.o.CreateForkCheckpoint(t.Context(), f.sbx.TeamID, f.sbx.SandboxID)
 		require.ErrorIs(t, err, sandbox.ErrLifecycleHeld)
-		assert.Zero(t, forkCheckpointSnapshotBuilds(t, f.db, f.sbx.SandboxID))
+		requirePrivateForkRows(t, f.db, f.sbx.SandboxID, 0)
 		assert.Empty(t, f.client.requests)
 		assert.Equal(t, sandbox.StateRunning, f.state(t))
 	})

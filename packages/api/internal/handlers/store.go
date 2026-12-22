@@ -106,9 +106,8 @@ type APIStore struct {
 	resumeBackendOverride  resumeWaitOrchestrator
 	connectBackendOverride connectOrchestrator
 	createBackendOverride  sandboxCreator
-	// snapshotBackendOverride does the same for the snapshot-template
-	// and fork handlers. The memory:false refusals must land before the sandbox leaves
-	// Running.
+	forkBackendOverride    forkOrchestrator
+	// The memory:false refusals must land before the sandbox leaves Running.
 	snapshotBackendOverride snapshotOrchestrator
 	// autoResumeBackendOverride does the same for the client-proxy auto-resume
 	// RPC: a running sandbox is routed before its snapshot kind is consulted.

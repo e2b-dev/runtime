@@ -173,8 +173,6 @@ type createSandboxParams struct {
 
 	// defaultTimeout applies when the body omits timeout.
 	defaultTimeout time.Duration
-	// Only a fork carries settings from the running sandbox at checkpoint time.
-	fork *apiorch.ForkConfig
 	// pausedTTL comes from the v2 body only, as only the v2 request carries it.
 	pausedTTL *time.Duration
 	request   requestHooks
@@ -207,19 +205,8 @@ func (a *APIStore) createSandbox(ctx context.Context, teamInfo *typesteam.Team, 
 	return toAPISandbox(*sbx), nil
 }
 
-// startNewSandbox is createSandbox answering with the started sandbox's record.
+// startNewSandbox resolves a caller-supplied template before starting a sandbox.
 func (a *APIStore) startNewSandbox(ctx context.Context, teamInfo *typesteam.Team, p createSandboxParams) (*sandbox.Sandbox, *api.APIError) {
-	route := apiorch.MemoryRouteCreate
-	if p.fork != nil {
-		route = apiorch.MemoryRouteFork
-	}
-	ctx = apiorch.WithMemoryRoute(ctx, route)
-	body := p.NewSandbox
-	defaultTimeout := p.defaultTimeout
-	if defaultTimeout == 0 {
-		defaultTimeout = sandbox.SandboxTimeoutDefault
-	}
-
 	p.request.set("teamID", teamInfo.Team.ID.String())
 
 	span := trace.SpanFromContext(ctx)
@@ -228,7 +215,7 @@ func (a *APIStore) startNewSandbox(ctx context.Context, teamInfo *typesteam.Team
 
 	telemetry.ReportEvent(ctx, "Parsed body")
 
-	env, build, apiErr := a.resolveTemplate(ctx, teamInfo, body.TemplateID)
+	env, build, apiErr := a.resolveTemplate(ctx, teamInfo, p.TemplateID)
 	if apiErr != nil {
 		return nil, apiErr
 	}
@@ -236,26 +223,55 @@ func (a *APIStore) startNewSandbox(ctx context.Context, teamInfo *typesteam.Team
 	p.request.set("envID", env.TemplateID)
 	setTemplateNameMetric(ctx, p.request.set, a.featureFlags, env.TemplateID, env.Names)
 
+	return a.startSandboxFromBuild(ctx, teamInfo, p, sandboxSource{
+		envID: env.TemplateID,
+		alias: firstAlias(env.Aliases),
+		build: build,
+	})
+}
+
+// sandboxSource pairs an authorized environment with the exact build to boot.
+// A fork also supplies the settings captured with that build.
+type sandboxSource struct {
+	envID      string
+	alias      string
+	build      *queries.EnvBuild
+	forkConfig *apiorch.ForkConfig
+}
+
+func (a *APIStore) startSandboxFromBuild(ctx context.Context, teamInfo *typesteam.Team, p createSandboxParams, src sandboxSource) (*sandbox.Sandbox, *api.APIError) {
+	route := apiorch.MemoryRouteCreate
+	if src.forkConfig != nil {
+		route = apiorch.MemoryRouteFork
+	}
+	ctx = apiorch.WithMemoryRoute(ctx, route)
+	body := p.NewSandbox
+	build := src.build
+	buildID := build.ID.String()
+	defaultTimeout := p.defaultTimeout
+	if defaultTimeout == 0 {
+		defaultTimeout = sandbox.SandboxTimeoutDefault
+	}
+
 	sandboxID := InstanceIDPrefix + id.Generate()
 
 	p.request.set("instanceID", sandboxID)
 
-	workload := sandboxtypes.ResolveWorkload(sandboxtypes.SandboxTypeSandbox, sandboxID, env.BuildID, p.workload)
+	workload := sandboxtypes.ResolveWorkload(sandboxtypes.SandboxTypeSandbox, sandboxID, buildID, p.workload)
 	sbxlogger.E(&sbxlogger.SandboxMetadata{
 		SandboxID:        sandboxID,
-		TemplateID:       env.TemplateID,
+		TemplateID:       src.envID,
 		TeamID:           teamInfo.Team.ID.String(),
 		WorkloadType:     workload.Type,
 		WorkloadID:       workload.ID,
 		WorkloadRevision: workload.Revision,
 	}).Debug(ctx, "Started creating sandbox")
 
-	alias := firstAlias(env.Aliases)
 	telemetry.SetAttributes(ctx,
 		telemetry.WithSandboxID(sandboxID),
-		telemetry.WithTemplateID(env.TemplateID),
-		telemetry.WithBuildID(build.ID.String()),
-		attribute.String("env.alias", alias),
+		telemetry.WithTemplateID(src.envID),
+		telemetry.WithBuildID(buildID),
+		attribute.String("env.alias", src.alias),
 		telemetry.WithKernelVersion(build.KernelVersion),
 		telemetry.WithFirecrackerVersion(build.FirecrackerVersion),
 	)
@@ -320,7 +336,7 @@ func (a *APIStore) startNewSandbox(ctx context.Context, teamInfo *typesteam.Team
 
 	accessToken, tokenErr := a.getEnvdAccessToken(build.EnvdVersion, sandboxID)
 	if tokenErr != nil {
-		telemetry.ReportError(ctx, "secure envd access token error", tokenErr.Err, telemetry.WithSandboxID(sandboxID), telemetry.WithBuildID(build.ID.String()))
+		telemetry.ReportError(ctx, "secure envd access token error", tokenErr.Err, telemetry.WithSandboxID(sandboxID), telemetry.WithBuildID(buildID))
 		if tokenErr.Code < http.StatusInternalServerError {
 			tokenErr = templateRefusal(tokenErr)
 		}
@@ -420,7 +436,7 @@ func (a *APIStore) startNewSandbox(ctx context.Context, teamInfo *typesteam.Team
 
 	// Forks keep the already resolved settings, including nil values. Applying
 	// today's project defaults could change who can reach the child.
-	if source := p.fork; source != nil {
+	if source := src.forkConfig; source != nil {
 		metadata = source.Metadata
 		allowInternetAccess = source.AllowInternetAccess
 		network = source.Network
@@ -439,9 +455,9 @@ func (a *APIStore) startNewSandbox(ctx context.Context, teamInfo *typesteam.Team
 			Build:                   *build,
 			AllowInternetAccess:     allowInternetAccess,
 			Network:                 network,
-			Alias:                   alias,
-			TemplateID:              env.TemplateID,
-			BaseTemplateID:          env.TemplateID,
+			Alias:                   src.alias,
+			TemplateID:              src.envID,
+			BaseTemplateID:          src.envID,
 			AutoPause:               autoPause,
 			AutoPauseFilesystemOnly: autoPauseFilesystemOnly,
 			AutoResume:              autoResume,

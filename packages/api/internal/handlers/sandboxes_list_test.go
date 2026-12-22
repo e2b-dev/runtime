@@ -99,6 +99,7 @@ func newSandboxListTestStore(t *testing.T) (*APIStore, uuid.UUID, string) {
 	require.NoError(t, err)
 
 	store := &APIStore{
+		sqlcDB:        db.SqlcClient,
 		posthog:       posthogClient,
 		templateCache: templatecache.NewTemplateCache(db.SqlcClient, redis),
 	}

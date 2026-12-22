@@ -296,6 +296,16 @@ CREATE TRIGGER trg_snapshots_fix_json_null_metadata
     BEFORE INSERT OR UPDATE OF metadata ON public.snapshots
     FOR EACH ROW EXECUTE FUNCTION public.fix_snapshots_metadata_json_null();
 
+CREATE TABLE public.forks (
+    env_id text PRIMARY KEY REFERENCES public.envs (id),
+    build_id uuid NOT NULL UNIQUE REFERENCES public.env_builds (id),
+    sandbox_id text NOT NULL,
+    origin_node_id text,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_forks_sandbox_id ON public.forks (sandbox_id);
+
 CREATE TABLE public.snapshot_templates (
     env_id text PRIMARY KEY REFERENCES public.envs (id) ON DELETE CASCADE,
     sandbox_id text NOT NULL,

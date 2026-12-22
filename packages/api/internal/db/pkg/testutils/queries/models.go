@@ -133,6 +133,14 @@ type EnvDefault struct {
 	Description pgtype.Text
 }
 
+type Fork struct {
+	EnvID        string
+	BuildID      uuid.UUID
+	SandboxID    string
+	OriginNodeID pgtype.Text
+	CreatedAt    pgtype.Timestamptz
+}
+
 type ProjectLimit struct {
 	TeamID                   uuid.UUID
 	MaxLengthHours           int64
