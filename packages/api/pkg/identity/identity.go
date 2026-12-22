@@ -27,7 +27,8 @@ type Service interface {
 }
 
 type Team struct {
-	ID uuid.UUID
+	ID       uuid.UUID
+	APIKeyID uuid.UUID
 	// Blocked is set for a team that may not create or change billable
 	// resources. The REST API still serves its reads.
 	Blocked       bool

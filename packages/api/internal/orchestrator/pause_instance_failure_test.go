@@ -60,7 +60,7 @@ func newPauseFixture(t *testing.T, pauseErr error) (*Orchestrator, *testutils.Da
 	sem, err := utils.NewAdjustableSemaphore(1)
 	require.NoError(t, err)
 
-	o := &Orchestrator{sqlcDB: db.SqlcClient, snapshotUpsertSem: sem}
+	o := &Orchestrator{sqlcDB: db.SqlcClient, snapshotUpsertSem: sem, snapshotCache: noopSnapshotCache{}}
 
 	teamID := testutils.CreateTestTeam(t, db)
 	baseTemplateID := testutils.CreateTestTemplate(t, db, teamID)

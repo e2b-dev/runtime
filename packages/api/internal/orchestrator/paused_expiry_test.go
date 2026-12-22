@@ -64,7 +64,7 @@ func (f refusalFixture) pausedWithTTL(t *testing.T, pausedTTL *time.Duration, ru
 
 	paused := f.sbx
 	paused.PausedTTL = pausedTTL
-	params := buildUpsertSnapshotParams(paused, f.o.GetNode(f.sbx.ClusterID, f.sbx.NodeID), false, false)
+	params := buildUpsertSnapshotParams(paused, f.o.GetNode(f.sbx.ClusterID, f.sbx.NodeID), false)
 	params.StatusGroup = types.BuildStatusGroupReady
 	_, err := f.o.sqlcDB.UpsertSnapshot(t.Context(), params)
 	require.NoError(t, err)

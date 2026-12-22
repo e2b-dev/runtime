@@ -13,6 +13,7 @@ import (
 	sqlcdb "github.com/e2b-dev/infra/packages/api/internal/db/client"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
@@ -99,49 +100,11 @@ func (a *APIStore) DeleteTemplatesTemplateID(c *gin.Context, aliasOrTemplateID a
 		telemetry.WithTemplateID(templateID),
 	)
 
-	// Check if there are running sandboxes that use this template as their base
-	sandboxes, err := a.orchestrator.GetSandboxes(ctx, team.ID, []sandbox.State{sandbox.StateRunning, sandbox.StatePausing, sandbox.StateSnapshotting})
-	if err != nil {
-		telemetry.ReportError(ctx, "error when checking for running sandboxes", err)
-		a.sendAPIStoreError(c, http.StatusInternalServerError, "Error when checking for running sandboxes")
+	if apiErr := a.deleteTeamTemplate(ctx, team.ID, templateID, http.StatusBadRequest); apiErr != nil {
+		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
 
 		return
 	}
-
-	for _, sbx := range sandboxes {
-		if sbx.BaseTemplateID == templateID {
-			a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("cannot delete template '%s' because there are running sandboxes using it", templateID))
-
-			return
-		}
-	}
-
-	// check if base template has snapshots
-	hasSnapshots, err := a.sqlcDB.ExistsTemplateSnapshots(ctx, templateID)
-	if err != nil {
-		telemetry.ReportError(ctx, "error when checking if base template has snapshots", err)
-		a.sendAPIStoreError(c, http.StatusInternalServerError, "Error when checking if template has snapshots")
-
-		return
-	}
-
-	if hasSnapshots {
-		telemetry.ReportError(ctx, "base template has paused sandboxes", nil, telemetry.WithTemplateID(templateID))
-		a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("cannot delete template '%s' because there are paused sandboxes using it", templateID))
-
-		return
-	}
-
-	aliasKeys, err := a.softDeleteTemplate(ctx, team.ID, templateID)
-	if err != nil {
-		telemetry.ReportCriticalError(ctx, "error when deleting template from db", err)
-		a.sendAPIStoreError(c, http.StatusInternalServerError, "Error when deleting template")
-
-		return
-	}
-
-	a.templateCache.InvalidateAllTags(context.WithoutCancel(ctx), templateID)
-	a.templateCache.InvalidateAliasesByTemplateID(context.WithoutCancel(ctx), templateID, aliasKeys)
 
 	telemetry.ReportEvent(ctx, "deleted template from db")
 
@@ -152,4 +115,47 @@ func (a *APIStore) DeleteTemplatesTemplateID(c *gin.Context, aliasOrTemplateID a
 	logger.L().Info(ctx, "Deleted template", logger.WithTemplateID(templateID), logger.WithTeamID(team.ID.String()))
 
 	c.Status(http.StatusNoContent)
+}
+
+// deleteTeamTemplate soft-deletes the team's template unless a running,
+// pausing or snapshotting sandbox or a snapshot uses it, which it refuses with
+// inUseCode.
+func (a *APIStore) deleteTeamTemplate(ctx context.Context, teamID uuid.UUID, templateID string, inUseCode int) *api.APIError {
+	sandboxes, err := a.orchestrator.GetSandboxes(ctx, teamID, []sandbox.State{sandbox.StateRunning, sandbox.StatePausing, sandbox.StateSnapshotting})
+	if err != nil {
+		telemetry.ReportError(ctx, "error when checking for running sandboxes", err)
+
+		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error when checking for running sandboxes", Err: err, Retryable: apierrors.CanRetry}
+	}
+
+	for _, sbx := range sandboxes {
+		if sbx.BaseTemplateID == templateID {
+			return &api.APIError{Code: inUseCode, ClientMsg: fmt.Sprintf("cannot delete template '%s' because there are running sandboxes using it", templateID), Retryable: apierrors.NoRetry}
+		}
+	}
+
+	hasSnapshots, err := a.sqlcDB.ExistsTemplateSnapshots(ctx, templateID)
+	if err != nil {
+		telemetry.ReportError(ctx, "error when checking if base template has snapshots", err)
+
+		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error when checking if template has snapshots", Err: err, Retryable: apierrors.CanRetry}
+	}
+
+	if hasSnapshots {
+		telemetry.ReportError(ctx, "base template has paused sandboxes", nil, telemetry.WithTemplateID(templateID))
+
+		return &api.APIError{Code: inUseCode, ClientMsg: fmt.Sprintf("cannot delete template '%s' because there are paused sandboxes using it", templateID), Retryable: apierrors.NoRetry}
+	}
+
+	aliasKeys, err := a.softDeleteTemplate(ctx, teamID, templateID)
+	if err != nil {
+		telemetry.ReportCriticalError(ctx, "error when deleting template from db", err)
+
+		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error when deleting template", Err: err, Retryable: apierrors.CanRetry}
+	}
+
+	a.templateCache.InvalidateAllTags(context.WithoutCancel(ctx), templateID)
+	a.templateCache.InvalidateAliasesByTemplateID(context.WithoutCancel(ctx), templateID, aliasKeys)
+
+	return nil
 }

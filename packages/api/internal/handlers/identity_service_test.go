@@ -53,12 +53,13 @@ func TestIdentityServiceResolveAPIKeyReportsTheBlockedState(t *testing.T) {
 	t.Parallel()
 
 	teamID := uuid.New()
+	keyID := uuid.New()
 	reason := "unpaid invoice"
-	lookups := &identityLookups{team: &types.Team{Team: &teamdata.Team{ID: teamID, IsBlocked: true, BlockedReason: &reason}}}
+	lookups := &identityLookups{team: &types.Team{APIKeyID: keyID, Team: &teamdata.Team{ID: teamID, IsBlocked: true, BlockedReason: &reason}}}
 
 	team, err := NewIdentityService(&APIStore{authService: lookups}).ResolveAPIKey(t.Context(), "e2b_key")
 	require.NoError(t, err)
-	require.Equal(t, identity.Team{ID: teamID, Blocked: true, BlockedReason: reason}, team)
+	require.Equal(t, identity.Team{ID: teamID, APIKeyID: keyID, Blocked: true, BlockedReason: reason}, team)
 }
 
 func TestIdentityServiceResolveAPIKeyKeepsTheRESTError(t *testing.T) {

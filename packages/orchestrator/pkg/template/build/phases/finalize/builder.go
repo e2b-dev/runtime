@@ -214,20 +214,7 @@ func (ppb *PostProcessingBuilder) Build(
 	}
 	sandboxOptions = append(sandboxOptions, layer.BootDiagnosticsOptions(ctx, ppb.featureFlags)...)
 
-	// Always restart the sandbox for the final layer to properly wire the rootfs path for the final template.
-	// A guest profile that always resumes keeps resuming: its layers already carry the
-	// device names the served path addresses.
 	guestTemplate := ppb.Config.GuestTemplate()
-	var sandboxCreator layer.SandboxCreator = layer.NewCreateSandbox(
-		sbxConfig,
-		ppb.sandboxFactory,
-		finalizeTimeout,
-		sandboxOptions...,
-	)
-	if guestTemplate.AlwaysResume {
-		sandboxCreator = layer.NewResumeSandbox(sbxConfig, ppb.sandboxFactory, finalizeTimeout)
-	}
-
 	actionExecutor := layer.NewFunctionAction(recordMachineSize(ppb.postProcessingFn(userLogger)))
 
 	templateProvider := layer.NewCacheSourceTemplateProvider(sourceLayer.Metadata.Template.BuildID)
@@ -240,7 +227,7 @@ func (ppb *PostProcessingBuilder) Build(
 			CurrentLayer:   currentLayer.Metadata,
 			Hash:           currentLayer.Hash,
 			UpdateEnvd:     sourceLayer.Cached && !guestTemplate.KeepGuestEnvd,
-			SandboxCreator: sandboxCreator,
+			SandboxCreator: ppb.sandboxCreator(sbxConfig, sandboxOptions...),
 			ActionExecutor: actionExecutor,
 			BuildOrigin:    storage.ObjectOriginTemplateBuild,
 		},
@@ -254,6 +241,18 @@ func (ppb *PostProcessingBuilder) Build(
 		Cached:   false,
 		Hash:     currentLayer.Hash,
 	}, nil
+}
+
+func (ppb *PostProcessingBuilder) sandboxCreator(cfg *sandbox.Config, options ...layer.CreateSandboxOption) layer.SandboxCreator {
+	if ppb.Source != nil {
+		return layer.NewBaseSandbox(cfg, ppb.sandboxFactory, finalizeTimeout, ppb.Source)
+	}
+	// Resumed layers already carry the served device names. Other guests need a fresh rootfs path.
+	if ppb.Config.GuestTemplate().AlwaysResume {
+		return layer.NewResumeSandbox(cfg, ppb.sandboxFactory, finalizeTimeout)
+	}
+
+	return layer.NewCreateSandbox(cfg, ppb.sandboxFactory, finalizeTimeout, options...)
 }
 
 // sandboxConfig is the finalize VM config, sized from the template's vCPU and memory settings.
@@ -344,6 +343,13 @@ func (ppb *PostProcessingBuilder) postProcessingFn(userLogger logger.Logger) lay
 				return
 			}
 		}()
+
+		if ppb.Source != nil {
+			// The platform owns this probe. Its diagnostics must stay out of user errors.
+			if err := ppb.Source.Ready(ctx, ppb.proxy, sbx.Runtime.SandboxID, meta.Context); err != nil {
+				return metadata.Template{}, fmt.Errorf("wait for base source: %w", err)
+			}
+		}
 
 		// Run configuration script
 		var err error

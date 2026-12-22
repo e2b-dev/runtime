@@ -69,9 +69,10 @@ type gcpObject struct {
 }
 
 var (
-	_ Seekable    = (*gcpObject)(nil)
-	_ Blob        = (*gcpObject)(nil)
-	_ RangeOpener = (*gcpObject)(nil)
+	_ Seekable       = (*gcpObject)(nil)
+	_ Blob           = (*gcpObject)(nil)
+	_ RangeOpener    = (*gcpObject)(nil)
+	_ CreateOnlyBlob = (*gcpObject)(nil)
 )
 
 func NewGCP(ctx context.Context, bucketName string, limiter *limit.Limiter) (StorageProvider, error) {
@@ -352,6 +353,28 @@ func (r *idleTimeoutReader) Close(_ context.Context) (*ReadStats, error) {
 	defer r.cancel()
 
 	return r.stats(), r.ReadCloser.Close()
+}
+
+func (o *gcpObject) CreateFrom(ctx context.Context, src io.Reader, metadata ObjectMetadata) error {
+	release, err := o.limiter.AcquireUploadSlot(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	w := o.handle.If(storage.Conditions{DoesNotExist: true}).NewWriter(ctx)
+	w.Metadata = metadata
+	if _, err := io.Copy(w, src); err != nil {
+		// Closing a live writer would publish the incomplete stream.
+		cancel()
+		_ = w.Close()
+
+		return err
+	}
+
+	return w.Close()
 }
 
 func (o *gcpObject) Put(ctx context.Context, data []byte, opts ...PutOption) error {

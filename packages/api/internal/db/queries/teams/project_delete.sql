@@ -62,4 +62,4 @@ RETURNING user_id;
 -- name: DeleteProjectAPIKeys :many
 DELETE FROM public.team_api_keys
 WHERE team_id = sqlc.arg(project_id)::uuid
-RETURNING api_key_hash;
+RETURNING id, api_key_hash;

@@ -3,14 +3,36 @@
 package buildcontext
 
 import (
+	"context"
+	"time"
+
+	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/proxy"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/guest"
+	sbxtemplate "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
+type BaseSourceFactory func(revision uuid.UUID) BaseSource
+
+// BaseSource supplies a guest for finalization. The layer executor owns its lifetime and snapshot.
+type BaseSource interface {
+	// Prepare must select Config.FromTemplate and its guest before phases copy the build context.
+	Prepare(ctx context.Context, bc *BuildContext, templates storage.StorageProvider, flags guest.Flags, userLogger logger.Logger) error
+	Boot(ctx context.Context, factory *sandbox.Factory, parent sbxtemplate.Template, cfg *sandbox.Config, runtime sandboxtypes.RuntimeMetadata, end time.Time) (*sandbox.Sandbox, error)
+	Ready(ctx context.Context, proxy *proxy.SandboxProxy, sandboxID string, meta metadata.Context) error
+}
+
 type BuildContext struct {
+	Source         BaseSource
 	BuilderConfig  cfg.BuilderConfig
 	Config         config.TemplateConfig
 	Template       storage.Paths

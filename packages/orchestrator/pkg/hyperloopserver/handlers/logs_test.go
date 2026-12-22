@@ -3,6 +3,7 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -21,6 +22,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
@@ -32,6 +34,12 @@ import (
 const staleLogWarningMessage = "dropping envd log with a stale pre-resume timestamp"
 
 func sandboxLogRouter(t *testing.T, collectorURL string) (*gin.Engine, *sandbox.Sandbox) {
+	t.Helper()
+
+	return sandboxLogRouterWithLogger(t, collectorURL, logger.NewNopLogger())
+}
+
+func sandboxLogRouterWithLogger(t *testing.T, collectorURL string, serviceLogger logger.Logger) (*gin.Engine, *sandbox.Sandbox) {
 	t.Helper()
 	hostIP := net.IPv4(127, 0, 0, 2)
 	sbx := &sandbox.Sandbox{
@@ -51,7 +59,7 @@ func sandboxLogRouter(t *testing.T, collectorURL string) (*gin.Engine, *sandbox.
 	sandboxes := sandbox.NewSandboxesMap()
 	sandboxes.AssignNetwork(t.Context(), sbx)
 
-	store := NewHyperloopStore(logger.NewNopLogger(), sandboxes, collectorURL, nil)
+	store := NewHyperloopStore(serviceLogger, sandboxes, collectorURL, nil)
 	router := gin.New()
 	router.POST("/logs", store.Logs)
 
@@ -132,17 +140,31 @@ func TestAPIStoreLogsUsesSourceSandboxIdentity(t *testing.T) {
 	}
 }
 
-func TestAPIStoreLogsAcceptsLogsWhenNoCollectorIsConfigured(t *testing.T) {
+func TestAPIStoreLogsWritesSandboxLogsToTheServiceLogWhenNoCollectorIsConfigured(t *testing.T) {
 	t.Parallel()
 
-	router, sbx := sandboxLogRouter(t, "")
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/logs", strings.NewReader(`{"instanceID":"sandbox-1","message":"hello"}`))
+	// A real JSON encoder shows the line as it reaches the process output.
+	var output bytes.Buffer
+	core := zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&output), zap.InfoLevel)
+	router, sbx := sandboxLogRouterWithLogger(t, "", logger.NewTracedLoggerFromCore(core))
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/logs", strings.NewReader(`{"instanceID":"sandbox-1","message":"hello","team_id":"forged"}`))
 	request.Header.Set("Content-Type", "application/json")
 	request.RemoteAddr = net.JoinHostPort(sbx.Resources.Slot.HostIP.String(), "4321")
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, request)
 
-	assert.Equal(t, http.StatusOK, response.Code)
+	require.Equal(t, http.StatusOK, response.Code)
+	var entry struct {
+		Message string         `json:"msg"`
+		Line    map[string]any `json:"sandbox_log"`
+	}
+	require.NoError(t, json.Unmarshal(output.Bytes(), &entry))
+	assert.Equal(t, "sandbox log", entry.Message)
+	line := entry.Line
+	assert.Equal(t, "hello", line["message"])
+	assert.Equal(t, sbx.Runtime.SandboxID, line["instanceID"])
+	assert.Equal(t, sbx.Runtime.TeamID, line["teamID"])
+	assert.NotContains(t, line, "team_id")
 }
 
 func TestAPIStoreLogsOmitsUnknownBuildAndCountsMissingTeam(t *testing.T) { //nolint:paralleltest // swaps package-global metric instrument

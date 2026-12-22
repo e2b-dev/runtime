@@ -29,7 +29,7 @@ func TestBuildUpsertSnapshotParams_PreservesIam(t *testing.T) {
 			Iam:            in,
 		}
 
-		params := buildUpsertSnapshotParams(sbx, node, false, false)
+		params := buildUpsertSnapshotParams(sbx, node, false)
 
 		assert.Equal(t, in, params.Config.Iam)
 	}
@@ -45,7 +45,7 @@ func TestBuildUpsertSnapshotParams_FilesystemOnly(t *testing.T) {
 	sbx := sandbox.Sandbox{SandboxID: "sbx-1", BaseTemplateID: "tmpl", BuildID: uuid.New()}
 
 	for _, filesystemOnly := range []bool{true, false} {
-		params := buildUpsertSnapshotParams(sbx, node, filesystemOnly, filesystemOnly)
+		params := buildUpsertSnapshotParams(sbx, node, filesystemOnly)
 
 		assert.Equal(t, filesystemOnly, params.Config.FilesystemOnly)
 	}
@@ -68,7 +68,7 @@ func TestBuildUpsertSnapshotParams_StartMemoryMB(t *testing.T) {
 	} {
 		sbx := sandbox.Sandbox{SandboxID: "sbx-1", BaseTemplateID: "tmpl", BuildID: uuid.New(), RamMB: 1024, MemoryMB: tt.memoryMB}
 
-		params := buildUpsertSnapshotParams(sbx, node, false, false)
+		params := buildUpsertSnapshotParams(sbx, node, false)
 
 		assert.Equal(t, int64(1024), params.RamMb)
 		assert.Equal(t, tt.want, params.StartMemoryMb)
@@ -89,7 +89,7 @@ func TestBuildUpsertSnapshotParams_PreservesWorkload(t *testing.T) {
 		WorkloadRevision: "7",
 	}
 
-	params := buildUpsertSnapshotParams(sbx, &nodemanager.Node{ID: "node-1"}, false, false)
+	params := buildUpsertSnapshotParams(sbx, &nodemanager.Node{ID: "node-1"}, false)
 
 	assert.Equal(t, "batch", params.Config.WorkloadType)
 	assert.Equal(t, "job-1", params.Config.WorkloadID)

@@ -20,7 +20,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
-	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/storageopts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
@@ -103,7 +102,7 @@ func (o *Orchestrator) CreateSnapshotTemplate(ctx context.Context, teamID uuid.U
 		return SnapshotTemplateResult{}, fmt.Errorf("node '%s' not found", sbx.NodeID)
 	}
 
-	currentKind, upsertResult, err := o.upsertSnapshotKeepingKind(ctx, sbx, node, opts.FilesystemOnly)
+	upsertResult, err := o.beginSnapshotBuild(ctx, sbx, node, opts.FilesystemOnly)
 	if err != nil {
 		return SnapshotTemplateResult{}, err
 	}
@@ -192,11 +191,10 @@ func (o *Orchestrator) CreateSnapshotTemplate(ctx context.Context, teamID uuid.U
 		return SnapshotTemplateResult{}, fmt.Errorf("checkpoint failed: %w", err)
 	}
 
-	if err := o.finishSnapshotBuildWithKind(ctx, upsertResult.BuildID, sandboxID, currentKind, opts.FilesystemOnly, false, false); err != nil {
+	if err := o.finishSnapshotBuild(ctx, upsertResult, opts.FilesystemOnly, false); err != nil {
 		return SnapshotTemplateResult{}, errors.Join(fmt.Errorf("error updating build status: %w", err), o.restoreCheckpointed(ctx, transition, checkpointed.GetNetwork(), finish))
 	}
 
-	o.snapshotCache.Invalidate(context.WithoutCancel(ctx), sandboxID)
 	if err := o.restoreCheckpointed(ctx, transition, checkpointed.GetNetwork(), finish); err != nil {
 		return SnapshotTemplateResult{}, err
 	}
@@ -230,111 +228,32 @@ func detachedBuildStatusCtx(ctx context.Context) (context.Context, context.Cance
 	return context.WithTimeout(context.WithoutCancel(ctx), buildStatusWriteTimeout)
 }
 
-// upsertSnapshotKeepingKind creates the snapshot row and its new build without
-// touching the row's kind. The kind describes the latest ready build, which
-// this build is not yet: it is recorded by finishSnapshotBuildWithKind once
-// the build is ready, so a refused or failed pause, checkpoint or fork never
-// changes what the previous build is resumed as. The new build itself is
-// labelled filesystemOnly at once; it is unused until it is ready. It returns
-// the kind it kept.
-func (o *Orchestrator) upsertSnapshotKeepingKind(ctx context.Context, sbx sandbox.Sandbox, node *nodemanager.Node, filesystemOnly bool) (bool, queries.UpsertSnapshotRow, error) {
-	currentKind, err := o.sqlcDB.GetSnapshotFilesystemOnly(ctx, sbx.SandboxID)
-	if err != nil && !dberrors.IsNotFoundError(err) {
-		return false, queries.UpsertSnapshotRow{}, fmt.Errorf("error reading snapshot kind: %w", err)
-	}
-
-	upsertResult, err := o.throttledUpsertSnapshot(ctx, buildUpsertSnapshotParams(sbx, node, currentKind, filesystemOnly))
-	if err != nil {
-		return false, queries.UpsertSnapshotRow{}, fmt.Errorf("error upserting snapshot: %w", err)
-	}
-
-	return currentKind, upsertResult, nil
-}
-
-// finishSnapshotBuildWithKind records the build's terminal success status and,
-// when the kind changed, the new kind on the sandbox's snapshot row in the
-// same transaction: the row's kind and its latest ready build must never be
-// observed apart, or a resume would memory-restore a memoryless build.
-// finishSnapshotBuildWithKind records the build as ready together with what
-// the row must now say about it: the kind, when it changed, and the
-// mark that the memory snapshot was taken while the guest agent did not
-// answer, so a resume can refuse to restore that memory without asking the
-// node. One transaction, so a reader never sees the build ready without them.
-func (o *Orchestrator) finishSnapshotBuildWithKind(ctx context.Context, buildID uuid.UUID, sandboxID string, currentKind, wantKind, envdUnresponsive, rekindBuild bool) error {
-	// One detached budget for every write below, so finalization reports
-	// before the sandbox's state transition expires.
+// finishSnapshotBuild publishes the build and its resume settings atomically.
+// The node can capture a powered-off guest as disk-only even when asked for
+// memory. Use the actual kind for both the build and the sandbox.
+func (o *Orchestrator) finishSnapshotBuild(ctx context.Context, build pendingSnapshot, filesystemOnly, envdUnresponsive bool) error {
 	writeCtx, cancel := detachedBuildStatusCtx(ctx)
 	defer cancel()
 
-	// rekindBuild: the node captured another kind than the build was created
-	// as. Written first and on its own, through the client's retry of a
-	// transient error; the build is not ready until its status, so nothing
-	// reads the kind in between.
-	if rekindBuild {
-		if err := o.sqlcDB.UpdateEnvBuildFilesystemOnly(writeCtx, queries.UpdateEnvBuildFilesystemOnlyParams{
-			BuildID:        buildID,
-			FilesystemOnly: wantKind,
-		}); err != nil {
-			return fmt.Errorf("record build kind: %w", err)
-		}
-	}
+	params := build.params
+	// The database may have committed even if the reply and the follow-up
+	// status check both failed. A cached miss would then hide the capture.
+	defer o.snapshotCache.Invalidate(context.WithoutCancel(ctx), params.SandboxID)
 
-	if currentKind == wantKind && !envdUnresponsive {
-		return o.writeSnapshotBuildReady(writeCtx, buildID)
-	}
+	config := *params.Config
+	config.FilesystemOnly = filesystemOnly
 
-	txDB, tx, err := o.sqlcDB.WithTx(writeCtx)
-	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(writeCtx) }()
-
-	if currentKind != wantKind {
-		if err := txDB.UpdateSnapshotFilesystemOnly(writeCtx, queries.UpdateSnapshotFilesystemOnlyParams{
-			SandboxID:      sandboxID,
-			FilesystemOnly: wantKind,
-		}); err != nil {
-			return fmt.Errorf("record snapshot kind: %w", err)
-		}
-	}
-
-	if envdUnresponsive {
-		if err := txDB.MarkSnapshotBuildEnvdUnresponsive(writeCtx, buildID); err != nil {
-			return fmt.Errorf("record unresponsive guest agent: %w", err)
-		}
-	}
-
-	if err := txDB.UpdateEnvBuildStatus(writeCtx, queries.UpdateEnvBuildStatusParams{
-		StatusGroup: types.BuildStatusGroupReady,
-		FinishedAt:  new(time.Now()),
-		Reason:      types.BuildReason{},
-		BuildID:     buildID,
-	}); err != nil {
-		return fmt.Errorf("update build status: %w", err)
-	}
-
-	return tx.Commit(writeCtx)
-}
-
-// finishSnapshotBuild records a snapshot build as ready, detached from the
-// caller so a cancelled request cannot abandon the write.
-// ListTeamSnapshotTemplates returns only terminal-success builds, so a build
-// left non-terminal hides a durable snapshot for good.
-func (o *Orchestrator) finishSnapshotBuild(ctx context.Context, buildID uuid.UUID) error {
-	writeCtx, cancel := detachedBuildStatusCtx(ctx)
-	defer cancel()
-
-	return o.writeSnapshotBuildReady(writeCtx, buildID)
-}
-
-// writeSnapshotBuildReady records the build as ready under ctx as given; the
-// caller owns the detached budget.
-func (o *Orchestrator) writeSnapshotBuildReady(ctx context.Context, buildID uuid.UUID) error {
-	return o.sqlcDB.UpdateEnvBuildStatus(ctx, queries.UpdateEnvBuildStatusParams{
-		StatusGroup: types.BuildStatusGroupReady,
-		FinishedAt:  new(time.Now()),
-		Reason:      types.BuildReason{},
-		BuildID:     buildID,
+	return o.sqlcDB.PublishSnapshotBuild(writeCtx, queries.FinishSnapshotBuildParams{
+		BuildID:             build.BuildID,
+		SandboxID:           params.SandboxID,
+		Metadata:            params.Metadata,
+		StartedAt:           params.StartedAt,
+		AllowInternetAccess: params.AllowInternetAccess,
+		OriginNodeID:        params.OriginNodeID,
+		AutoPause:           params.AutoPause,
+		Config:              &config,
+		FilesystemOnly:      filesystemOnly,
+		EnvdUnresponsive:    envdUnresponsive,
 	})
 }
 

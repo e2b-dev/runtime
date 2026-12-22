@@ -152,6 +152,13 @@ type MetadataReader interface {
 	Metadata(ctx context.Context) (ObjectMetadata, error)
 }
 
+// CreateOnlyBlob supports streaming a new object without replacing a concurrent writer's data.
+type CreateOnlyBlob interface {
+	MetadataReader
+	Size(ctx context.Context) (int64, error)
+	CreateFrom(ctx context.Context, src io.Reader, metadata ObjectMetadata) error
+}
+
 // BlobCustomMetadata returns the blob's custom metadata, or ErrMetadataUnsupported
 // when the backend can't read it — so callers can distinguish "no tombstone"
 // from "couldn't check" and fail closed under enforcement.

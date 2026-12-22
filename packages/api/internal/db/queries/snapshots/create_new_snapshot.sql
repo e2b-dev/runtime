@@ -41,12 +41,8 @@ snapshot as (
             now()
    )
     ON CONFLICT (sandbox_id) DO UPDATE SET
-        metadata = excluded.metadata,
-        sandbox_started_at = excluded.sandbox_started_at,
-        allow_internet_access = COALESCE(excluded.allow_internet_access, snapshots.allow_internet_access),
-        origin_node_id = excluded.origin_node_id,
-        auto_pause = excluded.auto_pause,
-        config = excluded.config,
+        -- Keep the last ready build's settings until FinishSnapshotBuild
+        -- publishes the new capture. The first insert has no ready build yet.
         -- An inserted row points at the env created above, which is live, so
         -- env_deleted_at stays NULL. An existing row keeps its env, and a soft
         -- delete of that env stamped it; this only fills a row the backfill
@@ -62,10 +58,6 @@ snapshot as (
 -- Look up source build once so CPU compatibility and limits stay pinned to the
 -- original build instead of the node the pause ran on. LEFT JOIN keeps the
 -- insert working when the source build row is missing.
---
--- build_filesystem_only is the kind this build is taken as. It is separate from
--- config, whose kind describes the row's previous ready build until this one
--- finishes.
 source_build as (
     SELECT
         eb.cpu_architecture,

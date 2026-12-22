@@ -25,7 +25,6 @@ const (
 	trustBindingsAdminActor = "admin-api"
 
 	trustBindingsUnavailable = "Keyless access is not available"
-	trustBindingsGateClosed  = "Keyless access is not enabled for this project"
 	trustBindingNotFound     = "Trust binding not found"
 	trustBindingExists       = "The project already trusts this workload"
 	trustBindingsInvalid     = "Invalid trust binding request"
@@ -268,8 +267,6 @@ func trustBindingsStatus(err error, fallback string) (int, string) {
 		}
 
 		return http.StatusBadRequest, grpcStatus.Message()
-	case codes.FailedPrecondition:
-		return http.StatusForbidden, trustBindingsGateClosed
 	case codes.AlreadyExists:
 		return http.StatusConflict, trustBindingExists
 	case codes.NotFound:

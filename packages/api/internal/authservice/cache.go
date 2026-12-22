@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
@@ -41,6 +42,12 @@ func newAuthCache(redisClient redis.UniversalClient) *authCache {
 			RedisPrefix:     authCacheRedisPrefix,
 		}),
 	}
+}
+
+func (c *authCache) getByAPIKey(ctx context.Context, hash string, fetch cache.DataCallback[*types.Team]) (*types.Team, error) {
+	return c.cache.GetOrSetFresh(ctx, hash, fetch, func(team *types.Team) bool {
+		return team.APIKeyID == uuid.Nil
+	})
 }
 
 // GetOrSet returns the cached value for the key, or calls dataCallback to populate it.

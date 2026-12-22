@@ -473,3 +473,56 @@ func TestGetLastSnapshot_AssignmentOrderDifferentFromBuildOrder(t *testing.T) {
 	assert.Equal(t, build1ID, snapshot.EnvBuild.ID,
 		"GetLastSnapshot should use assignment order, not build creation order")
 }
+
+func TestSnapshotReadersBreakAssignmentTiesLikePublication(t *testing.T) {
+	t.Parallel()
+
+	db := testutils.SetupDatabase(t)
+	ctx := t.Context()
+	team := testutils.CreateTestTeam(t, db)
+	base := testutils.CreateTestTemplate(t, db, team)
+	const sandboxID = "tied"
+	low := testutils.UpsertTestSnapshotWithStatus(t, ctx, db, "snapshot", sandboxID, team, base, types.BuildStatusGroupInProgress)
+	high := testutils.UpsertTestSnapshotWithStatus(t, ctx, db, "snapshot", sandboxID, team, base, types.BuildStatusGroupInProgress)
+	if low.BuildID.String() > high.BuildID.String() {
+		low, high = high, low
+	}
+	start := pgtype.Timestamptz{Time: time.Now(), Valid: true}
+	for _, row := range []queries.UpsertSnapshotRow{low, high} {
+		require.NoError(t, db.SqlcClient.TestsRawSQL(ctx, `
+			UPDATE public.env_build_assignments SET created_at = $1 WHERE build_id = $2`, start, row.BuildID))
+		finishSnapshotBuild(t, db, row, queries.UpsertSnapshotParams{
+			SandboxID:    sandboxID,
+			StartedAt:    start,
+			Metadata:     types.JSONBStringMap{"build": row.BuildID.String()},
+			OriginNodeID: "test-node",
+		})
+	}
+
+	// The normal index happens to return the higher ID first even when the
+	// query omits the tiebreaker. A sequential scan exposes that dependency.
+	reader, tx, err := db.SqlcClient.WithTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, "SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off; SET LOCAL enable_bitmapscan = off")
+	require.NoError(t, err)
+	last, err := reader.GetLastSnapshot(ctx, sandboxID)
+	require.NoError(t, err)
+	assert.Equal(t, high.BuildID.String(), last.Snapshot.Metadata["build"])
+	assert.Equal(t, high.BuildID, last.EnvBuild.ID)
+
+	page, err := reader.GetSnapshotsWithCursor(ctx, queries.GetSnapshotsWithCursorParams{
+		TeamID: team, Metadata: types.JSONBStringMap{}, Limit: 1,
+		CursorTime: pgtype.Timestamptz{Time: time.Now().Add(time.Hour), Valid: true},
+	})
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	assert.Equal(t, high.BuildID, page[0].BuildID)
+
+	builds, err := reader.ListAdminSandboxOverviewBuilds(ctx, queries.ListAdminSandboxOverviewBuildsParams{
+		TemplateID: high.TemplateID, Tag: "default",
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, builds)
+	assert.Equal(t, high.BuildID, builds[0].BuildID)
+}

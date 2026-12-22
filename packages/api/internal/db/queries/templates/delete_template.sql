@@ -34,3 +34,13 @@ RETURNING (CASE WHEN namespace IS NOT NULL THEN namespace || '/' || alias ELSE a
 -- since the env row is kept) so a deleted template stops counting toward the
 -- team build concurrency limit.
 DELETE FROM public.active_template_builds WHERE template_id = @template_id;
+
+-- name: IsDeletedTeamTemplate :one
+SELECT EXISTS (
+    SELECT 1
+    FROM public.envs AS e
+    WHERE e.id = sqlc.arg(template_id)
+      AND e.team_id = sqlc.arg(team_id)
+      AND e.source = 'template'
+      AND e.deleted_at IS NOT NULL
+)::boolean AS deleted;

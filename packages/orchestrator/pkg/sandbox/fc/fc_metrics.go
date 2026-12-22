@@ -24,9 +24,7 @@ import (
 )
 
 const (
-	// metricsReaderBufSize is the scanner buffer for a single Firecracker metrics line.
-	// 1 MB is well above the size of any single Firecracker metrics JSON line.
-	metricsReaderBufSize = 1 * 1024 * 1024 // 1 MB
+	maxMetricsLineSize = 1 << 20 // 1 MiB
 
 	// metricsFlushInterval controls how often we trigger a Firecracker metrics flush.
 	metricsFlushInterval = 5 * time.Second
@@ -466,7 +464,8 @@ func (p *Process) startMetricsFIFOReader(ctx context.Context) {
 		crash := p.Versions.GuestProfile().Reset().Crash
 
 		scanner := bufio.NewScanner(rFd)
-		scanner.Buffer(make([]byte, metricsReaderBufSize), metricsReaderBufSize)
+		// Each VM keeps its reader for its lifetime. Grow the buffer only as needed.
+		scanner.Buffer(nil, maxMetricsLineSize)
 
 		for scanner.Scan() {
 			var m firecrackerMetrics
@@ -578,7 +577,7 @@ func (p *Process) startMetricsFIFOReader(ctx context.Context) {
 		if err := scanner.Err(); err != nil {
 			if errors.Is(err, bufio.ErrTooLong) {
 				logger.L().Error(ctx, "fc metrics line exceeded buffer size, metrics reader stopped",
-					zap.Int("buffer_size_bytes", metricsReaderBufSize),
+					zap.Int("buffer_size_bytes", maxMetricsLineSize),
 					logger.WithSandboxID(sandboxID),
 				)
 			} else {

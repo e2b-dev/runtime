@@ -124,9 +124,7 @@ func (s *AuthService) LookupAPIKey(ctx context.Context, apiKey string) (*types.T
 		}
 	}
 
-	result, err := s.teamCache.GetOrSet(ctx, hashedKey, func(ctx context.Context, key string) (*types.Team, error) {
-		return s.store.GetTeamByHashedAPIKey(ctx, key)
-	})
+	result, err := s.teamCache.getByAPIKey(ctx, hashedKey, s.store.GetTeamByHashedAPIKey)
 	if err != nil {
 		if _, ok := errors.AsType[*auth.TeamForbiddenError](err); ok {
 			return nil, &APIError{

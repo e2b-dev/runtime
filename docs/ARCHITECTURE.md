@@ -87,7 +87,7 @@ flowchart TB
 |---|---|---|---|
 | API | `packages/api` | API nodes | Public REST API; sandbox lifecycle, placement, auth, quotas |
 | Orchestrator | `packages/orchestrator` | every sandbox node | Runs Firecracker VMs; sandbox create/pause/resume/kill |
-| Template manager | `packages/orchestrator` (role) | build nodes | Builds templates from Docker images |
+| Template manager | `packages/orchestrator` (role) | build nodes | Builds templates from container images, existing templates or registered base sources |
 | Client proxy | `packages/client-proxy` | API nodes | Edge router: sandbox URL → correct node |
 | Envd | `packages/envd` | inside every VM | In-VM agent: process/filesystem API for SDKs |
 | Scheduling API | `packages/scheduling-api` | optional | gRPC scheduling service; serves the start reservation and sandbox state services on the API's Redis data; the API calls it behind a flag that is off by default |
@@ -425,7 +425,16 @@ image, which E2B Embed runs on port 3001 against the API alone.
   the operator view that picks a sandbox to migrate. The migration manager decides whether
   a sandbox can move.
 - **Outbox** (`internal/outbox`): a River client on the shared database's `river` schema
-  runs workload teardown and webhook retirement. Its job arguments live in
+  runs workload teardown and webhook retirement. Binaries can register additional workers
+  and queues before startup through `apiserver.Options.ConfigureOutbox`.
+  `Options.APIKeyEventProducer` supplies an optional `apikeys.EventProducer`.
+  The producer runs in the data write transaction and can insert a River job through that
+  transaction. A failed producer rolls back both writes. Network delivery runs in a worker
+  after commit. API key change events for creation and revocation, including project deletion,
+  contain only project and key IDs and the operation. These events contain no raw keys or
+  hashes. Existing auth-cache eviction jobs keep their separate payloads for cache removal.
+  With no key event producer configured, key writes enqueue no additional jobs.
+  The built-in job arguments live in
   `packages/api/internal/db/pkg/outbox`. `teardown_team_resources` stops a deleted
   team's workloads; the API's own project deletion enqueues it. A
   guard runs first on every attempt: a team that exists and is not blocked fails the attempt,
@@ -1021,7 +1030,12 @@ answers 408.
 | **PostgreSQL** | `packages/api/internal/db` (goose migrations, sqlc) | Durable control-plane state: `teams`, `users`, `default_limits` (the one row of quota defaults), `project_limits` (per-team quota overrides pushed in by the owning service; the team lookups read it in preference to `default_limits`), `envs` (templates), `env_builds` (build rows: vcpu, max_vcpu, ram_mb, max_ram_mb, start_memory_mb, status, versions; `max_vcpu` is NULL for a fixed-size build, else the VM capacity, while `vcpu` is the online count at start; `max_ram_mb` is NULL for a build whose memory cannot grow, else the most memory its sandboxes can grow to, while `ram_mb` is the boot RAM; `start_memory_mb` is the memory a start from the build runs at when it names none, boot RAM for a template build and the paused sandbox's whole size for a snapshot build, NULL when unknown), `env_aliases`, `snapshots` (sandbox resume points), `snapshot_templates` (reusable snapshots), `team_api_keys`, `volumes`, `clusters` (remote cluster records, which the API reaches only through the cluster service) |
 | **Redis** | API, client-proxy, orchestrator | Ephemeral runtime state: running-sandbox store (source of truth), sandbox→node routing catalog, team/template/snapshot caches, rate limiting, P2P chunk peer registry |
 | **ClickHouse** | `packages/clickhouse` | Time-series/analytics: `metrics_gauge`/`metrics_sum` (written by the OTel collector), `sandbox_events`, `sandbox_host_stats` (written by orchestrator), team metrics, and optionally `sandbox_logs` during the log migration. Read by the API |
-| **Object storage** (GCS/S3/local, `packages/shared/pkg/storage`) | orchestrator, template-manager | Template & snapshot artifacts, keyed by build ID: `{buildID}/memfile`, `{buildID}/rootfs.ext4`, `{buildID}/snapfile`, `{buildID}/metadata.json` + `.header` index files |
+| **Object storage** (GCS/S3/Azure Blob/local, `packages/shared/pkg/storage`) | orchestrator, template-manager | Template & snapshot artifacts, keyed by build ID: `{buildID}/memfile`, `{buildID}/rootfs.ext4`, `{buildID}/snapfile`, `{buildID}/metadata.json` + `.header` index files |
+
+Azure Blob Storage and GCS support `CreateOnlyBlob` for imports that must never replace an existing object.
+
+A prepared disk can record its installed agent in `template.envd_version`
+for checks before cold boot. `running_envd_version` describes a memory snapshot.
 
 The scheduling listener requires mTLS by default. `E2B_TLS_GRPC_ALLOW` names
 the API SPIFFE identities allowed to call it. The shared TLS loader reads the
@@ -1487,11 +1501,18 @@ sequenceDiagram
   `snapshot_filesystem_only_unsupported_node`, the placement feature floor
   `filesystem-only-checkpoint`; a checkpoint cannot move to another node, so the options are a
   full snapshot or a pause and resume). The request is never downgraded to a memory snapshot.
-  The snapshot row records the kind only once the build is ready, and the pause and fork paths
-  keep the same rule, so a refused or failed request leaves the previous build resumed as what
-  it is. Each snapshot build also records its own kind (`env_builds.filesystem_only`) when it is
-  created. A sandbox created from a snapshot template reads that, because the source's row
-  follows its later snapshots, and placement holds such a cold boot to the
+  Pause, snapshot and fork publish the sandbox's resume settings and the captured kind in
+  the same database statement that marks the build ready. The API first locks the source
+  template in the same transaction as publication. If an admin restore commits while the
+  capture waits, publication sees the newer assignment and keeps the restored kind and
+  settings. Publication, resume and sandbox listings break assignment time ties by choosing
+  the higher build ID. If the commit reply is lost, the API checks that build on the primary
+  before retrying. It invalidates the cached resume point even if it cannot confirm the commit.
+  During capture and after a node refusal or failure, resume still sees the previous ready
+  build with its own settings.
+  Each snapshot build also records its own kind (`env_builds.filesystem_only`). A sandbox
+  created from a snapshot template reads that, because the source's row follows its later
+  snapshots, and placement holds such a cold boot to the
   `fs-only-resume-cpu-model` CPU model as it does a filesystem-only resume.
 - **Explicit filesystem-only resume**: `memory: false` on resume/connect demands a cold boot
   (`RebootSandbox`) even when the snapshot includes memory, as a self-serve rescue when the
@@ -1754,6 +1775,14 @@ orchestrator's evaluations carry no cluster context). With
 `memfile-diff-dedup` says, gated by `build-layer-memfile-dedup`, and keeps the raw diff if the
 dedup fails.
 
+The `managedImage` field in `TemplateCreate` takes `e2b://<source>:<revision-uuid>`.
+`factories.Options.BaseSources` registers a factory per source name at startup. Each request
+binds its own revision. The template manager rejects unknown sources, missing or noncanonical
+UUIDs, the zero UUID and the output build's own ID. A `fromImage` RPC
+field always selects the container registry path, even if the name matches a registered source.
+The source can prepare a parent in the builder's configured template store, boot it and check
+guest readiness. The builder owns the snapshot, upload and build status.
+
 Template creation holds node work through foreground setup and asynchronous build completion,
 including layer uploads, synchronous cleanup, and final status publication. Cancellation can mark
 a build failed before execution finishes; the work hold remains until execution unwinds. Template
@@ -1810,7 +1839,10 @@ flowchart TB
   select a primary collector and shadow collectors, and local-cluster log reads can be switched to
   ClickHouse with `logs-read-config` after `sandbox_logs` is populated (`LOGS_READ_CONFIG` is the
   flag's fallback where LaunchDarkly has no value). Once reads are on ClickHouse, Loki can be left
-  out of a deployment and the api started without `LOKI_URL`.
+  out of a deployment and the api started without `LOKI_URL`. With no collector address at all
+  (`LOGS_COLLECTOR_ADDRESS` empty), the orchestrator writes the log lines that sandboxes send to
+  its own log output, one `sandbox log` entry per line, so the deployment's own log tooling
+  collects them with the service logs.
 
 ## Repository layout
 

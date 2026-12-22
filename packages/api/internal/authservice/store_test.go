@@ -59,7 +59,7 @@ func TestAuthStoreResolvesTeamAndLimitsInOneStatement(t *testing.T) {
 	}
 
 	const keyHash = "store-test-key-hash"
-	_, err := db.AuthDB.CreateTeamAPIKey(ctx, authqueries.CreateTeamAPIKeyParams{
+	key, err := db.AuthDB.CreateTeamAPIKey(ctx, authqueries.CreateTeamAPIKeyParams{
 		TeamID: pushed, ApiKeyHash: keyHash, ApiKeyPrefix: "e2b_", ApiKeyLength: 40,
 		ApiKeyMaskPrefix: "ab", ApiKeyMaskSuffix: "yz", Name: "store test",
 	})
@@ -73,6 +73,7 @@ func TestAuthStoreResolvesTeamAndLimitsInOneStatement(t *testing.T) {
 	byKey, err := store.GetTeamByHashedAPIKey(ctx, keyHash)
 	require.NoError(t, err)
 	assert.Equal(t, pushed, byKey.ID)
+	assert.Equal(t, key.ID, byKey.APIKeyID)
 	assert.Equal(t, pushedLimits, byKey.Limits)
 	assert.Equal(t, []string{"GetTeamByAPIKey"}, lookups())
 
@@ -168,17 +169,29 @@ func TestAuthStoreLoadsTheMemberRole(t *testing.T) {
 func TestMemberTeamRowCopiesEveryColumn(t *testing.T) {
 	t.Parallel()
 
-	columns := reflect.TypeFor[authqueries.GetTeamByTeamAndUserRow]()
+	assertTeamColumns(t, memberTeamRow)
+}
+
+func TestKeyTeamRowCopiesEveryColumn(t *testing.T) {
+	t.Parallel()
+
+	assertTeamColumns(t, keyTeamRow)
+}
+
+func assertTeamColumns[T any](t *testing.T, project func(T) authqueries.GetTeamByTeamIDRow) {
+	t.Helper()
+
+	columns := reflect.TypeFor[T]()
 	for field := range reflect.TypeFor[authqueries.GetTeamByTeamIDRow]().Fields() {
 		_, ok := columns.FieldByName(field.Name)
-		assert.True(t, ok, "GetTeamByTeamAndUserRow has no %s", field.Name)
+		assert.True(t, ok, "%s has no %s", columns.Name(), field.Name)
 	}
 
 	for column := range columns.Fields() {
-		var source authqueries.GetTeamByTeamAndUserRow
+		var source T
 		testutils.SetNonZero(t, reflect.ValueOf(&source).Elem().FieldByIndex(column.Index))
 
-		copied := reflect.ValueOf(memberTeamRow(source))
+		copied := reflect.ValueOf(project(source))
 		for field := range copied.Type().Fields() {
 			want := reflect.Zero(field.Type)
 			if field.Name == column.Name {

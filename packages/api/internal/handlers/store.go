@@ -29,6 +29,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/clusters"
 	sqlcdb "github.com/e2b-dev/infra/packages/api/internal/db/client"
 	authdb "github.com/e2b-dev/infra/packages/api/internal/db/pkg/auth"
+	authqueries "github.com/e2b-dev/infra/packages/api/internal/db/pkg/auth/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/management"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/outbox"
@@ -37,6 +38,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/team"
 	template_manager "github.com/e2b-dev/infra/packages/api/internal/template-manager"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
+	"github.com/e2b-dev/infra/packages/api/pkg/apikeys"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/auth/pkg/types"
 	clickhouse "github.com/e2b-dev/infra/packages/clickhouse/pkg"
@@ -475,8 +477,9 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 // NewOutbox builds the River client that works the API's outbox jobs on the
 // store's clients. Project deletion enqueues its teardown through the same
 // client. Stop it before Close.
-func (a *APIStore) NewOutbox(l logger.Logger) (*outbox.River, error) {
+func (a *APIStore) NewOutbox(l logger.Logger, configure func(*river.Workers, map[string]river.QueueConfig) error) (*outbox.River, error) {
 	riverOutbox, err := outbox.New(outbox.Dependencies{
+		Configure:        configure,
 		Pool:             a.sqlcDB.Pool(),
 		Webhooks:         a.webhookManagement,
 		Sandboxes:        a.orchestrator,
@@ -797,4 +800,12 @@ func (a *APIStore) GetTeamFromAdminToken(ctx context.Context, _ *gin.Context, te
 
 func (a *APIStore) SandboxPlacementService(callers *mtls.AllowList) placementpb.SandboxPlacementServiceServer {
 	return orchestrator.NewSandboxPlacementService(a.orchestrator, callers, a.authService)
+}
+
+func (a *APIStore) SetAPIKeyEventProducer(producer apikeys.EventProducer) {
+	a.authDB.APIKeyEventProducer = producer
+}
+
+func (a *APIStore) LookupActiveAPIKey(ctx context.Context, projectID, keyID uuid.UUID) (string, error) {
+	return a.authDB.LookupActiveAPIKey(ctx, authqueries.LookupActiveAPIKeyParams{ProjectID: projectID, KeyID: keyID})
 }

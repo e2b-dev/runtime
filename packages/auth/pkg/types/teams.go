@@ -1,6 +1,8 @@
 package types
 
 import (
+	"github.com/google/uuid"
+
 	"github.com/e2b-dev/infra/packages/auth/pkg/teamdata"
 )
 
@@ -13,6 +15,7 @@ const (
 type Team struct {
 	*teamdata.Team
 
+	APIKeyID        uuid.UUID `json:",omitzero"`
 	Limits          *TeamLimits
 	ProjectSettings teamdata.ProjectSettings
 

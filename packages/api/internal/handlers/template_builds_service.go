@@ -146,6 +146,31 @@ func (s TemplateBuildsService) GetBuildStatus(ctx context.Context, teamID uuid.U
 	return status, nil
 }
 
+func (s TemplateBuildsService) DeleteTemplate(ctx context.Context, teamID uuid.UUID, templateID string) error {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, team, apiErr := s.store.loadServiceTeam(ctx, teamID)
+	if apiErr != nil {
+		return asError(ctx, apiErr)
+	}
+	if _, apiErr := s.store.getTeamTemplate(ctx, team.ID, templateID); apiErr != nil {
+		if !errors.Is(apiErr.Err, templatebuilds.ErrTemplateNotFound) {
+			return asError(ctx, apiErr)
+		}
+		deleted, err := s.store.sqlcDB.IsDeletedTeamTemplate(ctx, queries.IsDeletedTeamTemplateParams{TemplateID: templateID, TeamID: team.ID})
+		if err != nil {
+			return asError(ctx, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error when getting template", Err: err, Retryable: apierrors.CanRetry})
+		}
+		if deleted {
+			return nil
+		}
+
+		return asError(ctx, apiErr)
+	}
+
+	return asError(ctx, s.store.deleteTeamTemplate(ctx, team.ID, templateID, http.StatusConflict))
+}
+
 // templateBuildFailureMessage replaces the reason of a failure that names no
 // build step: such a reason can carry builder and network detail.
 const templateBuildFailureMessage = "template build failed"

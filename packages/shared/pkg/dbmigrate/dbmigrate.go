@@ -18,7 +18,10 @@ import (
 	"github.com/riverqueue/river/rivermigrate"
 )
 
-const unlockTimeout = 5 * time.Second
+const (
+	lockRetryInterval = 250 * time.Millisecond
+	unlockTimeout     = 5 * time.Second
+)
 
 // ErrLockNotHeld reports that PostgreSQL did not release the requested lock
 // from the dedicated session that acquired it.
@@ -85,47 +88,62 @@ func WithPostgresSessionLock(
 	name string,
 	operation func(context.Context) error,
 ) (err error) {
-	release, err := acquirePostgresSessionLock(ctx, databaseConnection, name)
+	connection, err := acquirePostgresSessionLock(ctx, databaseConnection, name)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, release()) }()
+	defer func() { err = errors.Join(err, releasePostgresSessionLock(ctx, connection, name)) }()
 
 	return operation(ctx)
 }
 
-func acquirePostgresSessionLock(ctx context.Context, databaseConnection *sql.DB, name string) (func() error, error) {
-	connection, err := databaseConnection.Conn(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("open the %s lock connection: %w", name, err)
-	}
-
-	var ignored any
-	if err := connection.QueryRowContext(ctx,
-		"SELECT pg_advisory_lock(hashtextextended($1, 0))", name,
-	).Scan(&ignored); err != nil {
-		return nil, errors.Join(fmt.Errorf("acquire the %s lock: %w", name, err), connection.Close())
-	}
-
-	return func() error {
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
-		defer cancel()
-
-		var unlocked bool
-		unlockErr := connection.QueryRowContext(releaseCtx,
-			"SELECT pg_advisory_unlock(hashtextextended($1, 0))", name,
-		).Scan(&unlocked)
-		closeErr := connection.Close()
-
-		switch {
-		case unlockErr != nil:
-			return fmt.Errorf("release the %s lock: %w", name, unlockErr)
-		case !unlocked:
-			return fmt.Errorf("%w: %s", ErrLockNotHeld, name)
-		case closeErr != nil:
-			return fmt.Errorf("close the %s lock connection: %w", name, closeErr)
-		default:
-			return nil
+func acquirePostgresSessionLock(ctx context.Context, databaseConnection *sql.DB, name string) (*sql.Conn, error) {
+	for {
+		connection, err := databaseConnection.Conn(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("open the %s lock connection: %w", name, err)
 		}
-	}, nil
+
+		// A blocking lock request holds a snapshot that can stall the holder's CREATE INDEX CONCURRENTLY.
+		var locked bool
+		if err := connection.QueryRowContext(ctx,
+			"SELECT pg_try_advisory_lock(hashtextextended($1, 0))", name,
+		).Scan(&locked); err != nil {
+			return nil, errors.Join(fmt.Errorf("acquire the %s lock: %w", name, err), connection.Close())
+		}
+		if locked {
+			return connection, nil
+		}
+		if err := connection.Close(); err != nil {
+			return nil, fmt.Errorf("close the %s lock connection: %w", name, err)
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("acquire the %s lock: %w", name, ctx.Err())
+		case <-time.After(lockRetryInterval):
+		}
+	}
+}
+
+func releasePostgresSessionLock(ctx context.Context, connection *sql.Conn, name string) error {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
+	defer cancel()
+
+	var unlocked bool
+	unlockErr := connection.QueryRowContext(releaseCtx,
+		"SELECT pg_advisory_unlock(hashtextextended($1, 0))", name,
+	).Scan(&unlocked)
+	closeErr := connection.Close()
+
+	switch {
+	case unlockErr != nil:
+		return fmt.Errorf("release the %s lock: %w", name, unlockErr)
+	case !unlocked:
+		return fmt.Errorf("%w: %s", ErrLockNotHeld, name)
+	case closeErr != nil:
+		return fmt.Errorf("close the %s lock connection: %w", name, closeErr)
+	default:
+		return nil
+	}
 }

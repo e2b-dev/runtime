@@ -18,7 +18,7 @@ JOIN LATERAL (
     FROM "public"."env_build_assignments" eba
     JOIN "public"."env_builds" eb_inner ON eb_inner.id = eba.build_id AND eb_inner.status_group = 'ready'
     WHERE eba.env_id = s.env_id AND eba.tag = 'default'
-    ORDER BY eba.created_at DESC
+    ORDER BY eba.created_at DESC, eba.build_id DESC
     LIMIT 1
 ) latest_eba ON TRUE
 JOIN "public"."env_builds" eb ON eb.id = latest_eba.build_id

@@ -3,6 +3,7 @@ package templates
 import (
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -69,4 +70,27 @@ func TestDeleteTemplate_SoftDeletesEnvAndPreservesStructure(t *testing.T) {
 		alias,
 	))
 	assert.Zero(t, aliasCount, "alias must be released for reuse")
+}
+
+func TestIsDeletedTeamTemplate(t *testing.T) {
+	t.Parallel()
+	db := testutils.SetupDatabase(t)
+	ctx := t.Context()
+
+	teamID := testutils.CreateTestTeam(t, db)
+	otherTeamID := testutils.CreateTestTeam(t, db)
+	templateID := testutils.CreateTestTemplate(t, db, teamID)
+	isDeleted := func(teamID uuid.UUID) bool {
+		deleted, err := db.SqlcClient.IsDeletedTeamTemplate(ctx, queries.IsDeletedTeamTemplateParams{TemplateID: templateID, TeamID: teamID})
+		require.NoError(t, err)
+
+		return deleted
+	}
+
+	assert.False(t, isDeleted(teamID), "a live template is not deleted")
+
+	_, err := db.SqlcClient.SoftDeleteTemplate(ctx, queries.SoftDeleteTemplateParams{TemplateID: templateID, TeamID: teamID})
+	require.NoError(t, err)
+	assert.True(t, isDeleted(teamID))
+	assert.False(t, isDeleted(otherTeamID), "another team's deleted template is not the team's")
 }

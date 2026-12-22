@@ -35,9 +35,9 @@ func (noopSnapshotCache) Invalidate(context.Context, string) {}
 func seedFilesystemOnlyBuild(t *testing.T, o *Orchestrator, node *nodemanager.Node, sbx sandbox.Sandbox) {
 	t.Helper()
 
-	row, err := o.throttledUpsertSnapshot(t.Context(), buildUpsertSnapshotParams(sbx, node, true, true))
+	row, err := o.beginSnapshotBuild(t.Context(), sbx, node, true)
 	require.NoError(t, err)
-	require.NoError(t, o.finishSnapshotBuild(t.Context(), row.BuildID))
+	require.NoError(t, o.finishSnapshotBuild(t.Context(), row, true, false))
 }
 
 // lastSnapshotBuildKind is the kind recorded on the build a resume of the
@@ -150,8 +150,8 @@ func TestPauseSandbox_CapturedKindSurvivesAnExhaustedBudget(t *testing.T) {
 	assert.Equal(t, types.BuildStatusGroupReady, buildStatus)
 }
 
-// The captured kind's write goes through the client's retry: one transient
-// failure, injected once by a trigger, does not lose the finished snapshot.
+// Publication retries the whole transaction after a transient write
+// failure, so a failed first attempt does not lose the finished snapshot.
 func TestPauseSandbox_CapturedKindRetriesATransientWrite(t *testing.T) {
 	t.Parallel()
 
@@ -183,9 +183,8 @@ func TestPauseSandbox_CapturedKindRetriesATransientWrite(t *testing.T) {
 	assert.Equal(t, types.BuildStatusGroupReady, buildStatus)
 }
 
-// The captured-kind write and the status write share one detached budget: a
-// finalization slower than it fails while the sandbox's transition is still
-// held, instead of each write getting a fresh budget.
+// Both triggers run under the same detached finalization deadline, while
+// the sandbox transition is still held.
 func TestPauseSandbox_CapturedKindSharesTheFinalizationBudget(t *testing.T) {
 	t.Parallel()
 
@@ -208,5 +207,5 @@ func TestPauseSandbox_CapturedKindSharesTheFinalizationBudget(t *testing.T) {
 	require.NoError(t, err)
 
 	err = o.pauseSandbox(t.Context(), node, sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
-	require.Error(t, err, "two writes of 0.6 of the budget each exceed one shared budget")
+	require.Error(t, err, "two trigger delays of 0.6 of the budget each exceed one shared budget")
 }

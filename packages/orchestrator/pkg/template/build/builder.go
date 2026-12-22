@@ -123,7 +123,11 @@ type Result struct {
 //
 // 8. Snapshot
 // 9. Upload template (and all not yet uploaded layers)
-func (b *Builder) Build(ctx context.Context, paths storage.Paths, cfg config.TemplateConfig, logsCore zapcore.Core) (r *Result, e error) {
+func (b *Builder) Build(ctx context.Context, paths storage.Paths, cfg config.TemplateConfig, logsCore zapcore.Core) (*Result, error) {
+	return b.BuildFrom(ctx, paths, cfg, logsCore, nil)
+}
+
+func (b *Builder) BuildFrom(ctx context.Context, paths storage.Paths, cfg config.TemplateConfig, logsCore zapcore.Core, source buildcontext.BaseSource) (r *Result, e error) {
 	// The caller's span (template-background-build for gRPC builds); captured
 	// before we open our own so the result attribute lands on both.
 	parentSpan := trace.SpanFromContext(ctx)
@@ -278,6 +282,7 @@ func (b *Builder) Build(ctx context.Context, paths storage.Paths, cfg config.Tem
 	builderConfig.HostEnvdPath = hostEnvdPath
 
 	buildContext := buildcontext.BuildContext{
+		Source:         source,
 		BuilderConfig:  builderConfig,
 		Config:         cfg,
 		Template:       paths,
@@ -344,9 +349,22 @@ func runBuild(
 
 	// The parent's guest profile and, for a profile that resumes it, the parent's
 	// machine are taken before any phase reads the configuration (every builder copies it by value).
-	bc, err := adoptParentMachine(ctx, bc, index, cacheMemorySize(builder.templateCache), builder.featureFlags, builder.logger)
-	if err != nil {
-		return nil, err
+	if bc.Source != nil {
+		if err := bc.Source.Prepare(ctx, &bc, builder.templateStorage, builder.featureFlags, userLogger); err != nil {
+			return nil, fmt.Errorf("prepare base source: %w", err)
+		}
+		if bc.Config.FromTemplate.GetBuildID() == "" {
+			return nil, errors.New("base source did not select a parent build")
+		}
+		if err := refuseFirecracker(ctx, bc, bc.Config.GuestProfile()); err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		bc, err = adoptParentMachine(ctx, bc, index, cacheMemorySize(builder.templateCache), builder.featureFlags, builder.logger)
+		if err != nil {
+			return nil, err
+		}
 	}
 	guestTemplate := bc.Config.GuestTemplate()
 

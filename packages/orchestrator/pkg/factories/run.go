@@ -62,6 +62,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service/machineinfo"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/startupreclaim"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildcontext"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/constants"
 	tmplserver "github.com/e2b-dev/infra/packages/orchestrator/pkg/template/server"
@@ -308,6 +309,7 @@ type Options struct {
 	// GuestProfiles are the guest profiles beside the default one; a build
 	// whose guest OS none of them claims is refused.
 	GuestProfiles []guest.Profile
+	BaseSources   map[string]buildcontext.BaseSourceFactory
 	// DataPlane builds the data plane that serves every sandbox's root disk
 	// and, on resume, its memory (a fresh start serves memory from the
 	// memfile without a handler). It runs once at startup, after the shared
@@ -1269,6 +1271,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 			logger.L().Fatal(ctx, "failed to create template manager", zap.Error(err))
 		}
 
+		tmpl.BaseSources = opts.BaseSources
 		templatemanager.RegisterTemplateServiceServer(grpcServer, tmpl)
 
 		closers = append(closers, closer{"template server", tmpl.Close})

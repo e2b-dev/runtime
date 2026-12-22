@@ -56,7 +56,7 @@ func upsertSnapshotWithTTL(t *testing.T, db *testutils.Database, teamID uuid.UUI
 	t.Helper()
 
 	envdVersion := "v1.0.0"
-	_, err := db.SqlcClient.UpsertSnapshot(t.Context(), queries.UpsertSnapshotParams{
+	params := queries.UpsertSnapshotParams{
 		TemplateID:         "template-" + uuid.NewString(),
 		TeamID:             teamID,
 		SandboxID:          sandboxID,
@@ -75,8 +75,10 @@ func upsertSnapshotWithTTL(t *testing.T, db *testutils.Database, teamID uuid.UUI
 		},
 		OriginNodeID: "node-1",
 		StatusGroup:  types.BuildStatusGroupInProgress,
-	})
+	}
+	row, err := db.SqlcClient.UpsertSnapshot(t.Context(), params)
 	require.NoError(t, err)
+	finishSnapshotBuild(t, db, row, params)
 }
 
 func stampSnapshotExpiry(t *testing.T, db *testutils.Database, teamID uuid.UUID, sandboxID string, ttl *int64) int64 {

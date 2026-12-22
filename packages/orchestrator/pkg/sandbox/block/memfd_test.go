@@ -290,6 +290,36 @@ func TestPackedIndexTranslate(t *testing.T) {
 	require.False(t, ok)
 }
 
+// The dedup compare of the next pause slices this cache after its drain: the
+// drained cache's mapping serves it, with no copy, while inflight serving is on.
+//
+//nolint:paralleltest // AllocsPerRun panics in a parallel test
+func TestDedupedMemfdCache_SliceAfterDrainAllocatesNothing(t *testing.T) {
+	ps := int64(header.PageSize)
+	const numPages = 16
+	memfd, srcData := newTestMemfd(t, ps*numPages)
+	dirty := roaring.New()
+	dirty.AddRange(0, numPages)
+	cache, err := NewCacheFromMemfdDeduped(
+		t.Context(), &fakeOriginalDevice{data: make([]byte, ps*numPages)}, ps, t.TempDir()+"/dedup-drained", memfd, dirty,
+		false, false, DedupBudget{}, nil, utils.NewSetOnce[*header.DiffMetadata](), true, false,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cache.Close() })
+	waitCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	_, err = cache.Wait(waitCtx)
+	require.NoError(t, err)
+
+	page, err := cache.Slice(3*ps, ps)
+	require.NoError(t, err)
+	require.Equal(t, srcData[3*ps:4*ps], page)
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _ = cache.Slice(3*ps, ps)
+	})
+	assert.Zero(t, allocs, "Slice after the drain allocates")
+}
+
 // While the drain is in progress (done unresolved), reads are served from the
 // still-mapped memfd via the packed→absolute index; once done resolves the
 // inflight path is bypassed in favor of the drained cache.
@@ -327,9 +357,26 @@ func TestDedupedMemfdCache_InflightServesFromMemfd(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, data[2*ps:3*ps], s)
 
+	for _, tc := range []struct {
+		name     string
+		length   int
+		capacity int
+	}{
+		{name: "short buffer", length: int(ps) / 2, capacity: int(ps) / 2},
+		{name: "short view", length: int(ps) / 2, capacity: int(ps)},
+		{name: "empty view", length: 0, capacity: int(ps)},
+		{name: "long buffer", length: int(ps) + 1, capacity: int(ps) + 1},
+	} {
+		backing := bytes.Repeat([]byte{0xA5}, tc.capacity)
+		before := bytes.Clone(backing)
+		_, served := d.tryInflightRead(backing[:tc.length], ps, ps)
+		assert.False(t, served, tc.name)
+		assert.True(t, bytes.Equal(before, backing), "%s buffer was modified", tc.name)
+	}
+
 	// Once the drain resolves done, the inflight path is bypassed.
 	require.NoError(t, d.done.SetValue(nil))
-	_, ok := d.tryInflightRead(make([]byte, ps), 0)
+	_, ok := d.tryInflightRead(make([]byte, ps), 0, ps)
 	require.False(t, ok)
 }
 
@@ -382,7 +429,7 @@ func TestDedupedMemfdCache_InflightServeMetric(t *testing.T) {
 
 	// A read bypassed after the drain resolves is not served from the memfd.
 	require.NoError(t, d.done.SetValue(nil))
-	_, ok := d.tryInflightRead(make([]byte, ps), 0)
+	_, ok := d.tryInflightRead(make([]byte, ps), 0, ps)
 	require.False(t, ok)
 
 	var rm metricdata.ResourceMetrics
@@ -516,8 +563,8 @@ func TestDedupedMemfdCache_InflightConcurrentDrainRace(t *testing.T) {
 				default:
 				}
 				page := int64(i % numPages)
-				n, ok := cache.tryInflightRead(buf, page*ps)
-				if ok && (n != int(ps) || !bytes.Equal(buf, srcData[page*ps:(page+1)*ps])) {
+				served, ok := cache.tryInflightRead(buf, page*ps, ps)
+				if ok && (len(served) != int(ps) || !bytes.Equal(buf, srcData[page*ps:(page+1)*ps])) {
 					errCh <- fmt.Errorf("inflight page %d mismatch", page)
 
 					return
@@ -857,8 +904,8 @@ func TestDedupedMemfdCache_FreeIndexUnderConcurrentReads(t *testing.T) {
 				default:
 				}
 				page := int64(i % numPages)
-				n, ok := cache.tryInflightRead(buf, page*ps)
-				if ok && (n != int(ps) || !bytes.Equal(buf, srcData[page*ps:(page+1)*ps])) {
+				served, ok := cache.tryInflightRead(buf, page*ps, ps)
+				if ok && (len(served) != int(ps) || !bytes.Equal(buf, srcData[page*ps:(page+1)*ps])) {
 					errCh <- fmt.Errorf("inflight page %d mismatch", page)
 
 					return

@@ -94,10 +94,7 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node,
 
 	filesystemOnly := opts.FilesystemOnly
 
-	// The requested kind is recorded only once the pause has succeeded: a pause
-	// the node refuses leaves the sandbox running on its previous build, whose
-	// kind the row must keep describing.
-	currentKind, result, err := o.upsertSnapshotKeepingKind(ctx, sbx, node, filesystemOnly)
+	result, err := o.beginSnapshotBuild(ctx, sbx, node, filesystemOnly)
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error inserting snapshot for env", err)
 
@@ -150,13 +147,11 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node,
 
 	// The node may capture a full pause as disk-only (a powered-off guest);
 	// both records carry the kind it took.
-	if err := o.finishSnapshotBuildWithKind(ctx, result.BuildID, sbx.SandboxID, currentKind, captured, marked, captured != filesystemOnly); err != nil {
+	if err := o.finishSnapshotBuild(ctx, result, captured, marked); err != nil {
 		telemetry.ReportCriticalError(ctx, "error pausing sandbox", err)
 
 		return fmt.Errorf("error pausing sandbox: %w", err)
 	}
-
-	o.snapshotCache.Invalidate(context.WithoutCancel(ctx), sbx.SandboxID)
 
 	return nil
 }
@@ -200,10 +195,7 @@ func (o *Orchestrator) WaitForStateChange(ctx context.Context, teamID uuid.UUID,
 	return o.sandboxStore.WaitForStateChange(ctx, teamID, sandboxID)
 }
 
-// buildUpsertSnapshotParams labels the row with currentKind, the kind of its
-// latest ready build, and the new build with filesystemOnly, the kind it is
-// being taken as.
-func buildUpsertSnapshotParams(sbx sandbox.Sandbox, node *nodemanager.Node, currentKind, filesystemOnly bool) queries.UpsertSnapshotParams {
+func buildUpsertSnapshotParams(sbx sandbox.Sandbox, node *nodemanager.Node, filesystemOnly bool) queries.UpsertSnapshotParams {
 	metadata := types.JSONBStringMap(sbx.Metadata)
 	if metadata == nil {
 		metadata = types.JSONBStringMap{}
@@ -241,7 +233,7 @@ func buildUpsertSnapshotParams(sbx sandbox.Sandbox, node *nodemanager.Node, curr
 			Network:                 sbx.Network,
 			AutoResume:              sbx.AutoResume,
 			VolumeMounts:            sbx.VolumeMounts,
-			FilesystemOnly:          currentKind,
+			FilesystemOnly:          filesystemOnly,
 			AutoPauseFilesystemOnly: sbx.AutoPauseFilesystemOnly,
 			Iam:                     sbx.Iam,
 			WorkloadType:            sbx.WorkloadType,
@@ -272,20 +264,32 @@ func snapshotStartMemoryMB(sbx sandbox.Sandbox) *int64 {
 	return &memoryMB
 }
 
-// throttledUpsertSnapshot runs UpsertSnapshot gated by the snapshot upsert semaphore.
-func (o *Orchestrator) throttledUpsertSnapshot(ctx context.Context, params queries.UpsertSnapshotParams) (queries.UpsertSnapshotRow, error) {
+// pendingSnapshot keeps the sandbox settings that belong to this capture
+// until the node reports success. A resume still uses the previous build.
+type pendingSnapshot struct {
+	queries.UpsertSnapshotRow
+
+	params queries.UpsertSnapshotParams
+}
+
+func (o *Orchestrator) beginSnapshotBuild(ctx context.Context, sbx sandbox.Sandbox, node *nodemanager.Node, filesystemOnly bool) (pendingSnapshot, error) {
 	if err := o.snapshotUpsertSem.Acquire(ctx, 1); err != nil {
-		return queries.UpsertSnapshotRow{}, err
+		return pendingSnapshot{}, err
 	}
 	defer o.snapshotUpsertSem.Release(1)
 
+	params := buildUpsertSnapshotParams(sbx, node, filesystemOnly)
 	row, err := o.sqlcDB.UpsertSnapshot(ctx, params)
-	if err == nil && row.MaxRamMb != nil && params.StartMemoryMb == nil {
+	if err != nil {
+		return pendingSnapshot{}, fmt.Errorf("error upserting snapshot: %w", err)
+	}
+
+	if row.MaxRamMb != nil && params.StartMemoryMb == nil {
 		reportMemorySizeUnknown(ctx, "pause", params.RamMb, *row.MaxRamMb,
 			logger.WithSandboxID(params.SandboxID),
 			logger.WithBuildID(row.BuildID.String()),
 		)
 	}
 
-	return row, err
+	return pendingSnapshot{UpsertSnapshotRow: row, params: params}, nil
 }

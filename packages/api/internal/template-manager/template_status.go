@@ -26,6 +26,11 @@ var (
 	// transientErrorGracePeriod bounds how long the poller tolerates transient
 	// status errors — the build keeps running on the builder while we retry.
 	transientErrorGracePeriod = 5 * time.Minute
+
+	// unfinishedSaveTimeout is how long a sandbox's save may stay unfinished
+	// under a template's name. The request that saves it writes its final
+	// status within about 80 seconds.
+	unfinishedSaveTimeout = 5 * time.Minute
 )
 
 // errTransientStatus marks a status error worth retrying instead of failing the build.
@@ -68,6 +73,24 @@ func (tm *TemplateManager) BuildStatusSync(ctx context.Context, buildID uuid.UUI
 	}
 
 	envBuild := result.EnvBuild
+	// A build made for another record is a sandbox's save under this
+	// template's name. The save's own request ends it, and no builder holds
+	// it, so it is not polled. One that is still unfinished after
+	// unfinishedSaveTimeout was left behind by that request, and is failed.
+	// The node may still be uploading its files.
+	if envBuild.EnvID != nil && *envBuild.EnvID != templateID {
+		if time.Since(envBuild.CreatedAt) > unfinishedSaveTimeout {
+			err = tm.SetStatus(ctx, buildID, types.BuildStatusGroupFailed, &templatemanagergrpc.TemplateBuildStatusReason{
+				Message: "the save was left unfinished",
+			})
+			if err != nil {
+				return fmt.Errorf("failed to end a save that was left unfinished: %w", err)
+			}
+		}
+
+		return nil
+	}
+
 	// waiting for build to start, local docker build and push can take some time
 	// so just check if it's not too long
 	if envBuild.StatusGroup == types.BuildStatusGroupPending {
