@@ -26,10 +26,12 @@ func (a *APIStore) GetTemplatesTemplateIDBuildsBuildIDLogs(c *gin.Context, templ
 		return
 	}
 
+	canonicalBuildID := buildUUID.String()
+
 	buildInfo, err := a.templateBuildsCache.Get(ctx, buildUUID, templateID)
 	if err != nil {
 		if errors.Is(err, templatecache.ErrTemplateBuildInfoNotFound) {
-			a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("Build '%s' not found", buildUUID))
+			a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("Build '%s' not found", canonicalBuildID))
 
 			return
 		}
@@ -50,8 +52,8 @@ func (a *APIStore) GetTemplatesTemplateIDBuildsBuildIDLogs(c *gin.Context, templ
 	}
 
 	if team.ID != buildInfo.TeamID {
-		telemetry.ReportError(ctx, "user doesn't have access to env", fmt.Errorf("user doesn't have access to env '%s'", templateID), telemetry.WithTemplateID(templateID))
-		a.sendAPIStoreError(c, http.StatusForbidden, fmt.Sprintf("You don't have access to this sandbox template (%s)", templateID))
+		telemetry.ReportError(ctx, "user doesn't have access to env", fmt.Errorf("user doesn't have access to env '%s'", buildInfo.TemplateID), telemetry.WithTemplateID(buildInfo.TemplateID))
+		a.sendAPIStoreError(c, http.StatusForbidden, fmt.Sprintf("You don't have access to this sandbox template (%s)", buildInfo.TemplateID))
 
 		return
 	}
@@ -88,9 +90,9 @@ func (a *APIStore) GetTemplatesTemplateIDBuildsBuildIDLogs(c *gin.Context, templ
 		cursor = new(time.UnixMilli(*params.Cursor))
 	}
 
-	logs, apiErr := cluster.GetResources().GetBuildLogs(ctx, buildInfo.NodeID, buildInfo.TeamID, templateID, buildID, 0, limit, apiToLogLevel(params.Level), cursor, direction, params.Source)
+	logs, apiErr := cluster.GetResources().GetBuildLogs(ctx, buildInfo.NodeID, buildInfo.TeamID, buildInfo.TemplateID, canonicalBuildID, 0, limit, apiToLogLevel(params.Level), cursor, direction, params.Source)
 	if apiErr != nil {
-		telemetry.ReportCriticalError(ctx, "error when getting build logs", apiErr.Err, telemetry.WithTemplateID(templateID), telemetry.WithBuildID(buildID))
+		telemetry.ReportCriticalError(ctx, "error when getting build logs", apiErr.Err, telemetry.WithTemplateID(buildInfo.TemplateID), telemetry.WithBuildID(canonicalBuildID))
 		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
 
 		return

@@ -11,7 +11,6 @@ import (
 
 	sqlcdb "github.com/e2b-dev/infra/packages/api/internal/db/client"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
-	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/shared/pkg/cache"
 	"github.com/e2b-dev/infra/packages/shared/pkg/clusters"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
@@ -59,8 +58,19 @@ func (c *TemplatesBuildCache) Invalidate(ctx context.Context, buildID uuid.UUID)
 	c.cache.Delete(ctx, buildID.String())
 }
 
+// Get returns the build if it belongs to the template. The template is compared
+// here and not in the query, because a cached entry does not run the query.
 func (c *TemplatesBuildCache) Get(ctx context.Context, buildID uuid.UUID, templateID string) (TemplateBuildInfo, error) {
-	return c.cache.GetOrSet(ctx, buildID.String(), c.fetchFromDB(templateID, buildID))
+	info, err := c.cache.GetOrSet(ctx, buildID.String(), c.fetchFromDB(buildID))
+	if err != nil {
+		return TemplateBuildInfo{}, err
+	}
+
+	if info.TemplateID != templateID {
+		return TemplateBuildInfo{}, ErrTemplateBuildInfoNotFound
+	}
+
+	return info, nil
 }
 
 func (c *TemplatesBuildCache) Close(ctx context.Context) error {
@@ -68,12 +78,9 @@ func (c *TemplatesBuildCache) Close(ctx context.Context) error {
 }
 
 // fetchFromDB returns a callback that fetches the build from the database.
-func (c *TemplatesBuildCache) fetchFromDB(templateID string, buildID uuid.UUID) func(context.Context, string) (TemplateBuildInfo, error) {
+func (c *TemplatesBuildCache) fetchFromDB(buildID uuid.UUID) func(context.Context, string) (TemplateBuildInfo, error) {
 	return func(ctx context.Context, _ string) (TemplateBuildInfo, error) {
-		result, err := c.db.GetTemplateBuildWithTemplate(ctx, queries.GetTemplateBuildWithTemplateParams{
-			TemplateID: templateID,
-			BuildID:    buildID,
-		})
+		build, err := c.db.GetTemplateBuildByID(ctx, buildID)
 		if err != nil {
 			if dberrors.IsNotFoundError(err) {
 				return TemplateBuildInfo{}, ErrTemplateBuildInfoNotFound
@@ -83,12 +90,12 @@ func (c *TemplatesBuildCache) fetchFromDB(templateID string, buildID uuid.UUID) 
 		}
 
 		return TemplateBuildInfo{
-			TeamID:      result.ActiveEnv.TeamID,
-			TemplateID:  result.ActiveEnv.ID,
-			BuildStatus: result.EnvBuild.StatusGroup,
-			Reason:      result.EnvBuild.Reason,
-			ClusterID:   clusters.WithClusterFallback(result.ActiveEnv.ClusterID),
-			NodeID:      result.EnvBuild.ClusterNodeID,
+			TeamID:      build.TeamID,
+			TemplateID:  build.TemplateID,
+			BuildStatus: build.StatusGroup,
+			Reason:      build.Reason,
+			ClusterID:   clusters.WithClusterFallback(build.ClusterID),
+			NodeID:      build.ClusterNodeID,
 		}, nil
 	}
 }

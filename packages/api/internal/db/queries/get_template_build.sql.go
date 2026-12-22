@@ -8,8 +8,52 @@ package queries
 import (
 	"context"
 
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/google/uuid"
 )
+
+const getTemplateBuildByID = `-- name: GetTemplateBuildByID :one
+SELECT
+    e.id AS template_id,
+    e.team_id,
+    e.cluster_id,
+    eb.status_group,
+    eb.reason,
+    eb.cluster_node_id
+FROM "public"."env_builds" eb
+JOIN "public"."env_build_assignments" eba ON eba.build_id = eb.id
+JOIN "public"."active_envs" e ON e.id = eba.env_id
+WHERE eb.id = $1
+  AND e.source = 'template'
+ORDER BY eba.created_at, eba.id
+LIMIT 1
+`
+
+type GetTemplateBuildByIDRow struct {
+	TemplateID    string
+	TeamID        uuid.UUID
+	ClusterID     *uuid.UUID
+	StatusGroup   types.BuildStatusGroup
+	Reason        types.BuildReason
+	ClusterNodeID *string
+}
+
+// Finds a build without knowing its template, so a caller can cache it by build
+// ID alone. A saved sandbox's build is also assigned to its snapshot, which the
+// source filter leaves out. One row per tag matches, hence the LIMIT.
+func (q *Queries) GetTemplateBuildByID(ctx context.Context, buildID uuid.UUID) (GetTemplateBuildByIDRow, error) {
+	row := q.db.QueryRow(ctx, getTemplateBuildByID, buildID)
+	var i GetTemplateBuildByIDRow
+	err := row.Scan(
+		&i.TemplateID,
+		&i.TeamID,
+		&i.ClusterID,
+		&i.StatusGroup,
+		&i.Reason,
+		&i.ClusterNodeID,
+	)
+	return i, err
+}
 
 const getTemplateBuildWithTemplate = `-- name: GetTemplateBuildWithTemplate :one
 SELECT e.id, e.created_at, e.updated_at, e.public, e.build_count, e.spawn_count, e.last_spawned_at, e.team_id, e.created_by, e.cluster_id, e.source, eb.id, eb.created_at, eb.updated_at, eb.finished_at, eb.dockerfile, eb.start_cmd, eb.vcpu, eb.ram_mb, eb.free_disk_size_mb, eb.total_disk_size_mb, eb.kernel_version, eb.firecracker_version, eb.env_id, eb.envd_version, eb.ready_cmd, eb.cluster_node_id, eb.reason, eb.version, eb.cpu_architecture, eb.cpu_family, eb.cpu_model, eb.cpu_model_name, eb.cpu_flags, eb.status_group, eb.team_id, eb.filesystem_only, eb.envd_unresponsive, eb.max_vcpu, eb.max_ram_mb, eb.start_memory_mb

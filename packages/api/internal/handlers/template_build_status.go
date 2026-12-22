@@ -33,10 +33,12 @@ func (a *APIStore) GetTemplatesTemplateIDBuildsBuildIDStatus(c *gin.Context, tem
 		return
 	}
 
+	canonicalBuildID := buildUUID.String()
+
 	buildInfo, err := a.templateBuildsCache.Get(ctx, buildUUID, templateID)
 	if err != nil {
 		if errors.Is(err, templatecache.ErrTemplateBuildInfoNotFound) {
-			a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("Build '%s' not found", buildUUID))
+			a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("Build '%s' not found", canonicalBuildID))
 
 			return
 		}
@@ -57,8 +59,8 @@ func (a *APIStore) GetTemplatesTemplateIDBuildsBuildIDStatus(c *gin.Context, tem
 	}
 
 	if team.ID != buildInfo.TeamID {
-		telemetry.ReportError(ctx, "user doesn't have access to env", fmt.Errorf("user doesn't have access to env '%s'", templateID), telemetry.WithTemplateID(templateID))
-		a.sendAPIStoreError(c, http.StatusForbidden, fmt.Sprintf("You don't have access to this sandbox template (%s)", templateID))
+		telemetry.ReportError(ctx, "user doesn't have access to env", fmt.Errorf("user doesn't have access to env '%s'", buildInfo.TemplateID), telemetry.WithTemplateID(buildInfo.TemplateID))
+		a.sendAPIStoreError(c, http.StatusForbidden, fmt.Sprintf("You don't have access to this sandbox template (%s)", buildInfo.TemplateID))
 
 		return
 	}
@@ -68,8 +70,8 @@ func (a *APIStore) GetTemplatesTemplateIDBuildsBuildIDStatus(c *gin.Context, tem
 		result := api.TemplateBuildInfo{
 			LogEntries: make([]api.BuildLogEntry, 0),
 			Logs:       make([]string, 0),
-			TemplateID: templateID,
-			BuildID:    buildID,
+			TemplateID: buildInfo.TemplateID,
+			BuildID:    canonicalBuildID,
 			Status:     api.TemplateBuildStatusWaiting,
 		}
 
@@ -82,8 +84,8 @@ func (a *APIStore) GetTemplatesTemplateIDBuildsBuildIDStatus(c *gin.Context, tem
 	result := api.TemplateBuildInfo{
 		LogEntries: nil,
 		Logs:       make([]string, 0),
-		TemplateID: templateID,
-		BuildID:    buildID,
+		TemplateID: buildInfo.TemplateID,
+		BuildID:    canonicalBuildID,
 		Status:     getCorrespondingTemplateBuildStatus(ctx, buildInfo.BuildStatus),
 		Reason:     getAPIReason(buildInfo.Reason),
 	}
@@ -107,9 +109,9 @@ func (a *APIStore) GetTemplatesTemplateIDBuildsBuildIDStatus(c *gin.Context, tem
 		limit = *params.Limit
 	}
 
-	logs, apiErr := cluster.GetResources().GetBuildLogs(ctx, buildInfo.NodeID, buildInfo.TeamID, templateID, buildID, offset, limit, apiToLogLevel(params.Level), nil, api.LogsDirectionForward, nil)
+	logs, apiErr := cluster.GetResources().GetBuildLogs(ctx, buildInfo.NodeID, buildInfo.TeamID, buildInfo.TemplateID, canonicalBuildID, offset, limit, apiToLogLevel(params.Level), nil, api.LogsDirectionForward, nil)
 	if apiErr != nil {
-		telemetry.ReportCriticalError(ctx, "error when getting build logs", apiErr.Err, telemetry.WithTemplateID(templateID), telemetry.WithBuildID(buildID))
+		telemetry.ReportCriticalError(ctx, "error when getting build logs", apiErr.Err, telemetry.WithTemplateID(buildInfo.TemplateID), telemetry.WithBuildID(canonicalBuildID))
 		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
 
 		return
