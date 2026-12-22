@@ -115,6 +115,7 @@ check_env_keys() {
 # was cut, and sha256sum itself checks the shipped files' own hashes. Three
 # runs in the one directory, for each place the files can come from: the
 # download of compose.yaml is cut, then the download of .env, then neither.
+# A last run builds the .env from one served without its final newline.
 check_first_boot_files() {
   local dir=$BATS_TEST_TMPDIR files shell compose_sha256 env_sha256 blocks base
   files="$(cd ../../compose && pwd)"
@@ -140,6 +141,11 @@ fetch() {
   if [ "$file" = "$CUT" ]; then
     head -c 100 "$FILES/$file" > "$out"
     return 18
+  fi
+  if [ "$file" = "$NO_NEWLINE" ]; then
+    # $(...) drops the newline the file ends with.
+    printf %s "$(cat "$FILES/$file")" > "$out"
+    return
   fi
   cat "$FILES/$file" > "$out"
 }
@@ -169,9 +175,10 @@ EOF
   printf '%s\n' "$blocks" >> "$dir/boot.sh"
   mkdir "$dir/e2b"
   cd "$dir/e2b" || return 1
-  # boot [file]: one run, with the download of that file cut.
+  # boot [file [file]]: one run, with the download of the first file cut and
+  # the second served without its final newline.
   boot() {
-    run env CUT="${1-}" FILES="$files" MD=http://metadata.invalid compose_base_url="$base" \
+    run env CUT="${1-}" NO_NEWLINE="${2-}" FILES="$files" MD=http://metadata.invalid compose_base_url="$base" \
       s3_host=s3.invalid compose_key=compose.yaml env_key=.env \
       blob_host=blob.invalid container=e2b compose_blob=compose.yaml env_blob=.env \
       compose_sha256="$compose_sha256" env_sha256="$env_sha256" \
@@ -204,6 +211,34 @@ EOF
     [ ! -e compose.yaml.new ]
     [ ! -e .env.new ]
   done
+
+  # Nothing checks a file from compose_base_url, so one can arrive without its
+  # final newline. The instance's sed keeps that last line unended, and a value
+  # appended straight after it becomes part of the line, not a setting. Some
+  # BSD seds end the line themselves, and a run under one would show nothing,
+  # so the run is made only where sed, called as the script calls it, leaves
+  # an unended line as it is.
+  printf x > "$dir/unended"
+  sed -i -E /y/d "$dir/unended"
+  if printf x | cmp -s - "$dir/unended"; then
+    base=https://files.invalid
+    rm -f .env
+    boot '' .env
+    [ "$status" -eq 0 ] || { echo "the run on a .env with no final newline fails: $output"; return 1; }
+    grep -qxF 'ADMIN_TOKEN=admin-token' .env || {
+      echo "after a .env with no final newline, ADMIN_TOKEN is not on a line of its own: $(grep -F ADMIN_TOKEN=admin-token .env)"
+      return 1
+    }
+    # The script appends an empty line first, which ends that unended last line,
+    # so the line before ADMIN_TOKEN is not empty. An empty one means the file
+    # ended with a newline after all (the stub served it whole, or the script's
+    # sed deleted its last line), and the check above would then pass on a script
+    # without that empty line.
+    [ -n "$(grep -B1 -xF 'ADMIN_TOKEN=admin-token' .env | head -n 1)" ] || {
+      echo "the line before ADMIN_TOKEN is empty, so the .env did not end mid-line and this run shows nothing"
+      return 1
+    }
+  fi
 }
 
 # Two variables, one setting: an endpoint of the operator's own wins, and the

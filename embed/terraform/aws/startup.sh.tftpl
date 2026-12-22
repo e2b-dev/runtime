@@ -183,7 +183,10 @@ if [ ! -f .env ]; then
   fi
   chmod 0600 .env.new
   sed -i -E '/^#?(ADMIN_TOKEN|SANDBOX_ACCESS_TOKEN_HASH_SEED|TEAM_API_KEY|HUGEPAGES|E2B_DASHBOARD_HOST|E2B_OTEL_COLLECTOR_GRPC_ENDPOINT|COMPOSE_PROFILES|E2B_USAGE_REPORT|E2B_USAGE_SHAPE|E2B_USAGE_CLOUD|E2B_USAGE_INSTALL_ID|E2B_USAGE_SECRET|E2B_USAGE_ORG_DOMAIN)=/d' .env.new
+  # An empty line first: when the fetched file does not end with a newline,
+  # ADMIN_TOKEN would otherwise extend its last line and never be set.
   cat >> .env.new <<EOF
+
 ADMIN_TOKEN=${admin_token}
 SANDBOX_ACCESS_TOKEN_HASH_SEED=${sandbox_access_token_hash_seed}
 TEAM_API_KEY=${team_api_key}
