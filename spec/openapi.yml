@@ -4538,7 +4538,7 @@ components:
           maxLength: 2048
         claims:
           type: object
-          description: Vercel requires owner_id and project_id. Google and AWS require sub.
+          description: Vercel requires owner_id, project_id and environment. Google and AWS require sub.
           minProperties: 1
           maxProperties: 8
           additionalProperties:

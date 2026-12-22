@@ -1853,7 +1853,7 @@ type NewTeamAPIKey struct {
 
 // NewTrustBinding defines model for NewTrustBinding.
 type NewTrustBinding struct {
-	// Claims Vercel requires owner_id and project_id. Google and AWS require sub.
+	// Claims Vercel requires owner_id, project_id and environment. Google and AWS require sub.
 	Claims map[string]string `json:"claims"`
 
 	// Issuer The exact issuer URL from the workload token.
@@ -3254,7 +3254,7 @@ type TemplateWithBuilds struct {
 
 // TrustBinding defines model for TrustBinding.
 type TrustBinding struct {
-	// Claims Vercel requires owner_id and project_id. Google and AWS require sub.
+	// Claims Vercel requires owner_id, project_id and environment. Google and AWS require sub.
 	Claims    map[string]string `json:"claims"`
 	CreatedAt time.Time         `json:"createdAt"`
 
