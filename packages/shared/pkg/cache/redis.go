@@ -94,6 +94,48 @@ func NewRedisCache[V any](config RedisConfig[V]) *RedisCache[V] {
 	return rc
 }
 
+// Get retrieves a value with one Redis GET. A missing key returns redis.Nil.
+// It does not load, refresh or extend the lifetime of an entry.
+func (rc *RedisCache[V]) Get(ctx context.Context, key string) (V, error) {
+	ctx, cancel := context.WithTimeout(ctx, rc.config.RedisTimeout)
+	defer cancel()
+	data, err := rc.config.RedisClient.Get(ctx, rc.RedisKey(key)).Bytes()
+	if err != nil {
+		var zero V
+
+		return zero, err
+	}
+
+	return rc.decodeValue(data)
+}
+
+// SetNX stores value only if key is absent, using the supplied positive TTL.
+// It does not refresh or replace an existing entry.
+func (rc *RedisCache[V]) SetNX(ctx context.Context, key string, value V, ttl time.Duration) (bool, error) {
+	if ttl <= 0 {
+		return false, errors.New("redis cache: TTL must be positive")
+	}
+	ctx, cancel := context.WithTimeout(ctx, rc.config.RedisTimeout)
+	defer cancel()
+	data, err := json.Marshal(value)
+	if err != nil {
+		return false, fmt.Errorf("redis cache: failed to marshal value: %w", err)
+	}
+
+	return rc.config.RedisClient.SetNX(ctx, rc.RedisKey(key), data, ttl).Result()
+}
+
+func (rc *RedisCache[V]) decodeValue(data []byte) (V, error) {
+	var value V
+	if err := json.Unmarshal(data, &value); err != nil {
+		var zero V
+
+		return zero, fmt.Errorf("redis cache: failed to unmarshal value: %w", err)
+	}
+
+	return value, nil
+}
+
 // GetOrSet retrieves a value from Redis, falling back to dataCallback on miss.
 // On callback hit, the value is backfilled into Redis.
 // Singleflight deduplicates concurrent misses for the same key.
@@ -353,9 +395,9 @@ func (rc *RedisCache[V]) getFromRedis(ctx context.Context, key string) (V, time.
 		return zero, 0, err
 	}
 
-	var value V
-	if err := json.Unmarshal(data, &value); err != nil {
-		return zero, 0, fmt.Errorf("redis cache: failed to unmarshal value: %w", err)
+	value, err := rc.decodeValue(data)
+	if err != nil {
+		return zero, 0, err
 	}
 
 	remainingTTL := ttlCmd.Val()

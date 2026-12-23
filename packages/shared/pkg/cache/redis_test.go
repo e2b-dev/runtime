@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -747,4 +748,120 @@ func TestRedisCache_GetOrSetFresh_InvalidationDuringTheRefillWins(t *testing.T) 
 	exists, err := redisClient.Exists(t.Context(), rc.RedisKey("key")).Result()
 	require.NoError(t, err)
 	assert.Zero(t, exists, "the invalidation removes what the refill wrote")
+}
+
+func TestRedisCache_DirectGetAndSetNX(t *testing.T) {
+	t.Parallel()
+	client := redis_utils.SetupInstance(t)
+	rc := newTestRedisCache(t, client)
+	ctx := t.Context()
+	got, err := rc.Get(ctx, "missing")
+	require.ErrorIs(t, err, redis.Nil)
+	require.Empty(t, got)
+	value := testValue{ID: "first", Name: "original"}
+	stored, err := rc.SetNX(ctx, "entry", value, time.Minute)
+	require.NoError(t, err)
+	require.True(t, stored)
+	got, err = rc.Get(ctx, "entry")
+	require.NoError(t, err)
+	require.Equal(t, value, got)
+	stored, err = rc.SetNX(ctx, "entry", testValue{ID: "second"}, time.Hour)
+	require.NoError(t, err)
+	require.False(t, stored)
+	got, err = rc.Get(ctx, "entry")
+	require.NoError(t, err)
+	require.Equal(t, value, got)
+	ttl, err := client.PTTL(ctx, rc.RedisKey("entry")).Result()
+	require.NoError(t, err)
+	require.Positive(t, ttl)
+	require.LessOrEqual(t, ttl, time.Minute)
+	require.NoError(t, client.PExpire(ctx, rc.RedisKey("entry"), 0).Err())
+	_, err = rc.Get(ctx, "entry")
+	require.ErrorIs(t, err, redis.Nil)
+}
+
+func TestRedisCache_SetNXConcurrentWriters(t *testing.T) {
+	t.Parallel()
+	client := redis_utils.SetupInstance(t)
+	rc := newTestRedisCache(t, client)
+	var writes atomic.Int32
+	var winner testValue
+	var group errgroup.Group
+	for i := range 16 {
+		group.Go(func() error {
+			value := testValue{ID: fmt.Sprint(i)}
+			stored, err := rc.SetNX(t.Context(), "entry", value, time.Minute)
+			if stored {
+				winner = value
+				writes.Add(1)
+			}
+
+			return err
+		})
+	}
+	require.NoError(t, group.Wait())
+	require.EqualValues(t, 1, writes.Load())
+	got, err := rc.Get(t.Context(), "entry")
+	require.NoError(t, err)
+	require.Equal(t, winner, got)
+}
+
+func TestRedisCache_GetInvalidJSON(t *testing.T) {
+	t.Parallel()
+	client := redis_utils.SetupInstance(t)
+	rc := newTestRedisCache(t, client)
+	require.NoError(t, client.Set(t.Context(), rc.RedisKey("entry"), `{"id":`, time.Minute).Err())
+	got, err := rc.Get(t.Context(), "entry")
+	require.Error(t, err)
+	require.Empty(t, got)
+	var syntax *json.SyntaxError
+	require.ErrorAs(t, err, &syntax)
+}
+
+func TestRedisCache_SetNXRequiresPositiveTTL(t *testing.T) {
+	t.Parallel()
+	rc := NewRedisCache[testValue](RedisConfig[testValue]{LockTTL: RedisLockOff})
+	for _, ttl := range []time.Duration{0, -time.Second} {
+		stored, err := rc.SetNX(t.Context(), "entry", testValue{}, ttl)
+		require.Error(t, err)
+		require.False(t, stored)
+	}
+}
+
+type deadlineRedisClient struct {
+	redis.UniversalClient
+}
+
+func (c *deadlineRedisClient) Get(ctx context.Context, _ string) *redis.StringCmd {
+	<-ctx.Done()
+
+	return redis.NewStringResult("", ctx.Err())
+}
+
+func (c *deadlineRedisClient) SetNX(ctx context.Context, _ string, _ any, _ time.Duration) *redis.BoolCmd {
+	<-ctx.Done()
+
+	return redis.NewBoolResult(false, ctx.Err())
+}
+
+func TestRedisCache_DirectOperationsUseRedisTimeout(t *testing.T) {
+	t.Parallel()
+	for _, operation := range []string{"get", "set_nx"} {
+		t.Run(operation, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				timeout := 20 * time.Millisecond
+				rc := NewRedisCache[testValue](RedisConfig[testValue]{RedisClient: &deadlineRedisClient{}, RedisTimeout: timeout, LockTTL: RedisLockOff})
+				started := time.Now()
+				var err error
+				if operation == "get" {
+					_, err = rc.Get(t.Context(), "entry")
+				} else {
+					_, err = rc.SetNX(t.Context(), "entry", testValue{}, time.Minute)
+				}
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.Equal(t, timeout, time.Since(started))
+			})
+		})
+	}
 }
