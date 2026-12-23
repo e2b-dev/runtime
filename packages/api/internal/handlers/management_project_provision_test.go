@@ -22,6 +22,7 @@ func TestProvisionProjectCreatesTeamAndZeroConcurrencyLimitsAtomically(t *testin
 	db := testutils.SetupDatabase(t)
 	store, auth := newManagementStore(t, db)
 	project := newProjectFixture()
+	shard := int32(42)
 
 	maxFreeDisk := int64(51200)
 	req := api.ManagementProjectProvisionRequest{
@@ -42,18 +43,18 @@ func TestProvisionProjectCreatesTeamAndZeroConcurrencyLimitsAtomically(t *testin
 			MaxSecrets:               25,
 		},
 	}
+	req.Project.Shard = &shard
 
 	created := callProvisionProject(t, store, project.id, req)
 	require.Equal(t, http.StatusCreated, created.Code, created.Body.String())
-
-	var decoded api.ManagementProject
-	require.NoError(t, json.Unmarshal(created.Body.Bytes(), &decoded))
-	assert.Equal(t, project.id, decoded.Id)
-	assert.Equal(t, project.slug, decoded.Slug)
+	assert.Equal(t, api.ManagementProject{
+		Id: project.id, Shard: &shard, Name: "Acme", Slug: project.slug, Email: "ops@acme.test",
+	}, decodeManagementProject(t, created))
 
 	row, err := db.AuthDB.GetTeamByTeamID(t.Context(), project.id)
 	require.NoError(t, err)
 	team := readmodel.NewTeam(row)
+	assert.Equal(t, &shard, team.Shard)
 	assert.EqualValues(t, 0, team.Limits.SandboxConcurrency, "newly provisioned project must immediately serve 0 instead of default_limits")
 	assert.EqualValues(t, 30, team.Limits.BuildConcurrency)
 	assert.Equal(t, []uuid.UUID{project.id}, *auth.invalidatedTeamIDs)

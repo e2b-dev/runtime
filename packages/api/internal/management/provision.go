@@ -79,6 +79,9 @@ func (s *Service) writeProjectProvision(ctx context.Context, provision ProjectPr
 		if project.ClusterID != nil && (current.ClusterID == nil || *project.ClusterID != *current.ClusterID) {
 			return Project{}, false, false, ErrProjectClusterFixed
 		}
+		if current.Shard != nil && project.Shard != nil && *current.Shard != *project.Shard {
+			return Project{}, false, false, fmt.Errorf("%w: stored %d, requested %d", ErrProjectShardFixed, *current.Shard, *project.Shard)
+		}
 		stored, err = reconcileProvisionProject(ctx, txDB, project, current.Slug)
 	case dberrors.IsNotFoundError(err):
 		if project.ClusterID != nil {
@@ -110,6 +113,7 @@ func (s *Service) writeProjectProvision(ctx context.Context, provision ProjectPr
 func createProvisionProject(ctx context.Context, txDB *sqlcdb.Client, project Project) (Project, error) {
 	inserted, err := txDB.InsertManagedProject(ctx, queries.InsertManagedProjectParams{
 		ClusterID: project.ClusterID,
+		Shard:     project.Shard,
 		ID:        project.ID,
 		Name:      project.Name,
 		Slug:      project.Slug,
@@ -127,7 +131,14 @@ func createProvisionProject(ctx context.Context, txDB *sqlcdb.Client, project Pr
 		return Project{}, fmt.Errorf("create project: %w", err)
 	}
 
-	return Project{ClusterID: inserted.ClusterID, ID: project.ID, Name: inserted.Name, Slug: inserted.Slug, Email: inserted.Email}, nil
+	return Project{
+		ClusterID: inserted.ClusterID,
+		Shard:     inserted.Shard,
+		ID:        project.ID,
+		Name:      inserted.Name,
+		Slug:      inserted.Slug,
+		Email:     inserted.Email,
+	}, nil
 }
 
 func reconcileProvisionProject(ctx context.Context, txDB *sqlcdb.Client, project Project, currentSlug string) (Project, error) {
@@ -136,6 +147,7 @@ func reconcileProvisionProject(ctx context.Context, txDB *sqlcdb.Client, project
 		Name:  project.Name,
 		Slug:  project.Slug,
 		Email: project.Email,
+		Shard: project.Shard,
 	})
 
 	switch {
@@ -151,7 +163,14 @@ func reconcileProvisionProject(ctx context.Context, txDB *sqlcdb.Client, project
 		}
 	}
 
-	return Project{ClusterID: updated.ClusterID, ID: project.ID, Name: updated.Name, Slug: updated.Slug, Email: updated.Email}, nil
+	return Project{
+		ClusterID: updated.ClusterID,
+		Shard:     updated.Shard,
+		ID:        project.ID,
+		Name:      updated.Name,
+		Slug:      updated.Slug,
+		Email:     updated.Email,
+	}, nil
 }
 
 func copyProvisionAliasesToSlug(ctx context.Context, txDB *sqlcdb.Client, projectID uuid.UUID, previousSlug, slug string) error {

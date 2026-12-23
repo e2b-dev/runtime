@@ -23,6 +23,7 @@ type Team struct {
 	SsoAutoJoin             bool
 	DeletedAt               *time.Time
 	Slug                    string
+	Shard                   *int32
 }
 
 type ProjectSettings struct {

@@ -15,7 +15,7 @@ import (
 const getTeamByAPIKey = `-- name: GetTeamByAPIKey :one
 SELECT tak.id AS api_key_id, t.id, t.created_at, t.is_blocked, t.name, t.email, t.is_banned, t.blocked_reason,
     t.cluster_id, t.sandbox_scheduling_labels, t.sso_organization_id, t.sso_auto_join,
-    t.deleted_at, t.slug,
+    t.deleted_at, t.slug, t.shard,
     ps.sandbox_default_allow_public_traffic,
     ps.sandbox_default_expose_localhost_ports,
     COALESCE(pl.max_length_hours, d.max_length_hours) AS max_length_hours,
@@ -54,6 +54,7 @@ type GetTeamByAPIKeyRow struct {
 	SsoAutoJoin                        bool
 	DeletedAt                          *time.Time
 	Slug                               string
+	Shard                              *int32
 	SandboxDefaultAllowPublicTraffic   *bool
 	SandboxDefaultExposeLocalhostPorts *bool
 	MaxLengthHours                     int64
@@ -94,6 +95,7 @@ func (q *Queries) GetTeamByAPIKey(ctx context.Context, apiKeyHash string) (GetTe
 		&i.SsoAutoJoin,
 		&i.DeletedAt,
 		&i.Slug,
+		&i.Shard,
 		&i.SandboxDefaultAllowPublicTraffic,
 		&i.SandboxDefaultExposeLocalhostPorts,
 		&i.MaxLengthHours,
@@ -116,7 +118,7 @@ func (q *Queries) GetTeamByAPIKey(ctx context.Context, apiKeyHash string) (GetTe
 const getTeamByTeamAndUser = `-- name: GetTeamByTeamAndUser :one
 SELECT t.id, t.created_at, t.is_blocked, t.name, t.email, t.is_banned, t.blocked_reason,
     t.cluster_id, t.sandbox_scheduling_labels, t.sso_organization_id, t.sso_auto_join,
-    t.deleted_at, t.slug,
+    t.deleted_at, t.slug, t.shard,
     ut.role,
     ps.sandbox_default_allow_public_traffic,
     ps.sandbox_default_expose_localhost_ports,
@@ -160,6 +162,7 @@ type GetTeamByTeamAndUserRow struct {
 	SsoAutoJoin                        bool
 	DeletedAt                          *time.Time
 	Slug                               string
+	Shard                              *int32
 	Role                               string
 	SandboxDefaultAllowPublicTraffic   *bool
 	SandboxDefaultExposeLocalhostPorts *bool
@@ -195,6 +198,7 @@ func (q *Queries) GetTeamByTeamAndUser(ctx context.Context, arg GetTeamByTeamAnd
 		&i.SsoAutoJoin,
 		&i.DeletedAt,
 		&i.Slug,
+		&i.Shard,
 		&i.Role,
 		&i.SandboxDefaultAllowPublicTraffic,
 		&i.SandboxDefaultExposeLocalhostPorts,
@@ -218,7 +222,7 @@ func (q *Queries) GetTeamByTeamAndUser(ctx context.Context, arg GetTeamByTeamAnd
 const getTeamByTeamID = `-- name: GetTeamByTeamID :one
 SELECT t.id, t.created_at, t.is_blocked, t.name, t.email, t.is_banned, t.blocked_reason,
     t.cluster_id, t.sandbox_scheduling_labels, t.sso_organization_id, t.sso_auto_join,
-    t.deleted_at, t.slug,
+    t.deleted_at, t.slug, t.shard,
     ps.sandbox_default_allow_public_traffic,
     ps.sandbox_default_expose_localhost_ports,
     COALESCE(pl.max_length_hours, d.max_length_hours) AS max_length_hours,
@@ -255,6 +259,7 @@ type GetTeamByTeamIDRow struct {
 	SsoAutoJoin                        bool
 	DeletedAt                          *time.Time
 	Slug                               string
+	Shard                              *int32
 	SandboxDefaultAllowPublicTraffic   *bool
 	SandboxDefaultExposeLocalhostPorts *bool
 	MaxLengthHours                     int64
@@ -289,6 +294,7 @@ func (q *Queries) GetTeamByTeamID(ctx context.Context, id uuid.UUID) (GetTeamByT
 		&i.SsoAutoJoin,
 		&i.DeletedAt,
 		&i.Slug,
+		&i.Shard,
 		&i.SandboxDefaultAllowPublicTraffic,
 		&i.SandboxDefaultExposeLocalhostPorts,
 		&i.MaxLengthHours,
@@ -311,7 +317,7 @@ func (q *Queries) GetTeamByTeamID(ctx context.Context, id uuid.UUID) (GetTeamByT
 const getUserTeamsWithLimits = `-- name: GetUserTeamsWithLimits :many
 SELECT t.id, t.created_at, t.is_blocked, t.name, t.email, t.is_banned, t.blocked_reason,
     t.cluster_id, t.sandbox_scheduling_labels, t.sso_organization_id, t.sso_auto_join,
-    t.deleted_at, t.slug,
+    t.deleted_at, t.slug, t.shard,
     ut.is_default, ut.role,
     ps.sandbox_default_allow_public_traffic,
     ps.sandbox_default_expose_localhost_ports,
@@ -350,6 +356,7 @@ type GetUserTeamsWithLimitsRow struct {
 	SsoAutoJoin                        bool
 	DeletedAt                          *time.Time
 	Slug                               string
+	Shard                              *int32
 	IsDefault                          bool
 	Role                               string
 	SandboxDefaultAllowPublicTraffic   *bool
@@ -392,6 +399,7 @@ func (q *Queries) GetUserTeamsWithLimits(ctx context.Context, userID uuid.UUID) 
 			&i.SsoAutoJoin,
 			&i.DeletedAt,
 			&i.Slug,
+			&i.Shard,
 			&i.IsDefault,
 			&i.Role,
 			&i.SandboxDefaultAllowPublicTraffic,

@@ -81,6 +81,7 @@ CREATE TABLE public.teams (
     sso_organization_id uuid,
     sso_auto_join boolean NOT NULL DEFAULT false,
     deleted_at timestamptz,
+    shard integer CONSTRAINT teams_shard_check CHECK (shard BETWEEN 0 AND 1073741823),
     CONSTRAINT teams_deleted_blocked_check CHECK (deleted_at IS NULL OR is_blocked)
 );
 

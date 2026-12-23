@@ -1587,6 +1587,9 @@ type ManagementProject struct {
 	Id    openapi_types.UUID `json:"id"`
 	Name  string             `json:"name"`
 
+	// Shard The shard the project's sandbox IDs carry. Set on a project that has none. Omit to preserve an existing project's shard. A different shard returns 409. The response reports the stored shard; projects without one omit it.
+	Shard *int32 `json:"shard,omitempty"`
+
 	// Slug Changing it renames the project, and its template names follow: each name held under an earlier slug is also given under the new one, and the old names keep working. A name the new slug already holds is left as it is. A slug already held on this control plane is a 409, on a rename as much as on a create.
 	Slug string `json:"slug"`
 }
@@ -1703,7 +1706,7 @@ type ManagementProjectProvisionRequest struct {
 	// `max_disk_size_mb` and `max_free_disk_size_mb` are one ceiling under two names, and either name alone carries it. A caller that sends both must send them equal; a caller that sends neither is refused. Sending both is what a caller does while receivers older than the second name are still running.
 	Limits ManagementProjectLimits `json:"limits"`
 
-	// Project The properties of a project this side stores. Name, slug and email are synchronized on every accepted push. The cluster is fixed at creation.
+	// Project The properties of a project this side stores. Name, slug and email are synchronized on every accepted push. The cluster is fixed at creation, and the shard once set.
 	//
 	// A project's tier is not among them, and this side assigns none. Limits arrive separately and in full through managementUpsertProjectLimits.
 	Project ManagementProjectUpsertRequest `json:"project"`
@@ -1718,7 +1721,7 @@ type ManagementProjectSettingsRequest struct {
 	Settings ProjectSettings `json:"settings"`
 }
 
-// ManagementProjectUpsertRequest The properties of a project this side stores. Name, slug and email are synchronized on every accepted push. The cluster is fixed at creation.
+// ManagementProjectUpsertRequest The properties of a project this side stores. Name, slug and email are synchronized on every accepted push. The cluster is fixed at creation, and the shard once set.
 //
 // A project's tier is not among them, and this side assigns none. Limits arrive separately and in full through managementUpsertProjectLimits.
 type ManagementProjectUpsertRequest struct {
@@ -1728,6 +1731,9 @@ type ManagementProjectUpsertRequest struct {
 	// Email Contact address recorded on the project.
 	Email string `json:"email"`
 	Name  string `json:"name"`
+
+	// Shard The shard the project's sandbox IDs carry. Set on a project that has none. Omit to preserve an existing project's shard. A different shard returns 409. The response reports the stored shard; projects without one omit it.
+	Shard *int32 `json:"shard,omitempty"`
 
 	// Slug Changing it renames the project, and its template names follow: each name held under an earlier slug is also given under the new one, and the old names keep working. A name the new slug already holds is left as it is. A slug already held on this control plane is a 409, on a rename as much as on a create.
 	Slug string `json:"slug"`

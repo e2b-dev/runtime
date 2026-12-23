@@ -43,6 +43,7 @@ func (a *APIStore) ManagementProvisionProject(c *gin.Context, projectID uuid.UUI
 	stored, created, err := a.managementService.ProvisionProject(ctx, management.ProjectProvision{
 		Project: management.Project{
 			ClusterID: body.Project.ClusterId,
+			Shard:     body.Project.Shard,
 			ID:        projectID,
 			Name:      body.Project.Name,
 			Slug:      body.Project.Slug,
@@ -65,11 +66,5 @@ func (a *APIStore) ManagementProvisionProject(c *gin.Context, projectID uuid.UUI
 		return
 	}
 
-	c.JSON(upsertStatus(created), api.ManagementProject{
-		ClusterId: stored.ClusterID,
-		Id:        stored.ID,
-		Name:      stored.Name,
-		Slug:      stored.Slug,
-		Email:     stored.Email,
-	})
+	c.JSON(upsertStatus(created), toAPIManagementProject(stored))
 }

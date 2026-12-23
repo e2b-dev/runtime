@@ -74,6 +74,7 @@ func TeamFromRow(row authqueries.GetTeamByTeamIDRow) Team {
 		SsoAutoJoin:             row.SsoAutoJoin,
 		DeletedAt:               row.DeletedAt,
 		Slug:                    row.Slug,
+		Shard:                   row.Shard,
 	}
 }
 

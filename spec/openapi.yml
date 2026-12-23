@@ -4955,7 +4955,8 @@ components:
       type: object
       description: >-
         The properties of a project this side stores. Name, slug and email are
-        synchronized on every accepted push. The cluster is fixed at creation.
+        synchronized on every accepted push. The cluster is fixed at creation,
+        and the shard once set.
 
 
         A project's tier is not among them, and this side assigns none. Limits
@@ -4969,6 +4970,15 @@ components:
             Remote cluster fixed at creation. Omit to create a local project or to preserve an
             existing project's cluster. A different cluster returns 409. The response reports
             the stored cluster; local projects omit it.
+        shard:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 1073741823
+          description: >-
+            The shard the project's sandbox IDs carry. Set on a project that has none. Omit to
+            preserve an existing project's shard. A different shard returns 409. The response
+            reports the stored shard; projects without one omit it.
         name:
           type: string
           minLength: 1

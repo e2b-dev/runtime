@@ -71,17 +71,18 @@ func (q *Queries) CopyProjectAliasesToNamespace(ctx context.Context, arg CopyPro
 }
 
 const insertManagedProject = `-- name: InsertManagedProject :one
-INSERT INTO public.teams (id, name, slug, email, is_blocked, cluster_id)
+INSERT INTO public.teams (id, name, slug, email, is_blocked, cluster_id, shard)
 VALUES (
     $1::uuid,
     $2::text,
     $3::text,
     $4::text,
     false,
-    $5::uuid
+    $5::uuid,
+    $6::integer
 )
 ON CONFLICT (id) DO NOTHING
-RETURNING id, name, slug, email, cluster_id
+RETURNING id, name, slug, email, cluster_id, shard
 `
 
 type InsertManagedProjectParams struct {
@@ -90,6 +91,7 @@ type InsertManagedProjectParams struct {
 	Slug      string
 	Email     string
 	ClusterID *uuid.UUID
+	Shard     *int32
 }
 
 type InsertManagedProjectRow struct {
@@ -98,6 +100,7 @@ type InsertManagedProjectRow struct {
 	Slug      string
 	Email     string
 	ClusterID *uuid.UUID
+	Shard     *int32
 }
 
 // DO NOTHING covers the case where the lock above found nothing and another
@@ -110,6 +113,7 @@ func (q *Queries) InsertManagedProject(ctx context.Context, arg InsertManagedPro
 		arg.Slug,
 		arg.Email,
 		arg.ClusterID,
+		arg.Shard,
 	)
 	var i InsertManagedProjectRow
 	err := row.Scan(
@@ -118,6 +122,7 @@ func (q *Queries) InsertManagedProject(ctx context.Context, arg InsertManagedPro
 		&i.Slug,
 		&i.Email,
 		&i.ClusterID,
+		&i.Shard,
 	)
 	return i, err
 }
@@ -138,7 +143,7 @@ func (q *Queries) IsLiveProject(ctx context.Context, projectID uuid.UUID) (bool,
 
 const lockManagedProjectForProvision = `-- name: LockManagedProjectForProvision :one
 
-SELECT slug, cluster_id, deleted_at FROM public.teams
+SELECT slug, cluster_id, shard, deleted_at FROM public.teams
 WHERE id = $1::uuid
 FOR UPDATE
 `
@@ -146,6 +151,7 @@ FOR UPDATE
 type LockManagedProjectForProvisionRow struct {
 	Slug      string
 	ClusterID *uuid.UUID
+	Shard     *int32
 	DeletedAt *time.Time
 }
 
@@ -156,7 +162,12 @@ type LockManagedProjectForProvisionRow struct {
 func (q *Queries) LockManagedProjectForProvision(ctx context.Context, id uuid.UUID) (LockManagedProjectForProvisionRow, error) {
 	row := q.db.QueryRow(ctx, lockManagedProjectForProvision, id)
 	var i LockManagedProjectForProvisionRow
-	err := row.Scan(&i.Slug, &i.ClusterID, &i.DeletedAt)
+	err := row.Scan(
+		&i.Slug,
+		&i.ClusterID,
+		&i.Shard,
+		&i.DeletedAt,
+	)
 	return i, err
 }
 
@@ -165,15 +176,17 @@ UPDATE public.teams
 SET
     name = $1::text,
     slug = $2::text,
-    email = $3::text
-WHERE id = $4::uuid
-RETURNING id, name, slug, email, cluster_id
+    email = $3::text,
+    shard = COALESCE(shard, $4::integer)
+WHERE id = $5::uuid
+RETURNING id, name, slug, email, cluster_id, shard
 `
 
 type UpdateManagedProjectParams struct {
 	Name  string
 	Slug  string
 	Email string
+	Shard *int32
 	ID    uuid.UUID
 }
 
@@ -183,15 +196,18 @@ type UpdateManagedProjectRow struct {
 	Slug      string
 	Email     string
 	ClusterID *uuid.UUID
+	Shard     *int32
 }
 
 // Touches only the properties the caller synchronizes. is_blocked stays because
-// an operator's decision must outlive a routine push.
+// an operator's decision must outlive a routine push. A shard is only ever
+// set, never replaced.
 func (q *Queries) UpdateManagedProject(ctx context.Context, arg UpdateManagedProjectParams) (UpdateManagedProjectRow, error) {
 	row := q.db.QueryRow(ctx, updateManagedProject,
 		arg.Name,
 		arg.Slug,
 		arg.Email,
+		arg.Shard,
 		arg.ID,
 	)
 	var i UpdateManagedProjectRow
@@ -201,6 +217,7 @@ func (q *Queries) UpdateManagedProject(ctx context.Context, arg UpdateManagedPro
 		&i.Slug,
 		&i.Email,
 		&i.ClusterID,
+		&i.Shard,
 	)
 	return i, err
 }

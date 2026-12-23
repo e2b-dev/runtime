@@ -4,7 +4,7 @@
 -- transaction.
 
 -- name: LockManagedProjectForProvision :one
-SELECT slug, cluster_id, deleted_at FROM public.teams
+SELECT slug, cluster_id, shard, deleted_at FROM public.teams
 WHERE id = sqlc.arg(id)::uuid
 FOR UPDATE;
 
@@ -12,28 +12,31 @@ FOR UPDATE;
 -- request inserted the same id before this ran: no row means that happened. A
 -- slug collision is a different constraint and still raises.
 -- name: InsertManagedProject :one
-INSERT INTO public.teams (id, name, slug, email, is_blocked, cluster_id)
+INSERT INTO public.teams (id, name, slug, email, is_blocked, cluster_id, shard)
 VALUES (
     sqlc.arg(id)::uuid,
     sqlc.arg(name)::text,
     sqlc.arg(slug)::text,
     sqlc.arg(email)::text,
     false,
-    sqlc.narg(cluster_id)::uuid
+    sqlc.narg(cluster_id)::uuid,
+    sqlc.narg(shard)::integer
 )
 ON CONFLICT (id) DO NOTHING
-RETURNING id, name, slug, email, cluster_id;
+RETURNING id, name, slug, email, cluster_id, shard;
 
 -- Touches only the properties the caller synchronizes. is_blocked stays because
--- an operator's decision must outlive a routine push.
+-- an operator's decision must outlive a routine push. A shard is only ever
+-- set, never replaced.
 -- name: UpdateManagedProject :one
 UPDATE public.teams
 SET
     name = sqlc.arg(name)::text,
     slug = sqlc.arg(slug)::text,
-    email = sqlc.arg(email)::text
+    email = sqlc.arg(email)::text,
+    shard = COALESCE(shard, sqlc.narg(shard)::integer)
 WHERE id = sqlc.arg(id)::uuid
-RETURNING id, name, slug, email, cluster_id;
+RETURNING id, name, slug, email, cluster_id, shard;
 
 -- Follows a slug change: every alias the project holds under an earlier
 -- namespace is also given under the new one, so templates stay reachable by the

@@ -19,6 +19,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	dbmodule "github.com/e2b-dev/infra/packages/api/internal/db"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
+	"github.com/e2b-dev/infra/packages/api/internal/db/readmodel"
 	"github.com/e2b-dev/infra/packages/api/internal/management"
 	"github.com/e2b-dev/infra/packages/api/internal/middleware"
 )
@@ -178,22 +179,49 @@ func TestUpsertProjectReconcilesSynchronizedProperties(t *testing.T) {
 	require.Equal(t, "billing@acme.test", teamColumn(t, db, project.id, "email"))
 }
 
+// The response and the team that auth loads carry every stored property. A
+// push without the cluster or the shard keeps the stored one, and a different
+// shard is refused.
 func TestUpsertProjectEchoesTheStoredProject(t *testing.T) {
 	t.Parallel()
 
 	db := testutils.SetupDatabase(t)
 	store, _ := newManagementStore(t, db)
 	project := newProjectFixture()
+	cluster := createCluster(t, db)
+	shard := int32(1<<30 - 1)
+	request := project.request()
+	request.ClusterId = &cluster
+	request.Shard = &shard
+	stored := api.ManagementProject{Id: project.id, ClusterId: &cluster, Shard: &shard, Name: "Acme", Slug: project.slug, Email: "ops@acme.test"}
 
-	recorder := callUpsertProject(t, store, project.id, project.request())
-	require.Equal(t, http.StatusCreated, recorder.Code)
+	created := callUpsertProject(t, store, project.id, request)
+	require.Equal(t, http.StatusCreated, created.Code, created.Body.String())
+	require.Equal(t, stored, decodeManagementProject(t, created))
 
-	var decoded api.ManagementProject
-	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &decoded))
-	require.Equal(t, project.id, decoded.Id)
-	require.Equal(t, "Acme", decoded.Name)
-	require.Equal(t, project.slug, decoded.Slug)
-	require.Equal(t, "ops@acme.test", decoded.Email)
+	reconciled := callUpsertProject(t, store, project.id, project.request())
+	require.Equal(t, http.StatusOK, reconciled.Code, reconciled.Body.String())
+	require.Equal(t, stored, decodeManagementProject(t, reconciled))
+
+	other := shard - 1
+	request.Shard = &other
+	refused := callUpsertProject(t, store, project.id, request)
+	require.Equal(t, http.StatusConflict, refused.Code, refused.Body.String())
+
+	row, err := db.AuthDB.GetTeamByTeamID(t.Context(), project.id)
+	require.NoError(t, err)
+	team := readmodel.NewTeam(row)
+	loaded := api.ManagementProject{Id: team.ID, ClusterId: team.ClusterID, Shard: team.Shard, Name: team.Name, Slug: team.Slug, Email: team.Email}
+	require.Equal(t, stored, loaded)
+}
+
+func decodeManagementProject(t *testing.T, recorder *httptest.ResponseRecorder) api.ManagementProject {
+	t.Helper()
+
+	var project api.ManagementProject
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &project))
+
+	return project
 }
 
 // projectFixture is a valid project with a slug unique to its test, so cases

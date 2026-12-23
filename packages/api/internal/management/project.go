@@ -25,9 +25,11 @@ var (
 	// this request's own insert.
 	ErrProjectRaced        = errors.New("project was created concurrently")
 	ErrProjectClusterFixed = errors.New("the project's cluster cannot be changed")
+	ErrProjectShardFixed   = errors.New("the project's shard cannot be changed")
 )
 
-// Project carries synchronized metadata and the cluster selected at creation.
+// Project carries synchronized metadata, the cluster selected at creation and
+// the shard its sandbox IDs carry, which is set once and never replaced.
 //
 // Slug moves like the others, and the project's template aliases follow it in
 // the same transaction: each one held under an earlier slug is also given under
@@ -35,6 +37,7 @@ var (
 // reference a user has already scripted.
 type Project struct {
 	ClusterID *uuid.UUID
+	Shard     *int32
 	ID        uuid.UUID
 	Name      string
 	Slug      string
@@ -89,6 +92,9 @@ func (s *Service) writeProject(ctx context.Context, project Project) (stored Pro
 		if project.ClusterID != nil && (current.ClusterID == nil || *project.ClusterID != *current.ClusterID) {
 			return Project{}, false, ErrProjectClusterFixed
 		}
+		if current.Shard != nil && project.Shard != nil && *current.Shard != *project.Shard {
+			return Project{}, false, fmt.Errorf("%w: stored %d, requested %d", ErrProjectShardFixed, *current.Shard, *project.Shard)
+		}
 		stored, err = reconcileProject(ctx, txDB, project, current.Slug)
 	case dberrors.IsNotFoundError(err):
 		if project.ClusterID != nil {
@@ -115,6 +121,7 @@ func (s *Service) writeProject(ctx context.Context, project Project) (stored Pro
 func createProject(ctx context.Context, txDB *authqueries.Queries, project Project) (Project, error) {
 	inserted, err := txDB.InsertManagedTeam(ctx, authqueries.InsertManagedTeamParams{
 		ClusterID: project.ClusterID,
+		Shard:     project.Shard,
 		ID:        project.ID,
 		Name:      project.Name,
 		Slug:      project.Slug,
@@ -132,7 +139,14 @@ func createProject(ctx context.Context, txDB *authqueries.Queries, project Proje
 		return Project{}, fmt.Errorf("create project: %w", err)
 	}
 
-	return Project{ClusterID: inserted.ClusterID, ID: project.ID, Name: inserted.Name, Slug: inserted.Slug, Email: inserted.Email}, nil
+	return Project{
+		ClusterID: inserted.ClusterID,
+		Shard:     inserted.Shard,
+		ID:        project.ID,
+		Name:      inserted.Name,
+		Slug:      inserted.Slug,
+		Email:     inserted.Email,
+	}, nil
 }
 
 func reconcileProject(ctx context.Context, txDB *authqueries.Queries, project Project, currentSlug string) (Project, error) {
@@ -141,6 +155,7 @@ func reconcileProject(ctx context.Context, txDB *authqueries.Queries, project Pr
 		Name:  project.Name,
 		Slug:  project.Slug,
 		Email: project.Email,
+		Shard: project.Shard,
 	})
 
 	switch {
@@ -156,7 +171,14 @@ func reconcileProject(ctx context.Context, txDB *authqueries.Queries, project Pr
 		}
 	}
 
-	return Project{ClusterID: updated.ClusterID, ID: project.ID, Name: updated.Name, Slug: updated.Slug, Email: updated.Email}, nil
+	return Project{
+		ClusterID: updated.ClusterID,
+		Shard:     updated.Shard,
+		ID:        project.ID,
+		Name:      updated.Name,
+		Slug:      updated.Slug,
+		Email:     updated.Email,
+	}, nil
 }
 
 func copyAliasesToSlug(ctx context.Context, txDB *authqueries.Queries, projectID uuid.UUID, previousSlug, slug string) error {

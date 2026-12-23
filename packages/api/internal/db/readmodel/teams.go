@@ -51,6 +51,7 @@ func teamRow(row authqueries.GetUserTeamsWithLimitsRow) authqueries.GetTeamByTea
 		SsoAutoJoin:                        row.SsoAutoJoin,
 		DeletedAt:                          row.DeletedAt,
 		Slug:                               row.Slug,
+		Shard:                              row.Shard,
 		SandboxDefaultAllowPublicTraffic:   row.SandboxDefaultAllowPublicTraffic,
 		SandboxDefaultExposeLocalhostPorts: row.SandboxDefaultExposeLocalhostPorts,
 		MaxLengthHours:                     row.MaxLengthHours,

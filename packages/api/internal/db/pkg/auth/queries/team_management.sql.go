@@ -82,17 +82,18 @@ func (q *Queries) CopyTeamAliasesToNamespace(ctx context.Context, arg CopyTeamAl
 }
 
 const insertManagedTeam = `-- name: InsertManagedTeam :one
-INSERT INTO public.teams (id, name, slug, email, is_blocked, cluster_id)
+INSERT INTO public.teams (id, name, slug, email, is_blocked, cluster_id, shard)
 VALUES (
     $1::uuid,
     $2::text,
     $3::text,
     $4::text,
     false,
-    $5::uuid
+    $5::uuid,
+    $6::integer
 )
 ON CONFLICT (id) DO NOTHING
-RETURNING id, name, slug, email, cluster_id
+RETURNING id, name, slug, email, cluster_id, shard
 `
 
 type InsertManagedTeamParams struct {
@@ -101,6 +102,7 @@ type InsertManagedTeamParams struct {
 	Slug      string
 	Email     string
 	ClusterID *uuid.UUID
+	Shard     *int32
 }
 
 type InsertManagedTeamRow struct {
@@ -109,6 +111,7 @@ type InsertManagedTeamRow struct {
 	Slug      string
 	Email     string
 	ClusterID *uuid.UUID
+	Shard     *int32
 }
 
 // DO NOTHING covers the case where the lock above found nothing and another
@@ -121,6 +124,7 @@ func (q *Queries) InsertManagedTeam(ctx context.Context, arg InsertManagedTeamPa
 		arg.Slug,
 		arg.Email,
 		arg.ClusterID,
+		arg.Shard,
 	)
 	var i InsertManagedTeamRow
 	err := row.Scan(
@@ -129,13 +133,14 @@ func (q *Queries) InsertManagedTeam(ctx context.Context, arg InsertManagedTeamPa
 		&i.Slug,
 		&i.Email,
 		&i.ClusterID,
+		&i.Shard,
 	)
 	return i, err
 }
 
 const lockManagedTeam = `-- name: LockManagedTeam :one
 
-SELECT slug, cluster_id, deleted_at FROM public.teams
+SELECT slug, cluster_id, shard, deleted_at FROM public.teams
 WHERE id = $1::uuid
 FOR UPDATE
 `
@@ -143,6 +148,7 @@ FOR UPDATE
 type LockManagedTeamRow struct {
 	Slug      string
 	ClusterID *uuid.UUID
+	Shard     *int32
 	DeletedAt *time.Time
 }
 
@@ -152,7 +158,12 @@ type LockManagedTeamRow struct {
 func (q *Queries) LockManagedTeam(ctx context.Context, id uuid.UUID) (LockManagedTeamRow, error) {
 	row := q.db.QueryRow(ctx, lockManagedTeam, id)
 	var i LockManagedTeamRow
-	err := row.Scan(&i.Slug, &i.ClusterID, &i.DeletedAt)
+	err := row.Scan(
+		&i.Slug,
+		&i.ClusterID,
+		&i.Shard,
+		&i.DeletedAt,
+	)
 	return i, err
 }
 
@@ -161,15 +172,17 @@ UPDATE public.teams
 SET
     name = $1::text,
     slug = $2::text,
-    email = $3::text
-WHERE id = $4::uuid
-RETURNING id, name, slug, email, cluster_id
+    email = $3::text,
+    shard = COALESCE(shard, $4::integer)
+WHERE id = $5::uuid
+RETURNING id, name, slug, email, cluster_id, shard
 `
 
 type UpdateManagedTeamParams struct {
 	Name  string
 	Slug  string
 	Email string
+	Shard *int32
 	ID    uuid.UUID
 }
 
@@ -179,15 +192,18 @@ type UpdateManagedTeamRow struct {
 	Slug      string
 	Email     string
 	ClusterID *uuid.UUID
+	Shard     *int32
 }
 
 // Touches only the properties the caller synchronizes. is_blocked stays because
-// an operator's decision must outlive a routine push.
+// an operator's decision must outlive a routine push. A shard is only ever
+// set, never replaced.
 func (q *Queries) UpdateManagedTeam(ctx context.Context, arg UpdateManagedTeamParams) (UpdateManagedTeamRow, error) {
 	row := q.db.QueryRow(ctx, updateManagedTeam,
 		arg.Name,
 		arg.Slug,
 		arg.Email,
+		arg.Shard,
 		arg.ID,
 	)
 	var i UpdateManagedTeamRow
@@ -197,6 +213,7 @@ func (q *Queries) UpdateManagedTeam(ctx context.Context, arg UpdateManagedTeamPa
 		&i.Slug,
 		&i.Email,
 		&i.ClusterID,
+		&i.Shard,
 	)
 	return i, err
 }

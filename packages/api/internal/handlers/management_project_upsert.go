@@ -34,6 +34,7 @@ func (a *APIStore) ManagementUpsertProject(c *gin.Context, projectID uuid.UUID) 
 	}
 	stored, created, err := a.managementService.UpsertProject(ctx, management.Project{
 		ClusterID: body.ClusterId,
+		Shard:     body.Shard,
 		ID:        projectID,
 		Name:      body.Name,
 		Slug:      body.Slug,
@@ -45,13 +46,18 @@ func (a *APIStore) ManagementUpsertProject(c *gin.Context, projectID uuid.UUID) 
 		return
 	}
 
-	c.JSON(upsertStatus(created), api.ManagementProject{
-		ClusterId: stored.ClusterID,
-		Id:        stored.ID,
-		Name:      stored.Name,
-		Slug:      stored.Slug,
-		Email:     stored.Email,
-	})
+	c.JSON(upsertStatus(created), toAPIManagementProject(stored))
+}
+
+func toAPIManagementProject(project management.Project) api.ManagementProject {
+	return api.ManagementProject{
+		ClusterId: project.ClusterID,
+		Shard:     project.Shard,
+		Id:        project.ID,
+		Name:      project.Name,
+		Slug:      project.Slug,
+		Email:     project.Email,
+	}
 }
 
 func (a *APIStore) sendProjectUpsertError(c *gin.Context, err error, attrs ...attribute.KeyValue) {
@@ -94,6 +100,8 @@ func projectConflictMessage(err error) string {
 	switch {
 	case errors.Is(err, management.ErrProjectClusterFixed):
 		return "The project's cluster cannot be changed"
+	case errors.Is(err, management.ErrProjectShardFixed):
+		return "The project's shard cannot be changed"
 	case errors.Is(err, management.ErrProjectSlugTaken):
 		return "Slug is already taken on this control plane"
 	case errors.Is(err, management.ErrProjectRaced):

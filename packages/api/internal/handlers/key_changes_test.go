@@ -218,7 +218,7 @@ func TestAPIKeyCreationAfterDeletionLock(t *testing.T) {
 		_, err := team.CreateAPIKey(t.Context(), db.AuthDB, project, nil, "late")
 		result <- err
 	}()
-	waitForBlockedQuery(t, db, "%SELECT slug, cluster_id, deleted_at FROM public.teams%FOR UPDATE%")
+	waitForBlockedQuery(t, db, "%name: LockManagedTeam :one%")
 	err = txDB.MarkProjectDeleted(t.Context(), queries.MarkProjectDeletedParams{ProjectID: project, BlockedReason: projectDeletionReason})
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit(t.Context()))

@@ -6,7 +6,7 @@
 -- name: GetTeamByAPIKey :one
 SELECT tak.id AS api_key_id, t.id, t.created_at, t.is_blocked, t.name, t.email, t.is_banned, t.blocked_reason,
     t.cluster_id, t.sandbox_scheduling_labels, t.sso_organization_id, t.sso_auto_join,
-    t.deleted_at, t.slug,
+    t.deleted_at, t.slug, t.shard,
     ps.sandbox_default_allow_public_traffic,
     ps.sandbox_default_expose_localhost_ports,
     COALESCE(pl.max_length_hours, d.max_length_hours) AS max_length_hours,
@@ -32,7 +32,7 @@ WHERE tak.api_key_hash = $1;
 -- name: GetTeamByTeamAndUser :one
 SELECT t.id, t.created_at, t.is_blocked, t.name, t.email, t.is_banned, t.blocked_reason,
     t.cluster_id, t.sandbox_scheduling_labels, t.sso_organization_id, t.sso_auto_join,
-    t.deleted_at, t.slug,
+    t.deleted_at, t.slug, t.shard,
     ut.role,
     ps.sandbox_default_allow_public_traffic,
     ps.sandbox_default_expose_localhost_ports,
@@ -59,7 +59,7 @@ WHERE ut.user_id = $1 AND t.id = $2;
 -- name: GetTeamByTeamID :one
 SELECT t.id, t.created_at, t.is_blocked, t.name, t.email, t.is_banned, t.blocked_reason,
     t.cluster_id, t.sandbox_scheduling_labels, t.sso_organization_id, t.sso_auto_join,
-    t.deleted_at, t.slug,
+    t.deleted_at, t.slug, t.shard,
     ps.sandbox_default_allow_public_traffic,
     ps.sandbox_default_expose_localhost_ports,
     COALESCE(pl.max_length_hours, d.max_length_hours) AS max_length_hours,
@@ -84,7 +84,7 @@ WHERE t.id = $1;
 -- name: GetUserTeamsWithLimits :many
 SELECT t.id, t.created_at, t.is_blocked, t.name, t.email, t.is_banned, t.blocked_reason,
     t.cluster_id, t.sandbox_scheduling_labels, t.sso_organization_id, t.sso_auto_join,
-    t.deleted_at, t.slug,
+    t.deleted_at, t.slug, t.shard,
     ut.is_default, ut.role,
     ps.sandbox_default_allow_public_traffic,
     ps.sandbox_default_expose_localhost_ports,

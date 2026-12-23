@@ -242,6 +242,7 @@ type Team struct {
 	SsoOrganizationID       *uuid.UUID
 	SsoAutoJoin             bool
 	DeletedAt               *time.Time
+	Shard                   pgtype.Int4
 	Slug                    string
 }
 
