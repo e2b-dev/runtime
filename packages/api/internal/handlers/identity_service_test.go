@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,6 +31,10 @@ type identityLookups struct {
 }
 
 func (s *identityLookups) LookupAPIKey(context.Context, string) (*types.Team, *authservice.APIError) {
+	return s.team, s.teamErr
+}
+
+func (s *identityLookups) ValidateAPIKey(context.Context, *gin.Context, string) (*types.Team, *authservice.APIError) {
 	return s.team, s.teamErr
 }
 

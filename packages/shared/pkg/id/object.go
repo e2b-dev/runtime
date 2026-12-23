@@ -130,6 +130,10 @@ func ValidateProjectHostDomain(domain string) error {
 	return nil
 }
 
+// ErrProjectHostMismatch is returned when a request targeting a project host
+// domain does not match the authenticated project.
+var ErrProjectHostMismatch = errors.New("host does not match this project")
+
 // ParseProjectHost accepts a project HTTP host under domain with an optional root dot and port.
 func ParseProjectHost(host, domain string) (ProjectID, error) {
 	hostname := (&url.URL{Host: host}).Hostname()
@@ -140,6 +144,25 @@ func ParseProjectHost(host, domain string) (ProjectID, error) {
 	}
 
 	return ParseProjectLabel(label)
+}
+
+// CheckProjectHost verifies that when host targets domain (either domain itself
+// or any subdomain of it), host is a valid project host for project. Hosts
+// outside domain, or an empty domain, pass unchanged.
+func CheckProjectHost(host, domain string, project uuid.UUID) error {
+	if domain == "" {
+		return nil
+	}
+	hostname := strings.TrimRight(strings.ToLower((&url.URL{Host: host}).Hostname()), ".")
+	if hostname != domain && !strings.HasSuffix(hostname, "."+domain) {
+		return nil
+	}
+	hostProject, err := ParseProjectHost(host, domain)
+	if err != nil || uuid.UUID(hostProject) != project {
+		return ErrProjectHostMismatch
+	}
+
+	return nil
 }
 
 // ParseWorkspaceID parses a lowercase public workspace ID.

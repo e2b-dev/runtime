@@ -54,6 +54,7 @@ import (
 	trustbindings "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/trustbindings/management"
 	webhookevents "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/webhooks/events"
 	webhookmanagement "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/webhooks/management"
+	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logs/loki"
 	"github.com/e2b-dev/infra/packages/shared/pkg/mtls"
@@ -681,11 +682,42 @@ func (a *APIStore) BeginDrain() {
 	a.startupState.Store(startupStateDraining)
 }
 
+func (a *APIStore) checkProjectHost(ctx context.Context, ginCtx *gin.Context, teamID uuid.UUID) *api.APIError {
+	if ginCtx == nil || ginCtx.Request == nil {
+		return nil
+	}
+	if err := id.CheckProjectHost(ginCtx.Request.Host, a.config.ProjectHostDomain, teamID); err != nil {
+		logger.L().Warn(ctx, "project host mismatch",
+			logger.WithTeamID(teamID.String()),
+			zap.Bool("enforced", a.config.EnforceProjectHost),
+		)
+		if !a.config.EnforceProjectHost {
+			return nil
+		}
+
+		return &api.APIError{
+			Code:      http.StatusForbidden,
+			ClientMsg: "Host does not match this project",
+			Err:       err,
+		}
+	}
+
+	return nil
+}
+
 func (a *APIStore) GetTeamFromAPIKey(ctx context.Context, ginCtx *gin.Context, apiKey string) (*types.Team, *api.APIError) {
 	ctx, span := tracer.Start(ctx, "get team from api key")
 	defer span.End()
 
-	return a.authService.ValidateAPIKey(ctx, ginCtx, apiKey)
+	team, apiErr := a.authService.ValidateAPIKey(ctx, ginCtx, apiKey)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	if hostErr := a.checkProjectHost(ctx, ginCtx, team.ID); hostErr != nil {
+		return nil, hostErr
+	}
+
+	return team, nil
 }
 
 // LookupAPIKeyProject returns the owning project and the validation status.
@@ -746,6 +778,9 @@ func (a *APIStore) GetTeamFromAuthProviderToken(ctx context.Context, ginCtx *gin
 	team, apiErr := a.authService.LookupAuthProviderTeam(ctx, userID, teamID)
 	if apiErr != nil {
 		return nil, apiErr
+	}
+	if hostErr := a.checkProjectHost(ctx, ginCtx, team.ID); hostErr != nil {
+		return nil, hostErr
 	}
 
 	//nolint:contextcheck // We use the gin request context to set attributes on the parent span.

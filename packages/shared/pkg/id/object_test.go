@@ -80,6 +80,42 @@ func TestParseProjectHost(t *testing.T) {
 	}
 }
 
+func TestCheckProjectHost(t *testing.T) {
+	t.Parallel()
+
+	project := uuid.MustParse("f47ac10b-58cc-4372-a567-0e02b2c3d479")
+	other := uuid.MustParse("550e8400-e29b-41d4-a716-446655440000")
+	const domain = "prj.e2b.dev"
+	projectHost := ProjectID(project).Host(domain)
+	otherHost := ProjectID(other).Host(domain)
+
+	for _, host := range []string{
+		"",
+		"api.e2b.dev",
+		"api.e2b.dev:443",
+		"otherprj.e2b.dev",
+		projectHost,
+		projectHost + ".",
+		projectHost + ":443",
+		strings.ToUpper(projectHost) + ".:443",
+	} {
+		require.NoError(t, CheckProjectHost(host, domain, project), host)
+	}
+
+	require.NoError(t, CheckProjectHost(otherHost, "", project))
+
+	for _, host := range []string{
+		otherHost,
+		otherHost + ":443",
+		domain,
+		"not-a-project." + domain,
+		"extra." + projectHost,
+		projectHost + "..",
+	} {
+		assert.ErrorIs(t, CheckProjectHost(host, domain, project), ErrProjectHostMismatch, host)
+	}
+}
+
 func TestValidateProjectHostDomain(t *testing.T) {
 	t.Parallel()
 

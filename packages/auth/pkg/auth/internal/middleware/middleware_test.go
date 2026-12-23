@@ -331,3 +331,37 @@ func TestNewAuthenticatorRejectsTheCredentialOnlyBelowServerErrors(t *testing.T)
 		})
 	}
 }
+
+func TestLaterUnauthorizedDoesNotDowngradeForbidden(t *testing.T) {
+	t.Parallel()
+
+	forbidden := NewAuthenticator(AuthenticatorConfig[struct{}]{
+		SchemeName: "FirstBearerAuth",
+		Header:     HeaderAuthorization,
+		Validate: func(context.Context, *gin.Context, string) (struct{}, *APIError) {
+			return struct{}{}, &APIError{ClientMsg: "Host does not match this project", Code: http.StatusForbidden}
+		},
+		ErrorMessage: "Invalid first token.",
+	})
+	unauthorized := NewAuthenticator(AuthenticatorConfig[struct{}]{
+		SchemeName: "SecondBearerAuth",
+		Header:     HeaderAuthorization,
+		Validate: func(context.Context, *gin.Context, string) (struct{}, *APIError) {
+			return struct{}{}, &APIError{ClientMsg: "unrecognized", Code: http.StatusUnauthorized}
+		},
+		ErrorMessage: "Invalid second token.",
+	})
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+	req.Header.Set(HeaderAuthorization, "Bearer token")
+	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	input := &openapi3filter.AuthenticationInput{
+		RequestValidationInput: &openapi3filter.RequestValidationInput{Request: req},
+	}
+
+	require.Error(t, forbidden.Authenticate(t.Context(), ginCtx, input))
+	require.Equal(t, http.StatusForbidden, ginCtx.Writer.Status())
+
+	require.Error(t, unauthorized.Authenticate(t.Context(), ginCtx, input))
+	require.Equal(t, http.StatusForbidden, ginCtx.Writer.Status())
+}

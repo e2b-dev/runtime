@@ -15,6 +15,7 @@ import (
 
 	sharedauth "github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery/planes"
 )
 
@@ -180,6 +181,10 @@ type Config struct {
 	ProjectTokenBundleURL string `env:"PROJECT_TOKEN_BUNDLE_URL"`
 	ProjectTokenAudience  string `env:"PROJECT_TOKEN_AUDIENCE"`
 	ProjectHostDomain     string `env:"PROJECT_HOST_DOMAIN"`
+	// EnforceProjectHost rejects credentials that do not match the project host
+	// when ProjectHostDomain is set. Set to false during rollout to log
+	// mismatches without refusing requests.
+	EnforceProjectHost bool `env:"ENFORCE_PROJECT_HOST" envDefault:"true"`
 
 	DefaultPersistentVolumeType     string `env:"DEFAULT_PERSISTENT_VOLUME_TYPE"`
 	PlaceholderPersistentVolumeType string `env:"PLACEHOLDER_PERSISTENT_VOLUME_TYPE" envDefault:"__DEFAULT_VOLUME_TYPE__"`
@@ -377,6 +382,12 @@ func Parse() (Config, error) {
 
 	if err := config.VolumesToken.validate(); err != nil {
 		return config, err
+	}
+
+	if config.ProjectHostDomain != "" {
+		if err := id.ValidateProjectHostDomain(config.ProjectHostDomain); err != nil {
+			return config, err
+		}
 	}
 
 	// A zero batch would never finish a page, and a zero interval would rerun

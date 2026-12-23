@@ -78,13 +78,21 @@ func (p *projectTokenVerifier) OnError(err error) {
 	logger.L().Warn(context.Background(), "Refreshing project token bundle", zap.Error(err))
 }
 
-func (a *APIStore) GetTeamFromProjectToken(ctx context.Context, _ *gin.Context, raw string) (*types.Team, *auth.APIError) {
+func (a *APIStore) GetTeamFromProjectToken(ctx context.Context, ginCtx *gin.Context, raw string) (*types.Team, *auth.APIError) {
 	project, err := a.projectTokens.verify(raw)
 	if err != nil {
 		return nil, &auth.APIError{Code: http.StatusUnauthorized, Err: err}
 	}
 
-	return authservice.LookupTeamByID(ctx, a.authService, uuid.UUID(project))
+	team, apiErr := authservice.LookupTeamByID(ctx, a.authService, uuid.UUID(project))
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	if hostErr := a.checkProjectHost(ctx, ginCtx, team.ID); hostErr != nil {
+		return nil, hostErr
+	}
+
+	return team, nil
 }
 
 // Projects have separate trust domains but share this plane's STS keys.

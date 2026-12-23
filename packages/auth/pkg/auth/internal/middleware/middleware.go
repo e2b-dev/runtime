@@ -126,8 +126,13 @@ func (a *commonAuthenticator[T]) Authenticate(ctx context.Context, ginCtx *gin.C
 			attribute.String("http.status_text", http.StatusText(validationError.Code)),
 		)
 
-		ginCtx.Status(validationError.Code)
-		ginCtx.Set(authFailureStatusContextKey, struct{}{})
+		// Keep a more specific failure (such as 403 or 503) from an earlier
+		// scheme that recognized the credential instead of letting another
+		// scheme sharing the same header downgrade it to 401.
+		if _, hasAuthenticationFailure := ginCtx.Get(authFailureStatusContextKey); !hasAuthenticationFailure || validationError.Code != http.StatusUnauthorized {
+			ginCtx.Status(validationError.Code)
+			ginCtx.Set(authFailureStatusContextKey, struct{}{})
+		}
 
 		if _, ok := errors.AsType[*internalauthteam.ForbiddenError](validationError.Err); ok {
 			return validationError.Err
