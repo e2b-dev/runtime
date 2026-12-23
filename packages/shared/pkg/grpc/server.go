@@ -37,6 +37,7 @@ type ServerOption func(*serverOptions)
 
 type serverOptions struct {
 	maxMessageSize              *int
+	maxSendMessageSize          *int
 	withSandboxMetricAttributes bool
 	recoveryHandler             recovery.RecoveryHandlerFunc
 	unaryDeadline               grpc.UnaryServerInterceptor
@@ -63,6 +64,12 @@ func (o serverOptions) connectionAge() (time.Duration, time.Duration) {
 // WithMaxMessageSize sets both send and receive message limits in bytes.
 func WithMaxMessageSize(size int) ServerOption {
 	return func(o *serverOptions) { o.maxMessageSize = &size }
+}
+
+// WithMaxSendMessageSize sets the send message limit in bytes, after
+// WithMaxMessageSize, leaving the receive limit as it is.
+func WithMaxSendMessageSize(size int) ServerOption {
+	return func(o *serverOptions) { o.maxSendMessageSize = &size }
 }
 
 // WithSandboxMetricAttributes adds the sandbox.resume and team.id attributes
@@ -229,6 +236,9 @@ func NewGRPCServer(tel *telemetry.Client, opts ...ServerOption) *grpc.Server {
 	}
 	if cfg.maxMessageSize != nil {
 		serverOpts = append(serverOpts, grpc.MaxRecvMsgSize(*cfg.maxMessageSize), grpc.MaxSendMsgSize(*cfg.maxMessageSize))
+	}
+	if cfg.maxSendMessageSize != nil {
+		serverOpts = append(serverOpts, grpc.MaxSendMsgSize(*cfg.maxSendMessageSize))
 	}
 	if cfg.creds != nil {
 		serverOpts = append(serverOpts, grpc.Creds(cfg.creds))

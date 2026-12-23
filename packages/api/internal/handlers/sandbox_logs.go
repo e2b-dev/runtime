@@ -66,6 +66,20 @@ func (a *APIStore) GetV2SandboxesSandboxIDLogs(c *gin.Context, sandboxID api.San
 		telemetry.WithTeamID(team.ID.String()),
 	)
 
+	entries, apiErr := a.getSandboxLogsV2(ctx, team, sandboxID, params)
+	if apiErr != nil {
+		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
+		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when returning logs for sandbox", apiErr.Err)
+
+		return
+	}
+
+	c.JSON(http.StatusOK, api.SandboxLogsV2Response{Logs: entries})
+}
+
+// getSandboxLogsV2 reads the page of GET /v2/sandboxes/{sandboxID}/logs for
+// the sandbox's short ID.
+func (a *APIStore) getSandboxLogsV2(ctx context.Context, team *types.Team, sandboxID string, params api.GetV2SandboxesSandboxIDLogsParams) ([]api.SandboxLogEntry, *api.APIError) {
 	direction := api.LogsDirectionBackward
 	if params.Direction != nil {
 		direction = *params.Direction
@@ -83,13 +97,10 @@ func (a *APIStore) GetV2SandboxesSandboxIDLogs(c *gin.Context, sandboxID api.San
 
 	logs, apiErr := a.getSandboxLogs(ctx, team, sandboxID, &startMs, &endMs, params.Limit, &direction, apiToLogLevel(params.Level), params.Search)
 	if apiErr != nil {
-		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
-		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when returning logs for sandbox", apiErr.Err)
-
-		return
+		return nil, apiErr
 	}
 
-	c.JSON(http.StatusOK, api.SandboxLogsV2Response{Logs: logs.LogEntries})
+	return logs.LogEntries, nil
 }
 
 func (a *APIStore) getSandboxLogs(

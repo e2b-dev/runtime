@@ -46,6 +46,12 @@ func NewTestMetricsCluster(id uuid.UUID, metrics clickhouse.SandboxQueriesProvid
 	return &Cluster{ID: id, resources: newLocalClusterResourceProvider(metrics, nil, nil, nil, nil, cfg.Config{})}
 }
 
+// NewTestClusterWithResources builds a Cluster whose logs and metrics come
+// from resources, for tests.
+func NewTestClusterWithResources(id uuid.UUID, resources ClusterResource) *Cluster {
+	return &Cluster{ID: id, resources: resources}
+}
+
 func NewTestSecretStoreCluster(record Record, client management.SecretManagementServiceClient) *Cluster {
 	return &Cluster{ID: record.ID, endpoint: record.Endpoint, endpointTLS: record.EndpointTls, secretStoreToken: record.SecretStoreToken, secretsManagement: client}
 }

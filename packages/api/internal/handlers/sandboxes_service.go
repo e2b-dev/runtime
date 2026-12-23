@@ -303,6 +303,47 @@ func (s SandboxesService) SetPausedRetention(ctx context.Context, teamID uuid.UU
 	return asError(ctx, s.store.setSandboxPausedRetention(ctx, teamID, sandboxID, retention))
 }
 
+func (s SandboxesService) Logs(ctx context.Context, teamID uuid.UUID, sandboxID string, req sandboxes.LogsRequest) ([]sandboxes.LogEntry, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, team, apiErr := s.loadTeam(ctx, teamID)
+	if apiErr != nil {
+		return nil, asError(ctx, apiErr)
+	}
+	shortID, apiErr := shortSandboxID(ctx, sandboxID)
+	if apiErr != nil {
+		return nil, asError(ctx, apiErr)
+	}
+	entries, apiErr := s.store.getSandboxLogsV2(ctx, team, shortID, mapLogsParams(req))
+	if apiErr != nil {
+		return nil, asError(ctx, apiErr)
+	}
+	out := make([]sandboxes.LogEntry, 0, len(entries))
+	for _, entry := range entries {
+		out = append(out, sandboxes.LogEntry{
+			Timestamp: entry.Timestamp,
+			Level:     sandboxes.LogLevel(entry.Level),
+			Message:   entry.Message,
+			Fields:    entry.Fields,
+		})
+	}
+
+	return out, nil
+}
+
+// mapLogsParams maps a logs request to the REST query it stands for.
+func mapLogsParams(req sandboxes.LogsRequest) api.GetV2SandboxesSandboxIDLogsParams {
+	params := api.GetV2SandboxesSandboxIDLogsParams{Cursor: req.Cursor, Limit: req.Limit, Search: req.Search}
+	if req.Direction != "" {
+		params.Direction = new(api.LogsDirection(req.Direction))
+	}
+	if req.Level != "" {
+		params.Level = new(api.LogLevel(req.Level))
+	}
+
+	return params
+}
+
 // loadUnblockedTeamSandbox loads the team, refuses it when it is banned or
 // blocked, and returns sandboxID without its client ID suffix, as the REST
 // API's sandbox update routes do.
@@ -314,13 +355,24 @@ func (s SandboxesService) loadUnblockedTeamSandbox(ctx context.Context, teamID u
 	if apiErr = refuseBlockedTeam(team); apiErr != nil {
 		return ctx, "", apiErr
 	}
+	shortID, apiErr := shortSandboxID(ctx, sandboxID)
+	if apiErr != nil {
+		return ctx, "", apiErr
+	}
+
+	return ctx, shortID, nil
+}
+
+// shortSandboxID returns sandboxID without its client ID suffix, as the REST
+// API's sandbox routes take it, and records it on the span.
+func shortSandboxID(ctx context.Context, sandboxID string) (string, *api.APIError) {
 	shortID, err := utils.ShortID(sandboxID)
 	if err != nil {
-		return ctx, "", &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Invalid sandbox ID", Err: err}
+		return "", &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Invalid sandbox ID", Err: err}
 	}
 	telemetry.SetAttributes(ctx, telemetry.WithSandboxID(shortID))
 
-	return ctx, shortID, nil
+	return shortID, nil
 }
 
 func (s SandboxesService) Connect(ctx context.Context, teamID uuid.UUID, sandboxID string, req sandboxes.ConnectRequest) (sandboxes.Sandbox, bool, error) {

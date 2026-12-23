@@ -3,7 +3,7 @@
 // has verified that it may act for the team: the lifecycle checks no team
 // permissions, except that, as the REST API does, it refuses a banned or
 // blocked team for create, its template check, resume, connect, extend, pause
-// and every update, and serves it for kill, get, list and metrics.
+// and every update, and serves it for kill, get, list, metrics and logs.
 package sandboxes
 
 import (
@@ -68,6 +68,10 @@ type Service interface {
 	// resumed is whether this call resumed the sandbox, which REST answers
 	// with 201 instead of 200.
 	Connect(ctx context.Context, teamID uuid.UUID, sandboxID string, req ConnectRequest) (sbx Sandbox, resumed bool, err error)
+	// Logs reads a page of the sandbox's logs, as GET
+	// /v2/sandboxes/{sandboxID}/logs does. sandboxID may end in a client ID
+	// suffix. A sandbox that does not exist has no logs.
+	Logs(ctx context.Context, teamID uuid.UUID, sandboxID string, req LogsRequest) ([]LogEntry, error)
 	// CheckTemplate applies a create's template rules to templateRef, as the
 	// create request's templateID, and starts nothing.
 	CheckTemplate(ctx context.Context, teamID uuid.UUID, templateRef string) (Template, error)
@@ -353,4 +357,43 @@ type Metric struct {
 	MemCache      int64
 	DiskUsed      int64
 	DiskTotal     int64
+}
+
+// LogsRequest is the query of GET /v2/sandboxes/{sandboxID}/logs. A nil field
+// is one the query leaves out.
+type LogsRequest struct {
+	// Cursor is the REST cursor, in milliseconds since the Unix epoch.
+	Cursor *int64
+	Limit  *int32
+	// Direction is backward when empty.
+	Direction LogsDirection
+	// Level is the lowest level to return. Empty returns every level.
+	Level  LogLevel
+	Search *string
+}
+
+type LogsDirection string
+
+const (
+	LogsDirectionForward  LogsDirection = "forward"
+	LogsDirectionBackward LogsDirection = "backward"
+)
+
+// LogLevel is a level as the REST API answers it.
+type LogLevel string
+
+const (
+	LogLevelDebug LogLevel = "debug"
+	LogLevelInfo  LogLevel = "info"
+	LogLevelWarn  LogLevel = "warn"
+	LogLevelError LogLevel = "error"
+)
+
+// LogEntry is a log entry as GET /v2/sandboxes/{sandboxID}/logs answers it. A
+// nil Fields is one the REST API answers as null.
+type LogEntry struct {
+	Timestamp time.Time
+	Level     LogLevel
+	Message   string
+	Fields    map[string]string
 }

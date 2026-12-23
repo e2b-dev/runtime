@@ -56,6 +56,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/httpserver"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logs"
 	sharedmiddleware "github.com/e2b-dev/infra/packages/shared/pkg/middleware"
 	metricsMiddleware "github.com/e2b-dev/infra/packages/shared/pkg/middleware/otel/metrics"
 	tracingMiddleware "github.com/e2b-dev/infra/packages/shared/pkg/middleware/otel/tracing"
@@ -607,6 +608,9 @@ func run(opts Options) int {
 		e2bgrpc.WithUnaryInterceptors(protovalidatemw.UnaryServerInterceptor(validator)),
 		// A sandbox create relayed over this listener carries a REST body of up to maxUploadLimit.
 		e2bgrpc.WithMaxMessageSize(maxUploadLimit+1<<20),
+		// A GetSandboxLogs reply carries a full logs page, which REST answers
+		// whatever its size. Requests keep the limit above.
+		e2bgrpc.WithMaxSendMessageSize(logs.MaxSandboxLogsPageMessageBytes),
 	)
 	if opts.InternalUnaryGuard != nil {
 		internalOptions = append(internalOptions, e2bgrpc.WithUnaryInterceptors(opts.InternalUnaryGuard))

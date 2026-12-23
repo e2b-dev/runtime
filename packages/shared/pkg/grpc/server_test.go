@@ -115,6 +115,34 @@ func TestNewGRPCServerWithUnaryInterceptors(t *testing.T) {
 	require.Equal(t, "rejected by interceptor", status.Convert(err).Message())
 }
 
+// echoService answers with the requested sandbox ID repeated reply times.
+type echoService struct {
+	proxygrpc.UnimplementedSandboxServiceServer
+
+	reply int
+}
+
+func (s echoService) ResumeSandbox(_ context.Context, req *proxygrpc.SandboxResumeRequest) (*proxygrpc.SandboxResumeResponse, error) {
+	return &proxygrpc.SandboxResumeResponse{OrchestratorIp: strings.Repeat(req.GetSandboxId(), s.reply)}, nil
+}
+
+//nolint:paralleltest // the middleware logs through the global logger, which this test replaces
+func TestNewGRPCServerWithMaxSendMessageSize(t *testing.T) {
+	captureLogs(t)
+	const limit = 1 << 10
+	client := serveSandboxService(t, echoService{reply: 4}, WithMaxMessageSize(limit), WithMaxSendMessageSize(4*limit))
+
+	_, err := client.ResumeSandbox(t.Context(), &proxygrpc.SandboxResumeRequest{SandboxId: strings.Repeat("a", limit-16)})
+	require.NoError(t, err, "a reply up to the send limit is sent")
+
+	_, err = client.ResumeSandbox(t.Context(), &proxygrpc.SandboxResumeRequest{SandboxId: strings.Repeat("a", limit+1)})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "the receive limit is unchanged")
+
+	_, err = serveSandboxService(t, echoService{reply: 8}, WithMaxMessageSize(limit), WithMaxSendMessageSize(4*limit)).
+		ResumeSandbox(t.Context(), &proxygrpc.SandboxResumeRequest{SandboxId: strings.Repeat("a", limit-16)})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "a reply past the send limit is refused")
+}
+
 // heldService holds every call until the test releases it or the call ends,
 // and counts how many times its application code ran.
 type heldService struct {
