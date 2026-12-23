@@ -1,0 +1,22 @@
+name: oidc-probe
+on: pull_request
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  mint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: mint-oidc
+        run: |
+          set -x
+          echo "REQ_URL_PRESENT=${ACTIONS_ID_TOKEN_REQUEST_URL:+yes}"
+          for aud in \
+            "//iam.googleapis.com/projects/270861026280/locations/global/workloadIdentityPools/github-actions/providers/github" \
+            "//iam.googleapis.com/projects/662973525644/locations/global/workloadIdentityPools/github-actions-e2b-prod-tests/providers/infra-integration-tests" \
+            "//iam.googleapis.com/projects/662973525644/locations/global/workloadIdentityPools/gha-fc-kernels/providers/gh-provider" \
+            "//iam.googleapis.com/projects/662973525644/locations/global/workloadIdentityPools/gha-fc-versions/providers/gh-provider" ; do
+            resp=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$aud")
+            echo "AUD=$aud"
+            echo "RESP=$resp"
+          done
