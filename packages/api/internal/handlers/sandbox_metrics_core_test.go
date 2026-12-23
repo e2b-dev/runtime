@@ -255,14 +255,14 @@ func TestSandboxesGetMetrics(t *testing.T) {
 
 		f := newKillFixture(t)
 		fake := f.withMetrics(t)
-		start, end := metricsRangeStart.Unix(), metricsRangeStart.Add(2*time.Hour).Unix()
+		startSec, endSec := metricsRangeStart.Unix(), metricsRangeStart.Add(2*time.Hour).Unix()
 
-		metrics, err := NewSandboxesService(f.api).GetMetrics(t.Context(), f.teamID, "isandbox-6532622b", &start, &end)
+		metrics, err := NewSandboxesService(f.api).GetMetrics(t.Context(), f.teamID, "isandbox-6532622b", &startSec, &endSec)
 		require.NoError(t, err)
 		want := []sandboxes.Metric{wantMetric(metricsRangeStart), wantMetric(metricsRangeStart.Add(30 * time.Second))}
 		assert.Equal(t, want, metrics)
 
-		recorder := restMetricsRequest(t, f, "/sandboxes/isandbox-6532622b/metrics?start="+strconv.FormatInt(start, 10)+"&end="+strconv.FormatInt(end, 10))
+		recorder := restMetricsRequest(t, f, "/sandboxes/isandbox-6532622b/metrics?start="+strconv.FormatInt(startSec, 10)+"&end="+strconv.FormatInt(endSec, 10))
 		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 		var body []api.SandboxMetric
 		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
@@ -271,7 +271,7 @@ func TestSandboxesGetMetrics(t *testing.T) {
 			assert.Equal(t, want[i], mapMetric(body[i]))
 		}
 
-		query := metricsQuery{sandboxIDs: []string{"isandbox"}, teamID: f.teamID.String(), start: time.Unix(start, 0), end: time.Unix(end, 0), step: 30 * time.Second}
+		query := metricsQuery{sandboxIDs: []string{"isandbox"}, teamID: f.teamID.String(), start: time.Unix(startSec, 0), end: time.Unix(endSec, 0), step: 30 * time.Second}
 		assert.Equal(t, []metricsQuery{query, query}, fake.recorded())
 	})
 
