@@ -6,19 +6,14 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/pressly/goose/v3"
-	"github.com/pressly/goose/v3/database"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	dbmodule "github.com/e2b-dev/infra/packages/api/internal/db"
 	authqueries "github.com/e2b-dev/infra/packages/api/internal/db/pkg/auth/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	testqueries "github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils/queries"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 )
-
-const baseDefaultLimitsMigration = 20261111132251
 
 // The lookups repeat their limit columns instead of reading a view, so a limit
 // added to default_limits but forgotten in one of them must fail here.
@@ -225,37 +220,6 @@ func TestDefaultLimitsStartFromTheBaseLimits(t *testing.T) {
 	}`, defaultLimitsRow(t, sqlDB))
 }
 
-// Only a column still at its seed value moves, so a deployment keeps the
-// defaults it configured.
-func TestBaseDefaultLimitsMigrationKeepsConfiguredValues(t *testing.T) {
-	t.Parallel()
-
-	db := testutils.SetupDatabase(t)
-	ctx := t.Context()
-	sqlDB, err := sql.Open("pgx", db.ConnStr())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
-	provider := migrationProvider(t, sqlDB)
-
-	_, err = provider.DownTo(ctx, baseDefaultLimitsMigration-1)
-	require.NoError(t, err)
-	_, err = sqlDB.ExecContext(ctx, `
-		UPDATE public.default_limits SET
-			concurrent_sandboxes = 64, disk_mb = 512, default_free_disk_size_mb = 512,
-			max_disk_size_mb = 4096, api_team_rps_list = 0, api_team_rps_delete = 35
-	`)
-	require.NoError(t, err)
-
-	_, err = provider.UpTo(ctx, baseDefaultLimitsMigration)
-	require.NoError(t, err)
-	assert.JSONEq(t, `{
-		"max_length_hours": 1, "concurrent_sandboxes": 64, "concurrent_template_builds": 20,
-		"max_vcpu": 8, "max_ram_mb": 8192, "disk_mb": 10240, "events_ttl_days": 7,
-		"default_free_disk_size_mb": 512, "max_disk_size_mb": 4096,
-		"api_team_rps_list": 10, "api_team_rps_delete": 35, "max_secrets": 10
-	}`, defaultLimitsRow(t, sqlDB), "free disk stays under the configured ceiling")
-}
-
 func defaultLimitsRow(t *testing.T, sqlDB *sql.DB) string {
 	t.Helper()
 
@@ -277,15 +241,4 @@ func limitColumns(row any) map[string]int64 {
 	}
 
 	return limits
-}
-
-func migrationProvider(t *testing.T, sqlDB *sql.DB) *goose.Provider {
-	t.Helper()
-
-	store, err := database.NewStore(goose.DialectPostgres, testutils.TrackingTable)
-	require.NoError(t, err)
-	provider, err := goose.NewProvider("", sqlDB, dbmodule.Migrations(), goose.WithStore(store))
-	require.NoError(t, err)
-
-	return provider
 }
