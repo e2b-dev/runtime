@@ -226,6 +226,63 @@ func (s SandboxesService) Pause(ctx context.Context, teamID uuid.UUID, sandboxID
 	}))
 }
 
+func (s SandboxesService) Fork(ctx context.Context, teamID uuid.UUID, sandboxID string, req sandboxes.ForkRequest) ([]sandboxes.ForkResult, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	ctx, team, apiErr := s.loadTeam(ctx, teamID)
+	if apiErr != nil {
+		return nil, asError(ctx, apiErr)
+	}
+	if apiErr = refuseBlockedTeam(team); apiErr != nil {
+		return nil, asError(ctx, apiErr)
+	}
+	shortID, err := utils.ShortID(sandboxID)
+	if err != nil {
+		return nil, asError(ctx, &api.APIError{Code: http.StatusBadRequest, ClientMsg: "Invalid sandbox ID", Err: err})
+	}
+	telemetry.SetAttributes(ctx, telemetry.WithSandboxID(shortID))
+
+	body := api.PostSandboxesSandboxIDForkJSONRequestBody{Count: req.Count, Timeout: req.TimeoutSeconds}
+	fork := func() ([]sandboxes.ForkResult, *api.APIError) {
+		forks, apiErr := s.store.forkSandbox(ctx, team, shortID, body, requestHooks{})
+		if apiErr != nil {
+			return nil, withCause(ctx, apiErr)
+		}
+
+		return mapForkResults(forks), nil
+	}
+	if req.Key == "" {
+		results, apiErr := fork()
+
+		return results, asError(ctx, apiErr)
+	}
+	results, apiErr := idempotency.Run(ctx, s.store.redisClient, s.store.featureFlags, teamID.String(), req.Key, forkRequestContent{SandboxID: shortID, Body: body}, fork, sharedmiddleware.ErrRequestTimeout)
+
+	return results, asError(ctx, apiErr)
+}
+
+// forkRequestContent is every input of a fork, for its idempotency
+// fingerprint.
+type forkRequestContent struct {
+	SandboxID string
+	Body      api.PostSandboxesSandboxIDForkJSONRequestBody
+}
+
+func mapForkResults(forks []forkedSandbox) []sandboxes.ForkResult {
+	results := make([]sandboxes.ForkResult, len(forks))
+	for i, fork := range forks {
+		if fork.err != nil {
+			results[i] = sandboxes.ForkResult{Error: &sandboxes.ForkError{Code: fork.err.Code, Message: fork.err.ClientMsg}}
+
+			continue
+		}
+		sbx := mapRecordToSandbox(*fork.sandbox, fork.sandbox.Domain, sandboxes.StateRunning)
+		results[i] = sandboxes.ForkResult{Sandbox: &sbx}
+	}
+
+	return results
+}
+
 func (s SandboxesService) Resume(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (sandboxes.Sandbox, error) {
 	ctx, cancel := requestContext(ctx)
 	defer cancel()

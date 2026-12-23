@@ -6,33 +6,33 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
+	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 )
 
 func TestForkOutcome(t *testing.T) {
 	t.Parallel()
 
-	started := api.SandboxForkResult{Sandbox: &api.Sandbox{}}
-	failed := api.SandboxForkResult{Error: &api.Error{Code: 429, Message: "limit"}}
+	on := func(nodeID string) forkedSandbox { return forkedSandbox{sandbox: &sandbox.Sandbox{NodeID: nodeID}} }
+	failed := forkedSandbox{err: &api.APIError{Code: 429, ClientMsg: "limit"}}
 
 	tests := []struct {
 		name        string
-		results     []api.SandboxForkResult
-		nodeIDs     []string
+		forks       []forkedSandbox
 		wantStarted int
 		wantNodes   int
 	}{
-		{"none", nil, nil, 0, 0},
-		{"all on one node", []api.SandboxForkResult{started, started}, []string{"n1", "n1"}, 2, 1},
-		{"spread across nodes", []api.SandboxForkResult{started, started, started}, []string{"n1", "n2", "n1"}, 3, 2},
-		{"failed forks count no node", []api.SandboxForkResult{failed, started, failed}, []string{"", "n2", ""}, 1, 1},
-		{"all failed", []api.SandboxForkResult{failed, failed}, []string{"", ""}, 0, 0},
+		{"none", nil, 0, 0},
+		{"all on one node", []forkedSandbox{on("n1"), on("n1")}, 2, 1},
+		{"spread across nodes", []forkedSandbox{on("n1"), on("n2"), on("n1")}, 3, 2},
+		{"failed forks count no node", []forkedSandbox{failed, on("n2"), failed}, 1, 1},
+		{"all failed", []forkedSandbox{failed, failed}, 0, 0},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			gotStarted, gotNodes := forkOutcome(tt.results, tt.nodeIDs)
+			gotStarted, gotNodes := forkOutcome(tt.forks)
 			assert.Equal(t, tt.wantStarted, gotStarted)
 			assert.Equal(t, tt.wantNodes, gotNodes)
 		})

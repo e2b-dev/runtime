@@ -1158,6 +1158,11 @@ func TestSandboxesTeam(t *testing.T) {
 
 					return err
 				}},
+				{http.MethodPost, "/sandboxes/:sandboxID/fork", "/sandboxes/" + running + "/fork", func() error {
+					_, err := service.Fork(t.Context(), f.teamID, running, sandboxes.ForkRequest{Key: "fork-1"})
+
+					return err
+				}},
 				{http.MethodPut, "/sandboxes/:sandboxID/network", "/sandboxes/" + running + "/network", func() error {
 					return service.UpdateNetwork(t.Context(), f.teamID, running, sandboxes.NetworkUpdate{})
 				}},
@@ -1185,6 +1190,7 @@ func TestSandboxesTeam(t *testing.T) {
 			}
 			assert.Zero(t, starts.calls)
 			assert.Zero(t, f.api.redisClient.Exists(t.Context(), idempotency.RecordKey(f.teamID.String(), "start-1")).Val())
+			assert.Zero(t, f.api.redisClient.Exists(t.Context(), idempotency.RecordKey(f.teamID.String(), "fork-1")).Val())
 			assert.Zero(t, pauseOpts)
 			assert.True(t, f.snapshotExpiry(t, paused).Valid)
 			after, err := f.store.Get(t.Context(), f.teamID, running)

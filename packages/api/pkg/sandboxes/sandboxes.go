@@ -2,8 +2,8 @@
 // for a team the caller names, with the semantics of the REST API. The caller
 // has verified that it may act for the team: the lifecycle checks no team
 // permissions, except that, as the REST API does, it refuses a banned or
-// blocked team for create, its template check, resume, connect, extend, pause
-// and every update, and serves it for kill, get, list, metrics and logs.
+// blocked team for create, its template check, resume, connect, extend, pause,
+// fork and every update, and serves it for kill, get, list, metrics and logs.
 package sandboxes
 
 import (
@@ -42,6 +42,11 @@ type Service interface {
 	// Pause pauses a running sandbox as POST /sandboxes/{sandboxID}/pause does
 	// with the body req stands for.
 	Pause(ctx context.Context, teamID uuid.UUID, sandboxID string, req PauseRequest) error
+	// Fork forks a running sandbox as POST /sandboxes/{sandboxID}/fork does
+	// with the body and Idempotency-Key req stands for. It answers one result
+	// per requested fork, in order; its error refuses the whole request,
+	// before any fork started.
+	Fork(ctx context.Context, teamID uuid.UUID, sandboxID string, req ForkRequest) ([]ForkResult, error)
 	// Resume resumes a paused sandbox; a zero timeout is the REST default.
 	Resume(ctx context.Context, teamID uuid.UUID, sandboxID string, timeout time.Duration) (Sandbox, error)
 	// SetTimeout, Refresh, UpdateNetwork and SetPausedRetention take a
@@ -185,6 +190,32 @@ type PauseRequest struct {
 	// RequireHealthyGuest refuses the pause while the guest agent does not
 	// answer, as requireHealthyGuest: true does.
 	RequireHealthyGuest bool
+}
+
+// ForkRequest is the REST API's fork body and its Idempotency-Key.
+type ForkRequest struct {
+	// Key is the team's idempotency key, as for CreateSandboxRequest. Empty
+	// forks without idempotency.
+	Key string
+	// Count is how many sandboxes to fork; nil is one, as a body without
+	// count.
+	Count *int32
+	// TimeoutSeconds is each fork's lifetime; nil is the REST default.
+	TimeoutSeconds *int32
+}
+
+// ForkResult is one requested fork: Sandbox when it started, Error when it
+// did not. Exactly one is set.
+type ForkResult struct {
+	Sandbox *Sandbox
+	Error   *ForkError
+}
+
+// ForkError is the REST status and client message that kept one fork from
+// starting, as the REST API answers them in the fork's entry.
+type ForkError struct {
+	Code    int
+	Message string
 }
 
 // NetworkUpdate is the REST API's network update body. A nil field is one the
