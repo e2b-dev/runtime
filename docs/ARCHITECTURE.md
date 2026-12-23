@@ -1405,6 +1405,18 @@ sequenceDiagram
     between the check and the pause sends the new execution back through the limiter instead
     of pausing it uncounted. The key expires once the budget is full again, at most one period
     after the last counted pause. Timeout auto-pauses are not limited.
+  - **One deadline for a snapshot's writes**: the node bounds every write of a snapshot's files
+    to object storage by one deadline, 2 h 22 min after it received the `Pause` or `Checkpoint`
+    call that took the snapshot, or after it began a migration capture that uploads its
+    checkpoint. That covers the upload and its retries on every route, and the metadata rewrite
+    that the prefetch harvest makes after them: no upload attempt or rewrite begins after the
+    deadline, and the context of the ones in flight ends there. A request that object storage
+    has already received can still complete, and the local file store does not look at its
+    context, so a caller that needs the files to be final waits a margin longer and confirms
+    with a list. The window covers two minutes for the call, the longest wait before an upload
+    and the upload's whole retry budget, so it cuts nothing that stays within those limits. An
+    upload cut there ends like one that used up its retry budget. The window is a constant of
+    the node, not a flag.
   - **Guest-agent probe before every snapshot** (gated by the `pause-envd-health-timeout-milliseconds`
     flag): before anything destructive, the node asks the sandbox's guest agent (envd) for its
     health. A memory pause whose agent does not answer proceeds by default and the snapshot is

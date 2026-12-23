@@ -620,6 +620,59 @@ func TestHarvestRun_PersistDeadlineIsReported(t *testing.T) {
 	})
 }
 
+// The rewrite is one more writer of the snapshot's files: it ends with the
+// snapshot's write window and not with a budget of its own, and none starts
+// once the window has ended.
+func TestHarvestRun_RewriteEndsAtTheSnapshotDeadline(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a rewrite in flight ends with the window", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			// The harvest began this long after the call was received, so
+			// less of the window is left than the persist's own budget.
+			const late = time.Hour
+
+			p := newHarvestProbe()
+			// A storage client reports the context's plain error, not its cause.
+			p.h.uploadMetadata = func(ctx context.Context, _ metadata.Template, _ storage.ObjectMetadata) error {
+				<-ctx.Done()
+
+				return ctx.Err()
+			}
+			ctx := withSnapshotDeadline(t.Context())
+			time.Sleep(late)
+
+			began := time.Now()
+			_, outcome, err := p.run(ctx, true)
+
+			require.Equal(t, snapshotWriteWindow-late, time.Since(began), "the rewrite is counted from the receipt of the call")
+			require.ErrorIs(t, err, errSnapshotDeadline)
+			require.Equal(t, harvestSuccess, outcome, "the trace was harvested and is kept on the node")
+			require.True(t, p.tmpls.updated)
+		})
+	})
+
+	t.Run("no rewrite after the window", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			// The store would take the write: it does not look at its context.
+			p := newHarvestProbe()
+			ctx := withSnapshotDeadline(t.Context())
+			time.Sleep(snapshotWriteWindow)
+
+			_, outcome, err := p.run(ctx, true)
+
+			require.ErrorIs(t, err, errSnapshotDeadline)
+			require.Equal(t, harvestSuccess, outcome, "the trace was harvested and is kept on the node")
+			require.True(t, p.tmpls.updated)
+			require.False(t, p.uploadCalled, "no rewrite starts once the window has ended")
+		})
+	})
+}
+
 // TestHarvestRun_SlotHoldExcludesTheUploadWait locks the split the harvest
 // duration metric depends on: the wait on the snapshot upload is a resource-free
 // wait and must land in persistWait, never in the slot hold. Folding it back into

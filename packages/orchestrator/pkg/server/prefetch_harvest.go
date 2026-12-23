@@ -461,7 +461,14 @@ func (h *prefetchHarvester) run(
 	if uploadErr != nil {
 		return result, localUpdateErr
 	}
-	if err := h.uploadMetadata(persistCtx, meta, objectMetadata); err != nil {
+	// The rewrite is one more writer of the snapshot's files: it ends with the
+	// snapshot's write window, and none starts once the window has ended.
+	rewriteCtx, cancelRewrite := beforeSnapshotDeadline(persistCtx)
+	defer cancelRewrite()
+	if snapshotDeadlinePassed(rewriteCtx) {
+		return result, errors.Join(localUpdateErr, fmt.Errorf("re-upload metadata: %w", errSnapshotDeadline))
+	}
+	if err := withContextCause(rewriteCtx, h.uploadMetadata(rewriteCtx, meta, objectMetadata)); err != nil {
 		return result, errors.Join(localUpdateErr, fmt.Errorf("re-upload metadata: %w", err))
 	}
 

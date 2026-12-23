@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -55,6 +56,13 @@ func (f *uploadFinish) returned(t *testing.T, want template.UploadOutcome) {
 func checkpointUpload(t *testing.T, putErr error) (*snapshotResult, *uploadFinish) {
 	t.Helper()
 
+	return checkpointUploadPut(t, func(context.Context) error { return putErr })
+}
+
+// checkpointUploadPut is checkpointUpload with the storage write given.
+func checkpointUploadPut(t *testing.T, put func(context.Context) error) (*snapshotResult, *uploadFinish) {
+	t.Helper()
+
 	metaPath := filepath.Join(t.TempDir(), "metadata.json")
 	require.NoError(t, os.WriteFile(metaPath, []byte("{}"), 0o600))
 
@@ -62,7 +70,8 @@ func checkpointUpload(t *testing.T, putErr error) (*snapshotResult, *uploadFinis
 	store := storage.NewMockStorageProvider(t)
 	blob := storage.NewMockBlob(t)
 	store.EXPECT().OpenBlob(mock.Anything, storage.Paths{BuildID: buildID.String()}.Metadata()).Return(blob, nil).Maybe()
-	blob.EXPECT().Put(mock.Anything, []byte("{}"), mock.Anything).Return(putErr).Maybe()
+	blob.EXPECT().Put(mock.Anything, []byte("{}"), mock.Anything).
+		RunAndReturn(func(ctx context.Context, _ []byte, _ ...storage.PutOption) error { return put(ctx) }).Maybe()
 
 	uploads := sandbox.NewUploads(nil, store, nil, nil, nil)
 	t.Cleanup(uploads.Stop)
@@ -147,6 +156,74 @@ func TestRunCheckpointUpload_ReturnsThePinWhenTheCheckpointIsDiscarded(t *testin
 		require.Error(t, err)
 		f.returned(t, template.UploadAbandoned)
 		require.ErrorIs(t, res.upload.Wait(t.Context()), build.ErrDeferredSealFailed)
+	})
+}
+
+// The one-attempt upload ends with the snapshot's write window and not with
+// its caller, and an attempt that would begin after the window writes nothing.
+func TestRunCheckpointUpload_EndsAtTheSnapshotDeadline(t *testing.T) {
+	t.Parallel()
+
+	in := &orchestrator.SandboxCheckpointRequest{SandboxId: "sbx-1"}
+
+	t.Run("the attempt ends with the window", func(t *testing.T) {
+		t.Parallel()
+
+		ff := admissionFlagClient(t, nil)
+		synctest.Test(t, func(t *testing.T) {
+			// What is left of the window when the attempt begins: less than
+			// the attempt's own limit.
+			const left = 5 * time.Minute
+
+			s := &Server{info: &service.ServiceInfo{}, featureFlags: ff}
+			// A storage client reports the context's plain error, not its cause.
+			res, f := checkpointUploadPut(t, func(ctx context.Context) error {
+				<-ctx.Done()
+
+				return ctx.Err()
+			})
+			var abandonCtxErr error
+			abandonUpload := res.abandonUpload
+			res.abandonUpload = func(ctx context.Context, err error) {
+				abandonCtxErr = ctx.Err()
+				abandonUpload(ctx, err)
+			}
+			callCtx, cancelCall := context.WithCancel(t.Context())
+			ctx := withSnapshotDeadline(callCtx)
+			cancelCall()
+			time.Sleep(snapshotWriteWindow - left)
+
+			began := time.Now()
+			err := s.runCheckpointUpload(ctx, nil, res, in, codes.Internal, nil)
+			require.ErrorContains(t, err, errSnapshotDeadline.Error(), "the answer names the window")
+			require.Equal(t, left, time.Since(began), "the attempt ends with the window: not with its caller, and before its own limit")
+			require.ErrorIs(t, res.upload.Wait(t.Context()), errSnapshotDeadline)
+			require.NoError(t, abandonCtxErr, "the upload is abandoned on a context that the window did not end")
+			f.returned(t, template.UploadAbandoned)
+		})
+	})
+
+	t.Run("no attempt after the window", func(t *testing.T) {
+		t.Parallel()
+
+		ff := admissionFlagClient(t, nil)
+		synctest.Test(t, func(t *testing.T) {
+			s := &Server{info: &service.ServiceInfo{}, featureFlags: ff}
+			// The store would take the write: it does not look at its context.
+			var puts atomic.Int32
+			res, f := checkpointUploadPut(t, func(context.Context) error {
+				puts.Add(1)
+
+				return nil
+			})
+			ctx := withSnapshotDeadline(t.Context())
+			time.Sleep(snapshotWriteWindow)
+
+			require.Error(t, s.runCheckpointUpload(ctx, nil, res, in, codes.Internal, nil))
+			require.ErrorIs(t, res.upload.Wait(t.Context()), errSnapshotDeadline)
+			require.Zero(t, puts.Load(), "no write is made once the window has ended")
+			f.returned(t, template.UploadAbandoned)
+		})
 	})
 }
 

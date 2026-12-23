@@ -80,6 +80,23 @@ const (
 	// uploadTotalBudget bounds how long a snapshot upload is retried before it
 	// is given up. Covers a long GCS outage without retrying forever.
 	uploadTotalBudget = 2 * time.Hour
+	// snapshotWriteWindow is how long after the node received the call that
+	// takes a snapshot it may still write the snapshot's files to storage: the
+	// upload on any route, and the metadata rewrite that follows it. The
+	// context of each such write ends with the window, and no upload attempt
+	// or rewrite begins after it. A storage provider that honors its context
+	// then sends no further request and aborts the ones in flight. A request
+	// that the storage service has already received can still complete, and
+	// the local file store, which does not look at its context, finishes an
+	// attempt it has begun, so a caller that needs the files to be final waits
+	// a margin longer and confirms with a list. Callers rely on the value: it
+	// is a contract with them and not a tuning value.
+	snapshotWriteWindow = 2*time.Hour + 22*time.Minute
+	// Fails to compile when the window no longer covers two minutes for the
+	// call itself, the longest wait before an upload (a deferred memory seal,
+	// or the two phases of a resume-fresh checkpoint) and the upload's whole
+	// retry budget: the window would then cut retries short.
+	_ = uint64(snapshotWriteWindow - 2*time.Minute - max(uploadTimeout, checkpointSnapshotTimeout+resumeAfterCheckpointTimeout) - uploadTotalBudget)
 	// redisPeerKeyTTL keeps the peer routing key valid across the whole retry
 	// window so a long retry doesn't drop peer routing mid-upload. A retained
 	// snapshot with a failed upload keeps the key until this TTL expires.
@@ -1798,6 +1815,8 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 
 // pauseWith is Pause with the VM steps given.
 func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseRequest, steps pauseSteps) (resp *orchestrator.SandboxPauseResponse, err error) {
+	ctx = withSnapshotDeadline(ctx)
+
 	releaseWork := s.info.TrackWork()
 	defer releaseWork()
 
@@ -2226,6 +2245,8 @@ func (s *Server) checkpointRoute(ctx context.Context, sbx *sandbox.Sandbox) (str
 }
 
 func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpointRequest) (*orchestrator.SandboxCheckpointResponse, error) {
+	ctx = withSnapshotDeadline(ctx)
+
 	releaseWork := s.info.TrackWork()
 	defer releaseWork()
 
@@ -2491,8 +2512,14 @@ func (s *Server) runCheckpointUpload(ctx context.Context, sbx *sandbox.Sandbox, 
 
 	uploadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), uploadTimeout)
 	defer cancel()
+	// The write ends with the snapshot's write window as well. uploadCtx stays
+	// free of it for the completion or the abandon below.
+	writeCtx, cancelWrite := beforeSnapshotDeadline(uploadCtx)
+	defer cancelWrite()
 
-	err := res.upload.Run(uploadCtx)
+	// A storage client reports a write that the window cut as the context's
+	// plain error: name the window.
+	err := withContextCause(writeCtx, res.runUpload(writeCtx))
 	// A checkpoint whose upload failed is discarded — the API keeps an
 	// in-place sandbox running, and onUploadFailure kills a resume-fresh one —
 	// so its upload is abandoned rather than finished: nothing will read the
@@ -3230,11 +3257,17 @@ func (s *Server) uploadSnapshotAsync(ctx context.Context, sbx *sandbox.Sandbox, 
 		spanCtx, span := tracer.Start(uploadCtx, "upload snapshot")
 		defer span.End()
 
+		// The retries end with the snapshot's write window as well. spanCtx stays
+		// free of it: completeUpload below tells other nodes how the upload
+		// ended and withdraws the peer offer.
+		retryCtx, cancelRetry := beforeSnapshotDeadline(spanCtx)
+		defer cancelRetry()
+
 		err := retry.Do(
-			spanCtx,
+			retryCtx,
 			defaultUploadRetryPolicy(),
 			isRetryableUploadErr,
-			res.upload.Run,
+			res.runUpload,
 			func(attempt int, backoff time.Duration, err error) {
 				sbxlogger.I(sbx).Warn(spanCtx, "snapshot upload attempt failed, retrying",
 					zap.Int("attempt", attempt),

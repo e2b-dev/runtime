@@ -182,6 +182,77 @@ func TestUploadSnapshotAsyncTracksWorkThroughCompletion(t *testing.T) {
 	}
 }
 
+// A background upload ends with the snapshot's write window, which is counted
+// from the receipt of the call and not from the upload's own start. Its end
+// is still announced on a context that has not ended, and an upload that
+// would begin after the window writes nothing.
+func TestUploadSnapshotAsyncEndsAtTheSnapshotDeadline(t *testing.T) {
+	t.Parallel()
+
+	for name, put := range map[string]func(context.Context) error{
+		"retries end with the window": func(context.Context) error { return errors.New("storage unavailable") },
+		"a write in flight ends with the window": func(ctx context.Context) error {
+			<-ctx.Done()
+
+			return ctx.Err()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				s := &Server{info: &service.ServiceInfo{}, uploadFailedCounter: noop.Int64Counter{}}
+				res, f := checkpointUploadPut(t, put)
+				received := time.Now()
+				ctx := withSnapshotDeadline(t.Context())
+				// Longer than the window leaves before an upload, so the window
+				// ends the upload and not the upload's own retry budget.
+				time.Sleep(30 * time.Minute)
+
+				var ended time.Duration
+				var endCtxErr error
+				completeUpload := res.completeUpload
+				res.completeUpload = func(ctx context.Context, err error) {
+					ended, endCtxErr = time.Since(received), ctx.Err()
+					completeUpload(ctx, err)
+				}
+
+				s.uploadSnapshotAsync(ctx, testHarvestSandbox(), res)
+				s.uploadsWG.Wait()
+
+				require.Equal(t, snapshotWriteWindow, ended, "the upload is counted from the receipt of the call")
+				require.NoError(t, endCtxErr, "the upload's end is announced on a context that has not ended")
+				require.ErrorIs(t, res.upload.Wait(t.Context()), errSnapshotDeadline)
+				f.returned(t, template.UploadFailed)
+			})
+		})
+	}
+
+	t.Run("no attempt after the window", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			s := &Server{info: &service.ServiceInfo{}, uploadFailedCounter: noop.Int64Counter{}}
+			// The store would take the write: it does not look at its context.
+			var puts atomic.Int32
+			res, f := checkpointUploadPut(t, func(context.Context) error {
+				puts.Add(1)
+
+				return nil
+			})
+			ctx := withSnapshotDeadline(t.Context())
+			time.Sleep(snapshotWriteWindow)
+
+			s.uploadSnapshotAsync(ctx, testHarvestSandbox(), res)
+			s.uploadsWG.Wait()
+
+			require.ErrorIs(t, res.upload.Wait(t.Context()), errSnapshotDeadline)
+			require.Zero(t, puts.Load(), "no write is made once the window has ended")
+			f.returned(t, template.UploadFailed)
+		})
+	})
+}
+
 func TestHarvestResumePrefetchAsyncTracksWorkThroughSealWait(t *testing.T) {
 	t.Parallel()
 
