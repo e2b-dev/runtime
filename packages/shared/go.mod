@@ -50,7 +50,7 @@ require (
 	github.com/ngrok/firewall_toolkit v0.0.18
 	github.com/oapi-codegen/runtime v1.9.1
 	github.com/orcaman/concurrent-map/v2 v2.0.1
-	github.com/pierrec/lz4/v4 v4.1.34
+	github.com/pierrec/lz4/v4 v4.1.35
 	github.com/pkg/xattr v0.4.12
 	github.com/pressly/goose/v3 v3.30.2
 	github.com/redis/go-redis/extra/redisotel/v9 v9.24.0
