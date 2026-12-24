@@ -39,7 +39,7 @@ services:
       retries: 12  # try for 2 minutes
 
   memcached:
-    image: memcached:1.6.45
+    image: memcached:1.6.46
     container_name: memcached
     ports:
       - "11211:11211"
@@ -48,7 +48,7 @@ services:
       - MEMCACHED_THREADS=4 # Number of threads to use
 
   mimir:
-    image: grafana/mimir:3.2.6
+    image: grafana/mimir:3.2.7
     command: -config.file=/etc/mimir/mimir.yaml
     volumes:
       - ./mimir.yaml:/etc/mimir/mimir.yaml:z
@@ -96,7 +96,7 @@ services:
       - "1080:1080"
 
   tempo:
-    image: grafana/tempo:3.1.1
+    image: grafana/tempo:3.1.2
     command: [ "-config.file=/etc/tempo.yaml" ]
     volumes:
       - ./tempo.yaml:/etc/tempo.yaml:z
