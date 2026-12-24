@@ -2088,6 +2088,104 @@ func (x *SandboxListResponse) GetSandboxes() []*RunningSandbox {
 	return nil
 }
 
+// Has no fields, and gets none: a node that predates a field would ignore it
+// and answer as before. A new question is a new call.
+type ListSnapshotWritesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSnapshotWritesRequest) Reset() {
+	*x = ListSnapshotWritesRequest{}
+	mi := &file_orchestrator_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSnapshotWritesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSnapshotWritesRequest) ProtoMessage() {}
+
+func (x *ListSnapshotWritesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_orchestrator_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSnapshotWritesRequest.ProtoReflect.Descriptor instead.
+func (*ListSnapshotWritesRequest) Descriptor() ([]byte, []int) {
+	return file_orchestrator_proto_rawDescGZIP(), []int{25}
+}
+
+type ListSnapshotWritesResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The process that answers: the ID it made at its start, which ServiceInfo
+	// reports as service_id. A process knows only the snapshots it took itself,
+	// so an answer under another ID than the caller expected says nothing about
+	// the snapshots an earlier process took.
+	ServiceId string `protobuf:"bytes,1,opt,name=service_id,json=serviceId,proto3" json:"service_id,omitempty"`
+	// Build IDs of the snapshots this process may still write to storage, each
+	// once, in no order. Each is a UUID in the canonical form its files are
+	// stored under (lowercase, with hyphens). Never shortened: the call fails
+	// when the whole list cannot be sent.
+	BuildIds      []string `protobuf:"bytes,2,rep,name=build_ids,json=buildIds,proto3" json:"build_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSnapshotWritesResponse) Reset() {
+	*x = ListSnapshotWritesResponse{}
+	mi := &file_orchestrator_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSnapshotWritesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSnapshotWritesResponse) ProtoMessage() {}
+
+func (x *ListSnapshotWritesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_orchestrator_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSnapshotWritesResponse.ProtoReflect.Descriptor instead.
+func (*ListSnapshotWritesResponse) Descriptor() ([]byte, []int) {
+	return file_orchestrator_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *ListSnapshotWritesResponse) GetServiceId() string {
+	if x != nil {
+		return x.ServiceId
+	}
+	return ""
+}
+
+func (x *ListSnapshotWritesResponse) GetBuildIds() []string {
+	if x != nil {
+		return x.BuildIds
+	}
+	return nil
+}
+
 var File_orchestrator_proto protoreflect.FileDescriptor
 
 const file_orchestrator_proto_rawDesc = "" +
@@ -2310,7 +2408,12 @@ const file_orchestrator_proto_rawDesc = "" +
 	"\n" +
 	"_memory_mbJ\x04\b\x04\x10\x05R\bend_time\"D\n" +
 	"\x13SandboxListResponse\x12-\n" +
-	"\tsandboxes\x18\x01 \x03(\v2\x0f.RunningSandboxR\tsandboxes*\xdd\x01\n" +
+	"\tsandboxes\x18\x01 \x03(\v2\x0f.RunningSandboxR\tsandboxes\"\x1b\n" +
+	"\x19ListSnapshotWritesRequest\"X\n" +
+	"\x1aListSnapshotWritesResponse\x12\x1d\n" +
+	"\n" +
+	"service_id\x18\x01 \x01(\tR\tserviceId\x12\x1b\n" +
+	"\tbuild_ids\x18\x02 \x03(\tR\bbuildIds*\xdd\x01\n" +
 	"\n" +
 	"GuestEvent\x12\x1b\n" +
 	"\x17GUEST_EVENT_UNSPECIFIED\x10\x00\x12\x19\n" +
@@ -2319,7 +2422,7 @@ const file_orchestrator_proto_rawDesc = "" +
 	"\x1cGUEST_EVENT_CRASH_NO_RESTART\x10\x03\x12\x17\n" +
 	"\x13GUEST_EVENT_FAILURE\x10\x04\x12\x17\n" +
 	"\x13GUEST_EVENT_UNKNOWN\x10\x05\x12\"\n" +
-	"\x1eGUEST_EVENT_CRASH_WITH_RESTART\x10\x062\xec\x02\n" +
+	"\x1eGUEST_EVENT_CRASH_WITH_RESTART\x10\x062\xbb\x03\n" +
 	"\x0eSandboxService\x127\n" +
 	"\x06Create\x12\x15.SandboxCreateRequest\x1a\x16.SandboxCreateResponse\x127\n" +
 	"\x06Update\x12\x15.SandboxUpdateRequest\x1a\x16.google.protobuf.Empty\x124\n" +
@@ -2327,7 +2430,8 @@ const file_orchestrator_proto_rawDesc = "" +
 	"\x06Delete\x12\x15.SandboxDeleteRequest\x1a\x16.google.protobuf.Empty\x124\n" +
 	"\x05Pause\x12\x14.SandboxPauseRequest\x1a\x15.SandboxPauseResponse\x12C\n" +
 	"\n" +
-	"Checkpoint\x12\x19.SandboxCheckpointRequest\x1a\x1a.SandboxCheckpointResponseB@Z>github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestratorb\x06proto3"
+	"Checkpoint\x12\x19.SandboxCheckpointRequest\x1a\x1a.SandboxCheckpointResponse\x12M\n" +
+	"\x12ListSnapshotWrites\x12\x1a.ListSnapshotWritesRequest\x1a\x1b.ListSnapshotWritesResponseB@Z>github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestratorb\x06proto3"
 
 var (
 	file_orchestrator_proto_rawDescOnce sync.Once
@@ -2342,7 +2446,7 @@ func file_orchestrator_proto_rawDescGZIP() []byte {
 }
 
 var file_orchestrator_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_orchestrator_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
+var file_orchestrator_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
 var file_orchestrator_proto_goTypes = []any{
 	(GuestEvent)(0),                      // 0: GuestEvent
 	(*SandboxConfig)(nil),                // 1: SandboxConfig
@@ -2370,62 +2474,66 @@ var file_orchestrator_proto_goTypes = []any{
 	(*SandboxCheckpointNetwork)(nil),     // 23: SandboxCheckpointNetwork
 	(*RunningSandbox)(nil),               // 24: RunningSandbox
 	(*SandboxListResponse)(nil),          // 25: SandboxListResponse
-	nil,                                  // 26: SandboxConfig.EnvVarsEntry
-	nil,                                  // 27: SandboxConfig.MetadataEntry
-	nil,                                  // 28: SandboxIam.TokensEntry
-	nil,                                  // 29: SandboxNetworkTransform.HeadersEntry
-	nil,                                  // 30: SandboxNetworkEgressConfig.RulesEntry
-	nil,                                  // 31: SandboxCheckpointRequest.MetadataEntry
-	(*timestamppb.Timestamp)(nil),        // 32: google.protobuf.Timestamp
-	(*emptypb.Empty)(nil),                // 33: google.protobuf.Empty
+	(*ListSnapshotWritesRequest)(nil),    // 26: ListSnapshotWritesRequest
+	(*ListSnapshotWritesResponse)(nil),   // 27: ListSnapshotWritesResponse
+	nil,                                  // 28: SandboxConfig.EnvVarsEntry
+	nil,                                  // 29: SandboxConfig.MetadataEntry
+	nil,                                  // 30: SandboxIam.TokensEntry
+	nil,                                  // 31: SandboxNetworkTransform.HeadersEntry
+	nil,                                  // 32: SandboxNetworkEgressConfig.RulesEntry
+	nil,                                  // 33: SandboxCheckpointRequest.MetadataEntry
+	(*timestamppb.Timestamp)(nil),        // 34: google.protobuf.Timestamp
+	(*emptypb.Empty)(nil),                // 35: google.protobuf.Empty
 }
 var file_orchestrator_proto_depIdxs = []int32{
-	26, // 0: SandboxConfig.env_vars:type_name -> SandboxConfig.EnvVarsEntry
-	27, // 1: SandboxConfig.metadata:type_name -> SandboxConfig.MetadataEntry
+	28, // 0: SandboxConfig.env_vars:type_name -> SandboxConfig.EnvVarsEntry
+	29, // 1: SandboxConfig.metadata:type_name -> SandboxConfig.MetadataEntry
 	6,  // 2: SandboxConfig.network:type_name -> SandboxNetworkConfig
 	5,  // 3: SandboxConfig.volumeMounts:type_name -> SandboxVolumeMount
 	4,  // 4: SandboxConfig.auto_resume:type_name -> SandboxAutoResumeConfig
 	2,  // 5: SandboxConfig.iam:type_name -> SandboxIam
-	28, // 6: SandboxIam.tokens:type_name -> SandboxIam.TokensEntry
+	30, // 6: SandboxIam.tokens:type_name -> SandboxIam.TokensEntry
 	10, // 7: SandboxNetworkConfig.egress:type_name -> SandboxNetworkEgressConfig
 	12, // 8: SandboxNetworkConfig.ingress:type_name -> SandboxNetworkIngressConfig
-	29, // 9: SandboxNetworkTransform.headers:type_name -> SandboxNetworkTransform.HeadersEntry
+	31, // 9: SandboxNetworkTransform.headers:type_name -> SandboxNetworkTransform.HeadersEntry
 	7,  // 10: SandboxNetworkRule.transform:type_name -> SandboxNetworkTransform
 	8,  // 11: SandboxNetworkDomainRules.rules:type_name -> SandboxNetworkRule
-	30, // 12: SandboxNetworkEgressConfig.rules:type_name -> SandboxNetworkEgressConfig.RulesEntry
+	32, // 12: SandboxNetworkEgressConfig.rules:type_name -> SandboxNetworkEgressConfig.RulesEntry
 	11, // 13: SandboxNetworkEgressConfig.egress_proxy_tls:type_name -> SandboxNetworkEgressProxyTLS
 	1,  // 14: SandboxCreateRequest.sandbox:type_name -> SandboxConfig
-	32, // 15: SandboxCreateRequest.start_time:type_name -> google.protobuf.Timestamp
-	32, // 16: SandboxCreateRequest.end_time:type_name -> google.protobuf.Timestamp
+	34, // 15: SandboxCreateRequest.start_time:type_name -> google.protobuf.Timestamp
+	34, // 16: SandboxCreateRequest.end_time:type_name -> google.protobuf.Timestamp
 	19, // 17: SandboxCreateResponse.scheduling_metadata:type_name -> SchedulingMetadata
 	15, // 18: SandboxCreateResponse.network_placement:type_name -> SandboxNetworkPlacement
-	32, // 19: SandboxUpdateRequest.end_time:type_name -> google.protobuf.Timestamp
+	34, // 19: SandboxUpdateRequest.end_time:type_name -> google.protobuf.Timestamp
 	10, // 20: SandboxUpdateRequest.egress:type_name -> SandboxNetworkEgressConfig
 	19, // 21: SandboxPauseResponse.scheduling_metadata:type_name -> SchedulingMetadata
-	31, // 22: SandboxCheckpointRequest.metadata:type_name -> SandboxCheckpointRequest.MetadataEntry
+	33, // 22: SandboxCheckpointRequest.metadata:type_name -> SandboxCheckpointRequest.MetadataEntry
 	19, // 23: SandboxCheckpointResponse.scheduling_metadata:type_name -> SchedulingMetadata
 	23, // 24: SandboxCheckpointResponse.network:type_name -> SandboxCheckpointNetwork
 	15, // 25: SandboxCheckpointNetwork.placement:type_name -> SandboxNetworkPlacement
 	1,  // 26: RunningSandbox.config:type_name -> SandboxConfig
-	32, // 27: RunningSandbox.start_time:type_name -> google.protobuf.Timestamp
+	34, // 27: RunningSandbox.start_time:type_name -> google.protobuf.Timestamp
 	0,  // 28: RunningSandbox.guest_event:type_name -> GuestEvent
 	24, // 29: SandboxListResponse.sandboxes:type_name -> RunningSandbox
 	3,  // 30: SandboxIam.TokensEntry.value:type_name -> SandboxIamToken
 	9,  // 31: SandboxNetworkEgressConfig.RulesEntry.value:type_name -> SandboxNetworkDomainRules
 	13, // 32: SandboxService.Create:input_type -> SandboxCreateRequest
 	16, // 33: SandboxService.Update:input_type -> SandboxUpdateRequest
-	33, // 34: SandboxService.List:input_type -> google.protobuf.Empty
+	35, // 34: SandboxService.List:input_type -> google.protobuf.Empty
 	17, // 35: SandboxService.Delete:input_type -> SandboxDeleteRequest
 	18, // 36: SandboxService.Pause:input_type -> SandboxPauseRequest
 	21, // 37: SandboxService.Checkpoint:input_type -> SandboxCheckpointRequest
-	14, // 38: SandboxService.Create:output_type -> SandboxCreateResponse
-	33, // 39: SandboxService.Update:output_type -> google.protobuf.Empty
-	25, // 40: SandboxService.List:output_type -> SandboxListResponse
-	33, // 41: SandboxService.Delete:output_type -> google.protobuf.Empty
-	20, // 42: SandboxService.Pause:output_type -> SandboxPauseResponse
-	22, // 43: SandboxService.Checkpoint:output_type -> SandboxCheckpointResponse
-	38, // [38:44] is the sub-list for method output_type
-	32, // [32:38] is the sub-list for method input_type
+	26, // 38: SandboxService.ListSnapshotWrites:input_type -> ListSnapshotWritesRequest
+	14, // 39: SandboxService.Create:output_type -> SandboxCreateResponse
+	35, // 40: SandboxService.Update:output_type -> google.protobuf.Empty
+	25, // 41: SandboxService.List:output_type -> SandboxListResponse
+	35, // 42: SandboxService.Delete:output_type -> google.protobuf.Empty
+	20, // 43: SandboxService.Pause:output_type -> SandboxPauseResponse
+	22, // 44: SandboxService.Checkpoint:output_type -> SandboxCheckpointResponse
+	27, // 45: SandboxService.ListSnapshotWrites:output_type -> ListSnapshotWritesResponse
+	39, // [39:46] is the sub-list for method output_type
+	32, // [32:39] is the sub-list for method input_type
 	32, // [32:32] is the sub-list for extension type_name
 	32, // [32:32] is the sub-list for extension extendee
 	0,  // [0:32] is the sub-list for field type_name
@@ -2454,7 +2562,7 @@ func file_orchestrator_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_orchestrator_proto_rawDesc), len(file_orchestrator_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   31,
+			NumMessages:   33,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -16,10 +16,11 @@ type snapshotDeadlineKey struct{}
 
 // withSnapshotDeadline starts the write window of the snapshot that the call
 // behind ctx takes. Every entry point that takes a snapshot calls it first,
-// before any wait, so the window is counted from the receipt of the call (for
-// a migration's capture, from the start of the capture); the writes of a
-// snapshot taken without it have no window. The deadline travels
-// as a value: context.WithoutCancel keeps it, and it ends no step by itself.
+// through beginSnapshot, before any wait, so the window is counted from the
+// receipt of the call (for a migration's capture, from the start of the
+// capture); the writes of a snapshot taken without it have no window. The
+// deadline travels as a value: context.WithoutCancel keeps it, and it ends no
+// step by itself.
 // The steps that write the snapshot's files to storage apply it with
 // beforeSnapshotDeadline. A context made under the call carries the deadline
 // for as long as it lives, so a later snapshot must not be started from such

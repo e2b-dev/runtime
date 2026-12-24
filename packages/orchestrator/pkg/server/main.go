@@ -130,6 +130,9 @@ type Server struct {
 	// the live count, used to log drain progress during shutdown.
 	uploadsWG       sync.WaitGroup
 	uploadsInFlight atomic.Int64
+	// snapshotWrites lists the snapshots this process may still write to
+	// storage (ListSnapshotWrites).
+	snapshotWrites snapshotWrites
 
 	// detachedCheckpoints are the resume-fresh checkpoints past their
 	// reservation, by sandbox ID; Delete and Checkpoint consult them while

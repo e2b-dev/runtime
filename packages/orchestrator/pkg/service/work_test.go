@@ -114,7 +114,7 @@ func TestServiceInfoReportsOutstandingWork(t *testing.T) {
 			if name != "builder" {
 				wantCapabilities = append(wantCapabilities, "egress-proxy-endpoint-admission")
 			}
-			wantCapabilities = append(wantCapabilities, "edition")
+			wantCapabilities = append(wantCapabilities, "list-snapshot-writes", "edition")
 			require.Equal(t, wantCapabilities, response.GetCapabilities())
 		})
 	}

@@ -272,8 +272,16 @@ func (s *Server) harvestResumePrefetchAsync(
 	harvester := s.newPrefetchHarvester()
 
 	releaseWork := s.info.TrackWork()
+	// A harvest that persists can rewrite the snapshot's metadata after the
+	// upload has ended, so it keeps the snapshot listed until it ends itself.
+	// One that only measures writes nothing.
+	releaseSnapshotWrites := func() {}
+	if consume {
+		releaseSnapshotWrites = s.snapshotWrites.hold(buildID)
+	}
 	go func() {
 		defer releaseWork()
+		defer releaseSnapshotWrites()
 
 		// Detach from the request (Pause has returned) but keep the LD context
 		// values; bound the whole harvest so a stuck resume can't pin the slot.

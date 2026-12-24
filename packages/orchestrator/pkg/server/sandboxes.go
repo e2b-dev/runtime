@@ -1815,7 +1815,8 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 
 // pauseWith is Pause with the VM steps given.
 func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseRequest, steps pauseSteps) (resp *orchestrator.SandboxPauseResponse, err error) {
-	ctx = withSnapshotDeadline(ctx)
+	ctx, endSnapshot := s.beginSnapshot(ctx, in.GetBuildId())
+	defer endSnapshot()
 
 	releaseWork := s.info.TrackWork()
 	defer releaseWork()
@@ -2245,7 +2246,8 @@ func (s *Server) checkpointRoute(ctx context.Context, sbx *sandbox.Sandbox) (str
 }
 
 func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpointRequest) (*orchestrator.SandboxCheckpointResponse, error) {
-	ctx = withSnapshotDeadline(ctx)
+	ctx, endSnapshot := s.beginSnapshot(ctx, in.GetBuildId())
+	defer endSnapshot()
 
 	releaseWork := s.info.TrackWork()
 	defer releaseWork()
@@ -3249,9 +3251,13 @@ func (s *Server) uploadSnapshotAsync(ctx context.Context, sbx *sandbox.Sandbox, 
 	uploadCtx := context.WithoutCancel(ctx)
 
 	releaseWork := s.info.TrackWork()
+	// Held before the call that took the snapshot returns and gives up its own
+	// hold, so the snapshot stays listed for as long as this upload can write.
+	releaseSnapshotWrites := s.snapshotWrites.hold(res.meta.Template.BuildID)
 	s.uploadsInFlight.Add(1)
 	s.uploadsWG.Go(func() {
 		defer releaseWork()
+		defer releaseSnapshotWrites()
 		defer s.uploadsInFlight.Add(-1)
 
 		spanCtx, span := tracer.Start(uploadCtx, "upload snapshot")

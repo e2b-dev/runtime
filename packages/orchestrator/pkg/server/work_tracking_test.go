@@ -25,6 +25,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
@@ -63,6 +64,9 @@ func TestCreateTracksWorkUntilCanceled(t *testing.T) {
 		require.Zero(t, s.sandboxFactory.Sandboxes.Count())
 	})
 }
+
+// harvestBuildID is the snapshot the harvest tests below harvest.
+const harvestBuildID = "550e8400-e29b-41d4-a716-446655440000"
 
 func TestUploadSnapshotAsyncTracksWorkThroughCompletion(t *testing.T) {
 	t.Parallel()
@@ -125,6 +129,7 @@ func TestUploadSnapshotAsyncTracksWorkThroughCompletion(t *testing.T) {
 				finishComplete := make(chan struct{})
 				completeCalls := 0
 				res := &snapshotResult{
+					meta:   metadata.Template{Template: metadata.TemplateMetadata{BuildID: buildID.String()}},
 					upload: upload,
 					completeUpload: func(ctx context.Context, err error) {
 						completeCalls++
@@ -137,11 +142,13 @@ func TestUploadSnapshotAsyncTracksWorkThroughCompletion(t *testing.T) {
 				releaseParent := s.info.TrackWork()
 				s.uploadSnapshotAsync(ctx, testHarvestSandbox(), res)
 				require.Equal(t, int64(2), s.info.OutstandingWork(), "child must overlap parent before launch returns")
+				require.Equal(t, []string{buildID.String()}, s.snapshotWrites.list(), "the upload must hold the snapshot before its call returns")
 				releaseParent()
 				attemptCtx := <-attemptStarted
 				synctest.Wait()
 				require.Equal(t, int64(1), s.info.OutstandingWork())
 				require.Equal(t, int64(1), s.uploadsInFlight.Load())
+				require.Equal(t, []string{buildID.String()}, s.snapshotWrites.list(), "the snapshot stays listed while the upload writes")
 
 				cancel()
 				require.NoError(t, attemptCtx.Err(), "request cancellation must not cancel detached upload")
@@ -149,6 +156,7 @@ func TestUploadSnapshotAsyncTracksWorkThroughCompletion(t *testing.T) {
 				if tc.retry {
 					synctest.Wait()
 					require.Equal(t, int64(1), s.info.OutstandingWork(), "retry backoff still owns work")
+					require.Equal(t, []string{buildID.String()}, s.snapshotWrites.list(), "the snapshot stays listed between attempts")
 					<-attemptStarted
 					require.Equal(t, int64(2), attempts.Load())
 					finishAttempt <- struct{}{}
@@ -177,6 +185,7 @@ func TestUploadSnapshotAsyncTracksWorkThroughCompletion(t *testing.T) {
 				require.Equal(t, 1, completeCalls)
 				require.Zero(t, s.info.OutstandingWork())
 				require.Zero(t, s.uploadsInFlight.Load())
+				require.Empty(t, s.snapshotWrites.list(), "the snapshot leaves the list once its upload has ended")
 			})
 		})
 	}
@@ -260,10 +269,13 @@ func TestHarvestResumePrefetchAsyncTracksWorkThroughSealWait(t *testing.T) {
 		name    string
 		consume bool
 		timeout bool
+		// sealed settles the seal, so the harvest goes on to wait for a start slot.
+		sealed bool
 	}{
 		{name: "harvest only"},
 		{name: "consume", consume: true},
 		{name: "deadline", consume: true, timeout: true},
+		{name: "deadline after the seal", consume: true, timeout: true, sealed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -277,19 +289,32 @@ func TestHarvestResumePrefetchAsyncTracksWorkThroughSealWait(t *testing.T) {
 			t.Cleanup(func() { _ = ff.Close(context.WithoutCancel(t.Context())) })
 
 			synctest.Test(t, func(t *testing.T) {
-				s := &Server{info: &service.ServiceInfo{}, featureFlags: ff}
+				s := &Server{info: &service.ServiceInfo{}, featureFlags: ff, startGateWaitDuration: noop.Int64Histogram{}}
+				// The one start slot is taken, so a harvest whose seal settled waits for it.
+				s.startingSandboxes = utils.Must(utils.NewAdjustableSemaphore(1))
+				require.True(t, s.startingSandboxes.TryAcquire(1))
 				seal := utils.NewSetOnce[build.Diff]()
 				res := &snapshotResult{rootfsDiff: build.NewDeferredDiff("rootfs", 4096, seal)}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 
 				releaseParent := s.info.TrackWork()
-				s.harvestResumePrefetchAsync(ctx, testHarvestSandbox(), res, "build-1", nil, harvestSourcePause)
+				s.harvestResumePrefetchAsync(ctx, testHarvestSandbox(), res, harvestBuildID, nil, harvestSourcePause)
 				require.Equal(t, int64(2), s.info.OutstandingWork())
+				if tc.consume {
+					require.Equal(t, []string{harvestBuildID}, s.snapshotWrites.list(), "the harvest must hold the snapshot before its call returns")
+				} else {
+					require.Empty(t, s.snapshotWrites.list(), "a harvest that only measures rewrites nothing, so it holds no snapshot")
+				}
 				releaseParent()
 				cancel()
 				synctest.Wait()
 				require.Equal(t, int64(1), s.info.OutstandingWork(), "request cancellation must not release harvest work")
+				if tc.sealed {
+					require.NoError(t, seal.SetValue(&build.NoDiff{}))
+					synctest.Wait()
+					require.Equal(t, []string{harvestBuildID}, s.snapshotWrites.list(), "the snapshot stays listed past the seal, for as long as the harvest runs")
+				}
 				if tc.timeout {
 					<-time.After(time.Second)
 				} else {
@@ -297,6 +322,7 @@ func TestHarvestResumePrefetchAsyncTracksWorkThroughSealWait(t *testing.T) {
 				}
 				synctest.Wait()
 				require.Zero(t, s.info.OutstandingWork())
+				require.Empty(t, s.snapshotWrites.list(), "the snapshot leaves the list once the harvest has ended")
 			})
 		})
 	}
@@ -306,6 +332,7 @@ func TestHarvestResumePrefetchAsyncDisabledTracksNoWork(t *testing.T) {
 	t.Parallel()
 
 	s := &Server{info: &service.ServiceInfo{}, featureFlags: admissionFlagClient(t, nil)}
-	s.harvestResumePrefetchAsync(t.Context(), nil, nil, "build-1", nil, harvestSourcePause)
+	s.harvestResumePrefetchAsync(t.Context(), nil, nil, harvestBuildID, nil, harvestSourcePause)
 	require.Zero(t, s.info.OutstandingWork())
+	require.Empty(t, s.snapshotWrites.list(), "a harvest that does not run holds no snapshot")
 }

@@ -397,6 +397,23 @@ message SandboxListResponse {
   repeated RunningSandbox sandboxes = 1;
 }
 
+// Has no fields, and gets none: a node that predates a field would ignore it
+// and answer as before. A new question is a new call.
+message ListSnapshotWritesRequest {}
+
+message ListSnapshotWritesResponse {
+  // The process that answers: the ID it made at its start, which ServiceInfo
+  // reports as service_id. A process knows only the snapshots it took itself,
+  // so an answer under another ID than the caller expected says nothing about
+  // the snapshots an earlier process took.
+  string service_id = 1;
+  // Build IDs of the snapshots this process may still write to storage, each
+  // once, in no order. Each is a UUID in the canonical form its files are
+  // stored under (lowercase, with hyphens). Never shortened: the call fails
+  // when the whole list cannot be sent.
+  repeated string build_ids = 2;
+}
+
 service SandboxService {
   rpc Create(SandboxCreateRequest) returns (SandboxCreateResponse);
   rpc Update(SandboxUpdateRequest) returns (google.protobuf.Empty);
@@ -404,4 +421,21 @@ service SandboxService {
   rpc Delete(SandboxDeleteRequest) returns (google.protobuf.Empty);
   rpc Pause(SandboxPauseRequest) returns (SandboxPauseResponse);
   rpc Checkpoint(SandboxCheckpointRequest) returns (SandboxCheckpointResponse);
+  // Lists the sandbox snapshots this process may still write to storage. A
+  // snapshot is listed from the first statements of the call that takes it,
+  // before that call waits for or writes anything (for a migration's capture,
+  // from the capture's start, which can be later than the receipt of the
+  // migration's own call), until that call has returned and every writer of
+  // the snapshot's files has ended: the upload with its retries, and the
+  // metadata rewrite that can follow it. A snapshot that is not listed has no
+  // writer in this process at that moment: the call that takes it has not
+  // begun, or every writer of it has ended.
+  // A request that storage has already received can still complete. A
+  // template build's uploads are not listed. Answered from memory in every
+  // node status, for as long as the process serves calls. A process that
+  // stops closes its server before its last uploads end, so no answer means
+  // that it may still be writing, until another service_id answers for the
+  // node or the node is gone. A node that has the call reports the capability
+  // "list-snapshot-writes", and one that predates it answers UNIMPLEMENTED.
+  rpc ListSnapshotWrites(ListSnapshotWritesRequest) returns (ListSnapshotWritesResponse);
 }

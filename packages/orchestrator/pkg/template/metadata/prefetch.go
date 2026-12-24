@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/google/uuid"
+
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
@@ -49,7 +51,13 @@ func UploadMetadata(ctx context.Context, persistence storage.StorageProvider, t 
 	ctx, span := tracer.Start(ctx, "upload-metadata")
 	defer span.End()
 
-	metadataPath := storage.Paths{BuildID: t.Template.BuildID}.Metadata()
+	// A build's files are stored under the canonical form of its ID, which is
+	// how its own upload wrote them, whatever spelling the metadata carries.
+	buildID := t.Template.BuildID
+	if id, err := uuid.Parse(buildID); err == nil {
+		buildID = id.String()
+	}
+	metadataPath := storage.Paths{BuildID: buildID}.Metadata()
 
 	object, err := persistence.OpenBlob(ctx, metadataPath)
 	if err != nil {

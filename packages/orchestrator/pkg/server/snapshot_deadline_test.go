@@ -28,18 +28,22 @@ import (
 // Every call that takes a snapshot counts the snapshot's write window from
 // its receipt, also when a pause or a checkpoint first waits for a reboot.
 // The deadline is read where the call folds a node-local parent, the first
-// step of each that a test can watch.
+// step of each that a test can watch. From its receipt the snapshot is also
+// listed as one the process may still write, until the refused call returns.
 func TestSnapshotCallsCountTheWriteWindowFromTheirReceipt(t *testing.T) {
 	t.Parallel()
 
-	const id = "sbx-write-window"
+	const (
+		id      = "sbx-write-window"
+		buildID = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+	)
 	pause := func(ctx context.Context, s *Server, _ *sandbox.Sandbox) error {
-		_, err := s.Pause(ctx, &orchestrator.SandboxPauseRequest{SandboxId: id})
+		_, err := s.Pause(ctx, &orchestrator.SandboxPauseRequest{SandboxId: id, BuildId: buildID})
 
 		return err
 	}
 	checkpoint := func(ctx context.Context, s *Server, _ *sandbox.Sandbox) error {
-		_, err := s.Checkpoint(ctx, &orchestrator.SandboxCheckpointRequest{SandboxId: id})
+		_, err := s.Checkpoint(ctx, &orchestrator.SandboxCheckpointRequest{SandboxId: id, BuildId: buildID})
 
 		return err
 	}
@@ -56,7 +60,7 @@ func TestSnapshotCallsCountTheWriteWindowFromTheirReceipt(t *testing.T) {
 		"checkpoint":                {slot: 75, call: checkpoint},
 		"checkpoint after a reboot": {slot: 79, reboot: time.Minute, call: checkpoint},
 		"retained capture": {slot: 76, migrate: true, call: func(ctx context.Context, s *Server, sbx *sandbox.Sandbox) error {
-			_, err := s.CaptureRetained(ctx, sbx, uuid.NewString())
+			_, err := s.CaptureRetained(ctx, sbx, buildID)
 
 			return err
 		}},
@@ -70,9 +74,13 @@ func TestSnapshotCallsCountTheWriteWindowFromTheirReceipt(t *testing.T) {
 				// The fold reads the parent's template and fails there, so the
 				// call is refused before it takes anything.
 				var deadline time.Time
+				var listedAtFold, listedWhileWaiting []string
 				parent := templatemocks.NewMockTemplate(t)
 				parent.EXPECT().Rootfs(mock.Anything).
-					Run(func(ctx context.Context) { deadline, _ = ctx.Value(snapshotDeadlineKey{}).(time.Time) }).
+					Run(func(ctx context.Context) {
+						deadline, _ = ctx.Value(snapshotDeadlineKey{}).(time.Time)
+						listedAtFold = s.snapshotWrites.list()
+					}).
 					Return(nil, errors.New("read chunk: service unavailable"))
 				sbx.Template = parent
 				sbx.SetNodeLocalParent(uuid.New())()
@@ -84,6 +92,7 @@ func TestSnapshotCallsCountTheWriteWindowFromTheirReceipt(t *testing.T) {
 					require.NoError(t, err)
 					go func() {
 						time.Sleep(tc.reboot)
+						listedWhileWaiting = s.snapshotWrites.list()
 						_, _ = end(sbx)
 					}()
 				} else {
@@ -97,6 +106,11 @@ func TestSnapshotCallsCountTheWriteWindowFromTheirReceipt(t *testing.T) {
 				received := time.Now()
 				require.Error(t, tc.call(t.Context(), s, sbx))
 				require.Equal(t, snapshotWriteWindow, deadline.Sub(received), "the window is counted from the receipt of the call")
+				if tc.reboot > 0 {
+					require.Equal(t, []string{buildID}, listedWhileWaiting, "the snapshot is listed while its call waits for a reboot")
+				}
+				require.Equal(t, []string{buildID}, listedAtFold, "the snapshot is listed before the call takes anything")
+				require.Empty(t, s.snapshotWrites.list(), "a call refused before any write leaves the list when it returns")
 			})
 		})
 	}
