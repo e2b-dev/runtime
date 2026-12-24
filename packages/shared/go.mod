@@ -23,7 +23,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1
 	github.com/bsm/redislock v0.10.0
 	github.com/dchest/uniuri v1.2.0
-	github.com/exaring/otelpgx v0.13.0
+	github.com/exaring/otelpgx v0.14.0
 	github.com/getkin/kin-openapi v0.153.0
 	github.com/gin-gonic/gin v1.12.0
 	github.com/go-jose/go-jose/v4 v4.1.9
