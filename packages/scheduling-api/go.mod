@@ -5,7 +5,7 @@ go 1.27.4
 replace github.com/e2b-dev/infra/packages/shared v0.0.0 => ../shared
 
 require (
-	buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.12-20260825204119-511051f7f437.2
+	buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.12-20261204210525-474a40234d2e.2
 	buf.build/go/protovalidate v1.4.1
 	github.com/caarlos0/env/v11 v11.4.2
 	github.com/e2b-dev/infra/packages/shared v0.0.0
