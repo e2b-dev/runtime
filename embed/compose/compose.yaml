@@ -113,7 +113,7 @@ services:
 
   vector:
     logging: *logging
-    image: timberio/vector:0.62.0-alpine
+    image: timberio/vector:0.64.0-alpine
     restart: unless-stopped
     depends_on:
       clickhouse:
