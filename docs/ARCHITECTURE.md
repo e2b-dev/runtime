@@ -813,8 +813,10 @@ Key mechanisms (all under `pkg/sandbox/`):
   scratch directories.
 - **Networking** (`network/`): each sandbox gets a slot — a network namespace with a veth pair
   and a tap device, unique host-side IP (from a /16), NAT, and per-slot nftables egress firewall
-  (with SNI/Host-inspecting TCP firewall for domain allow/deny lists). Slots are pooled and
-  reused; slot indexes are allocated locally against the node's netns state (leftover
+  (with SNI/Host-inspecting TCP firewall for domain allow/deny lists). The TCP firewall bounds
+  concurrent HTTP Host and TLS SNI classifications per sandbox and gives each classification a
+  read deadline before applying the existing connection limit to the routed connection.
+  Slots are pooled and reused; slot indexes are allocated locally against the node's netns state (leftover
   namespaces from a previous run are torn down by startup reclaim).
   The node prepares 32 new slots and keeps up to 100 returned slots by default.
   `NETWORK_REUSED_SLOTS_POOL_SIZE` sets the reuse fallback. The fill loop checks
