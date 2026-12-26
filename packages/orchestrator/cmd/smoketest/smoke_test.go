@@ -213,11 +213,17 @@ func (ti *testInfra) close(ctx context.Context) {
 func newTestInfra(t *testing.T, ctx context.Context) *testInfra {
 	t.Helper()
 
+	flags, _ := featureflags.NewClientWithLogLevel("", "", "", ldlog.Error)
+
+	return newTestInfraWithFlags(t, ctx, flags)
+}
+
+func newTestInfraWithFlags(t *testing.T, ctx context.Context, flags *featureflags.Client) *testInfra {
+	t.Helper()
+
 	l := logger.NewNopLogger()
 	sbxlogger.SetSandboxLoggerInternal(l)
 	sbxlogger.SetSandboxLoggerExternal(l)
-
-	flags, _ := featureflags.NewClientWithLogLevel("", "", "", ldlog.Error)
 
 	builderConfig, err := cfg.ParseBuilder()
 	require.NoError(t, err)

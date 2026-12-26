@@ -44,8 +44,8 @@ func (f *fakeInPlaceRootfs) SwapForBackgroundSeal(context.Context) (*block.Cache
 	return f.overlay.SwapCache(fresh)
 }
 
-func (f *fakeInPlaceRootfs) FoldSealed(context.Context) (*block.Cache, error) {
-	return f.overlay.FoldSealing()
+func (f *fakeInPlaceRootfs) FoldSealed(ctx context.Context) (*block.Cache, error) {
+	return f.overlay.FoldSealing(ctx)
 }
 
 func (f *fakeInPlaceRootfs) ExportDiffInPlace(ctx context.Context, out *os.File) (*header.DiffMetadata, error) {
@@ -255,7 +255,7 @@ func TestRunInPlaceRootfsExport_SealFailureRecovers(t *testing.T) {
 	// ...and the sealing slot is free for the next checkpoint.
 	nextSeal, err := fake.SwapForBackgroundSeal(t.Context())
 	require.NoError(t, err, "sealing slot must be free after the fold-back")
-	folded, err := overlay.FoldSealing()
+	folded, err := overlay.FoldSealing(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, folded.Close())
 	_ = nextSeal

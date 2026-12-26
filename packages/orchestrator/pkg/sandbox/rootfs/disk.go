@@ -74,6 +74,6 @@ func (o *OverlayDisk) SwapForBackgroundSeal(ctx context.Context) (*block.Cache, 
 	return old, nil
 }
 
-func (o *OverlayDisk) FoldSealed(context.Context) (*block.Cache, error) {
-	return o.FoldSealing()
+func (o *OverlayDisk) FoldSealed(ctx context.Context) (*block.Cache, error) {
+	return o.FoldSealing(ctx)
 }

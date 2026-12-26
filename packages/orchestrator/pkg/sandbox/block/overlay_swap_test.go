@@ -192,7 +192,7 @@ func TestOverlayFoldSealing_MakesWritableComplete(t *testing.T) {
 	require.NoError(t, err)
 
 	// Fold the sealing cache down into the writable cache.
-	detached, err := o.FoldSealing()
+	detached, err := o.FoldSealing(t.Context())
 	require.NoError(t, err)
 	require.Same(t, c0, detached)
 	require.NoError(t, detached.Close())
@@ -286,7 +286,7 @@ func TestOverlaySwapCache_ClosedSealingPrefersFoldedCache(t *testing.T) {
 	require.NoError(t, err)
 
 	// Fold (moves 0xAA into c1), then close the detached sealing cache.
-	detached, err := o.FoldSealing()
+	detached, err := o.FoldSealing(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, detached.Close())
 

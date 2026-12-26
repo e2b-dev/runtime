@@ -163,14 +163,17 @@ func (o *Overlay) ReleaseSealing() *Cache {
 //
 // On fold error the sealing cache is left attached (reads stay correct via the
 // sealing fallback) and the error is returned; the caller must not close it.
-func (o *Overlay) FoldSealing() (*Cache, error) {
+func (o *Overlay) FoldSealing(ctx context.Context) (*Cache, error) {
 	sealing := o.sealing.Load()
 	if sealing == nil {
 		return nil, nil
 	}
 
-	if err := o.cache.Load().FillMissingFrom(sealing); err != nil {
-		return nil, err
+	cache := o.cache.Load()
+	// A full volume refuses the copy with a memory fault, which would
+	// otherwise end the process.
+	if err := RunFaultSafe(ctx, func() error { return cache.FillMissingFrom(sealing) }); err != nil {
+		return nil, cache.backingError(err)
 	}
 
 	return o.ReleaseSealing(), nil
