@@ -213,6 +213,15 @@ const (
 	// A non-zero rate means lost snapshots.
 	OrchestratorSnapshotUploadFailedCounterName CounterType = "orchestrator.snapshot.upload.failed"
 
+	// OrchestratorCheckpointChangeFootprintCounterName counts each per-pause
+	// snapshot diff by file_type (memfile|rootfs) and whether it was clean
+	// (dirty bytes at or below a small block-sized threshold). It is the
+	// measurement that answers "how often is a checkpoint a no-op?" — the
+	// per-dimension clean rate is the filesystem-only-downgrade / skip
+	// opportunity on real traffic; the full-skip rate is both dimensions clean
+	// on the same pause (join by sandbox/trace in the dashboard).
+	OrchestratorCheckpointChangeFootprintCounterName CounterType = "orchestrator.sandbox.checkpoint.change_footprint"
+
 	// OrchestratorTemplateCacheAncestorResolutionsCounterName counts each
 	// ancestor build once per ancestor walk, by the path that resolved it
 	// (verdict) and what landed in the child header's Builds map (resolution).
@@ -1039,6 +1048,7 @@ var counterDesc = map[CounterType]string{
 	OrchestratorEnvdVsockFallbackCounterName:     "Envd dials that tried vsock and went over TCP instead, labeled by reason (refused, timeout, exited, error, or raced: TCP connected first after vsock did not within its head start)",
 	OrchestratorEnvdDialRaceCounterName:          "Envd dials that raced TCP beside a vsock dial that had not connected within its head start, labeled by the transport that connected first (vsock, tcp)",
 	OrchestratorSnapshotUploadFailedCounterName:  "Number of pause-snapshot uploads that never landed durably",
+	OrchestratorCheckpointChangeFootprintCounterName: "Per-pause snapshot diffs by file_type (memfile|rootfs) and clean (dirty bytes <= one block); the clean rate is the fs-only-downgrade / skip opportunity",
 	OrchestratorDeadStructureOutcomeCounterName:  "Passes through a per-pause structure's drop site, by structure and outcome",
 	OrchestratorDeadStructureBytesCounterName:    "Bytes of per-pause structures dropped or kept at their drop site, by structure and outcome",
 	OrchestratorBlockCachePunchBytes:             "Bytes requested by block cache hole punches, by source (zero_run|zeroes_request|fold|export|grow) and result (removed: MADV_REMOVE; zeroed: refused, so the range was zero-filled instead); not space freed, since a punched range may be a hole already (always for fold, export and grow, and for a discard of never-written blocks)",
@@ -1157,6 +1167,7 @@ var counterUnits = map[CounterType]string{
 	OrchestratorEnvdVsockFallbackCounterName:     "{dial}",
 	OrchestratorEnvdDialRaceCounterName:          "{dial}",
 	OrchestratorSnapshotUploadFailedCounterName:  "{snapshot}",
+	OrchestratorCheckpointChangeFootprintCounterName: "{pause}",
 	OrchestratorDeadStructureOutcomeCounterName:  "{pass}",
 	OrchestratorDeadStructureBytesCounterName:    "By",
 	OrchestratorBlockCachePunchBytes:             "By",
