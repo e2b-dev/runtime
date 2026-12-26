@@ -1050,7 +1050,7 @@ func (c *Cache) AddSnapshot(
 		buildId,
 		localMemfileHeader,
 		rootfsHeader,
-		c.persistence,
+		c.readPersistence(ctx, !lineage.isTemplateBuild(), lineage.isTemplateBuild()),
 		c.blockMetrics,
 		localSnapfile,
 		localMetafile,

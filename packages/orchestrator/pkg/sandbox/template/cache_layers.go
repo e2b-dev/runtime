@@ -168,6 +168,12 @@ func (l SnapshotLineage) kind() layerKind {
 	return layerKindLocalTemplate
 }
 
+// isTemplateBuild is whether a template build produced the snapshot, rather
+// than a pause or a checkpoint of a sandbox.
+func (l SnapshotLineage) isTemplateBuild() bool {
+	return l.Origin == storage.ObjectOriginTemplateBuild || l.Origin == storage.ObjectOriginTemplateBuildCache
+}
+
 // layerMark is the supersession state of one cache entry, guarded by
 // Cache.extendMu.
 type layerMark struct {
