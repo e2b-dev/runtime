@@ -172,8 +172,16 @@ func (a *APIStore) getSandbox(ctx context.Context, teamInfo *authtypes.Team, id 
 		sbxDomain = cluster.SandboxDomain
 	}
 
-	// Try to get the running sandbox first
+	// Try to get the running sandbox first. Only a missing record falls
+	// through to the snapshot: a store that cannot be read says nothing about
+	// the sandbox, and the snapshot would answer 404 for a running sandbox
+	// that never paused, or paused for one that resumed since.
 	sbx, err := a.orchestrator.GetSandbox(ctx, team.ID, sandboxId)
+	if err != nil && !errors.Is(err, sandbox.ErrNotFound) {
+		telemetry.ReportCriticalError(ctx, "error getting running sandbox", err, telemetry.WithSandboxID(sandboxId))
+
+		return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error getting sandbox", Err: err}
+	}
 	if err == nil {
 		// Check if sandbox belongs to the team
 		if sbx.TeamID != team.ID {
