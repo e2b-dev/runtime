@@ -693,7 +693,7 @@ func TestKillSandboxOnNode_ResourceAccounting(t *testing.T) {
 				MetricMemoryTotalBytes:     2048 * mib,
 			})
 
-			err := (&Orchestrator{}).killSandboxOnNode(t.Context(), node, sbx, sandbox.KillReasonUnknown)
+			err := (&Orchestrator{}).killSandboxOnNode(t.Context(), node, sbx, sandbox.KillReasonUnknown, "", "")
 			if tt.wantErr {
 				require.Error(t, err)
 			} else {
