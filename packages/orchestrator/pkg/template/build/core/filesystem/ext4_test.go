@@ -3,6 +3,7 @@
 package filesystem
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -61,6 +62,24 @@ func TestMakeInlineData(t *testing.T) {
 			} else {
 				assert.NotContains(t, features, "inline_data", "mkfs.ext4 feature set %v", features)
 			}
+		})
+	}
+}
+
+func TestMakeOnlineResize(t *testing.T) {
+	t.Parallel()
+
+	requireTools(t, "mkfs.ext4", "dumpe2fs")
+
+	for name, online := range map[string]bool{"off": false, "on": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rootfsPath := filepath.Join(t.TempDir(), "rootfs.ext4")
+			require.NoError(t, Make(t.Context(), rootfsPath, 64, makeBlockSize, MakeOptions{OnlineResize: online}))
+
+			features := filesystemFeatures(t, rootfsPath)
+			assert.Equal(t, !online, strings.Contains(" "+strings.Join(features, " ")+" ", " sparse_super2 "), "%v", features)
+			assert.Contains(t, features, "resize_inode", "the reserve online growth uses")
 		})
 	}
 }
@@ -207,6 +226,39 @@ func TestParseReservedBlocks(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, tc.expected, result)
 			}
+		})
+	}
+}
+
+// The host's mke2fs.conf decides what an option that is left out means.
+func TestMakeOnlineResizeWhateverTheHostsDefaults(t *testing.T) { //nolint:paralleltest // sets MKE2FS_CONFIG
+	requireTools(t, "mkfs.ext4", "dumpe2fs", "tune2fs")
+	for name, defaults := range map[string]struct{ base, ext4 string }{
+		"sparse_super2 on": {base: "sparse_super,large_file,filetype,resize_inode,dir_index,ext_attr", ext4: "sparse_super2"},
+		"no resize_inode":  {base: "sparse_super,large_file,filetype,dir_index,ext_attr", ext4: "^resize_inode"},
+	} {
+		t.Run(name, func(t *testing.T) { //nolint:paralleltest // sets MKE2FS_CONFIG
+			conf := filepath.Join(t.TempDir(), "mke2fs.conf")
+			require.NoError(t, os.WriteFile(conf, fmt.Appendf(nil, `[defaults]
+	base_features = %s
+	default_mntopts = acl,user_xattr
+	blocksize = 4096
+	inode_size = 256
+	inode_ratio = 16384
+[fs_types]
+	ext4 = {
+		features = has_journal,extent,huge_file,flex_bg,metadata_csum,64bit,dir_nlink,extra_isize,%s
+	}
+`, defaults.base, defaults.ext4), 0o600))
+			t.Setenv("MKE2FS_CONFIG", conf)
+
+			rootfsPath := filepath.Join(t.TempDir(), "rootfs.ext4")
+			require.NoError(t, Make(t.Context(), rootfsPath, 64, makeBlockSize, MakeOptions{OnlineResize: true}))
+			assert.NotContains(t, filesystemFeatures(t, rootfsPath), "sparse_super2")
+
+			out, err := exec.CommandContext(t.Context(), "tune2fs", "-O", "^resize_inode", rootfsPath).CombinedOutput()
+			require.NoError(t, err, "%s", out)
+			assert.ErrorContains(t, checkOnlineResize(t.Context(), rootfsPath), "cannot grow while mounted")
 		})
 	}
 }

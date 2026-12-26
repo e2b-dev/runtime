@@ -57,4 +57,8 @@ type RootfsOptions struct {
 	// InlineData creates the rootfs with the ext4 inline_data feature, which
 	// stores the contents of very small files inside their inodes.
 	InlineData bool
+
+	// OnlineResize creates the rootfs without the ext4 sparse_super2 feature,
+	// so that it can grow while it is mounted.
+	OnlineResize bool
 }

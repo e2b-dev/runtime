@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -52,6 +53,12 @@ const (
 type MakeOptions struct {
 	// InlineData stores the contents of very small files inside their inodes.
 	InlineData bool
+	// OnlineResize makes the filesystem without sparse_super2, which the kernel
+	// refuses to grow while it is mounted. sparse_super, a default, then keeps a
+	// superblock backup in a few more block groups. A build on another template's
+	// disk keeps the filesystem it finds, so what a disk can do is told by its
+	// features and not by this option.
+	OnlineResize bool
 }
 
 func Make(ctx context.Context, rootfsPath string, sizeMb int64, blockSize int64, opts MakeOptions) error {
@@ -75,7 +82,12 @@ func Make(ctx context.Context, rootfsPath string, sizeMb int64, blockSize int64,
 		"flex_bg",
 		"huge_file",
 		"large_file",
-		"sparse_super2",
+	}
+	if opts.OnlineResize {
+		// Said, not left out: the host's mke2fs.conf may decide otherwise.
+		features = append(features, "^sparse_super2", "resize_inode")
+	} else {
+		features = append(features, "sparse_super2")
 	}
 	if opts.InlineData {
 		// Pack file data <~160 B inside the inode to avoid a 4 KiB data block per tiny file.
@@ -99,7 +111,28 @@ func Make(ctx context.Context, rootfsPath string, sizeMb int64, blockSize int64,
 	tuneStderrWriter := telemetry.NewEventWriter(ctx, "stderr")
 	cmd.Stderr = tuneStderrWriter
 
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	if !opts.OnlineResize {
+		return nil
+	}
+
+	return checkOnlineResize(ctx, rootfsPath)
+}
+
+// checkOnlineResize fails for a filesystem the kernel would not grow mounted.
+func checkOnlineResize(ctx context.Context, rootfsPath string) error {
+	header, err := Offline{Path: rootfsPath, Run: HostTool}.header(ctx)
+	if err != nil {
+		return fmt.Errorf("read the features of the new filesystem: %w", err)
+	}
+	features := strings.Fields(header["Filesystem features"])
+	if slices.Contains(features, "sparse_super2") || !slices.Contains(features, "resize_inode") {
+		return fmt.Errorf("the new filesystem cannot grow while mounted, its features are %v", features)
+	}
+
+	return nil
 }
 
 func Mount(ctx context.Context, rootfsPath string, mountPoint string) error {

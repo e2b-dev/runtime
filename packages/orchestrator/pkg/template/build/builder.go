@@ -313,6 +313,12 @@ func resolveRootfsOptions(ctx context.Context, featureFlags *featureflags.Client
 			featureflags.TemplateContext(cfg.TemplateID),
 			featureflags.TeamContext(cfg.TeamID),
 		),
+		OnlineResize: featureFlags.BoolFlag(
+			ctx,
+			featureflags.BuildExt4OnlineResize,
+			featureflags.TemplateContext(cfg.TemplateID),
+			featureflags.TeamContext(cfg.TeamID),
+		),
 	}
 }
 

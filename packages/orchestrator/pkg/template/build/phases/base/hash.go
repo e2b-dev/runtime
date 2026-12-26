@@ -111,6 +111,10 @@ const envdMemoryProtectionKey = "envd-memory-protection"
 // stay on the key their existing layers are stored under.
 const noInlineDataKey = "ext4:^inline_data"
 
+// onlineResizeKey is the contribution of a rootfs made without sparse_super2,
+// on the same terms.
+const onlineResizeKey = "ext4:^sparse_super2"
+
 // baseLayerKey assembles the base layer's cache key from inputs that are
 // already resolved. It is pure so that the properties the key must have — the
 // same digest as before for a build that opts into nothing, a distinct one for
@@ -165,6 +169,9 @@ func baseLayerKey(indexVersion, provisionVersion, baseSource string, buildContex
 	// its parent's filesystem whatever its own flag says.
 	if rendersRootfsFiles(buildContext) && !buildContext.Rootfs.InlineData {
 		keys = append(keys, noInlineDataKey)
+	}
+	if rendersRootfsFiles(buildContext) && buildContext.Rootfs.OnlineResize {
+		keys = append(keys, onlineResizeKey)
 	}
 
 	return cache.HashKeys(indexVersion, keys...)

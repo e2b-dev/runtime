@@ -36,6 +36,15 @@ func TestInlineDataCacheKey(t *testing.T) {
 		assert.NotEqual(t, kept, dropped)
 	})
 
+	t.Run("leaving out sparse_super2 never reuses a layer made with it", func(t *testing.T) {
+		t.Parallel()
+
+		online := inlineDataContext(true)
+		online.Rootfs.OnlineResize = true
+		assert.NotContains(t, []string{kept, dropped}, testLayerKey(online))
+		assert.Equal(t, testLayerKey(fromTemplate(inlineDataContext(true))), testLayerKey(fromTemplate(online)))
+	})
+
 	t.Run("a build from another template contributes nothing whatever its flag", func(t *testing.T) {
 		t.Parallel()
 

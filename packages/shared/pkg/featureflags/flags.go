@@ -988,6 +988,12 @@ var (
 	// under. Enabled by default: the rootfs keeps the feature set it has today.
 	BuildExt4InlineData = NewBoolFlag("build-ext4-inline-data", true)
 
+	// BuildExt4OnlineResize makes the rootfs without the ext4 sparse_super2
+	// feature, so that the disk of a sandbox started from it can grow while it
+	// runs. Evaluated and keyed like BuildExt4InlineData, but on is what enters
+	// the base-layer cache key. Disabled by default.
+	BuildExt4OnlineResize = NewBoolFlag("build-ext4-online-resize", false)
+
 	// NBDConnectionsPerDevice the number of NBD socket connections per device
 	NBDConnectionsPerDevice = NewIntFlag("nbd-connections-per-device", 1)
 

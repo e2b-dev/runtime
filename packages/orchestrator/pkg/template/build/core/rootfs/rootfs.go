@@ -160,7 +160,8 @@ func (r *Rootfs) CreateExt4Filesystem(
 	l.Info(ctx, "Creating file system and pulling Docker image")
 	maxRootfsSize := units.MBToBytes(int64(r.featureFlags.IntFlag(ctx, featureflags.BuildBaseRootfsSizeLimitMB)))
 	mkfsOpts := filesystem.MakeOptions{
-		InlineData: r.buildContext.Rootfs.InlineData,
+		InlineData:   r.buildContext.Rootfs.InlineData,
+		OnlineResize: r.buildContext.Rootfs.OnlineResize,
 	}
 	ext4Size, err := oci.ToExt4(ctx, l, img, rootfsPath, maxRootfsSize, template.RootfsBlockSize(), mkfsOpts)
 	if err != nil {
