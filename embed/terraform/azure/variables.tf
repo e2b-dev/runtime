@@ -137,6 +137,22 @@ variable "otel_collector" {
   default     = false
 }
 
+variable "enable_azure_files_volumes" {
+  description = "Provision a Premium Azure Files NFS 4.1 share restricted to the module's subnet, mount it at /mnt/azurefiles-e2b, and configure PERSISTENT_VOLUME_MOUNTS in E2B Embed so sandbox persistent volumes survive sandbox teardown and instance replacement."
+  type        = bool
+  default     = false
+}
+
+variable "azure_files_quota_gb" {
+  description = "Provisioned size in GiB for the Azure Files Premium NFS 4.1 share when enable_azure_files_volumes is true."
+  type        = number
+  default     = 100
+  validation {
+    condition     = var.azure_files_quota_gb >= 100 && var.azure_files_quota_gb <= 102400 && floor(var.azure_files_quota_gb) == var.azure_files_quota_gb
+    error_message = "azure_files_quota_gb must be a whole number between 100 and 102400 GiB (Premium Azure Files share quota limits)."
+  }
+}
+
 variable "usage_report" {
   description = "Required: true or false. true lets the install send E2B one small usage report a day, counts and the machine's size, listed field by field in the reference guide's Usage report section. false sends nothing. Reaches the instance's .env at first boot as E2B_USAGE_REPORT."
   type        = bool
