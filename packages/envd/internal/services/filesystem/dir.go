@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -136,8 +137,13 @@ func checkIfDirectory(path string) error {
 
 // walkDir walks the directory tree starting from dirPath up to the specified depth (doesn't follow symlinks).
 func walkDir(requestedPath string, dirPath string, depth int) (entries []*rpc.EntryInfo, err error) {
-	err = filepath.WalkDir(dirPath, func(path string, _ os.DirEntry, err error) error {
+	err = filepath.WalkDir(dirPath, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
+			// A subdirectory can be removed after it was listed and before it is read.
+			if path != dirPath && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+
 			return err
 		}
 
@@ -152,10 +158,6 @@ func walkDir(requestedPath string, dirPath string, depth int) (entries []*rpc.En
 			return err
 		}
 		currentDepth := len(strings.Split(relPath, string(os.PathSeparator)))
-
-		if currentDepth > depth {
-			return filepath.SkipDir
-		}
 
 		entryInfo, err := entryInfo(path)
 		if err != nil {
@@ -173,6 +175,10 @@ func walkDir(requestedPath string, dirPath string, depth int) (entries []*rpc.En
 		entryInfo.Path = path
 
 		entries = append(entries, entryInfo)
+
+		if d.IsDir() && currentDepth == depth {
+			return filepath.SkipDir
+		}
 
 		return nil
 	})
