@@ -28,6 +28,7 @@ import (
 	sbxtemplate "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	templatemocks "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/mocks"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/peerclient"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
@@ -216,7 +217,7 @@ func parentUploads(t *testing.T, persistence storage.StorageProvider) (*sandbox.
 	cache, err := sbxtemplate.NewCache(cfg.Config{BuilderConfig: cfg.BuilderConfig{
 		DefaultCacheDir: t.TempDir(),
 		StorageConfig:   storage.Config{TemplateCacheDir: t.TempDir()},
-	}}, nil, persistence, blockmetrics.Metrics{}, peerclient.NopResolver())
+	}}, &featureflags.Client{}, persistence, blockmetrics.Metrics{}, peerclient.NopResolver())
 	require.NoError(t, err)
 	uploads := sandbox.NewUploads(cache, persistence, peerclient.NopResolver(), nil, nil)
 	t.Cleanup(uploads.Stop)
