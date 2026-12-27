@@ -380,6 +380,7 @@ func TestRedisWaitForTransition(t *testing.T) {
 		{"restored envd", restored(sandboxtypes.PauseRefusedEnvdUnresponsiveError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "envd_unresponsive", ""},
 		{"restored power-off", restored(sandboxtypes.PauseRefusedGuestPoweredOffError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "guest_powered_off", ""},
 		{"restored unsupported", restored(sandboxtypes.PauseUnsupportedError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "unsupported", ""},
+		{"restored lost disk writes", restored(sandboxtypes.PauseRefusedDiskWritesLostError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "disk_writes_lost", ""},
 	}
 	for _, tt := range tests {
 		t.Run("ends between two polls "+tt.name, func(t *testing.T) {

@@ -40,6 +40,9 @@ const (
 	// cannot take; the sandbox keeps running and the request will not succeed
 	// as asked.
 	SkipReasonUnsupported SkipReason = "unsupported"
+	// SkipReasonDiskWritesLost: the node could not store every write of the
+	// sandbox's disk, so a capture would miss data; the sandbox keeps running.
+	SkipReasonDiskWritesLost SkipReason = "disk_writes_lost"
 	// SkipReasonDraining: this replica is shutting down and stopped admitting
 	// pauses, so the sandbox is left running for a retry elsewhere.
 	SkipReasonDraining SkipReason = "draining"

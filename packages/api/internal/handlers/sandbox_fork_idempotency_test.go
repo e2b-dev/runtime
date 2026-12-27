@@ -565,6 +565,7 @@ func TestPostSandboxesSandboxIDForkKeepsPossiblyCommittedCheckpointFailure(t *te
 		"checkpoint in progress":    {err: orchestrator.PauseRefusedCheckpointInProgressError{}, code: http.StatusServiceUnavailable},
 		"guest agent silent":        {err: orchestrator.PauseRefusedEnvdUnresponsiveError{}, code: http.StatusServiceUnavailable},
 		"node busy":                 {err: orchestrator.PauseQueueExhaustedError{}, code: http.StatusServiceUnavailable},
+		"disk writes lost":          {err: orchestrator.PauseRefusedDiskWritesLostError{}, code: http.StatusServiceUnavailable},
 		"unsupported guest":         {err: orchestrator.PauseUnsupportedError{}, code: http.StatusConflict, retry: "false"},
 		"record left mid-checkpoint": {
 			err:   &sandbox.InvalidStateTransitionError{CurrentState: sandbox.StateSnapshotting, TargetState: sandbox.StateSnapshotting},

@@ -138,6 +138,18 @@ type Sandbox struct {
 	// measured against it.
 	EnvdRefusedSince time.Time `json:"envdRefusedSince,omitzero"`
 	EnvdRefusedUntil time.Time `json:"envdRefusedUntil,omitzero"`
+	// DiskRefusedSince is when the node first refused a capture of this disk
+	// for lost writes. It stays set, whatever else the node refuses a pause
+	// for, until a capture succeeds: see DiskLossUnresolved.
+	// DiskRefusedUntil holds the sweep as RefusedUntil does: each retry costs
+	// a failed build row.
+	DiskRefusedSince time.Time `json:"diskRefusedSince,omitzero"`
+	DiskRefusedUntil time.Time `json:"diskRefusedUntil,omitzero"`
+	// RanUntil is when the node last answered for this execution, by refusing
+	// a pause or completing a capture. It is kept from the first refusal for
+	// lost writes to the end of the run, also once the disk is captured: such
+	// a run can outlast EndTime, and its usage record then ends here.
+	RanUntil time.Time `json:"ranUntil,omitzero"`
 	// AutoPauseFilesystemOnly makes a timeout auto-pause take a filesystem-only
 	// snapshot (no memory) instead of a full memory snapshot. Only consulted when
 	// AutoPause is true; read by the evictor at pause time.
@@ -306,4 +318,35 @@ func (s Sandbox) EnvdRefusalEpisodeStart(now time.Time) time.Time {
 	}
 
 	return s.EnvdRefusedSince
+}
+
+// DiskLossUnresolved reports a disk that lost writes and was not captured
+// since. The running VM is then the only copy of the sandbox, so no refused
+// pause ends it before it has run past its end time for as long as the API lets
+// such a sandbox. A kill still does, a requested one or the timeout of a sandbox
+// without an auto-pause, and so does a pause that fails without a refusal. A
+// refusal for another reason does not clear it: the node asks about the guest
+// agent and its own load before it checks the disk.
+func (s Sandbox) DiskLossUnresolved() bool {
+	return !s.DiskRefusedSince.IsZero()
+}
+
+// DiskRefusalStart is RefusalEpisodeStart over the lost-writes stamps, which
+// have no gap that ends the episode.
+func (s Sandbox) DiskRefusalStart(now time.Time) time.Time {
+	if s.DiskLossUnresolved() {
+		return s.DiskRefusedSince
+	}
+
+	return now
+}
+
+// SweepHeldUntil is when the retry windows of the record's refusals have all
+// passed and the eviction sweep may act on it again.
+func (s Sandbox) SweepHeldUntil() time.Time {
+	if s.DiskRefusedUntil.After(s.RefusedUntil) {
+		return s.DiskRefusedUntil
+	}
+
+	return s.RefusedUntil
 }

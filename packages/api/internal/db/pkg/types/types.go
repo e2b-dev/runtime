@@ -159,6 +159,11 @@ type PausedSandboxConfig struct {
 	// run ends before it expires. snapshots.expires_at holds the resulting
 	// time. Nil means it never expires.
 	PausedTTL *int64 `json:"pausedTtl,omitempty"`
+
+	// PausedExecutionID is the execution whose pause took this snapshot. It is
+	// written with the ready build and never by a checkpoint, whose sandbox
+	// runs on. Pre-existing rows omit the key and decode to empty.
+	PausedExecutionID string `json:"pausedExecutionId,omitempty"`
 }
 
 func (c PausedSandboxConfig) Value() (driver.Value, error) {

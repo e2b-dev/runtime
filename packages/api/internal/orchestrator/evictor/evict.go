@@ -37,6 +37,7 @@ type unsupportedRefusal struct {
 
 type Evictor struct {
 	store         *sandbox.Store
+	getSandbox    func(ctx context.Context, teamID uuid.UUID, sandboxID string) (sandbox.Sandbox, error)
 	removeSandbox func(ctx context.Context, teamID uuid.UUID, sandboxID string, opts sandbox.RemoveOpts) error
 	featureFlags  *featureflags.Client
 
@@ -109,6 +110,7 @@ func New(
 
 	e := &Evictor{
 		store:                  store,
+		getSandbox:             store.Get,
 		removeSandbox:          removeSandbox,
 		featureFlags:           featureFlags,
 		concurrencyLimiter:     concurrencyLimiter,
@@ -282,6 +284,10 @@ func (e *Evictor) EvictPoweredOff(ctx context.Context, node sandbox.NodeSandbox)
 }
 
 func (e *Evictor) evictSandbox(ctx context.Context, sbx sandbox.Sandbox, cause evictionCause) {
+	// While the disk's lost writes are unresolved, each window asks for one
+	// pause and nothing else: every other answer below is a kill, or a second
+	// request with a build row of its own.
+	diskLoss := sbx.AutoPause && sbx.DiskLossUnresolved()
 	action := sandbox.StateActionKill
 	// The filesystem-only capture a policy asks for that the node refused as
 	// one the guest cannot take is not asked for again: the answer cannot
@@ -289,7 +295,9 @@ func (e *Evictor) evictSandbox(ctx context.Context, sbx sandbox.Sandbox, cause e
 	// the sandbox takes the kill of its cause, as one whose pause cannot be
 	// taken does. The disk-only capture of a powered-off guest is never
 	// refused so, and keeps its pause.
-	refused := !cause.filesystemOnly && sbx.AutoPauseFilesystemOnly && e.refusedFilesystemOnly(sbx)
+	// A record without a refusal was captured since: it is asked again, as the
+	// store refuses to end it.
+	refused := !diskLoss && !cause.filesystemOnly && sbx.AutoPauseFilesystemOnly && !sbx.RefusedUntil.IsZero() && e.refusedFilesystemOnly(sbx)
 	if refused {
 		logger.L().Info(ctx, "Auto-pause refused by the node as a capture the guest cannot take; killing the sandbox with its timeout reason",
 			logger.WithSandboxID(sbx.SandboxID),
@@ -324,6 +332,9 @@ func (e *Evictor) evictSandbox(ctx context.Context, sbx sandbox.Sandbox, cause e
 		// Strict, so a hung guest is refused and its episode clock runs; the
 		// grace below decides when a memory pause goes on without it.
 		opts.RequireEnvdHealthy = true
+		if diskLoss && !sbx.EnvdRefusedSince.IsZero() && e.envdBypassCause(ctx, sbx, opts.FilesystemOnly, time.Now()) == degradeCauseEnvdGrace {
+			opts.RequireEnvdHealthy = false
+		}
 	}
 
 	err := e.removeSandbox(context.WithoutCancel(ctx), sbx.TeamID, sbx.SandboxID, opts)
@@ -333,7 +344,7 @@ func (e *Evictor) evictSandbox(ctx context.Context, sbx sandbox.Sandbox, cause e
 	// node refuses such a sandbox at create, so a refusal here is a skew
 	// between the two and is counted; the restored sandbox runs out its
 	// retry window, and the next sweep kills it.
-	if action == sandbox.StateActionPause && opts.FilesystemOnly && !cause.filesystemOnly && errors.Is(err, sandbox.PauseUnsupportedError{}) {
+	if action == sandbox.StateActionPause && !diskLoss && opts.FilesystemOnly && !cause.filesystemOnly && errors.Is(err, sandbox.PauseUnsupportedError{}) {
 		e.rememberUnsupported(sbx, time.Now())
 		e.degradedCounter.Add(ctx, 1, metric.WithAttributes(
 			attribute.String("cause", degradeCauseFsOnlyUnsupported),
@@ -354,9 +365,14 @@ func (e *Evictor) evictSandbox(ctx context.Context, sbx sandbox.Sandbox, cause e
 	// the miss. A filesystem-only sweep has no such retry: the sandbox stays
 	// running until the kill limit, then is killed. A guest whose node refused
 	// the degraded filesystem-only pause as unsupported is never degraded
-	// again.
+	// again. A disk that could not store every write
+	// (PauseRefusedDiskWritesLostError) is not a busy node: a filesystem-only
+	// capture would miss the same writes and a kill would lose the rest, so
+	// the sandbox runs past its end time, and the sweep after each retry
+	// window, which grows to a cap, asks for the same pause. One refused past
+	// AutoPauseDiskWritesLostKillMs ends it.
 	bypassCause := ""
-	if action == sandbox.StateActionPause && errors.Is(err, sandbox.PauseQueueExhaustedError{}) &&
+	if action == sandbox.StateActionPause && !diskLoss && errors.Is(err, sandbox.PauseQueueExhaustedError{}) &&
 		!errors.Is(err, sandbox.PauseRefusedCheckpointInProgressError{}) {
 		switch {
 		case errors.Is(err, sandbox.PauseRefusedGuestPoweredOffError{}):
@@ -366,6 +382,9 @@ func (e *Evictor) evictSandbox(ctx context.Context, sbx sandbox.Sandbox, cause e
 			err = e.removeSandbox(context.WithoutCancel(ctx), sbx.TeamID, sbx.SandboxID, opts)
 		case errors.Is(err, sandbox.PauseRefusedEnvdUnresponsiveError{}):
 			bypassCause = e.envdBypassCause(ctx, sbx, opts.FilesystemOnly, time.Now())
+			if bypassCause == degradeCauseEnvdFsOnlyKill && !e.stillPastEnvdKillLimit(ctx, sbx) {
+				bypassCause = ""
+			}
 		case !opts.FilesystemOnly && !e.refusedFilesystemOnly(sbx):
 			degradeCause = e.degradeCause(ctx, sbx, time.Now())
 		}
@@ -474,6 +493,10 @@ func (e *Evictor) evictSandbox(ctx context.Context, sbx sandbox.Sandbox, cause e
 	}
 	if err != nil {
 		if action == sandbox.StateActionPause {
+			if errors.Is(err, sandbox.PauseRefusedDiskWritesLostError{}) ||
+				diskLoss && (errors.Is(err, sandbox.PauseQueueExhaustedError{}) || errors.Is(err, sandbox.PauseUnsupportedError{})) {
+				e.reportDiskWritesLost(ctx, sbx, err, time.Now())
+			}
 			if skip, ok := pauseSkipReason(err, sbx.State); ok {
 				pause.LogSkipped(ctx, sbx.SandboxID, sbx.TeamID.String(), cause.pause, skip, opts.FilesystemOnly)
 			} else {
@@ -501,6 +524,24 @@ func (e *Evictor) evictSandbox(ctx context.Context, sbx sandbox.Sandbox, cause e
 	}
 }
 
+// reportDiskWritesLost raises the signals an operator alerts on, to save the
+// sandbox before AutoPauseDiskWritesLostKillMs ends it.
+func (e *Evictor) reportDiskWritesLost(ctx context.Context, sbx sandbox.Sandbox, refusal error, now time.Time) {
+	e.degradedCounter.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("cause", degradeCauseDiskWritesLost),
+		telemetry.WithTeamID(sbx.TeamID.String()),
+	))
+	logger.L().Warn(ctx, "Auto-pause withheld: the sandbox disk could not store every write, the sandbox stays running past its end time as the only copy of its state",
+		logger.WithSandboxID(sbx.SandboxID),
+		logger.WithTeamID(sbx.TeamID.String()),
+		logger.WithNodeID(sbx.NodeID),
+		zap.String("cause", degradeCauseDiskWritesLost),
+		zap.String("refusal", refusal.Error()),
+		zap.Duration("refused_for", now.Sub(sbx.DiskRefusalStart(now))),
+		zap.Duration("past_expiry", now.Sub(sbx.EndTime)),
+	)
+}
+
 const (
 	degradeCauseRefused           = "admission_refused"
 	degradeCauseOverstay          = "overstay_budget"
@@ -509,6 +550,7 @@ const (
 	degradeCauseEnvdGraceFsOnly   = "envd_grace_fs_only"
 	degradeCauseEnvdFsOnlyKill    = "envd_fs_only_kill"
 	degradeCauseFsOnlyUnsupported = "fs_only_unsupported"
+	degradeCauseDiskWritesLost    = "disk_writes_lost"
 )
 
 // pauseSkipReason classifies a pause error that left the sandbox running for
@@ -523,6 +565,8 @@ func pauseSkipReason(err error, state sandbox.State) (pause.SkipReason, bool) {
 		return pause.SkipReasonAdmissionRefused, true
 	case errors.Is(err, sandbox.PauseUnsupportedError{}):
 		return pause.SkipReasonUnsupported, true
+	case errors.Is(err, sandbox.PauseRefusedDiskWritesLostError{}):
+		return pause.SkipReasonDiskWritesLost, true
 	case errors.Is(err, sandbox.ErrDraining):
 		return pause.SkipReasonDraining, true
 	case errors.Is(err, sandbox.ErrLifecycleHeld):
@@ -591,11 +635,27 @@ func (e *Evictor) envdBypassCause(ctx context.Context, sbx sandbox.Sandbox, fsOn
 	}
 }
 
+// stillPastEnvdKillLimit decides the kill again on the stored record. A capture
+// since the scan ended the episode the scan counts from, and lost writes recorded
+// since then leave the VM as the only copy of its disk. A record that cannot be
+// read is left for the next sweep.
+func (e *Evictor) stillPastEnvdKillLimit(ctx context.Context, scanned sandbox.Sandbox) bool {
+	current, err := e.getSandbox(ctx, scanned.TeamID, scanned.SandboxID)
+	if err != nil {
+		logger.L().Warn(ctx, "Failed to read a sandbox again before its kill, leaving it for the next sweep", zap.Error(err), logger.WithSandboxID(scanned.SandboxID))
+
+		return false
+	}
+
+	return current.ExecutionID == scanned.ExecutionID && !current.DiskLossUnresolved() &&
+		e.envdBypassCause(ctx, current, true, time.Now()) == degradeCauseEnvdFsOnlyKill
+}
+
 // refusalHeld reports whether a node-refused, restored auto-pause is still
 // inside the retry window the restore stamped on its record — shared by every
 // replica's sweep, since it travels with the record.
 func refusalHeld(sbx sandbox.Sandbox, now time.Time) bool {
-	return now.Before(sbx.RefusedUntil)
+	return now.Before(sbx.SweepHeldUntil())
 }
 
 func isNotEvictableError(err error) bool {

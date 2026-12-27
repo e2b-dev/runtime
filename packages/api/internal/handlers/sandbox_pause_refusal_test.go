@@ -172,6 +172,20 @@ func TestPause_EnvdUnresponsiveMapsTo503(t *testing.T) {
 	assert.Contains(t, apiErr.Message, "guest agent is not responding, please retry")
 }
 
+// A pause refused because the sandbox's disk could not store every write is a
+// 503 that says so and that the sandbox keeps running. It neither blames a
+// busy node nor promises that a retry helps.
+func TestPause_DiskWritesLostMapsTo503(t *testing.T) {
+	t.Parallel()
+
+	recorder := postPause(t, fmt.Errorf("wrapped: %w", orchestrator.PauseRefusedDiskWritesLostError{}))
+
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	var apiErr api.Error
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &apiErr))
+	assert.Equal(t, "Sandbox '"+testPauseSandboxID+"' cannot be paused: its node could not store every write of its disk; the sandbox keeps running", apiErr.Message)
+}
+
 // A pause of a held sandbox, or one whose record lock expired before it
 // wrote, is a 503 that asks for a retry: released SDKs read a pause 409 as
 // already paused.

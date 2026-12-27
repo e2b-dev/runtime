@@ -45,3 +45,25 @@ func TestEnvdRefusalEpisodeStart(t *testing.T) {
 	nodeOnly := Sandbox{RefusedSince: now.Add(-time.Minute), RefusedUntil: now.Add(-5 * time.Second)}
 	assert.Equal(t, now, nodeOnly.EnvdRefusalEpisodeStart(now), "a live node episode is not an envd episode")
 }
+
+func TestDiskRefusalStart(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	busy := Sandbox{RefusedSince: now.Add(-time.Minute), RefusedUntil: now}
+	assert.False(t, busy.DiskLossUnresolved(), "a busy node says nothing about the disk")
+	assert.Equal(t, now, busy.DiskRefusalStart(now))
+
+	lost := Sandbox{DiskRefusedSince: now.Add(-50 * time.Hour), DiskRefusedUntil: now.Add(-40 * time.Hour)}
+	assert.True(t, lost.DiskLossUnresolved(), "time alone does not store the writes")
+	assert.Equal(t, lost.DiskRefusedSince, lost.DiskRefusalStart(now))
+}
+
+func TestSweepHeldUntil(t *testing.T) {
+	t.Parallel()
+
+	early, late := time.Now(), time.Now().Add(time.Hour)
+	assert.True(t, Sandbox{}.SweepHeldUntil().IsZero())
+	assert.Equal(t, late, Sandbox{RefusedUntil: late, DiskRefusedUntil: early}.SweepHeldUntil())
+	assert.Equal(t, late, Sandbox{RefusedUntil: early, DiskRefusedUntil: late}.SweepHeldUntil())
+}

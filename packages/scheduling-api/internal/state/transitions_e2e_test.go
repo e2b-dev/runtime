@@ -90,7 +90,7 @@ type removeResult struct {
 	errText     string
 	state       sandboxtypes.State
 	started     bool
-	inFlightID  string
+	rodeStarter bool
 	hasOrigEnd  bool
 	opts        []sandboxtypes.RemoveOpts
 }
@@ -168,6 +168,7 @@ func runJoin(t *testing.T, s redisSetup, path string, tt joinScenario) removeRes
 
 	assert.Equal(t, tt.alreadyDone, got.alreadyDone, path)
 	assert.Equal(t, tt.started, got.transition.ID != "", path)
+	assert.Equal(t, tt.alreadyDone, got.transition.InFlightID == starter.ID, "%s: a join that succeeds names the transition it rode", path)
 	tt.check(t, got.err)
 	for _, seen := range observed.removeOpts() {
 		assert.Equal(t, opts, seen, "%s: every begin gets the caller's options", path)
@@ -177,7 +178,7 @@ func runJoin(t *testing.T, s redisSetup, path string, tt joinScenario) removeRes
 		alreadyDone: got.alreadyDone,
 		state:       got.transition.Sandbox.State,
 		started:     got.transition.ID != "",
-		inFlightID:  got.transition.InFlightID,
+		rodeStarter: got.transition.InFlightID == starter.ID,
 		hasOrigEnd:  got.transition.OriginalEndTime != nil,
 		opts:        observed.removeOpts(),
 	}
@@ -231,6 +232,10 @@ func TestStartRemovingThroughRPC(t *testing.T) {
 		"restored envd unresponsive": {
 			starter: sandboxtypes.StateActionPause, joiner: pause, finish: restoredAs(sandboxtypes.PauseRefusedEnvdUnresponsiveError{}),
 			check: refused(sandboxtypes.PauseRefusedEnvdUnresponsiveError{}),
+		},
+		"restored lost disk writes": {
+			starter: sandboxtypes.StateActionPause, joiner: pause, finish: restoredAs(sandboxtypes.PauseRefusedDiskWritesLostError{}),
+			check: refused(sandboxtypes.PauseRefusedDiskWritesLostError{}),
 		},
 		"restored unsupported, filesystem joiner": {
 			starter: sandboxtypes.StateActionPause, joiner: fsPause, finish: restoredAs(sandboxtypes.PauseUnsupportedError{}),

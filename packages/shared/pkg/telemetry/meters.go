@@ -36,7 +36,11 @@ const (
 	// node refused retryably: outcome restored | restore_failed |
 	// route_restore_failed | superseded, caller request | eviction.
 	// superseded: the ID was reclaimed by a new incarnation meanwhile; nothing
-	// was restored, removed, or killed.
+	// was restored, removed, or killed. unsettled: the restore of the record is
+	// not confirmed, a late write may still land, and the sandbox, whose disk
+	// lost writes, was left running; alert on it. limit_reached: such a sandbox
+	// ran past its end time for as long as it may, and was killed with the only
+	// copy of its disk.
 	ApiOrchestratorPauseRefusalRestore CounterType = "api.orchestrator.pause_refusal_restore"
 	// ApiOrchestratorNetworkUpdateUnstored counts network updates a node
 	// applied that the store then failed to record: the live egress differs
@@ -86,9 +90,10 @@ const (
 	// (that retry withheld: the record names no execution to pin it to) or
 	// envd_grace_fs_only (that retry withheld: the sweep asks for a
 	// filesystem-only capture, which needs the guest agent, so the sandbox
-	// stays running) or envd_fs_only_kill (killed past the kill limit). The
-	// filesystem-only causes are a subset of
-	// ApiEvictorFsOnlyAutoPause.
+	// stays running), envd_fs_only_kill (killed past the kill limit) or
+	// disk_writes_lost (the pause withheld: the disk could not store every
+	// write, so the sandbox stays running). The filesystem-only causes are a
+	// subset of ApiEvictorFsOnlyAutoPause.
 	ApiEvictorAutoPauseDegraded CounterType = "api.evictor.auto_pause_degraded"
 	SandboxCreateMeterName      CounterType = "api.env.instance.started"
 
@@ -998,10 +1003,10 @@ var counterDesc = map[CounterType]string{
 	SandboxCreateMeterName:                       "Number of currently waiting requests to create a new sandbox",
 	ApiOrchestratorCreatedSandboxes:              "Number of successfully created sandboxes",
 	ApiEvictorFsOnlyAutoPause:                    "Timeout auto-pauses with a filesystem-only policy.",
-	ApiEvictorAutoPauseDegraded:                  "Timeout auto-pauses the evictor answered with a degrade after a node refusal, by cause: filesystem-only for a busy node (admission_refused | overstay_budget), the memory pause retried without requiring a healthy guest agent, so the node takes it and records the miss (envd_grace), or that retry withheld for want of an execution id (envd_grace_withheld) or because the sweep asks for a filesystem-only capture, which needs the guest agent (envd_grace_fs_only), or the sandbox killed past the kill limit (envd_fs_only_kill).",
+	ApiEvictorAutoPauseDegraded:                  "Timeout auto-pauses the evictor answered with a degrade after a node refusal, by cause: filesystem-only for a busy node (admission_refused | overstay_budget), the memory pause retried without requiring a healthy guest agent, so the node takes it and records the miss (envd_grace), or that retry withheld for want of an execution id (envd_grace_withheld) or because the sweep asks for a filesystem-only capture, which needs the guest agent (envd_grace_fs_only), or the sandbox killed past the kill limit (envd_fs_only_kill), or the pause withheld because the sandbox's disk could not store every write (disk_writes_lost).",
 	ApiOrchestratorResumeOriginNodeRemap:         "Number of resume snapshots repointed to the fallback node a previous resume timed out on",
 	ApiOrchestratorSandboxFeatureUnsupported:     "Sandbox creates refused because no orchestrator in the cluster runs a release implementing a capability the request needs, by feature",
-	ApiOrchestratorPauseRefusalRestore:           "Outcomes of restoring a sandbox whose pause the node refused retryably, by outcome and caller.",
+	ApiOrchestratorPauseRefusalRestore:           "Outcomes of restoring a sandbox whose pause the node refused retryably, by outcome (unsettled: the restore of the record is not confirmed, a late write may still land, and the sandbox, the only copy of a disk that lost writes, was left running; limit_reached: such a sandbox was killed because it ran past its end time for as long as it may) and caller.",
 	ApiOrchestratorNetworkUpdateUnstored:         "Network updates a node applied that the store failed to record.",
 	ApiOrchestratorCreateRefusals:                "Sandbox creates a node refused before starting them, by cause: status | capacity.",
 	ApiOrchestratorPlacementFailures:             "Sandbox placements that ended without a node, by reason (hugepages | memory_limit | capacity | timeout | no_compatible_node | feature_unsupported | create_failed | other).",

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -33,9 +34,13 @@ type fakeTransitions struct {
 
 	beginOpts []RemoveOpts
 	waitCalls []waitCall
+
+	begunAt  time.Time
+	waitedAt time.Time
 }
 
 func (f *fakeTransitions) BeginRemoving(_ context.Context, _ uuid.UUID, _ string, opts RemoveOpts) (StateTransition, bool, error) {
+	f.begunAt = time.Now()
 	f.beginOpts = append(f.beginOpts, opts)
 	r := f.begins[0]
 	f.begins = f.begins[1:]
@@ -47,6 +52,7 @@ func (f *fakeTransitions) WaitForTransition(_ context.Context, teamID uuid.UUID,
 	f.waitCalls = append(f.waitCalls, waitCall{teamID: teamID, sandboxID: sandboxID, transitionID: transitionID})
 	err := f.waits[0]
 	f.waits = f.waits[1:]
+	f.waitedAt = time.Now()
 
 	return transitionID, err
 }
@@ -111,7 +117,7 @@ func TestStartRemoving(t *testing.T) {
 			opts:        pause,
 			begins:      []beginResult{inFlight(pausing, "open")},
 			waits:       []error{nil},
-			want:        StateTransition{Sandbox: pausing},
+			want:        StateTransition{Sandbox: pausing, InFlightID: "open"},
 			alreadyDone: true,
 			check:       func(t *testing.T, err error) { t.Helper(); require.NoError(t, err) },
 			waitedFor:   []string{"open"},
@@ -229,7 +235,7 @@ func TestStartRemoving(t *testing.T) {
 			opts:        RemoveOpts{Action: StateActionKill},
 			begins:      []beginResult{inFlight(pausing, "open"), inFlight(killing, "next")},
 			waits:       []error{nil, nil},
-			want:        StateTransition{Sandbox: killing},
+			want:        StateTransition{Sandbox: killing, InFlightID: "next"},
 			alreadyDone: true,
 			check:       func(t *testing.T, err error) { t.Helper(); require.NoError(t, err) },
 			waitedFor:   []string{"open", "next"},
@@ -246,6 +252,8 @@ func TestStartRemoving(t *testing.T) {
 			transition, alreadyDone, err := StartRemoving(ctx, f, teamID, "sbx", tt.opts)
 
 			tt.check(t, err)
+			assert.Equal(t, transition.ID != "", !transition.BegunAt.IsZero())
+			transition.BegunAt = time.Time{}
 			assert.Equal(t, tt.want, transition)
 			assert.Equal(t, tt.alreadyDone, alreadyDone)
 			assert.Empty(t, f.begins, "every begin is used")
@@ -286,6 +294,7 @@ func TestStartRemoving_BeginsAgainWithTheCallersOpts(t *testing.T) {
 	transition, _, err := StartRemoving(t.Context(), f, uuid.New(), "sbx", opts)
 	require.NoError(t, err)
 	assert.Equal(t, "started", transition.ID)
+	assert.WithinRange(t, transition.BegunAt, f.waitedAt, f.begunAt, "the wait before it is not the transition's time")
 	require.Len(t, f.beginOpts, 2)
 	for i, begun := range f.beginOpts {
 		assert.Equal(t, opts, begun, "begin %d", i)

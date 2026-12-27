@@ -38,6 +38,7 @@ func TestSbxStopTime(t *testing.T) {
 		name      string
 		startTime time.Time
 		endTime   time.Time
+		ranUntil  time.Time
 		want      time.Time
 	}{
 		{
@@ -62,6 +63,27 @@ func TestSbxStopTime(t *testing.T) {
 			want:      now.Add(-time.Minute),
 		},
 		{
+			name:      "a node answered for it hours past its end time, and not since",
+			startTime: now.Add(-72 * time.Hour),
+			endTime:   now.Add(-72*time.Hour + 5*time.Minute),
+			ranUntil:  now.Add(-3 * time.Hour),
+			want:      now.Add(-3 * time.Hour),
+		},
+		{
+			name:      "a node answered for it before its end time only",
+			startTime: now.Add(-72 * time.Hour),
+			endTime:   now.Add(-time.Hour),
+			ranUntil:  now.Add(-2 * time.Hour),
+			want:      now.Add(-time.Hour),
+		},
+		{
+			name:      "a node's answer stamped by a clock ahead of this one",
+			startTime: now.Add(-72 * time.Hour),
+			endTime:   now.Add(-time.Hour),
+			ranUntil:  now.Add(time.Minute),
+			want:      now,
+		},
+		{
 			// Clock skew: record starts in the future.
 			name:      "start time in the future",
 			startTime: now.Add(time.Hour),
@@ -74,7 +96,7 @@ func TestSbxStopTime(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			sbx := sandbox.Sandbox{StartTime: tt.startTime, EndTime: tt.endTime}
+			sbx := sandbox.Sandbox{StartTime: tt.startTime, EndTime: tt.endTime, RanUntil: tt.ranUntil}
 			got := sbxStopTime(sbx, now)
 			require.True(t, tt.want.Equal(got), "want %v, got %v", tt.want, got)
 			require.GreaterOrEqual(t, got.Sub(tt.startTime), time.Duration(0), "duration must never be negative")

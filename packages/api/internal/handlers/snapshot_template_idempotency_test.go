@@ -365,6 +365,9 @@ func TestSnapshotIdempotencyKeepsOutcomesThatMayHaveSnapshotted(t *testing.T) {
 		"node queue exhausted": {
 			body: `{}`, createErr: orchestrator.PauseQueueExhaustedError{}, status: http.StatusServiceUnavailable, creates: 1,
 		},
+		"disk writes lost": {
+			body: `{}`, createErr: orchestrator.PauseRefusedDiskWritesLostError{}, status: http.StatusServiceUnavailable, creates: 1,
+		},
 		"source lost during snapshot": {
 			body: `{}`, createErr: fmt.Errorf("failed to start snapshotting: %w", sandbox.ErrNotFound), status: http.StatusNotFound, creates: 1, shouldRetry: "false",
 		},

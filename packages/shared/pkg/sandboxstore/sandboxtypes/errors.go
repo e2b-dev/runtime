@@ -144,6 +144,7 @@ var refusalClasses = []struct {
 	{"guest_powered_off", PauseRefusedGuestPoweredOffError{}},
 	{"envd_unresponsive", PauseRefusedEnvdUnresponsiveError{}},
 	{"unsupported", PauseUnsupportedError{}},
+	{"disk_writes_lost", PauseRefusedDiskWritesLostError{}},
 }
 
 // RefusalClass is the token naming a refusal for a restored pause's waiters;
@@ -155,16 +156,40 @@ func RefusalClass(refusal error) string {
 		}
 	}
 
+	if unknown, ok := errors.AsType[unknownRefusalError](refusal); ok {
+		return unknown.class
+	}
+
 	return ""
 }
 
-// RefusalFromClass is the refusal a token names. An empty token, or one this
-// build does not know, is the busy-node refusal.
+// unknownRefusalError is a refusal named by a token this build does not know.
+// It is a busy node to every caller, and keeps the token so that a service
+// between two newer replicas hands it on.
+type unknownRefusalError struct {
+	class string
+}
+
+func (unknownRefusalError) Error() string {
+	return PauseQueueExhaustedError{}.Error()
+}
+
+func (unknownRefusalError) Is(target error) bool {
+	_, ok := target.(PauseQueueExhaustedError)
+
+	return ok
+}
+
+// RefusalFromClass is the refusal a token names. An empty token is the
+// busy-node refusal, and one this build does not know matches it.
 func RefusalFromClass(token string) error {
 	for _, class := range refusalClasses {
 		if class.token == token {
 			return class.refusal
 		}
+	}
+	if token != "" {
+		return unknownRefusalError{class: token}
 	}
 
 	return PauseQueueExhaustedError{}
@@ -215,6 +240,17 @@ type PauseUnsupportedError struct{}
 
 func (PauseUnsupportedError) Error() string {
 	return "The node refused the pause as unsupported for this sandbox"
+}
+
+// PauseRefusedDiskWritesLostError is a node's refusal to capture a sandbox
+// whose disk could not store every write, as when the node's storage is full.
+// The sandbox keeps running and its node holds the only copy of its state. It
+// does not match PauseQueueExhaustedError: another capture of the same disk,
+// filesystem-only or not, is refused until the guest writes the data again.
+type PauseRefusedDiskWritesLostError struct{}
+
+func (PauseRefusedDiskWritesLostError) Error() string {
+	return "The sandbox disk could not store every write"
 }
 
 // ErrExecutionMismatch reports that the stored sandbox is a different

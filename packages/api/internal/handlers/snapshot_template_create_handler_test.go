@@ -203,6 +203,18 @@ func TestSnapshotTemplate_EnvdUnresponsiveIs503(t *testing.T) {
 	assert.Contains(t, recorder.Body.String(), "guest agent is not responding, please retry")
 }
 
+// A snapshot refused because the sandbox's disk could not store every write is
+// a 503 that says so, not the busy-node text.
+func TestSnapshotTemplate_DiskWritesLostIs503(t *testing.T) {
+	t.Parallel()
+
+	backend := &snapshotBackendStub{createErr: orchestrator.PauseRefusedDiskWritesLostError{}}
+	recorder := postSnapshot(t, backend, false, `{}`, nil)
+
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), "cannot be snapshotted: its node could not store every write of its disk; the sandbox keeps running")
+}
+
 // A named snapshot refused for a checkpoint in flight still clears the cached
 // alias miss: the template and alias were persisted before the node was asked,
 // so the retry the 503 invites must find them instead of creating a duplicate.

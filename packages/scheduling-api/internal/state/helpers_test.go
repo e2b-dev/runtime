@@ -160,6 +160,9 @@ func fullRecord(teamID uuid.UUID, sandboxID string) sandboxtypes.Sandbox {
 		RefusedSince:               at(2 * time.Minute),
 		EnvdRefusedSince:           at(3 * time.Minute),
 		EnvdRefusedUntil:           at(4 * time.Minute),
+		DiskRefusedSince:           at(6 * time.Minute),
+		DiskRefusedUntil:           at(7 * time.Minute),
+		RanUntil:                   at(8 * time.Minute),
 		AutoPauseFilesystemOnly:    true,
 		AutoResume:                 &sandboxconfig.SandboxAutoResumeConfig{Policy: sandboxconfig.SandboxAutoResumeAny, Timeout: 30},
 		Network: &sandboxconfig.SandboxNetworkConfig{

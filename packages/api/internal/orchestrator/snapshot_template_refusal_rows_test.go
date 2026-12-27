@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
+	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 )
@@ -61,4 +62,20 @@ func TestCreateSnapshotTemplate_NodeRefusalsFollowCommittedTemplateRows(t *testi
 			assert.Equal(t, 1, aliases, "the requested alias is committed")
 		})
 	}
+}
+
+// A checkpoint refused because the disk could not store every write answers
+// with that refusal and puts the sandbox back to Running.
+func TestCreateSnapshotTemplate_DiskWritesLostKeepsTheSandbox(t *testing.T) {
+	t.Parallel()
+
+	f := newKindFixture(t, diskWritesLostPauseErr())
+
+	_, err := f.o.CreateSnapshotTemplate(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, SnapshotTemplateOpts{Tag: id.DefaultTag})
+	require.ErrorIs(t, err, PauseRefusedDiskWritesLostError{})
+	require.NotErrorIs(t, err, PauseQueueExhaustedError{})
+
+	stored, err := f.o.sandboxStore.Get(t.Context(), f.sbx.TeamID, f.sbx.SandboxID)
+	require.NoError(t, err)
+	assert.Equal(t, sandbox.StateRunning, stored.State)
 }

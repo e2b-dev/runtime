@@ -198,6 +198,12 @@ func (a *APIStore) pauseSandbox(ctx context.Context, teamID uuid.UUID, sandboxID
 		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonUnsupported, filesystemOnly)
 
 		return &api.APIError{Err: err, Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be paused filesystem-only: its guest does not support it, pause it with memory instead", sandboxID)}
+	// The API restored the sandbox. No "please retry": the refusal lasts until
+	// the guest writes the lost data again.
+	case errors.Is(err, orchestrator.PauseRefusedDiskWritesLostError{}):
+		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonDiskWritesLost, filesystemOnly)
+
+		return &api.APIError{Err: err, Code: http.StatusServiceUnavailable, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be paused: its node could not store every write of its disk; the sandbox keeps running", sandboxID)}
 	// Reached only after the API restored the sandbox, so the retry can succeed.
 	case errors.Is(err, orchestrator.PauseQueueExhaustedError{}):
 		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonAdmissionRefused, filesystemOnly)

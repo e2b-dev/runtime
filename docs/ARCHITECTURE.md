@@ -1451,9 +1451,14 @@ sequenceDiagram
     from the first refusal, so a hung guest keeps the sandbox running that long, and the first
     sweep past the grace takes the memory snapshot and records it; a filesystem-only auto-pause
     is never taken past the grace; once the agent has refused it for
-    `auto-pause-filesystem-only-envd-kill-milliseconds`, the sweep kills the sandbox. On the wire the node is strict unless the API says it can
-    persist the mark, so an API from before the mark keeps today's refusal against a newer
-    node.
+    `auto-pause-filesystem-only-envd-kill-milliseconds`, the sweep kills the sandbox. A sandbox
+    whose node could not store every write of its disk is spared that kill, because it is the only
+    copy of its disk. Once it has run past its end time for
+    `auto-pause-disk-writes-lost-kill-milliseconds`, a refused sweep kills it, unless the
+    node was only busy or checkpointing it, the guest had just powered off, or its agent
+    missed a first check. A requested pause never does, and does not put off the sweep. On
+    the wire the node is strict unless the API says it can persist the mark, so an API from
+    before the mark keeps today's refusal against a newer node.
 - **Saves into a deleted record or project**: `SANDBOX_DATA_DELETION_CLUSTERS` lists cluster IDs,
   separated by commas with no spaces; the all-zero ID is the API's own cluster, and the list is
   empty by default. For a sandbox that runs on a listed cluster, the statement that records a

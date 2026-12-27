@@ -21,6 +21,7 @@ import (
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 	redisreservations "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/reservations/redis"
+	redisbackend "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/storage/redis"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
@@ -28,7 +29,71 @@ import (
 // node-refused, restored auto-pause alone before asking the node again.
 const refusalRetryAfter = 10 * time.Second
 
+// The retry window of a disk that lost writes starts at diskRefusalRetryMin and
+// doubles with each refused sweep up to diskRefusalRetryMax. Every retry
+// inserts a build row before the node is asked, so the minimum is also what
+// bounds the failed rows of the sweeps to one an hour.
+const (
+	diskRefusalRetryMin = time.Hour
+	diskRefusalRetryMax = 4 * time.Hour
+)
+
+// keepsSweepRetryAfter is the retry window of a refusal that leaves the next sweep
+// where it is. It is not zero because the store tells by a new window that a
+// transition was restored already.
+const keepsSweepRetryAfter = time.Millisecond
+
+// A record that must not be given up is written back up to restoreAttempts
+// times, with a wait that starts at restoreRetryDelay and doubles: 37.75 s when
+// every attempt runs into its timeout, but no longer than refusalWriteBound after
+// the transition began, see transitionContext. What that leaves until the marker
+// expires is for a publication of the outcome that hangs too.
+const (
+	restoreAttempts       = 6
+	restoreRetryDelay     = 250 * time.Millisecond
+	restoreAttemptTimeout = 5 * time.Second
+	refusalWriteBound     = pauseTimeout + restoreAttemptTimeout
+)
+
 const pauseTimeout = 80 * time.Second
+
+// lateWriteTimeout is what a write of a transition still gets when the time it
+// belongs to is over.
+const lateWriteTimeout = time.Second
+
+// transitionContext bounds the work that follows the node's answer to bound
+// after the transition began. Once the store's transition marker expires, a
+// request that joined the transition is told that it succeeded, so the outcome
+// must be published before. Work that starts too late still gets
+// lateWriteTimeout: without its record a kept sandbox is lost.
+func transitionContext(ctx context.Context, transition sandbox.StateTransition, bound time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(ctx, later(transition.BegunAt.Add(bound), time.Now().Add(lateWriteTimeout)))
+}
+
+// untilDone returns the answer of work, or ctx's error once ctx ends without one.
+// The API's Redis client does not end a command it has sent at the deadline of its
+// context, so work can still be in that command then. It sends no other but the
+// release of its lock, and ends by itself. Work must be safe to finish late.
+func untilDone[T any](ctx context.Context, work func(ctx context.Context) (T, error)) (T, error) {
+	type answer struct {
+		value T
+		err   error
+	}
+	answers := make(chan answer, 1)
+	go func() {
+		value, err := work(ctx)
+		answers <- answer{value, err}
+	}()
+
+	select {
+	case a := <-answers:
+		return a.value, a.err
+	case <-ctx.Done():
+		var none T
+
+		return none, fmt.Errorf("no answer from the store in time: %w", ctx.Err())
+	}
+}
 
 // killClaimAttempts bounds how many resumes a kill waits out before giving up.
 const killClaimAttempts = 3
@@ -202,7 +267,9 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 		}
 	}
 	defer func() {
-		finish(context.WithoutCancel(ctx), err)
+		finishCtx, cancel := transitionContext(context.WithoutCancel(ctx), transition, redisbackend.TransitionKeyTTL)
+		defer cancel()
+		finish(finishCtx, err)
 	}()
 
 	if alreadyDone {
@@ -211,6 +278,10 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 		if time.Since(sbx.EndTime) > sandbox.StaleCutoff && opts.Action.Effect == sandbox.TransitionExpires {
 			o.sandboxStore.Remove(context.WithoutCancel(ctx), teamID, sandboxID, sbx.ExecutionID)
 			o.reportSandboxRemoved(context.WithoutCancel(ctx), sbx, opts.Action)
+		}
+
+		if opts.Action == sandbox.StateActionPause && !opts.Eviction && transition.InFlightID == "" {
+			return o.answerLeftPausing(context.WithoutCancel(ctx), sbx)
 		}
 
 		return nil
@@ -238,23 +309,35 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 		o.sandboxStore.Remove(context.WithoutCancel(ctx), teamID, sandboxID, sbx.ExecutionID)
 		o.reportSandboxRemoved(context.WithoutCancel(ctx), sbx, opts.Action)
 	}()
-	err = o.removeSandboxFromNode(ctx, sbx, opts)
+	ran, err := o.removeSandboxFromNode(ctx, sbx, opts)
+	refusal := pauseRefusalOf(err)
+	// A node lists a sandbox that ended by itself for minutes only, so that
+	// answers for the run up to now as well.
+	if !sbx.RanUntil.IsZero() && (ran || refusal != nil || opts.Reason == sandbox.KillReasonEndedOnNode) {
+		sbx.RanUntil = later(sbx.RanUntil, time.Now())
+	}
 	if err != nil {
-		if refusal := pauseRefusalOf(err); refusal != nil {
-			// A checkpoint in flight is the node's word that the sandbox is
-			// alive and the refusal ends with it; an unanswered envd probe
-			// left the VM untouched and running; a refusal the node will never
-			// admit (PauseUnsupportedError) would lose the sandbox for nothing
-			// if killed. All three restore the record whatever the flag says
-			// for a busy node. A kill is only ever refused for a checkpoint
-			// in flight, a migration's.
-			if restoreOnRefusal || errors.Is(refusal, PauseRefusedCheckpointInProgressError{}) || errors.Is(refusal, PauseRefusedEnvdUnresponsiveError{}) || errors.Is(refusal, PauseUnsupportedError{}) {
-				outcome := o.restoreRefusedPause(context.WithoutCancel(ctx), transition, refusal)
+		if refusal != nil {
+			killReason := sandbox.KillReasonOrphaned
+			// A kill is only ever refused for a checkpoint in flight, a
+			// migration's.
+			if o.diskLossLimitReached(ctx, transition, refusal, opts) {
+				killReason = sandbox.KillReasonTimeout
+				o.recordRefusalRestore(ctx, sbx.TeamID.String(), restoreOutcomeLimitReached, opts.Eviction)
+				logger.L().Error(ctx, "Sandbox whose disk lost writes reached the longest time it may run past its end time; killing it, its disk is lost",
+					logger.WithSandboxID(sbx.SandboxID),
+					logger.WithTeamID(sbx.TeamID.String()),
+					logger.WithNodeID(sbx.NodeID),
+					zap.String("kill_reason", killReason.String()),
+					zap.Duration("past_expiry", time.Since(*transition.OriginalEndTime)),
+				)
+			} else if restoreOnRefusal || keepsSandbox(refusal) || keepsRecord(sbx, refusal, opts.Action) {
+				outcome := o.restoreRefusedPause(context.WithoutCancel(ctx), transition, refusal, opts)
 				if opts.Action == sandbox.StateActionPause {
 					o.recordRefusalRestore(ctx, sbx.TeamID.String(), outcome, opts.Eviction)
 				}
 				switch outcome {
-				case restoreOutcomeRestored:
+				case restoreOutcomeRestored, restoreOutcomeUnsettled:
 					preserveRecord = true
 					err = &sandbox.RestoredTransitionError{Refusal: refusal}
 				case restoreOutcomeSuperseded:
@@ -291,7 +374,7 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 				// The node refused before it stopped the sandbox, so its route
 				// is still live; the record is going away, so the VM goes now
 				// rather than waiting for the orphan reconciler.
-				o.killRefusedSandbox(ctx, sbx)
+				o.killRefusedSandbox(ctx, sbx, killReason)
 
 				return ErrSandboxOperationFailed
 			}
@@ -320,12 +403,43 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 	return nil
 }
 
+// answerLeftPausing answers a pause of a sandbox that nobody pauses: an earlier
+// pause ended without taking its record. If that pause took its snapshot, the
+// record goes and the sandbox is a paused one. Otherwise, as after
+// restoreOutcomeUnsettled, the sandbox can still run as the only copy of its
+// state, so the record stays.
+func (o *Orchestrator) answerLeftPausing(ctx context.Context, sbx sandbox.Sandbox) error {
+	last, err := o.sqlcDB.GetLastSnapshot(ctx, sbx.SandboxID)
+	if err != nil && !dberrors.IsNotFoundError(err) {
+		logger.L().Error(ctx, "Failed to look up the snapshot of a sandbox left pausing", zap.Error(err), logger.WithSandboxID(sbx.SandboxID))
+
+		return ErrSandboxOperationFailed
+	}
+
+	if config := last.Snapshot.Config; config != nil && sbx.ExecutionID != "" && config.PausedExecutionID == sbx.ExecutionID {
+		o.sandboxStore.Remove(ctx, sbx.TeamID, sbx.SandboxID, sbx.ExecutionID)
+
+		return ErrSandboxNotFound
+	}
+
+	logger.L().Warn(ctx, "Sandbox was left pausing by an earlier pause without a snapshot", logger.WithSandboxID(sbx.SandboxID))
+
+	return ErrSandboxOperationFailed
+}
+
 type restoreOutcome string
 
 const (
 	restoreOutcomeRestored      restoreOutcome = "restored"
 	restoreOutcomeRestoreFailed restoreOutcome = "restore_failed"
 	restoreOutcomeSuperseded    restoreOutcome = "superseded"
+	// restoreOutcomeUnsettled leaves the VM running, and the record pausing
+	// unless a write that got no answer in time lands. As for any record left
+	// pausing, nothing restores it: the sweep ends it once it is stale.
+	restoreOutcomeUnsettled restoreOutcome = "unsettled"
+	// restoreOutcomeLimitReached: not restored but killed, see
+	// diskLossLimitReached.
+	restoreOutcomeLimitReached restoreOutcome = "limit_reached"
 )
 
 func (o *Orchestrator) recordRefusalRestore(ctx context.Context, teamID string, outcome restoreOutcome, eviction bool) {
@@ -341,7 +455,7 @@ func (o *Orchestrator) recordRefusalRestore(ctx context.Context, teamID string, 
 	))
 }
 
-func (o *Orchestrator) killRefusedSandbox(ctx context.Context, sbx sandbox.Sandbox) {
+func (o *Orchestrator) killRefusedSandbox(ctx context.Context, sbx sandbox.Sandbox, reason sandbox.KillReason) {
 	ctx = context.WithoutCancel(ctx)
 	node := o.getOrConnectNode(ctx, sbx.ClusterID, sbx.NodeID)
 	if node == nil {
@@ -350,32 +464,134 @@ func (o *Orchestrator) killRefusedSandbox(ctx context.Context, sbx sandbox.Sandb
 		return
 	}
 
-	if err := o.killSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), sandbox.KillReasonOrphaned); err != nil {
+	if err := o.killSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), reason); err != nil {
 		logger.L().Error(ctx, "failed to kill a refused sandbox after a failed restore", zap.Error(err), logger.WithSandboxID(sbx.SandboxID))
 	}
 }
 
+// keepsSandbox reports a refusal that restores the record whatever the flag
+// says for a busy node. A checkpoint in flight is the node's word that the
+// sandbox is alive and the refusal ends with it; an unanswered envd probe left
+// the VM untouched and running; a refusal the node will never admit
+// (PauseUnsupportedError) would lose the sandbox for nothing if killed; and a
+// disk that could not store every write exists only on the node, so a kill
+// would lose all of it.
+func keepsSandbox(refusal error) bool {
+	return errors.Is(refusal, PauseRefusedCheckpointInProgressError{}) ||
+		errors.Is(refusal, PauseRefusedEnvdUnresponsiveError{}) ||
+		errors.Is(refusal, PauseUnsupportedError{}) ||
+		errors.Is(refusal, PauseRefusedDiskWritesLostError{})
+}
+
+// keepsRecord reports a refused pause whose record is not removed, nor its VM
+// killed, when the store does not take the record back.
+func keepsRecord(sbx sandbox.Sandbox, refusal error, action sandbox.StateAction) bool {
+	return action == sandbox.StateActionPause &&
+		(errors.Is(refusal, PauseRefusedDiskWritesLostError{}) || sbx.DiskLossUnresolved())
+}
+
+// diskLossLimitReached reports a refused sweep that ends the sandbox, because its
+// disk lost writes and it has run past its end time for as long as
+// AutoPauseDiskWritesLostKillMs lets it. A request to save the sandbox never ends
+// it, and neither does a refusal after which the next pause may capture the disk:
+// of a busy node, of one that checkpoints the sandbox, for a guest that has just
+// powered off, or for the first check its guest agent missed.
+func (o *Orchestrator) diskLossLimitReached(ctx context.Context, transition sandbox.StateTransition, refusal error, opts sandbox.RemoveOpts) bool {
+	sbx := transition.Sandbox
+	if opts.Action != sandbox.StateActionPause || !opts.Eviction || !sbx.DiskLossUnresolved() ||
+		transition.OriginalEndTime == nil || transition.OriginalEndTime.IsZero() {
+		return false
+	}
+	now := time.Now()
+	// A powered-off guest's refusal matches the one of a silent agent.
+	agentStillSilent := errors.Is(refusal, PauseRefusedEnvdUnresponsiveError{}) &&
+		!errors.Is(refusal, PauseRefusedGuestPoweredOffError{}) && sbx.EnvdRefusalEpisodeStart(now).Before(now)
+	if !agentStillSilent && !errors.Is(refusal, PauseRefusedDiskWritesLostError{}) && !errors.Is(refusal, PauseUnsupportedError{}) {
+		return false
+	}
+	limitMs := o.featureFlagsClient.IntFlag(ctx, featureflags.AutoPauseDiskWritesLostKillMs,
+		featureflags.TeamContext(sbx.TeamID.String()), featureflags.ClusterContext(sbx.ClusterID))
+
+	return limitMs >= 0 && now.Sub(*transition.OriginalEndTime).Milliseconds() >= int64(limitMs)
+}
+
+// diskRefusalRetryAfter is the retry window of a refused pause of a disk that
+// first lost writes the given time ago. Counting from the age needs no stored attempt
+// count, and a request's refusal between two sweeps does not double the window.
+func diskRefusalRetryAfter(age time.Duration) time.Duration {
+	return min(age+diskRefusalRetryMin, diskRefusalRetryMax)
+}
+
 // restoreRefusedPause puts the record back to Running after the node refused
 // the pause. Routing needs no repair: the node refuses before it stops the
-// sandbox, so its route was never removed.
-func (o *Orchestrator) restoreRefusedPause(ctx context.Context, transition sandbox.StateTransition, refusal error) restoreOutcome {
+// sandbox, or publishes its route again when it takes the sandbox back.
+// For a record to keep (see keepsRecord) it retries a failed write, and never
+// answers restoreOutcomeRestoreFailed, the outcome that removes the record.
+func (o *Orchestrator) restoreRefusedPause(ctx context.Context, transition sandbox.StateTransition, refusal error, opts sandbox.RemoveOpts) restoreOutcome {
 	sbx := transition.Sandbox
-	_, err := o.sandboxStore.RestoreRunning(ctx, transition, sandbox.RestoreOpts{
-		RetryAfter: refusalRetryAfter,
-		// A checkpoint holding the sandbox, a guest agent that does not
-		// answer or a capture the guest cannot take says nothing about the
-		// node, so the sweep is held without charging the overstay budget a
-		// busy node is measured against.
-		HoldOnly: errors.Is(refusal, PauseRefusedCheckpointInProgressError{}) || errors.Is(refusal, PauseRefusedEnvdUnresponsiveError{}) || errors.Is(refusal, PauseUnsupportedError{}),
+	keepRecord := keepsRecord(sbx, refusal, opts.Action)
+	boundedCtx, cancel := transitionContext(ctx, transition, refusalWriteBound)
+	defer cancel()
+	retryAfter := refusalRetryAfter
+	switch {
+	case sbx.DiskLossUnresolved() && !opts.Eviction:
+		// Requests must not put off the sweep that ends the sandbox at the
+		// limit, also one that came due while the node was asked.
+		retryAfter = keepsSweepRetryAfter
+	case sbx.DiskLossUnresolved(), errors.Is(refusal, PauseRefusedDiskWritesLostError{}):
+		now := time.Now()
+		transition.Sandbox.DiskRefusedSince = sbx.DiskRefusalStart(now)
+		// Without an auto-pause the sweep kills, which inserts no build and
+		// must not wait.
+		if sbx.AutoPause {
+			retryAfter = diskRefusalRetryAfter(now.Sub(transition.Sandbox.DiskRefusedSince))
+		}
+		transition.Sandbox.DiskRefusedUntil = now.Add(retryAfter)
+	}
+	if transition.Sandbox.DiskLossUnresolved() || !sbx.RanUntil.IsZero() {
+		transition.Sandbox.RanUntil = later(sbx.RanUntil, time.Now())
+	}
+	restoreOpts := sandbox.RestoreOpts{
+		RetryAfter: retryAfter,
+		// The overstay budget measures a busy node, and these refusals do not
+		// end when the node is less busy, so the sweep is held without
+		// charging it.
+		HoldOnly: keepsSandbox(refusal),
 		// The guest agent's refusals keep their own episode, which the
 		// evictor's bypass grace is measured against.
 		EnvdRefusal: errors.Is(refusal, PauseRefusedEnvdUnresponsiveError{}),
-	})
+	}
+	var err error
+	if keepRecord {
+		// A write that lands late still says the truth, the sandbox runs, and the
+		// store takes it only for the record as this transition left it.
+		_, err = untilDone(boundedCtx, func(ctx context.Context) (struct{}, error) {
+			return struct{}{}, o.restoreRunningWithRetries(ctx, transition, restoreOpts)
+		})
+	} else {
+		_, err = o.sandboxStore.RestoreRunning(ctx, transition, restoreOpts)
+	}
 	if err != nil {
 		if errors.Is(err, sandbox.ErrExecutionMismatch) || errors.Is(err, sandbox.ErrRestoreConflict) {
 			logger.L().Warn(ctx, "Pause restore superseded", zap.Error(err), logger.WithSandboxID(sbx.SandboxID))
 
 			return restoreOutcomeSuperseded
+		}
+
+		if keepRecord {
+			if _, ok := errors.AsType[*sandbox.InvalidStateTransitionError](err); ok || errors.Is(err, sandbox.ErrNotFound) {
+				logger.L().Warn(ctx, "Pause restore superseded", zap.Error(err), logger.WithSandboxID(sbx.SandboxID))
+
+				return restoreOutcomeSuperseded
+			}
+			logger.L().Error(ctx, "Failed to restore a refused pause; the sandbox keeps running as the only copy of its state, and its record can be left pausing",
+				zap.Error(err),
+				logger.WithSandboxID(sbx.SandboxID),
+				logger.WithTeamID(sbx.TeamID.String()),
+				logger.WithNodeID(sbx.NodeID),
+			)
+
+			return restoreOutcomeUnsettled
 		}
 
 		logger.L().Error(ctx, "Failed to restore refused pause; falling back to removal",
@@ -388,7 +604,9 @@ func (o *Orchestrator) restoreRefusedPause(ctx context.Context, transition sandb
 
 	// A resume can install a new incarnation right after the restore releases
 	// its lock, so the ownership check reads the record back.
-	current, err := o.sandboxStore.Get(ctx, sbx.TeamID, sbx.SandboxID)
+	current, err := untilDone(boundedCtx, func(ctx context.Context) (sandbox.Sandbox, error) {
+		return o.sandboxStore.Get(ctx, sbx.TeamID, sbx.SandboxID)
+	})
 	if errors.Is(err, sandbox.ErrNotFound) || (err == nil && current.ExecutionID != sbx.ExecutionID) {
 		return restoreOutcomeSuperseded
 	}
@@ -399,7 +617,40 @@ func (o *Orchestrator) restoreRefusedPause(ctx context.Context, transition sandb
 	return restoreOutcomeRestored
 }
 
-func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx sandbox.Sandbox, opts sandbox.RemoveOpts) error {
+// restoreRunningWithRetries is RestoreRunning repeated until the store gives an
+// answer about the record or ctx leaves no time for another attempt. A failed
+// attempt can have committed with its reply lost, so a record that has moved on
+// after one was restored by it: the caller tells a successor apart by its
+// execution.
+func (o *Orchestrator) restoreRunningWithRetries(ctx context.Context, transition sandbox.StateTransition, opts sandbox.RestoreOpts) error {
+	delay := restoreRetryDelay
+	deadline, bounded := ctx.Deadline()
+	for attempt := 1; ; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, restoreAttemptTimeout)
+		_, err := o.sandboxStore.RestoreRunning(attemptCtx, transition, opts)
+		cancel()
+
+		invalid, moved := errors.AsType[*sandbox.InvalidStateTransitionError](err)
+		switch {
+		case err == nil, moved && invalid.CurrentState == sandbox.StateRunning:
+			return nil
+		case errors.Is(err, sandbox.ErrRestoreConflict) && attempt > 1:
+			return nil
+		case moved, errors.Is(err, sandbox.ErrNotFound), errors.Is(err, sandbox.ErrExecutionMismatch), errors.Is(err, sandbox.ErrRestoreConflict):
+			return err
+		case attempt == restoreAttempts || bounded && time.Now().Add(delay).After(deadline):
+			return fmt.Errorf("gave up after %d attempts: %w", attempt, err)
+		}
+
+		logger.L().Warn(ctx, "Failed to restore a refused pause, retrying", zap.Error(err), zap.Int("attempt", attempt), logger.WithSandboxID(transition.Sandbox.SandboxID))
+		time.Sleep(delay)
+		delay *= 2
+	}
+}
+
+// removeSandboxFromNode also reports whether the node ended the sandbox itself,
+// so that it ran until now.
+func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx sandbox.Sandbox, opts sandbox.RemoveOpts) (ran bool, err error) {
 	ctx, span := tracer.Start(ctx, "remove-sandbox-from-node")
 	defer span.End()
 
@@ -416,7 +667,7 @@ func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx sandbox.Sa
 
 		logger.L().Error(ctx, "failed to get node", fields...)
 
-		return fmt.Errorf("node '%s' not found", sbx.NodeID)
+		return false, fmt.Errorf("node '%s' not found", sbx.NodeID)
 	}
 
 	sbxlogger.I(sbx).Debug(ctx, "Removing sandbox",
@@ -429,7 +680,7 @@ func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx sandbox.Sa
 		err := o.pauseSandbox(ctx, node, sbx, opts)
 		if err != nil {
 			if dberrors.IsForeignKeyViolation(err) {
-				killErr := o.killSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), sandbox.KillReasonBaseTemplateMissing)
+				ran, killErr := o.deleteSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), sandbox.KillReasonBaseTemplateMissing)
 				logger.L().Error(ctx, "Pause failed due to missing base template, killed sandbox as fallback",
 					logger.WithSandboxID(sbx.SandboxID),
 					zap.String("base_template_id", sbx.BaseTemplateID),
@@ -438,13 +689,13 @@ func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx sandbox.Sa
 					zap.NamedError("kill_error", killErr),
 				)
 
-				return fmt.Errorf("failed to pause sandbox '%s': base template no longer exists: %w", sbx.SandboxID, err)
+				return ran, fmt.Errorf("failed to pause sandbox '%s': base template no longer exists: %w", sbx.SandboxID, err)
 			}
 
 			// Nothing was saved and the record is about to leave the store,
 			// so the VM goes now instead of waiting for the orphan reconciler.
 			if errors.Is(err, ErrSandboxDeleted) {
-				killErr := o.killSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), sandbox.KillReasonSaveIntoDeleted)
+				ran, killErr := o.deleteSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), sandbox.KillReasonSaveIntoDeleted)
 				level := zap.InfoLevel
 				if killErr != nil {
 					level = zap.WarnLevel
@@ -459,18 +710,18 @@ func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx sandbox.Sa
 				// would answer a later pause or fork as already paused.
 				o.snapshotCache.Invalidate(context.WithoutCancel(ctx), sbx.SandboxID)
 
-				return err
+				return ran, err
 			}
 
-			return fmt.Errorf("failed to auto pause sandbox '%s': %w", sbx.SandboxID, err)
+			return false, fmt.Errorf("failed to auto pause sandbox '%s': %w", sbx.SandboxID, err)
 		}
 
-		return nil
+		return true, nil
 	case sandbox.StateActionKill:
-		return o.killSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), reason)
+		return o.deleteSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), reason)
 	}
 
-	return nil
+	return false, nil
 }
 
 // endPoweredOffSandbox ends a sandbox whose guest powered off with its
@@ -540,6 +791,19 @@ func (o *Orchestrator) killSandboxOnNode(
 	sbx sandbox.NodeSandbox,
 	reason sandbox.KillReason,
 ) error {
+	_, err := o.deleteSandboxOnNode(ctx, node, sbx, reason)
+
+	return err
+}
+
+// deleteSandboxOnNode is killSandboxOnNode that also reports whether the node
+// had the sandbox.
+func (o *Orchestrator) deleteSandboxOnNode(
+	ctx context.Context,
+	node *nodemanager.Node,
+	sbx sandbox.NodeSandbox,
+	reason sandbox.KillReason,
+) (found bool, err error) {
 	killReason := reason.String()
 	req := &orchestrator.SandboxDeleteRequest{
 		SandboxId:  sbx.SandboxID,
@@ -547,7 +811,7 @@ func (o *Orchestrator) killSandboxOnNode(
 	}
 
 	client, ctx := node.GetSandboxClient(ctx, sbx.TeamID.String())
-	_, err := client.Sandbox.Delete(ctx, req)
+	_, err = client.Sandbox.Delete(ctx, req)
 	st, ok := status.FromError(err)
 	switch {
 	case ok && st.Code() == codes.NotFound:
@@ -557,18 +821,18 @@ func (o *Orchestrator) killSandboxOnNode(
 			zap.String("kill_reason", killReason),
 		)
 
-		return nil
+		return false, nil
 	case ok && st.Code() == codes.ResourceExhausted && isCheckpointInProgress(err):
 		// The node refuses to kill a sandbox it is migrating with the answer
 		// a pause gets: a checkpoint is in flight and the sandbox runs on.
-		return PauseRefusedCheckpointInProgressError{}
+		return false, PauseRefusedCheckpointInProgressError{}
 	case err != nil:
-		return fmt.Errorf("failed to delete sandbox: %w", err)
+		return false, fmt.Errorf("failed to delete sandbox: %w", err)
 	}
 
 	node.OptimisticRemove(ctx, nodeSandboxResources(sbx))
 
-	return nil
+	return true, nil
 }
 
 func nodeSandboxResources(sbx sandbox.NodeSandbox) nodemanager.SandboxResources {

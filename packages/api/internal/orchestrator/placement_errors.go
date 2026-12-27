@@ -140,9 +140,15 @@ func memoryRefusalMessage(code string) string {
 // detail of a capture the guest cannot take: a filesystem-only pause or
 // checkpoint, or a create whose auto-pause policy asks for one.
 func unsupportedPauseRefusal(st *status.Status) bool {
+	return pauseRefusedFor(st, sandboxtypes.PauseRefusedUnsupportedReason)
+}
+
+// pauseRefusedFor reports a status that carries the orchestrator's pause
+// refusal detail with the given reason.
+func pauseRefusedFor(st *status.Status, reason string) bool {
 	for _, d := range st.Details() {
 		info, ok := d.(*errdetails.ErrorInfo)
-		if ok && info.GetDomain() == sandboxtypes.PauseRefusalDomain && info.GetReason() == sandboxtypes.PauseRefusedUnsupportedReason {
+		if ok && info.GetDomain() == sandboxtypes.PauseRefusalDomain && info.GetReason() == reason {
 			return true
 		}
 	}

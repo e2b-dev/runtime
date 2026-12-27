@@ -805,7 +805,7 @@ func (o *Orchestrator) CreateSandbox(
 	if demandFilesystemBoot && !placed.Response.GetFilesystemBootApplied() {
 		// Torn down synchronously: the 503 invites a retry, and an async kill
 		// would race it with the sandbox ID still live on the node.
-		killErr := o.removeSandboxFromNode(
+		_, killErr := o.removeSandboxFromNode(
 			context.WithoutCancel(ctx),
 			sbx,
 			sandbox.RemoveOpts{Action: sandbox.StateActionKill, Reason: sandbox.KillReasonUnknown},
@@ -832,7 +832,7 @@ func (o *Orchestrator) CreateSandbox(
 		if err := o.boundPausedExpiry(ctx, sbx); err != nil {
 			// Torn down synchronously: the 503 invites a retry, and an async
 			// kill would race it with the sandbox ID still live on the node.
-			killErr := o.removeSandboxFromNode(
+			_, killErr := o.removeSandboxFromNode(
 				context.WithoutCancel(ctx),
 				sbx,
 				sandbox.RemoveOpts{Action: sandbox.StateActionKill, Reason: sandbox.KillReasonUnknown},
@@ -872,7 +872,7 @@ func (o *Orchestrator) CreateSandbox(
 		// Copy to a new variable to avoid race conditions
 		sbxToRemove := sbx
 		go func() {
-			killErr := o.removeSandboxFromNode(
+			_, killErr := o.removeSandboxFromNode(
 				context.WithoutCancel(ctx),
 				sbxToRemove,
 				sandbox.RemoveOpts{Action: sandbox.StateActionKill, Reason: sandbox.KillReasonUnknown},

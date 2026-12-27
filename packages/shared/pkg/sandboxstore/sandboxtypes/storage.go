@@ -44,7 +44,9 @@ type Storage interface {
 	Reconcile(ctx context.Context, sandboxes []NodeSandbox, nodeID string) []NodeSandbox
 }
 
-// RestoreOpts says how a refused pause's record goes back to Running.
+// RestoreOpts says how a refused pause's record goes back to Running. The
+// lost-writes stamps (DiskRefusedSince, DiskRefusedUntil, RanUntil) are not
+// options: they are stored as the caller set them on the transition's record.
 type RestoreOpts struct {
 	// RetryAfter holds the sandbox out of every replica's eviction sweep for
 	// this long; zero leaves the retry window as it was.
@@ -149,7 +151,11 @@ type StateTransitions interface {
 // it with FinishTransition.
 func StartRemoving(ctx context.Context, s StateTransitions, teamID uuid.UUID, sandboxID string, opts RemoveOpts) (StateTransition, bool, error) {
 	for {
+		begunAt := time.Now()
 		transition, alreadyDone, err := s.BeginRemoving(ctx, teamID, sandboxID, opts)
+		if transition.ID != "" {
+			transition.BegunAt = begunAt
+		}
 		if err != nil || transition.InFlightID == "" {
 			return transition, alreadyDone, err
 		}
@@ -182,6 +188,8 @@ func StartRemoving(ctx context.Context, s StateTransitions, teamID uuid.UUID, sa
 			if err != nil {
 				return transition, false, fmt.Errorf("failed waiting for transition: %w", err)
 			}
+
+			transition.InFlightID = inFlightID
 
 			return transition, true, nil
 		}
@@ -244,7 +252,13 @@ type StateTransition struct {
 	ID string
 	// InFlightID is set when another transition of the sandbox is in flight
 	// and none was started: the caller waits it out with WaitForTransition.
+	// StartRemoving returns the one it joined, so an already done removal
+	// without it is one that nobody is performing.
 	InFlightID string
+	// BegunAt is just before StartRemoving asked for the transition it started,
+	// on the caller's clock. The store's transition marker is no older, so it lasts
+	// at least its whole lifetime from here.
+	BegunAt time.Time
 }
 
 // TransitionOutcome is the result of the work done under a transition, as

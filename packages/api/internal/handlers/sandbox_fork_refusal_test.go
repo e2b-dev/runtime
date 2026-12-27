@@ -99,6 +99,18 @@ func TestFork_EnvdUnresponsiveMapsTo503(t *testing.T) {
 	assert.Empty(t, recorder.Header().Values(apierrors.ShouldRetryHeader), "the refusal can clear, so retry stays undefined")
 }
 
+// A fork refused because the sandbox's disk could not store every write is a
+// 503 that says so, not the busy-node text.
+func TestFork_DiskWritesLostMapsTo503(t *testing.T) {
+	t.Parallel()
+
+	recorder := postFork(t, orchestrator.PauseRefusedDiskWritesLostError{}, nil)
+
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+	assert.Contains(t, forkErrorMessage(t, recorder), "cannot be forked: its node could not store every write of its disk; the sandbox keeps running")
+	assert.Empty(t, recorder.Header().Values(apierrors.ShouldRetryHeader), "the refusal can clear, so retry stays undefined")
+}
+
 // A busy-node refusal keeps its own 503 text.
 func TestFork_RetryableRefusalMapsTo503(t *testing.T) {
 	t.Parallel()

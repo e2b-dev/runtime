@@ -23,6 +23,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
@@ -33,15 +34,17 @@ type (
 	PauseRefusedCheckpointInProgressError = sandbox.PauseRefusedCheckpointInProgressError
 	PauseRefusedEnvdUnresponsiveError     = sandbox.PauseRefusedEnvdUnresponsiveError
 	PauseRefusedGuestPoweredOffError      = sandbox.PauseRefusedGuestPoweredOffError
+	PauseRefusedDiskWritesLostError       = sandbox.PauseRefusedDiskWritesLostError
 	PauseUnsupportedError                 = sandbox.PauseUnsupportedError
 )
 
 // pauseRefusal classifies a node's answer to Pause as a refusal that left the
-// sandbox running: ResourceExhausted is the retryable one (a checkpoint in
-// flight or an unresponsive guest agent by its typed detail, a busy node
-// otherwise), and a FailedPrecondition carrying the orchestrator's
-// unsupported-pause detail is the permanent one. A FailedPrecondition without
-// the detail, and every other answer, is nil: the failure is handled as before.
+// sandbox running: ResourceExhausted is a disk that could not store every
+// write, a checkpoint in flight or an unresponsive guest agent by its typed
+// detail, and a busy node otherwise. A FailedPrecondition carrying the
+// orchestrator's unsupported-pause detail is the permanent one. A
+// FailedPrecondition without the detail, and every other answer, is nil: the
+// failure is handled as before.
 func pauseRefusal(err error) error {
 	st, ok := status.FromError(err)
 	if !ok {
@@ -50,6 +53,9 @@ func pauseRefusal(err error) error {
 
 	switch st.Code() {
 	case codes.ResourceExhausted:
+		if pauseRefusedFor(st, sandboxtypes.PauseRefusedDiskWritesLostReason) {
+			return PauseRefusedDiskWritesLostError{}
+		}
 		if isCheckpointInProgress(err) {
 			return PauseRefusedCheckpointInProgressError{}
 		}
@@ -84,6 +90,8 @@ func pauseRefusalOf(err error) error {
 		return PauseQueueExhaustedError{}
 	case errors.Is(err, PauseUnsupportedError{}):
 		return PauseUnsupportedError{}
+	case errors.Is(err, PauseRefusedDiskWritesLostError{}):
+		return PauseRefusedDiskWritesLostError{}
 	default:
 		return nil
 	}
@@ -161,6 +169,7 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node,
 
 	// The node may capture a full pause as disk-only (a powered-off guest);
 	// both records carry the kind it took.
+	result.params.Config.PausedExecutionID = sbx.ExecutionID
 	if err := o.finishSnapshotBuild(ctx, result, captured, marked); err != nil {
 		telemetry.ReportCriticalError(ctx, "error pausing sandbox", err)
 

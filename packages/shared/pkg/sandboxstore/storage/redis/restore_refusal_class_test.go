@@ -160,3 +160,99 @@ func TestRestoreRunning_EnvdRefusalStampsItsOwnEpisode(t *testing.T) {
 	assert.True(t, other.EnvdRefusedUntil.Equal(again.EnvdRefusedUntil), "and does not extend envd's window, so only envd refusals keep that episode alive")
 	assert.WithinDuration(t, time.Now(), other.RefusedSince, time.Second, "and opens the node's")
 }
+
+// A restore stores the lost-writes stamps the caller set on the transition's
+// record and leaves the sweep, and its index, held for the later window, also
+// after an update moved the member back to the end time.
+func TestRestoreRunning_KeepsTheLongerLostWritesWindow(t *testing.T) {
+	t.Parallel()
+
+	storage, client := setupTestStorage(t)
+	ctx := t.Context()
+	sbx := createTestSandbox("restore-disk-window")
+	sbx.EndTime = time.Now().Add(-time.Minute)
+	require.NoError(t, storage.Add(ctx, sbx))
+	transition, _, finish, err := storage.startRemovingWithFinish(ctx, sbx.TeamID, sbx.SandboxID, sandboxtypes.RemoveOpts{Action: sandboxtypes.StateActionPause})
+	require.NoError(t, err)
+
+	since, until := time.Now().Add(-time.Hour), time.Now().Add(2*time.Hour)
+	transition.Sandbox.DiskRefusedSince = since
+	transition.Sandbox.DiskRefusedUntil = until
+	_, err = storage.RestoreRunning(ctx, transition, sandboxtypes.RestoreOpts{RetryAfter: 10 * time.Second})
+	require.NoError(t, err)
+	finish(ctx, sandboxtypes.ErrTransitionRestored)
+
+	stored, err := storage.Get(ctx, sbx.TeamID, sbx.SandboxID)
+	require.NoError(t, err)
+	assert.True(t, stored.DiskRefusedSince.Equal(since))
+	assert.True(t, stored.DiskRefusedUntil.Equal(until))
+	assert.WithinDuration(t, time.Now().Add(10*time.Second), stored.RefusedUntil, time.Second)
+
+	score := func() float64 {
+		t.Helper()
+		score, err := client.ZScore(ctx, storage.expirationWriteKey(ctx, sbx.SandboxID), sandboxExpirationMember(stored)).Result()
+		require.NoError(t, err)
+
+		return score
+	}
+	assert.InDelta(t, float64(until.UnixMilli()), score(), 1)
+
+	_, err = sandboxtypes.UpdateRecord(ctx, storage, sbx.TeamID, sbx.SandboxID, func(s sandboxtypes.Sandbox) (sandboxtypes.Sandbox, error) {
+		s.EndTime = time.Now().Add(-time.Second)
+
+		return s, nil
+	})
+	require.NoError(t, err)
+	require.Less(t, score(), float64(time.Now().UnixMilli()))
+	expired, err := storage.ExpiredItems(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, expired, "a held sandbox takes no slot of the sweep")
+	assert.InDelta(t, float64(until.UnixMilli()), score(), 1)
+
+	_, _, err = storage.BeginRemoving(ctx, sbx.TeamID, sbx.SandboxID, sandboxtypes.RemoveOpts{Action: sandboxtypes.StateActionPause, Eviction: true})
+	require.ErrorIs(t, err, sandboxtypes.ErrEvictionNotNeeded, "a sweep that read the record before the window is turned away")
+	requested, _, err := storage.BeginRemoving(ctx, sbx.TeamID, sbx.SandboxID, sandboxtypes.RemoveOpts{Action: sandboxtypes.StateActionPause})
+	require.NoError(t, err, "a request is not throttled")
+	assert.NotEmpty(t, requested.ID)
+}
+
+// A capture that succeeds ends the window of the lost writes. A sandbox past its
+// end time is due for the sweep at once, and does not run on until the window
+// would have passed.
+func TestRestoreCheckpointed_EndsTheLostWritesWindow(t *testing.T) {
+	t.Parallel()
+
+	storage, _ := setupTestStorage(t)
+	ctx := t.Context()
+	sbx := createTestSandbox("restore-disk-window-end")
+	sbx.EndTime = time.Now().Add(-time.Minute)
+	require.NoError(t, storage.Add(ctx, sbx))
+
+	refused, _, finish, err := storage.startRemovingWithFinish(ctx, sbx.TeamID, sbx.SandboxID, sandboxtypes.RemoveOpts{Action: sandboxtypes.StateActionPause})
+	require.NoError(t, err)
+	refused.Sandbox.DiskRefusedSince = time.Now()
+	refused.Sandbox.DiskRefusedUntil = time.Now().Add(4 * time.Hour)
+	_, err = storage.RestoreRunning(ctx, refused, sandboxtypes.RestoreOpts{RetryAfter: 4 * time.Hour, HoldOnly: true, EnvdRefusal: true})
+	require.NoError(t, err)
+	finish(ctx, sandboxtypes.ErrTransitionRestored)
+	expired, err := storage.ExpiredItems(ctx)
+	require.NoError(t, err)
+	require.Empty(t, expired)
+
+	captured, _, finish, err := storage.startRemovingWithFinish(ctx, sbx.TeamID, sbx.SandboxID, sandboxtypes.RemoveOpts{Action: sandboxtypes.StateActionSnapshot})
+	require.NoError(t, err)
+	captured.Sandbox.DiskRefusedSince, captured.Sandbox.DiskRefusedUntil = time.Time{}, time.Time{}
+	restored, err := storage.RestoreCheckpointed(ctx, captured, nil)
+	require.NoError(t, err)
+	finish(ctx, sandboxtypes.ErrSkipRestore)
+	assert.True(t, restored.SweepHeldUntil().IsZero())
+	assert.True(t, restored.EnvdRefusedSince.IsZero(), "a guest agent's episode stamped over the window ends with it")
+	assert.True(t, restored.EnvdRefusedUntil.IsZero())
+
+	expired, err = storage.ExpiredItems(ctx)
+	require.NoError(t, err)
+	require.Len(t, expired, 1)
+	assert.Equal(t, sbx.SandboxID, expired[0].SandboxID)
+	_, _, err = storage.BeginRemoving(ctx, sbx.TeamID, sbx.SandboxID, sandboxtypes.RemoveOpts{Action: sandboxtypes.StateActionPause, Eviction: true})
+	require.NoError(t, err)
+}

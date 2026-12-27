@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/gogo/status"
 	"github.com/google/uuid"
@@ -141,6 +142,9 @@ func (o *Orchestrator) captureCheckpoint(ctx context.Context, cp checkpointSessi
 				return fmt.Errorf("checkpoint rejected: %w", err)
 			case codes.ResourceExhausted:
 				cp.finish(nil)
+				if refusal := pauseRefusal(err); errors.Is(refusal, PauseRefusedDiskWritesLostError{}) {
+					return refusal
+				}
 				if isEnvdUnresponsive(err) {
 					return PauseRefusedEnvdUnresponsiveError{}
 				}
@@ -194,8 +198,9 @@ func (o *Orchestrator) captureCheckpoint(ctx context.Context, cp checkpointSessi
 // The record goes back to Running together with the network the node
 // reported for the execution it left running, an absent placement included,
 // in one write that refuses a record another execution replaced or that left
-// Snapshotting. A node that predates the report, or reports another
-// execution's placement, leaves the recorded placement. A superseded record
+// Snapshotting. A node that predates the report leaves the recorded placement.
+// One that reports another execution's placement did not answer for this one, so
+// its lost writes and the end of its run stay as well. A superseded record
 // is left as it is. A record whose write fails stays Snapshotting, as a
 // failed restore leaves it, instead of serving with a placement its VM no
 // longer has, and the error is returned. The healthy VM keeps running.
@@ -203,13 +208,21 @@ func (o *Orchestrator) restoreCheckpointed(ctx context.Context, transition sandb
 	ctx = context.WithoutCancel(ctx)
 	defer finish(sandbox.ErrSkipRestore)
 	sbx := transition.Sandbox
+	placement := network.GetPlacement()
+	if placement != nil && placement.GetExecutionId() != sbx.ExecutionID {
+		logger.L().Warn(ctx, "Checkpoint reported another execution's network placement", logger.WithSandboxID(sbx.SandboxID))
+		network = nil
+	} else {
+		if sbx.DiskLossUnresolved() || !sbx.RanUntil.IsZero() {
+			transition.Sandbox.RanUntil = later(sbx.RanUntil, time.Now())
+		}
+		// The node captured the disk, so a lost-writes episode is over.
+		transition.Sandbox.DiskRefusedSince, transition.Sandbox.DiskRefusedUntil = time.Time{}, time.Time{}
+	}
 	var err error
-	if placement := network.GetPlacement(); network != nil && (placement == nil || placement.GetExecutionId() == sbx.ExecutionID) {
+	if network != nil {
 		_, err = o.sandboxStore.RestoreCheckpointed(ctx, transition, placement)
 	} else {
-		if network != nil {
-			logger.L().Warn(ctx, "Checkpoint reported another execution's network placement", logger.WithSandboxID(sbx.SandboxID))
-		}
 		_, err = o.sandboxStore.RestoreRunning(ctx, transition, sandbox.RestoreOpts{})
 	}
 	var stateChanged *sandbox.InvalidStateTransitionError

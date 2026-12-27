@@ -819,6 +819,8 @@ func TestStartRemoving_FinishCallback(t *testing.T) {
 		transition, alreadyDone, finish, err := store.StartRemoving(t.Context(), sbx.TeamID, sbx.SandboxID, opts)
 		require.NoError(t, err)
 		assert.False(t, alreadyDone)
+		assert.False(t, transition.BegunAt.IsZero())
+		transition.BegunAt = time.Time{}
 		assert.Equal(t, storage.transition, transition)
 		require.NotNil(t, finish)
 

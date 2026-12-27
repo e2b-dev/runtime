@@ -73,6 +73,10 @@ func TestCreateForkCheckpoint_RefusalsFollowCommittedBuild(t *testing.T) {
 			err:  status.Error(codes.ResourceExhausted, "starting sandboxes queue is full"),
 			want: PauseQueueExhaustedError{},
 		},
+		"disk writes lost": {
+			err:  diskWritesLostPauseErr(),
+			want: PauseRefusedDiskWritesLostError{},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

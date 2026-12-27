@@ -118,6 +118,9 @@ func TestRedisRecordFidelity(t *testing.T) {
 				{original.RefusedSince, got.RefusedSince},
 				{original.EnvdRefusedSince, got.EnvdRefusedSince},
 				{original.EnvdRefusedUntil, got.EnvdRefusedUntil},
+				{original.DiskRefusedSince, got.DiskRefusedSince},
+				{original.DiskRefusedUntil, got.DiskRefusedUntil},
+				{original.RanUntil, got.RanUntil},
 			} {
 				assert.True(t, times[0].Equal(times[1]), "time %v came back as %v", times[0], times[1])
 			}

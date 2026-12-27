@@ -1177,6 +1177,15 @@ var (
 	// Checked only after AutoPauseEnvdGraceMs. Negative never kills.
 	AutoPauseFilesystemOnlyEnvdKillMs = NewIntFlag("auto-pause-filesystem-only-envd-kill-milliseconds", 600000)
 
+	// AutoPauseDiskWritesLostKillMs is how long past its end time a sandbox may
+	// run because its node could not store every write of its disk and refuses to
+	// capture it. A timeout sweep refused after that kills the sandbox, which is
+	// the only copy of its disk. The sweeps are at most four hours apart, so the
+	// kill can come that much later, and one that finds the node busy or
+	// checkpointing the sandbox leaves it to the next. Negative never kills. The
+	// default leaves an operator a weekend to act on the alert.
+	AutoPauseDiskWritesLostKillMs = NewIntFlag("auto-pause-disk-writes-lost-kill-milliseconds", 72*60*60*1000)
+
 	// NodeLocalParentFoldGraceMs is how long a node refuses, retryably, the
 	// snapshots of a sandbox whose node-local parent fold makes no progress,
 	// before it treats the sandbox as one it can never persist: a pause then

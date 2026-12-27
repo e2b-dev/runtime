@@ -35,14 +35,15 @@ const (
 	maxRunAnalyticsStringBytes = 512
 )
 
-// sbxStopTime returns the effective stop time, prevents stale record evicted late reporting incorrect data
+// sbxStopTime returns the effective stop time, prevents stale record evicted late reporting incorrect data.
+// A run past its end time counts only for as long as a node answered for it (see Sandbox.RanUntil).
 func sbxStopTime(sbx sandbox.Sandbox, now time.Time) time.Time {
 	if !sbx.EndTime.After(sbx.StartTime) {
 		return sbx.StartTime
 	}
 
-	if sbx.EndTime.Before(now) {
-		return sbx.EndTime
+	if stop := later(sbx.EndTime, sbx.RanUntil); stop.Before(now) {
+		return stop
 	}
 
 	if now.Before(sbx.StartTime) {
@@ -50,6 +51,14 @@ func sbxStopTime(sbx sandbox.Sandbox, now time.Time) time.Time {
 	}
 
 	return now
+}
+
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+
+	return a
 }
 
 // reportSandboxRemoved enqueues the run's PostHog event synchronously (in-memory

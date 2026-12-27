@@ -96,12 +96,14 @@ type recordingCollector struct {
 
 	mu      sync.Mutex
 	stopped int
+	last    *analyticscollector.InstanceStoppedEvent
 }
 
-func (r *recordingCollector) InstanceStopped(context.Context, *analyticscollector.InstanceStoppedEvent, ...grpc.CallOption) (*emptypb.Empty, error) {
+func (r *recordingCollector) InstanceStopped(_ context.Context, event *analyticscollector.InstanceStoppedEvent, _ ...grpc.CallOption) (*emptypb.Empty, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.stopped++
+	r.last = event
 
 	return &emptypb.Empty{}, nil
 }
@@ -111,6 +113,13 @@ func (r *recordingCollector) stoppedCount() int {
 	defer r.mu.Unlock()
 
 	return r.stopped
+}
+
+func (r *recordingCollector) lastStopped() *analyticscollector.InstanceStoppedEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.last
 }
 
 type refusalFixture struct {
@@ -599,6 +608,59 @@ func TestRemoveSandbox_EnvdUnresponsiveRestoresWithFlagOff(t *testing.T) {
 
 	time.Sleep(300 * time.Millisecond)
 	assert.Zero(t, f.recorder.stoppedCount(), "a restored sandbox must not emit stopped analytics")
+}
+
+// A pause refused because the disk could not store every write keeps the
+// sandbox with no flag configured, for a request and for the evictor alike: the
+// node holds the only copy of the sandbox, so neither the record nor the VM goes.
+func TestRemoveSandbox_DiskWritesLostRestoresWithDefaultFlags(t *testing.T) {
+	t.Parallel()
+
+	for caller, eviction := range map[string]bool{"request": false, "eviction": true} {
+		t.Run(caller, func(t *testing.T) {
+			t.Parallel()
+
+			f := newRefusalFixture(t, false, consts.LocalClusterID, nil)
+			defaults, err := featureflags.NewClientWithDatasource(ldtestdata.DataSource())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = defaults.Close(context.WithoutCancel(t.Context())) })
+			f.o.featureFlagsClient = defaults
+			node, ok := f.o.nodes.Get(f.o.scopedNodeID(consts.LocalClusterID, "node-1"))
+			require.True(t, ok)
+			stub := &pauseStubClient{err: diskWritesLostPauseErr()}
+			node.SetSandboxClient(stub)
+
+			opts := sandbox.RemoveOpts{Action: sandbox.StateActionPause}
+			endTime := f.sbx.EndTime
+			if eviction {
+				endTime = time.Now().Add(-time.Minute)
+				_, err := f.o.sandboxStore.Update(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, func(s sandbox.Sandbox) (sandbox.Sandbox, error) {
+					s.EndTime = endTime
+
+					return s, nil
+				})
+				require.NoError(t, err)
+				opts.Eviction = true
+				opts.ExpectExecutionID = f.sbx.ExecutionID
+			}
+
+			err = f.o.RemoveSandbox(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, opts)
+			require.ErrorIs(t, err, PauseRefusedDiskWritesLostError{})
+			require.NotErrorIs(t, err, PauseQueueExhaustedError{})
+
+			stored, err := f.o.sandboxStore.Get(t.Context(), f.sbx.TeamID, f.sbx.SandboxID)
+			require.NoError(t, err, "the record must survive the refusal")
+			assert.Equal(t, sandbox.StateRunning, stored.State)
+			assert.WithinDuration(t, endTime, stored.EndTime, time.Second, "the restore reinstates the expiry")
+			assert.Zero(t, stub.deleteCount(), "no kill is sent to the node")
+			assert.True(t, stored.RefusedSince.IsZero(), "the refusal opens no overstay episode")
+			assert.WithinDuration(t, time.Now().Add(refusalRetryAfter), stored.RefusedUntil, time.Second, "the timeout kill of a sandbox without an auto-pause is held no longer than for a busy node")
+			assert.Equal(t, map[string]int64{"restored/" + caller: 1}, f.restoreOutcomes(t))
+
+			time.Sleep(300 * time.Millisecond)
+			assert.Zero(t, f.recorder.stoppedCount(), "a restored sandbox must not emit stopped analytics")
+		})
+	}
 }
 
 // A successful pause removes and emits exactly as before, flag on or not.

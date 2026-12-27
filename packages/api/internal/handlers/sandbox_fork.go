@@ -198,6 +198,10 @@ func (a *APIStore) forkSandbox(ctx context.Context, teamInfo *typesteam.Team, sa
 	// The sandbox is back to Running; the node refused the checkpoint for this guest.
 	case errors.Is(err, orchestrator.PauseUnsupportedError{}):
 		return nil, &apierrors.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be forked: its guest does not support the checkpoint", sandboxID), Retryable: apierrors.NoRetry}
+	// The sandbox is back to Running. No "please retry": the refusal lasts
+	// until the guest writes the lost data again.
+	case errors.Is(err, orchestrator.PauseRefusedDiskWritesLostError{}):
+		return nil, &apierrors.APIError{Code: http.StatusServiceUnavailable, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be forked: its node could not store every write of its disk; the sandbox keeps running", sandboxID), Retryable: apierrors.UndefinedRetry}
 	case errors.Is(err, orchestrator.PauseQueueExhaustedError{}):
 		return nil, &apierrors.APIError{Code: http.StatusServiceUnavailable, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be forked right now because its node is busy, please retry", sandboxID), Retryable: apierrors.UndefinedRetry}
 	// The sandbox is untouched: another replica, or a retry here, can fork it.

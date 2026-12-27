@@ -319,6 +319,11 @@ func classifyExpiredMember(ref memberRef, absent bool, record *sandboxtypes.Sand
 	if record.Held(now) {
 		return expiredMemberDecision{action: expiredActionDefer, nextAt: now.Add(transitionRecheckDelay)}
 	}
+	// An update that moves EndTime scores the member by it alone. A due member
+	// takes a slot of every sweep, which a window of hours must not.
+	if record.State == sandboxtypes.StateRunning && now.Before(record.DiskRefusedUntil) {
+		return expiredMemberDecision{action: expiredActionRescore, nextAt: record.DiskRefusedUntil}
+	}
 	if record.State != sandboxtypes.StateRunning && now.Sub(record.EndTime) <= sandboxtypes.StaleCutoff {
 		recheckAt := now.Add(transitionRecheckDelay)
 		if staleAt := record.EndTime.Add(sandboxtypes.StaleCutoff); staleAt.Before(recheckAt) {

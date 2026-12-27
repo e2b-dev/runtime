@@ -26,7 +26,11 @@ func TestRequestsCarryTheCallersValues(t *testing.T) {
 
 	sbx := testRecord()
 	end := time.Date(2026, 11, 13, 10, 0, 0, 987654321, time.UTC)
-	transition := sandboxtypes.StateTransition{Sandbox: sbx, OriginalEndTime: &end, ID: "transition-1", InFlightID: "transition-0"}
+	transition := sandboxtypes.StateTransition{
+		Sandbox: sbx, OriginalEndTime: &end, ID: "transition-1", InFlightID: "transition-0",
+		// On the caller's clock, for the caller only; the request does not carry it.
+		BegunAt: end,
+	}
 	requireNoZeroField(t, transition)
 	wireTransition := statepb.StateTransition_builder{Record: encode(t, sbx), OriginalEndTime: timestamppb.New(end), Id: "transition-1", InFlightId: "transition-0"}.Build()
 	hold := sandboxtypes.Hold{TeamID: teamID, SandboxID: sandboxID, ExecutionID: sbx.ExecutionID, SourceNodeID: "node-a", ID: "hold-1"}

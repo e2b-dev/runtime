@@ -255,6 +255,7 @@ func TestPauseSkipReason(t *testing.T) {
 		"node refused":       {err: fmt.Errorf("failed to auto pause sandbox: %w", sandbox.PauseQueueExhaustedError{}), want: pause.SkipReasonAdmissionRefused, skip: true},
 		"checkpoint running": {err: fmt.Errorf("failed to auto pause sandbox: %w", sandbox.PauseRefusedCheckpointInProgressError{}), want: pause.SkipReasonCheckpointInProgress, skip: true},
 		"envd unresponsive":  {err: fmt.Errorf("failed to auto pause sandbox: %w", sandbox.PauseRefusedEnvdUnresponsiveError{}), want: pause.SkipReasonEnvdUnresponsive, skip: true},
+		"disk writes lost":   {err: fmt.Errorf("failed to auto pause sandbox: %w", sandbox.PauseRefusedDiskWritesLostError{}), want: pause.SkipReasonDiskWritesLost, skip: true},
 		"replica draining":   {err: fmt.Errorf("remove: %w", sandbox.ErrDraining), want: pause.SkipReasonDraining, skip: true},
 		"eviction in flight": {err: sandbox.ErrEvictionInProgress, want: pause.SkipReasonNotEvictable, skip: true},
 		"sandbox held":       {err: fmt.Errorf("sandbox %q: %w", "s", sandbox.ErrLifecycleHeld), want: pause.SkipReasonLifecycleHeld, skip: true},
@@ -288,6 +289,9 @@ func TestRefusalHeld(t *testing.T) {
 	assert.True(t, refusalHeld(sbx, now), "inside the window the sweep skips it")
 	assert.True(t, refusalHeld(sbx, now.Add(10*time.Second-time.Millisecond)))
 	assert.False(t, refusalHeld(sbx, now.Add(10*time.Second)), "at the window's end the sweep retries")
+	sbx.DiskRefusedUntil = now.Add(time.Hour)
+	assert.True(t, refusalHeld(sbx, now.Add(10*time.Second)), "a disk that lost writes keeps its own, longer window")
+	assert.False(t, refusalHeld(sbx, now.Add(time.Hour)))
 }
 
 // The degrade is decided only on a refusal in the same sweep, against the
@@ -331,6 +335,9 @@ func TestEvictSandbox_DegradeDecision(t *testing.T) {
 		fsOnlyErr       error
 		bypassErr       error
 		fsOnlyAutoPause bool
+		// reread is what the store answers after the refusal, by default the
+		// scanned record.
+		reread func(scanned sandbox.Sandbox) (sandbox.Sandbox, error)
 	}
 	run := func(t *testing.T, sw sweep) ([]request, map[string]int64) {
 		t.Helper()
@@ -412,6 +419,13 @@ func TestEvictSandbox_DegradeDecision(t *testing.T) {
 			}
 			sbx.RefusedUntil = now.Add(-3*time.Hour + 10*time.Second)
 		}
+		e.getSandbox = func(context.Context, uuid.UUID, string) (sandbox.Sandbox, error) {
+			if sw.reread != nil {
+				return sw.reread(sbx)
+			}
+
+			return sbx, nil
+		}
 		e.evictSandbox(t.Context(), sbx, causeTimeout)
 
 		return requests, counterByCause(t, reader, telemetry.ApiEvictorAutoPauseDegraded)
@@ -435,6 +449,57 @@ func TestEvictSandbox_DegradeDecision(t *testing.T) {
 
 		assert.Equal(t, []request{memory}, requests, "the next sweep retries the same memory pause")
 		assert.Empty(t, degraded)
+	})
+
+	t.Run("a disk that lost writes is asked for the same pause, never degraded, bypassed or killed", func(t *testing.T) {
+		t.Parallel()
+
+		lost := fmt.Errorf("failed to auto pause sandbox: %w", sandbox.PauseRefusedDiskWritesLostError{})
+		for _, sw := range []sweep{
+			{},
+			{budgetMs: ms(0), graceMs: ms(0), killMs: ms(0)},
+			{refusedFor: 25 * time.Hour, envdRefusedFor: 25 * time.Hour},
+			{budgetMs: ms(1000), graceMs: ms(1000), killMs: ms(1000), refusedFor: 25 * time.Hour, envdRefusedFor: 25 * time.Hour},
+		} {
+			sw.memoryErr, sw.fsOnlyErr, sw.bypassErr = lost, lost, lost
+			requests, degraded := run(t, sw)
+			assert.Equal(t, []request{memory}, requests)
+			assert.Equal(t, map[string]int64{"disk_writes_lost": 1}, degraded)
+
+			sw.fsOnlyAutoPause = true
+			requests, degraded = run(t, sw)
+			assert.Equal(t, []request{fsOnly}, requests)
+			assert.Equal(t, map[string]int64{"disk_writes_lost": 1}, degraded)
+		}
+	})
+
+	t.Run("a filesystem-only sweep past the kill limit decides the kill on the stored record", func(t *testing.T) {
+		t.Parallel()
+
+		for name, reread := range map[string]func(sandbox.Sandbox) (sandbox.Sandbox, error){
+			"a capture since the scan ended the episode": func(s sandbox.Sandbox) (sandbox.Sandbox, error) {
+				s.EnvdRefusedSince, s.EnvdRefusedUntil = time.Now(), time.Now().Add(10*time.Second)
+
+				return s, nil
+			},
+			"the disk lost writes since the scan": func(s sandbox.Sandbox) (sandbox.Sandbox, error) {
+				s.DiskRefusedSince = time.Now()
+
+				return s, nil
+			},
+			"another execution": func(s sandbox.Sandbox) (sandbox.Sandbox, error) {
+				s.ExecutionID = "exec-2"
+
+				return s, nil
+			},
+			"no answer from the store": func(sandbox.Sandbox) (sandbox.Sandbox, error) {
+				return sandbox.Sandbox{}, errors.New("store unavailable")
+			},
+		} {
+			requests, degraded := run(t, sweep{graceMs: ms(1000), killMs: ms(1000), envdRefusedFor: time.Hour, fsOnlyAutoPause: true, fsOnlyErr: hung, reread: reread})
+			assert.Equal(t, []request{fsOnly}, requests, name)
+			assert.Empty(t, degraded, name)
+		}
 	})
 
 	t.Run("zero budget: an unresponsive guest never degrades to filesystem-only", func(t *testing.T) {

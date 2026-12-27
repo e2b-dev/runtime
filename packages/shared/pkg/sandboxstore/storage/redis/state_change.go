@@ -49,7 +49,10 @@ func (s *Storage) BeginRemoving(ctx context.Context, teamID uuid.UUID, sandboxID
 
 	// Ensure lock is released once
 	releaseFunc := sync.OnceValue(func() error {
-		return lock.Release(context.WithoutCancel(ctx))
+		releaseCtx, cancel := lockReleaseContext(ctx)
+		defer cancel()
+
+		return lock.Release(releaseCtx)
 	})
 
 	defer func() {
@@ -115,6 +118,23 @@ func (s *Storage) BeginRemoving(ctx context.Context, teamID uuid.UUID, sandboxID
 
 		// if sandbox isn't expired (e.g. race condition with SetTimeout)
 		if !opts.BeforeEndTime && !sbx.IsExpired(time.Now()) {
+			return transition, false, sandboxtypes.ErrEvictionNotNeeded
+		}
+
+		// Another replica's sweep, read before this window was stored, would
+		// insert one more build row. RefusedUntil is not checked: a sweep
+		// answers some of its refusals with another request at once. A record
+		// left in another state has no pause to hold back.
+		if sbx.State == sandboxtypes.StateRunning && time.Now().Before(sbx.DiskRefusedUntil) {
+			return transition, false, sandboxtypes.ErrEvictionNotNeeded
+		}
+
+		// A sweep ends a sandbox that pauses on timeout only after its node
+		// refused the pause, and never by a kill of its own while the disk lacks
+		// writes. A record that says otherwise has changed since the sweep decided:
+		// a capture ended the refusal, or lost writes were found.
+		if opts.Action == sandboxtypes.StateActionKill && sbx.AutoPause && sbx.State == sandboxtypes.StateRunning &&
+			(sbx.RefusedUntil.IsZero() || sbx.DiskLossUnresolved()) {
 			return transition, false, sandboxtypes.ErrEvictionNotNeeded
 		}
 	}
@@ -299,7 +319,10 @@ func (s *Storage) RestoreRunning(ctx context.Context, transition sandboxtypes.St
 			restored.RefusedSince = episodeStart
 			if opts.EnvdRefusal {
 				restored.EnvdRefusedSince = restored.EnvdRefusalEpisodeStart(now)
-				restored.EnvdRefusedUntil = now.Add(opts.RetryAfter)
+				// A shorter window must not end the episode a longer one keeps.
+				if until := now.Add(opts.RetryAfter); until.After(restored.EnvdRefusedUntil) {
+					restored.EnvdRefusedUntil = until
+				}
 			}
 			restored.RefusedUntil = now.Add(opts.RetryAfter)
 		}
@@ -310,17 +333,25 @@ func (s *Storage) RestoreRunning(ctx context.Context, transition sandboxtypes.St
 
 	// The retry window only ever moves a member forward: an expired sandbox
 	// leaves the sweep's window until the retry, a live one keeps its expiry.
-	if !restored.RefusedUntil.After(restored.EndTime) {
+	heldUntil := restored.SweepHeldUntil()
+	if !heldUntil.After(restored.EndTime) {
 		return restored, nil
 	}
 
+	s.indexRestored(ctx, restored, heldUntil)
+
+	return restored, nil
+}
+
+// indexRestored moves a restored sandbox's expiration member to at.
+func (s *Storage) indexRestored(ctx context.Context, restored sandboxtypes.Sandbox, at time.Time) {
 	retryMember := redis.Z{
-		Score:  float64(restored.RefusedUntil.UnixMilli()),
+		Score:  float64(at.UnixMilli()),
 		Member: sandboxExpirationMember(restored),
 	}
 	expKey := s.expirationWriteKey(ctx, restored.SandboxID)
 	if err := s.redisClient.ZAdd(ctx, expKey, retryMember).Err(); err != nil {
-		// RefusedUntil on the committed record still holds eviction until the retry.
+		// The window on the committed record still holds eviction until the retry.
 		logger.L().Warn(ctx, "Failed to index restored sandbox retry window", zap.Error(err), logger.WithSandboxID(restored.SandboxID))
 	}
 	// After a flag change, the old index can still list this sandbox as
@@ -332,8 +363,6 @@ func (s *Storage) RestoreRunning(ctx context.Context, transition sandboxtypes.St
 	if err := s.redisClient.ZAddXX(ctx, otherKey, retryMember).Err(); err != nil {
 		logger.L().Warn(ctx, "Failed to update the other expiration index for a restored sandbox", zap.Error(err), logger.WithSandboxID(restored.SandboxID))
 	}
-
-	return restored, nil
 }
 
 func (s *Storage) RestoreCheckpointed(ctx context.Context, transition sandboxtypes.StateTransition, placement *orchestrator.SandboxNetworkPlacement) (sandboxtypes.Sandbox, error) {
@@ -389,9 +418,24 @@ func (s *Storage) compareAndRestore(ctx context.Context, key string, transition 
 			TargetState:  sandboxtypes.StateRunning,
 		}
 	}
+	// Every refused pause stamps its window, so another window means that this
+	// transition was already restored and the record is in a later one.
+	if !restored.RefusedUntil.Equal(sbx.RefusedUntil) {
+		return sandboxtypes.Sandbox{}, sandboxtypes.ErrRestoreConflict
+	}
 
 	restored.State = sandboxtypes.StateRunning
 	restored.EndTime = *transition.OriginalEndTime
+	diskLossEnded := restored.DiskLossUnresolved() && !sbx.DiskLossUnresolved()
+	if diskLossEnded {
+		restored.RefusedUntil = time.Time{}
+		// Stamped over the loss's windows, the guest agent's episode would
+		// outlive them by hours, and its next miss could kill the sandbox.
+		restored.EnvdRefusedSince, restored.EnvdRefusedUntil = time.Time{}, time.Time{}
+	}
+	restored.DiskRefusedSince = sbx.DiskRefusedSince
+	restored.DiskRefusedUntil = sbx.DiskRefusedUntil
+	restored.RanUntil = sbx.RanUntil
 	change(&restored)
 	updated, err := json.Marshal(restored)
 	if err != nil {
@@ -403,6 +447,10 @@ func (s *Storage) compareAndRestore(ctx context.Context, key string, transition 
 	}
 	if written == 0 {
 		return sandboxtypes.Sandbox{}, sandboxtypes.ErrRestoreConflict
+	}
+	if diskLossEnded {
+		// The loss's window put the member hours past the end time.
+		s.indexRestored(ctx, restored, restored.EndTime)
 	}
 
 	return restored, nil

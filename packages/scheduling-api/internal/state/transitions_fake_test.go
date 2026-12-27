@@ -293,6 +293,7 @@ func TestWaitForTransitionOutcomes(t *testing.T) {
 		{"restored envd", restored(sandboxtypes.PauseRefusedEnvdUnresponsiveError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "envd_unresponsive", ""},
 		{"restored power-off", restored(sandboxtypes.PauseRefusedGuestPoweredOffError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "guest_powered_off", ""},
 		{"restored unsupported", restored(sandboxtypes.PauseUnsupportedError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "unsupported", ""},
+		{"restored lost disk writes", restored(sandboxtypes.PauseRefusedDiskWritesLostError{}), statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_RESTORED, "disk_writes_lost", ""},
 		{"failed", &sandboxtypes.TransitionFailedError{Message: "boom"}, statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_FAILED, "", "boom"},
 		{"another team", sandboxtypes.ErrNotFound, statepb.WaitForTransitionOutcome_WAIT_FOR_TRANSITION_OUTCOME_NOT_FOUND, "", ""},
 	}
@@ -665,7 +666,9 @@ func TestTransitionStoreReceivesTheCallersValues(t *testing.T) {
 	t.Run("RestoreRunning", func(t *testing.T) {
 		t.Parallel()
 
-		requireNoZeroField(t, wantTransition)
+		covered := wantTransition
+		covered.BegunAt = end // kept by the caller, no request carries it
+		requireNoZeroField(t, covered)
 		wantOpts := sandboxtypes.RestoreOpts{RetryAfter: 90*time.Second + 123*time.Nanosecond, HoldOnly: true, EnvdRefusal: true}
 		requireNoZeroField(t, wantOpts)
 

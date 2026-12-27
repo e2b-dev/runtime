@@ -38,9 +38,30 @@ func releaseLock(ctx context.Context, release func(context.Context) error, err *
 	if crashed(*err) {
 		return
 	}
-	if releaseErr := release(context.WithoutCancel(ctx)); releaseErr != nil {
+	releaseCtx, cancel := lockReleaseContext(ctx)
+	defer cancel()
+	if releaseErr := release(releaseCtx); releaseErr != nil {
 		logger.L().Error(ctx, "Failed to release lock", zap.Error(releaseErr))
 	}
+}
+
+// lockReleaseMinTime is what a release still gets when the deadline of its
+// operation is over: a lock left behind blocks the sandbox for lockTimeout.
+const lockReleaseMinTime = time.Second
+
+// lockReleaseContext outlives the cancellation of ctx but not its deadline: the
+// caller has to answer by then.
+func lockReleaseContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	releaseCtx := context.WithoutCancel(ctx)
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return releaseCtx, func() {}
+	}
+	if earliest := time.Now().Add(lockReleaseMinTime); deadline.Before(earliest) {
+		deadline = earliest
+	}
+
+	return context.WithDeadline(releaseCtx, deadline)
 }
 
 // Add stores a sandbox record and indexes it, under the sandbox's lock, so a

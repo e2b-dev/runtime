@@ -262,6 +262,12 @@ func (a *APIStore) createSnapshotTemplate(c *gin.Context, sandboxID api.SandboxI
 			return &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be snapshotted filesystem-only: its guest does not support it, snapshot it with memory instead", sandboxID), Retryable: apierrors.NoRetry}
 		}
 
+		// The sandbox is back to Running. No "please retry": the refusal lasts
+		// until the guest writes the lost data again.
+		if errors.Is(err, orchestrator.PauseRefusedDiskWritesLostError{}) {
+			return &api.APIError{Code: http.StatusServiceUnavailable, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be snapshotted: its node could not store every write of its disk; the sandbox keeps running", sandboxID), Retryable: apierrors.UndefinedRetry}
+		}
+
 		if errors.Is(err, orchestrator.PauseQueueExhaustedError{}) {
 			return &api.APIError{Code: http.StatusServiceUnavailable, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be snapshotted right now because its node is busy, please retry", sandboxID), Retryable: apierrors.UndefinedRetry}
 		}

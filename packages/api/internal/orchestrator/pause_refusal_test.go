@@ -29,6 +29,35 @@ func unsupportedPauseErr() error {
 	return st.Err()
 }
 
+// diskWritesLostPauseErr is the orchestrator's refusal to capture a disk that
+// could not store every write: the busy-node code with its own detail.
+func diskWritesLostPauseErr() error {
+	st, err := status.New(codes.ResourceExhausted, "sandbox 'x' cannot be persisted: the sandbox's disk could not store every write").WithDetails(&errdetails.ErrorInfo{
+		Reason: sandboxtypes.PauseRefusedDiskWritesLostReason,
+		Domain: sandboxtypes.PauseRefusalDomain,
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	return st.Err()
+}
+
+// A disk that could not store every write is its own refusal, never the
+// busy-node one whose code it shares.
+func TestPauseRefusal_DiskWritesLost(t *testing.T) {
+	t.Parallel()
+
+	refusal := pauseRefusal(diskWritesLostPauseErr())
+	require.ErrorIs(t, refusal, PauseRefusedDiskWritesLostError{})
+	require.NotErrorIs(t, refusal, PauseQueueExhaustedError{})
+	require.ErrorIs(t, pauseRefusalOf(fmt.Errorf("wrapped: %w", refusal)), PauseRefusedDiskWritesLostError{})
+
+	foreign, err := status.New(codes.ResourceExhausted, "x").WithDetails(&errdetails.ErrorInfo{Reason: sandboxtypes.PauseRefusedDiskWritesLostReason, Domain: "example.com"})
+	require.NoError(t, err)
+	require.ErrorIs(t, pauseRefusal(foreign.Err()), PauseQueueExhaustedError{}, "another domain's detail is not the refusal")
+}
+
 // Only the detailed FailedPrecondition is the unsupported refusal; a plain
 // one keeps today's handling, and ResourceExhausted stays the retryable one.
 func TestPauseRefusal(t *testing.T) {

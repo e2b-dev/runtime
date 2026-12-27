@@ -71,6 +71,7 @@ func expiredUnquiescedSandbox(fsOnly bool) sandbox.Sandbox {
 		AutoPauseFilesystemOnly: fsOnly,
 		FirecrackerVersion:      "v1.18.0-dev_4bb5b4de0",
 		EndTime:                 time.Now().Add(-time.Minute),
+		RefusedUntil:            time.Now().Add(-time.Second),
 	}
 }
 
@@ -142,6 +143,15 @@ func TestEvictSandbox_RefusedFilesystemOnlyCaptureEndsInTheKill(t *testing.T) {
 	require.Len(t, node.calls, 1)
 	assert.Equal(t, sandbox.StateActionPause, node.calls[0].Action, "another execution is not killed on the old refusal")
 	assert.True(t, node.calls[0].FilesystemOnly)
+
+	// A capture took the refusal off the record, so the store would refuse the kill.
+	e.rememberUnsupported(sbx, time.Now())
+	captured := sbx
+	captured.RefusedUntil = time.Time{}
+	node.calls = nil
+	e.evictSandbox(t.Context(), captured, causeTimeout)
+	require.Len(t, node.calls, 1)
+	assert.Equal(t, sandbox.StateActionPause, node.calls[0].Action, "a sandbox captured since is asked again")
 }
 
 // A memory auto-pause the node refuses retryably is degraded to filesystem-only
@@ -214,4 +224,36 @@ func TestForgetStaleUnsupported_DropsOnlyOldEntries(t *testing.T) {
 	assert.False(t, stale)
 	_, recent := e.unsupportedFilesystemOnly.Load("recent")
 	assert.True(t, recent)
+}
+
+// A sandbox whose disk could not store every write is not remembered as one
+// whose pause cannot be taken, so later sweeps ask for its pause again instead
+// of killing it, and the first one the node takes ends the retries.
+func TestEvictSandbox_LostDiskWritesAreRetriedOnLaterSweeps(t *testing.T) {
+	t.Parallel()
+
+	for _, fsOnly := range []bool{false, true} {
+		var calls []sandbox.RemoveOpts
+		e := refusingEvictor(t, &unquiescedNode{})
+		e.removeSandbox = func(_ context.Context, _ uuid.UUID, _ string, opts sandbox.RemoveOpts) error {
+			calls = append(calls, opts)
+			if len(calls) < 3 {
+				return sandbox.PauseRefusedDiskWritesLostError{}
+			}
+
+			return nil
+		}
+		sbx := expiredUnquiescedSandbox(fsOnly)
+
+		for range 3 {
+			e.evictSandbox(t.Context(), sbx, causeTimeout)
+			assert.False(t, e.refusedFilesystemOnly(sbx))
+		}
+
+		require.Len(t, calls, 3, "one request per sweep")
+		for _, opts := range calls {
+			assert.Equal(t, sandbox.StateActionPause, opts.Action)
+			assert.Equal(t, fsOnly, opts.FilesystemOnly, "the sandbox's own snapshot kind")
+		}
+	}
 }

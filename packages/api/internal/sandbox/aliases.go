@@ -35,6 +35,7 @@ type (
 	RestoreOpts                           = sandboxtypes.RestoreOpts
 	PauseRefusedEnvdUnresponsiveError     = sandboxtypes.PauseRefusedEnvdUnresponsiveError
 	PauseRefusedGuestPoweredOffError      = sandboxtypes.PauseRefusedGuestPoweredOffError
+	PauseRefusedDiskWritesLostError       = sandboxtypes.PauseRefusedDiskWritesLostError
 )
 
 // State constants.
