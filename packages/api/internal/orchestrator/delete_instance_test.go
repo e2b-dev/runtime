@@ -27,6 +27,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
+	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/placement"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
@@ -230,7 +231,8 @@ func newRefusalFixture(t *testing.T, restoreFlag bool, clusterID uuid.UUID, paus
 	baseTemplateID := testutils.CreateTestTemplate(t, db, teamID)
 	sourceBuildID := testutils.CreateTestBuild(t, t.Context(), db, baseTemplateID, types.BuildStatusGroupReady)
 
-	node := nodemanager.NewTestNode("node-1", api.NodeStatusReady, 0, 8)
+	// A release that reads memory:false: a checkpoint checks its node.
+	node := nodemanager.NewTestNode("node-1", api.NodeStatusReady, 0, 8, nodemanager.WithOrchestratorVersion(placement.Require(placement.FilesystemOnlyCheckpoint).MinVersion()))
 	node.ClusterID = clusterID
 	node.SetSandboxClient(&pauseStubClient{err: pauseErr})
 

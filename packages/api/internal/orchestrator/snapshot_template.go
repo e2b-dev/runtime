@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +17,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
+	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
@@ -46,6 +48,17 @@ func (o *Orchestrator) CreateSnapshotTemplate(ctx context.Context, teamID uuid.U
 	var result SnapshotTemplateResult
 	err := o.withCheckpoint(ctx, teamID, sandboxID, func(cp checkpointSession) error {
 		sbx := cp.transition.Sandbox
+		// EnsureSnapshotSupport answers the handler first. Both of its checks
+		// run again here, before anything is written: for every caller, and
+		// against the node the sandbox runs on now, which a pause and a
+		// resume since that answer can have changed.
+		if o.snapshotNameRefused(sbx.ClusterID, opts) {
+			return ErrSnapshotNameUnsupported
+		}
+		if err := checkSnapshotSupport(cp.node, opts); err != nil {
+			return err
+		}
+
 		build, err := o.beginSnapshotBuild(ctx, sbx, cp.node, opts.FilesystemOnly)
 		if err != nil {
 			return err
@@ -163,16 +176,24 @@ func (o *Orchestrator) resolveOrCreateSnapshotTemplate(
 	}
 
 	// Create new snapshot template env
+	refuseDeleted := slices.Contains(o.sandboxDataDeletionClusters, clusterID)
 	envID, err := o.sqlcDB.CreateSnapshotTemplateEnv(ctx, queries.CreateSnapshotTemplateEnvParams{
-		SnapshotID:   id.Generate(),
-		TeamID:       teamID,
-		ClusterID:    clusterIDPtr,
-		SandboxID:    sandboxID,
-		OriginNodeID: &originNodeID,
-		BuildID:      &buildID,
-		Tag:          opts.Tag,
+		SnapshotID:    id.Generate(),
+		TeamID:        teamID,
+		ClusterID:     clusterIDPtr,
+		SandboxID:     sandboxID,
+		OriginNodeID:  &originNodeID,
+		BuildID:       &buildID,
+		Tag:           opts.Tag,
+		RefuseDeleted: refuseDeleted,
 	})
 	if err != nil {
+		// With RefuseDeleted the statement returns no row when the project
+		// was deleted after the build was recorded.
+		if refuseDeleted && dberrors.IsNotFoundError(err) {
+			return "", ErrSandboxDeleted
+		}
+
 		return "", fmt.Errorf("error creating snapshot template env: %w", err)
 	}
 
@@ -205,11 +226,25 @@ func (e NodeFeatureMissingError) Error() string {
 	return fmt.Sprintf("node '%s' runs orchestrator %q, below %s required for %s", e.NodeID, e.NodeVersion, e.MinVersion, e.Feature)
 }
 
-// EnsureSnapshotSupport refuses a snapshot option the sandbox's orchestrator
-// release does not implement. It needs no state transition, so the handler
-// runs it before the sandbox leaves Running: a node that predates the request
-// field would take a memory checkpoint and answer as if it had not.
+// snapshotNameRefused reports whether a snapshot of a sandbox on clusterID
+// cannot take the name opts asks for. A snapshot saved under a name that
+// already has one gets no record of its own to tie it to its sandbox, so a
+// cluster listed in cfg.Config.SandboxDataDeletionClusters takes no names.
+func (o *Orchestrator) snapshotNameRefused(clusterID uuid.UUID, opts SnapshotTemplateOpts) bool {
+	return (opts.Alias != nil || opts.ExistingTemplateID != nil) && slices.Contains(o.sandboxDataDeletionClusters, clusterID)
+}
+
+// EnsureSnapshotSupport refuses a name on a cluster that takes none, and a
+// snapshot option the sandbox's orchestrator release does not implement. It
+// needs no state transition, so the handler runs it before the sandbox leaves
+// Running: a node that predates the request field would take a memory
+// checkpoint and answer as if it had not. The name is tested first: its
+// refusal is final, and the node's can invite a retry.
 func (o *Orchestrator) EnsureSnapshotSupport(ctx context.Context, sbx sandbox.Sandbox, opts SnapshotTemplateOpts) error {
+	if o.snapshotNameRefused(sbx.ClusterID, opts) {
+		return ErrSnapshotNameUnsupported
+	}
+
 	if !opts.FilesystemOnly {
 		return nil
 	}

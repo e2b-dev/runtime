@@ -71,9 +71,14 @@ func (o *Orchestrator) withCheckpoint(ctx context.Context, teamID uuid.UUID, san
 	// The save was refused before the node was asked, so the sandbox still
 	// runs: end it as a failed checkpoint is ended.
 	if errors.Is(err, ErrSandboxDeleted) {
+		cleanupCtx := context.WithoutCancel(ctx)
+		// The cached snapshot may still hold the deleted record, which would
+		// answer a later pause or fork as already paused. It is cleared before
+		// the transition is released: from then on a pause can find the
+		// sandbox being killed or gone, and is answered from the cache.
+		o.snapshotCache.Invalidate(cleanupCtx, sbx.SandboxID)
 		finish(err)
 
-		cleanupCtx := context.WithoutCancel(ctx)
 		killErr := o.RemoveSandbox(cleanupCtx, sbx.TeamID, sbx.SandboxID, sandbox.RemoveOpts{
 			Action:            sandbox.StateActionKill,
 			Reason:            sandbox.KillReasonSaveIntoDeleted,
@@ -82,9 +87,6 @@ func (o *Orchestrator) withCheckpoint(ctx context.Context, teamID uuid.UUID, san
 		if killErr != nil && !errors.Is(killErr, ErrSandboxNotFound) {
 			telemetry.ReportError(cleanupCtx, "error killing sandbox after a save into a deleted record or project was refused", killErr)
 		}
-		// The cached snapshot may still hold the deleted record, which would
-		// answer a later pause or fork as already paused.
-		o.snapshotCache.Invalidate(cleanupCtx, sbx.SandboxID)
 	}
 
 	return err

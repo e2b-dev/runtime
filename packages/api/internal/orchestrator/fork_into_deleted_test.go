@@ -28,6 +28,7 @@ func TestCreateForkCheckpoint_IntoADeletedProjectEndsTheSandbox(t *testing.T) {
 	_, err := f.o.CreateForkCheckpoint(t.Context(), f.sbx.TeamID, f.sbx.SandboxID)
 
 	requireEnded(t, f, client, err)
+	requireInvalidatedWhileHeld(t, client)
 }
 
 // lostFirstAnswer runs the first CreateForkBuild and then answers no row, as

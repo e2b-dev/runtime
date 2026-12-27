@@ -12,11 +12,31 @@ import (
 )
 
 const createSnapshotTemplateEnv = `-- name: CreateSnapshotTemplateEnv :one
-WITH new_env AS (
+WITH live_project AS (
+    -- FOR KEY SHARE is the lock the foreign key of the record takes when it
+    -- is inserted. A project deletion holds the row FOR UPDATE, so this read
+    -- waits for it and then tests the deleted_at it committed.
+    SELECT t.id
+    FROM "public"."teams" t
+    WHERE t.id = $1
+      AND t.deleted_at IS NULL
+    FOR KEY SHARE
+),
+
+admitted AS (
+    SELECT 1
+    WHERE CASE
+        WHEN $2::boolean THEN EXISTS (SELECT 1 FROM live_project)
+        ELSE TRUE
+    END
+),
+
+new_env AS (
     INSERT INTO "public"."envs" (id, public, created_by, team_id, updated_at, source, cluster_id)
-    VALUES ($1, FALSE, NULL, $2, now(), 'snapshot_template', $3)
+    SELECT $3, FALSE, NULL, $1, now(), 'snapshot_template', $4
+    FROM admitted
     ON CONFLICT (id) DO UPDATE SET updated_at = now()
-    WHERE envs.team_id = $2
+    WHERE envs.team_id = $1
       AND envs.source = 'snapshot_template'
       AND envs.deleted_at IS NULL
     RETURNING id
@@ -24,19 +44,19 @@ WITH new_env AS (
 
 snapshot_template AS (
     INSERT INTO "public"."snapshot_templates" (env_id, sandbox_id, origin_node_id, build_id)
-    VALUES (
+    SELECT
         (SELECT id FROM new_env),
-        $4,
         $5,
-        $6
-    )
+        $6,
+        $7
+    FROM admitted
     ON CONFLICT (env_id) DO NOTHING
     RETURNING env_id
 ),
 
 build_assignment AS (
     INSERT INTO "public"."env_build_assignments" (env_id, build_id, tag)
-    SELECT env_id, $6, $7
+    SELECT env_id, $7, $8
     FROM snapshot_template
 )
 
@@ -44,13 +64,14 @@ SELECT id AS snapshot_id FROM new_env
 `
 
 type CreateSnapshotTemplateEnvParams struct {
-	SnapshotID   string
-	TeamID       uuid.UUID
-	ClusterID    *uuid.UUID
-	SandboxID    string
-	OriginNodeID *string
-	BuildID      *uuid.UUID
-	Tag          string
+	TeamID        uuid.UUID
+	RefuseDeleted bool
+	SnapshotID    string
+	ClusterID     *uuid.UUID
+	SandboxID     string
+	OriginNodeID  *string
+	BuildID       *uuid.UUID
+	Tag           string
 }
 
 // Creates a snapshot_template env entry with source='snapshot_template' and links it to an existing build
@@ -59,10 +80,14 @@ type CreateSnapshotTemplateEnvParams struct {
 // The caller generates snapshot_id outside the pool's retry loop, so a replay
 // reuses it. The conflict guards match only a row this statement could have
 // written; anything else returns no row, which fails the dependent inserts.
+//
+// With refuse_deleted, a record in a deleted project is not inserted either:
+// the statement writes nothing and returns no row.
 func (q *Queries) CreateSnapshotTemplateEnv(ctx context.Context, arg CreateSnapshotTemplateEnvParams) (string, error) {
 	row := q.db.QueryRow(ctx, createSnapshotTemplateEnv,
-		arg.SnapshotID,
 		arg.TeamID,
+		arg.RefuseDeleted,
+		arg.SnapshotID,
 		arg.ClusterID,
 		arg.SandboxID,
 		arg.OriginNodeID,

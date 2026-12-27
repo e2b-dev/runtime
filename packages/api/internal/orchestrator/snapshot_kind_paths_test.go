@@ -20,6 +20,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
+	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/placement"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
@@ -92,7 +93,8 @@ func newKindFixture(t *testing.T, checkpointErr error) kindFixture {
 	sourceBuildID := testutils.CreateTestBuild(t, t.Context(), db, baseTemplateID, types.BuildStatusGroupReady)
 
 	client := &checkpointStubClient{err: checkpointErr}
-	node := nodemanager.NewTestNode("node-1", api.NodeStatusReady, 0, 8)
+	// A release that reads memory:false: a checkpoint checks its node.
+	node := nodemanager.NewTestNode("node-1", api.NodeStatusReady, 0, 8, nodemanager.WithOrchestratorVersion(placement.Require(placement.FilesystemOnlyCheckpoint).MinVersion()))
 	node.ClusterID = consts.LocalClusterID
 	node.SetSandboxClient(client)
 

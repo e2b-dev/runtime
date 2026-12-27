@@ -338,7 +338,7 @@ func TestSnapshotIdempotencyRetriesAliasResolutionFailure(t *testing.T) {
 	failed := f.post(t, snapshotIdempotencyCall{body: `{"name":"retried-alias"}`, key: "alias-key"})
 	require.Equal(t, http.StatusInternalServerError, failed.Code, failed.Body.String())
 	assert.Equal(t, "true", failed.Header().Get(apierrors.ShouldRetryHeader))
-	assert.Zero(t, f.backend.reads.Load())
+	assert.Zero(t, f.backend.creates.Load())
 
 	f.store.templateCache = f.cache
 	retried := f.post(t, snapshotIdempotencyCall{body: `{"name":"retried-alias"}`, key: "alias-key"})

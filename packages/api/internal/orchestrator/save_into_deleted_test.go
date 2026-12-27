@@ -5,8 +5,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
@@ -14,6 +17,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
+	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
@@ -25,20 +30,32 @@ import (
 
 // saveStubClient accepts every Pause, Checkpoint and Delete, and keeps how
 // many captures the node was asked for and the reason of every kill. It is
-// the snapshot cache too, and keeps the sandboxes whose entry was invalidated.
+// the snapshot cache too, and keeps the sandboxes whose entry was invalidated
+// and whether each one's snapshot transition was still held at that moment.
 type saveStubClient struct {
 	orchestrator.SandboxServiceClient
+
+	f refusalFixture
 
 	mu          sync.Mutex
 	captures    int
 	kills       []string
 	invalidated []string
+	// invalidatedHeld is true for an invalidation made while the record was
+	// Snapshotting and its transition's marker was still in the store. A
+	// transition that ended in failure leaves the record Snapshotting and
+	// removes the marker; a kill has a marker of its own and another state.
+	invalidatedHeld []bool
 }
 
-func (c *saveStubClient) Invalidate(_ context.Context, sandboxID string) {
+func (c *saveStubClient) Invalidate(ctx context.Context, sandboxID string) {
+	stored, _ := c.f.o.sandboxStore.Get(ctx, c.f.sbx.TeamID, sandboxID)
+	markers, _ := c.f.client.Keys(ctx, "*{"+sandboxID+"}*transition").Result()
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.invalidated = append(c.invalidated, sandboxID)
+	c.invalidatedHeld = append(c.invalidatedHeld, stored.State == sandbox.StateSnapshotting && len(markers) > 0)
 }
 
 func (c *saveStubClient) Pause(context.Context, *orchestrator.SandboxPauseRequest, ...grpc.CallOption) (*orchestrator.SandboxPauseResponse, error) {
@@ -75,12 +92,12 @@ func (c *saveStubClient) asked() (captures int, kills []string) {
 // newSaveFixture is a Running sandbox on cluster, with a node and a snapshot
 // cache that record what they are asked, and with enrolled as the clusters
 // that refuse a save into a deleted record or project.
-func newSaveFixture(t *testing.T, cluster uuid.UUID, enrolled []uuid.UUID) (refusalFixture, *saveStubClient) {
+func newSaveFixture(t *testing.T, cluster uuid.UUID, enrolled []uuid.UUID, hooks ...redis.Hook) (refusalFixture, *saveStubClient) {
 	t.Helper()
 
-	f := newRefusalFixture(t, true, cluster, nil)
+	f := newRefusalFixture(t, true, cluster, nil, hooks...)
 	f.o.sandboxDataDeletionClusters = enrolled
-	client := &saveStubClient{}
+	client := &saveStubClient{f: f}
 	f.o.snapshotCache = client
 	node := f.o.GetNode(cluster, f.sbx.NodeID)
 	require.NotNil(t, node)
@@ -141,6 +158,19 @@ func requireEnded(t *testing.T, f refusalFixture, client *saveStubClient, err er
 	client.mu.Lock()
 	defer client.mu.Unlock()
 	assert.Contains(t, client.invalidated, f.sbx.SandboxID, "the sandbox's cached snapshot is invalidated")
+}
+
+// requireInvalidatedWhileHeld checks when a refused snapshot or fork
+// invalidated the sandbox's cached snapshot: while it still held the sandbox's
+// transition. A pause that waited for the transition finds the sandbox being
+// killed, or gone, and is answered from that entry, as already paused if it
+// still holds the deleted record.
+func requireInvalidatedWhileHeld(t *testing.T, client *saveStubClient) {
+	t.Helper()
+
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	assert.Contains(t, client.invalidatedHeld, true, "the sandbox's cached snapshot is invalidated before the transition is released")
 }
 
 // requireRunning checks what a snapshot or a fork that was not refused
@@ -228,10 +258,189 @@ func TestCreateSnapshotTemplate_OnlyARefusedSaveEndsTheSandbox(t *testing.T) {
 
 			if tt.refused {
 				requireEnded(t, f, client, err)
+				requireInvalidatedWhileHeld(t, client)
 
 				return
 			}
 			require.True(t, dberrors.IsForeignKeyViolation(err), "the save failed on the missing base template: %v", err)
+			requireRunning(t, f, client)
+		})
+	}
+}
+
+// On an enrolled cluster a project deleted after a snapshot's build was
+// recorded, and before the snapshot's own record is, refuses the snapshot
+// there: no record is left in the deleted project, the build is marked
+// failed, the node is not asked to capture anything, and the sandbox is ended.
+// On any other cluster the snapshot lands. Only that refusal ends the
+// sandbox: a statement that fails for another reason, here a caller that
+// gives up while it waits, leaves the sandbox running.
+func TestCreateSnapshotTemplate_AProjectDeletedBeforeTheSnapshotsRecord(t *testing.T) {
+	t.Parallel()
+
+	otherCluster := uuid.New()
+	tests := []struct {
+		name string
+		// cluster is where the sandbox runs: the API's own unless set.
+		cluster  uuid.UUID
+		enrolled []uuid.UUID
+		// cancelled ends the caller's request while the statement waits, in
+		// place of the project deletion.
+		cancelled bool
+		refused   bool
+	}{
+		{name: "own cluster enrolled", enrolled: []uuid.UUID{consts.LocalClusterID}, refused: true},
+		{name: "another cluster enrolled, the sandbox on it", cluster: otherCluster, enrolled: []uuid.UUID{otherCluster}, refused: true},
+		{name: "a different cluster enrolled", enrolled: []uuid.UUID{otherCluster}},
+		{name: "own cluster enrolled, the caller gives up", enrolled: []uuid.UUID{consts.LocalClusterID}, cancelled: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			f, client := newSaveFixture(t, tt.cluster, tt.enrolled)
+			ctx := t.Context()
+
+			// The statement that inserts the snapshot's record waits for this
+			// lock, after the one that records the build has committed.
+			_, tx, err := f.o.sqlcDB.WithTx(ctx)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+			_, err = tx.Exec(ctx, `LOCK TABLE public.snapshot_templates IN ACCESS EXCLUSIVE MODE`)
+			require.NoError(t, err)
+
+			callerCtx, giveUp := context.WithCancel(ctx)
+			defer giveUp()
+			snapshotted := make(chan error, 1)
+			go func() {
+				_, err := f.o.CreateSnapshotTemplate(callerCtx, f.sbx.TeamID, f.sbx.SandboxID, SnapshotTemplateOpts{Tag: "default"})
+				snapshotted <- err
+			}()
+			testutils.WaitForLockWait(t, &testutils.Database{SqlcClient: f.o.sqlcDB}, "CreateSnapshotTemplateEnv")
+			if tt.cancelled {
+				// The lock stays held, so the statement cannot land instead.
+				giveUp()
+			} else {
+				deleteProjectOf(t, f)
+				require.NoError(t, tx.Commit(ctx))
+			}
+
+			select {
+			case err = <-snapshotted:
+			case <-time.After(5 * time.Second):
+				require.Fail(t, "the snapshot did not finish")
+			}
+
+			var records int
+			require.NoError(t, f.o.sqlcDB.TestsRawSQLQuery(ctx,
+				`SELECT count(*) FROM public.envs WHERE team_id = $1 AND source = 'snapshot_template'`,
+				func(rows pgx.Rows) error {
+					rows.Next()
+
+					return rows.Scan(&records)
+				},
+				f.sbx.TeamID,
+			))
+			switch {
+			case tt.cancelled:
+				require.Error(t, err)
+				require.NotErrorIs(t, err, ErrSandboxDeleted, "a failure that is not a refusal must not end the sandbox")
+				assert.Zero(t, records)
+				requireRunning(t, f, client)
+			case !tt.refused:
+				require.NoError(t, err)
+				assert.Equal(t, 1, records)
+				requireRunning(t, f, client)
+			default:
+				requireEnded(t, f, client, err)
+				requireInvalidatedWhileHeld(t, client)
+				assert.Zero(t, records, "no snapshot record is left in the deleted project")
+				status, finished := snapshotBuildStatus(t, &testutils.Database{SqlcClient: f.o.sqlcDB}, f.sbx.SandboxID)
+				assert.Equal(t, types.BuildStatusGroupFailed, status, "the build the first statement recorded is marked failed")
+				assert.True(t, finished)
+			}
+		})
+	}
+}
+
+// writtenRows counts the records, builds, assignments and names of the
+// sandbox's project.
+func writtenRows(t *testing.T, f refusalFixture) [4]int {
+	t.Helper()
+
+	var rows [4]int
+	require.NoError(t, f.o.sqlcDB.TestsRawSQLQuery(t.Context(), `
+		SELECT
+		    (SELECT count(*) FROM public.envs WHERE team_id = $1),
+		    (SELECT count(*) FROM public.env_builds b
+		     JOIN public.envs e ON e.id = b.env_id WHERE e.team_id = $1),
+		    (SELECT count(*) FROM public.env_build_assignments a
+		     JOIN public.envs e ON e.id = a.env_id WHERE e.team_id = $1),
+		    (SELECT count(*) FROM public.env_aliases a
+		     JOIN public.envs e ON e.id = a.env_id WHERE e.team_id = $1)`,
+		func(r pgx.Rows) error {
+			require.True(t, r.Next())
+
+			return r.Scan(&rows[0], &rows[1], &rows[2], &rows[3])
+		},
+		f.sbx.TeamID,
+	))
+
+	return rows
+}
+
+// On an enrolled cluster a snapshot cannot take a name, new or already used.
+// It is refused before anything is written or the node is asked, and the
+// sandbox keeps running. On any other cluster the name is taken.
+func TestCreateSnapshotTemplate_ANameIsRefusedOnAnEnrolledCluster(t *testing.T) {
+	t.Parallel()
+
+	otherCluster := uuid.New()
+	alias, namespace := "named-snapshot", "name-team"
+	named := SnapshotTemplateOpts{Alias: &alias, Namespace: &namespace}
+	tests := []struct {
+		name string
+		// cluster is where the sandbox runs: the API's own unless set.
+		cluster  uuid.UUID
+		enrolled []uuid.UUID
+		opts     SnapshotTemplateOpts
+		// used points the request at a template the name already has.
+		used    bool
+		refused bool
+	}{
+		{name: "own cluster enrolled, a new name", enrolled: []uuid.UUID{consts.LocalClusterID}, opts: named, refused: true},
+		{name: "own cluster enrolled, a name already used", enrolled: []uuid.UUID{consts.LocalClusterID}, opts: named, used: true, refused: true},
+		{name: "own cluster enrolled, only the template of a name already used", enrolled: []uuid.UUID{consts.LocalClusterID}, used: true, refused: true},
+		{name: "another cluster enrolled, the sandbox on it, a new name", cluster: otherCluster, enrolled: []uuid.UUID{otherCluster}, opts: named, refused: true},
+		{name: "a different cluster enrolled, a new name", enrolled: []uuid.UUID{otherCluster}, opts: named},
+		{name: "a different cluster enrolled, a name already used", enrolled: []uuid.UUID{otherCluster}, opts: named, used: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			f, client := newSaveFixture(t, tt.cluster, tt.enrolled)
+			opts := tt.opts
+			opts.Tag = "default"
+			if tt.used {
+				opts.ExistingTemplateID = &f.sbx.BaseTemplateID
+			}
+			before := writtenRows(t, f)
+
+			_, err := f.o.CreateSnapshotTemplate(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, opts)
+
+			captures, _ := client.asked()
+			if !tt.refused {
+				require.NoError(t, err)
+				assert.Equal(t, 1, captures, "the node is asked to capture the snapshot")
+
+				return
+			}
+			require.ErrorIs(t, err, ErrSnapshotNameUnsupported)
+			assert.Zero(t, captures, "the node is not asked to capture anything")
+			assert.Equal(t, before, writtenRows(t, f), "nothing is written")
 			requireRunning(t, f, client)
 		})
 	}

@@ -34,7 +34,9 @@ import (
 // for. CreateSnapshotTemplate is the only call that moves the sandbox out of
 // Running, so "never called" is "still Running".
 type snapshotBackendStub struct {
-	supportErr    error
+	supportErr error
+	// nameErr is the support answer for a request that carries a name.
+	nameErr       error
 	createErr     error
 	supportChecks int
 	created       []orchestrator.SnapshotTemplateOpts
@@ -49,6 +51,9 @@ func (s *snapshotBackendStub) GetSandbox(context.Context, uuid.UUID, string) (sa
 
 func (s *snapshotBackendStub) EnsureSnapshotSupport(_ context.Context, _ sandbox.Sandbox, opts orchestrator.SnapshotTemplateOpts) error {
 	s.supportChecks++
+	if opts.Alias != nil && s.nameErr != nil {
+		return s.nameErr
+	}
 	if opts.FilesystemOnly {
 		return s.supportErr
 	}
@@ -132,6 +137,24 @@ func TestSnapshotTemplate_DeletedIs404WithoutRetry(t *testing.T) {
 	assert.Contains(t, apiErr.Message, "or its project was deleted")
 }
 
+// A snapshot name refused because the sandbox's cluster takes none is a final
+// 400 with its own error code, and the sandbox never leaves Running: the
+// transition is never asked for. The name is not looked up first, so a lookup
+// that fails cannot answer with an error that invites a retry: the request
+// has no template cache to look in.
+func TestSnapshotTemplate_NameUnsupportedIs400BeforeTransition(t *testing.T) {
+	t.Parallel()
+
+	backend := &snapshotBackendStub{nameErr: orchestrator.ErrSnapshotNameUnsupported}
+	recorder := postSnapshot(t, backend, false, `{"name": "named-snapshot"}`, nil)
+
+	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	assert.Equal(t, "false", recorder.Header().Get(apierrors.ShouldRetryHeader))
+	assert.Equal(t, errCodeSnapshotNameUnsupported, snapshotErrorCode(t, recorder))
+	assert.Contains(t, recorder.Body.String(), "take the snapshot without a name")
+	assert.Empty(t, backend.created, "a refused name must not start a snapshot")
+}
+
 // A tag in the snapshot name follows the rules of every other tag: a UUID would
 // read as a build ID wherever the snapshot is referenced.
 func TestSnapshotTemplate_UUIDTagIs400BeforeTransition(t *testing.T) {
@@ -162,6 +185,22 @@ func TestSnapshotTemplate_NodeBelowFloorIs409BeforeTransition(t *testing.T) {
 	require.Equal(t, http.StatusConflict, recorder.Code, recorder.Body.String())
 	assert.Equal(t, errCodeFilesystemOnlySnapshotUnsupportedNode, snapshotErrorCode(t, recorder))
 	assert.Empty(t, backend.created, "a refused request must not start a snapshot")
+}
+
+// A sandbox that moved to a node below the floor after the first check is
+// refused by the checkpoint itself, and answered with the same 409.
+func TestSnapshotTemplate_NodeBelowFloorAtTheCheckpointIs409(t *testing.T) {
+	t.Parallel()
+
+	backend := &snapshotBackendStub{createErr: orchestrator.NodeFeatureMissingError{
+		NodeID: "old", NodeVersion: "0.16.202609291011", Feature: "filesystem-only-checkpoint", MinVersion: "0.16.202609301732",
+	}}
+	recorder := postSnapshot(t, backend, true, `{"memory": false}`, nil)
+
+	require.Equal(t, http.StatusConflict, recorder.Code, recorder.Body.String())
+	assert.Equal(t, errCodeFilesystemOnlySnapshotUnsupportedNode, snapshotErrorCode(t, recorder))
+	assert.Equal(t, "true", recorder.Header().Get(apierrors.ShouldRetryHeader))
+	require.Len(t, backend.created, 1)
 }
 
 // memory:false while the flag is off is answered 400 before the node is even

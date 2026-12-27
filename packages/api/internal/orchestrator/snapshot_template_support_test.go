@@ -1,8 +1,10 @@
 package orchestrator
 
 import (
+	"context"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -10,7 +12,10 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
+	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 )
 
 // A memory:false snapshot is refused on a node whose orchestrator predates
@@ -35,6 +40,99 @@ func TestCheckSnapshotSupport(t *testing.T) {
 		assert.Equal(t, node.ID, featErr.NodeID)
 		assert.Equal(t, "filesystem-only-checkpoint", featErr.Feature)
 		assert.Equal(t, "0.16.202609301732", featErr.MinVersion)
+	}
+}
+
+// On an enrolled cluster a name is refused before the sandbox's node is
+// consulted: the node's refusal of memory:false invites a retry, and a request
+// with a name can never succeed there. Without a name, and on any other
+// cluster, the node answers as before.
+func TestEnsureSnapshotSupport_RefusesANameBeforeTheNodeCheck(t *testing.T) {
+	t.Parallel()
+
+	cluster := uuid.New()
+	alias := "named-snapshot"
+	tests := []struct {
+		name     string
+		enrolled []uuid.UUID
+		opts     SnapshotTemplateOpts
+		refused  bool
+	}{
+		{name: "enrolled, a name", enrolled: []uuid.UUID{cluster}, opts: SnapshotTemplateOpts{Alias: &alias, FilesystemOnly: true}, refused: true},
+		{name: "enrolled, no name", enrolled: []uuid.UUID{cluster}, opts: SnapshotTemplateOpts{FilesystemOnly: true}},
+		{name: "a different cluster enrolled, a name", enrolled: []uuid.UUID{uuid.New()}, opts: SnapshotTemplateOpts{Alias: &alias, FilesystemOnly: true}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// A node below the release that reads memory:false.
+			node := nodemanager.NewTestNode("old", api.NodeStatusReady, 0, 8, nodemanager.WithOrchestratorVersion("0.16.202609291011-9f0b9d75926"))
+			node.ClusterID = cluster
+			o := &Orchestrator{sandboxDataDeletionClusters: tt.enrolled, nodes: smap.New[*nodemanager.Node]()}
+			o.nodes.Insert(o.scopedNodeID(cluster, node.ID), node)
+
+			err := o.EnsureSnapshotSupport(t.Context(), sandbox.Sandbox{ClusterID: cluster, NodeID: node.ID}, tt.opts)
+
+			if tt.refused {
+				require.ErrorIs(t, err, ErrSnapshotNameUnsupported)
+
+				return
+			}
+			require.ErrorAs(t, err, new(NodeFeatureMissingError))
+		})
+	}
+}
+
+// The checkpoint checks the node the sandbox runs on once it holds the
+// sandbox: a pause and a resume after the handler's check can have moved it to
+// a node below the release that reads memory:false, which would take a memory
+// checkpoint and answer as if it had not. Nothing is written, the node is not
+// asked, and the sandbox keeps running. A snapshot with memory needs no
+// release, and that node takes it.
+func TestCreateSnapshotTemplate_ChecksTheNodeAgainAtTheCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name           string
+		filesystemOnly bool
+	}{
+		{name: "a snapshot without memory is refused", filesystemOnly: true},
+		{name: "a snapshot with memory is taken"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var f refusalFixture
+			var client *saveStubClient
+			// The sandbox's node becomes one below the release only once the
+			// checkpoint holds the sandbox, after any check made before that.
+			held := &transitionCommitHook{afterCommit: func() {
+				old := nodemanager.NewTestNode(f.sbx.NodeID, api.NodeStatusReady, 0, 8, nodemanager.WithOrchestratorVersion("0.16.202609291011-9f0b9d75926"))
+				old.ClusterID = f.sbx.ClusterID
+				old.SetSandboxClient(client)
+				f.o.nodes.Insert(f.o.scopedNodeID(f.sbx.ClusterID, old.ID), old)
+			}}
+			f, client = newSaveFixture(t, consts.LocalClusterID, nil, held)
+			before := writtenRows(t, f)
+			ctx := context.WithValue(t.Context(), pauseContextKey{}, true)
+
+			_, err := f.o.CreateSnapshotTemplate(ctx, f.sbx.TeamID, f.sbx.SandboxID, SnapshotTemplateOpts{Tag: "default", FilesystemOnly: tt.filesystemOnly})
+
+			require.True(t, held.fired.Load(), "the node changed while the checkpoint held the sandbox")
+			captures, _ := client.asked()
+			if !tt.filesystemOnly {
+				require.NoError(t, err)
+				assert.Equal(t, 1, captures, "the node is asked to capture the snapshot")
+
+				return
+			}
+			require.ErrorAs(t, err, new(NodeFeatureMissingError))
+			assert.Zero(t, captures, "the node is not asked to capture anything")
+			assert.Equal(t, before, writtenRows(t, f), "nothing is written")
+			requireRunning(t, f, client)
+		})
 	}
 }
 

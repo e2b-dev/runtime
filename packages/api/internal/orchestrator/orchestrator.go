@@ -109,7 +109,7 @@ type Orchestrator struct {
 
 	// sandboxDataDeletionClusters is cfg.Config.SandboxDataDeletionClusters:
 	// a sandbox on one of them is refused a save into a deleted record or
-	// project.
+	// project, and a snapshot name.
 	sandboxDataDeletionClusters []uuid.UUID
 
 	// background runs the evictor and the node sync, and the evictions the

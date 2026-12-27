@@ -1467,10 +1467,18 @@ sequenceDiagram
   that has not saved yet and for every fork, when its project is. A sandbox's first save and every
   fork read the project's `teams` row `FOR KEY SHARE`, the lock their foreign key takes,
   so they wait for a project deletion, which holds the row `FOR UPDATE`, and then see it.
-  A later save takes no lock on that row. The node is not asked to capture anything: the API
+  The statement that records a later save takes no lock on that row. Every snapshot has a
+  second statement, which inserts the snapshot's own record: it makes the same read, so a
+  project deleted after the first statement gets no record either. The node is not asked to
+  capture anything: the API
   kills the sandbox with reason `save_into_deleted` and answers 404, and the eviction sweep
-  counts the sandbox as gone, not as a failed pause. The name a snapshot is saved under is not
-  tested. The API reads the list when it starts. Both statements name the `FOR KEY SHARE` lock
+  counts the sandbox as gone, not as a failed pause. A deletion that commits after the last of
+  these statements does not stop the capture, and marks the records they wrote with the rest.
+  A snapshot on a listed cluster cannot take
+  a name, new or already used: one saved under a name that already has a snapshot would get no
+  record of its own that names its sandbox. The API answers 400 (`snapshot_name_unsupported`)
+  before the sandbox leaves Running, and writes nothing. The API reads the list when it
+  starts. The three statements name the `FOR KEY SHARE` lock
   in their text, so the API's database role needs `UPDATE` on `teams` on every cluster, also
   with an empty list: without it every pause, snapshot and fork fails.
 - **Resume**: same path as creation, but placement prefers the **origin node** — if the snapshot
@@ -1579,7 +1587,9 @@ sequenceDiagram
   release below the one that reads the request field (409,
   `snapshot_filesystem_only_unsupported_node`, the placement feature floor
   `filesystem-only-checkpoint`; a checkpoint cannot move to another node, so the options are a
-  full snapshot or a pause and resume). The request is never downgraded to a memory snapshot.
+  full snapshot or a pause and resume). The checkpoint checks the node again once it holds the
+  sandbox, because a pause and a resume in between can move it, and answers the same 409 before
+  it writes anything. The request is never downgraded to a memory snapshot.
   Pauses and explicit snapshots publish the sandbox's resume settings and the captured kind in
   the same database statement that marks the build ready. The API first locks the source
   template in the same transaction as publication. If an admin restore commits while the

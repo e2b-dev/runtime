@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
@@ -246,4 +247,117 @@ func TestCreateSnapshotTemplateEnv_RefusesSoftDeletedEnv(t *testing.T) {
 
 	_, err = client.SqlcClient.CreateSnapshotTemplateEnv(ctx, params)
 	require.Error(t, err, "a soft-deleted template must not be revived by a replay")
+}
+
+// With refuse_deleted a snapshot's record in a deleted project is not created:
+// the statement returns no row and writes no record, row or assignment.
+// Without it the record lands.
+func TestCreateSnapshotTemplateEnv_RefusesARecordInADeletedProject(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		refuse  bool
+		deleted bool
+		refused bool
+	}{
+		{name: "refusal on, project deleted", refuse: true, deleted: true, refused: true},
+		{name: "refusal on, project alive", refuse: true},
+		{name: "refusal off, project deleted", deleted: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := testutils.SetupDatabase(t)
+			ctx := t.Context()
+			params := snapshotTemplateFixture(t, client)
+			params.RefuseDeleted = tt.refuse
+			// Another project stays alive: the read is of this project's row.
+			testutils.CreateTestTeam(t, client)
+			if tt.deleted {
+				deleteProject(t, client.SqlcClient, params.TeamID)
+			}
+
+			_, err := client.SqlcClient.CreateSnapshotTemplateEnv(ctx, params)
+
+			wrote := 1
+			if tt.refused {
+				require.ErrorIs(t, err, pgx.ErrNoRows)
+				wrote = 0
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, wrote, countEnvs(t, ctx, client, params.SnapshotID))
+			assert.Equal(t, wrote, countSnapshotTemplates(t, ctx, client, params.SnapshotID))
+			assert.Equal(t, wrote, countBuildAssignments(t, ctx, client, params.SnapshotID))
+		})
+	}
+}
+
+// A snapshot's record that started before a project deletion committed waits
+// for it at the project's row, before it inserts anything, and is then
+// refused instead of landing in a project whose records were already marked.
+func TestCreateSnapshotTemplateEnv_ARecordThatWaitedForAProjectDeletionIsRefused(t *testing.T) {
+	t.Parallel()
+
+	client := testutils.SetupDatabase(t)
+	ctx := t.Context()
+	params := snapshotTemplateFixture(t, client)
+	params.RefuseDeleted = true
+	// Another project stays alive: the read is of this project's row.
+	testutils.CreateTestTeam(t, client)
+
+	txDB, tx, err := client.SqlcClient.WithTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	deleteProject(t, txDB, params.TeamID)
+
+	created := make(chan error, 1)
+	go func() {
+		_, err := client.SqlcClient.CreateSnapshotTemplateEnv(ctx, params)
+		created <- err
+	}()
+	testutils.WaitForLockWait(t, client, "CreateSnapshotTemplateEnv")
+	require.NoError(t, tx.Commit(ctx))
+
+	select {
+	case err := <-created:
+		require.ErrorIs(t, err, pgx.ErrNoRows)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the record did not finish after the project deletion committed")
+	}
+	assert.Zero(t, countEnvs(t, ctx, client, params.SnapshotID))
+}
+
+// The read of the project's row is FOR KEY SHARE, the lock the record's
+// foreign key takes: an update of the row that changes no key does not hold
+// the snapshot up.
+func TestCreateSnapshotTemplateEnv_DoesNotWaitForAnUpdateOfNoKey(t *testing.T) {
+	t.Parallel()
+
+	client := testutils.SetupDatabase(t)
+	ctx := t.Context()
+	params := snapshotTemplateFixture(t, client)
+	params.RefuseDeleted = true
+
+	_, tx, err := client.SqlcClient.WithTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	_, err = tx.Exec(ctx, `UPDATE public.teams SET name = name || ' renamed' WHERE id = $1`, params.TeamID)
+	require.NoError(t, err)
+
+	created := make(chan error, 1)
+	go func() {
+		_, err := client.SqlcClient.CreateSnapshotTemplateEnv(ctx, params)
+		created <- err
+	}()
+
+	select {
+	case err := <-created:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the record waited for the project's row")
+	}
 }

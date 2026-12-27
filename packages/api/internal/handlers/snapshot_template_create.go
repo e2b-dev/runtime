@@ -110,11 +110,15 @@ func (a *APIStore) createSnapshotTemplate(c *gin.Context, sandboxID api.SandboxI
 	// one place that counts filesystem-only asks against their 400s and 409s.
 	span.SetAttributes(attribute.Bool("snapshot.memory", !opts.FilesystemOnly))
 
+	// The name is parsed here and looked up only after the support check
+	// below: a cluster that takes no names answers before a lookup can fail.
+	var identifier string
 	if body.Name != nil {
-		identifier, tag, err := id.ParseName(*body.Name)
+		parsed, tag, err := id.ParseName(*body.Name)
 		if err != nil {
 			return &api.APIError{Code: http.StatusBadRequest, ClientMsg: fmt.Sprintf("Invalid name: %s", err), Retryable: apierrors.NoRetry}
 		}
+		identifier = parsed
 
 		if err := id.ValidateNamespaceMatchesTeam(identifier, teamInfo.Slug); err != nil {
 			return &api.APIError{Code: http.StatusBadRequest, ClientMsg: err.Error(), Retryable: apierrors.NoRetry}
@@ -129,22 +133,6 @@ func (a *APIStore) createSnapshotTemplate(c *gin.Context, sandboxID api.SandboxI
 			}
 
 			opts.Tag = tags[0]
-		}
-
-		// Resolve alias using the cache — same pattern as template builds
-		aliasInfo, err := a.templateCache.ResolveAlias(ctx, identifier, teamInfo.Slug)
-		switch {
-		case err == nil && aliasInfo.TeamID == teamID:
-			// Alias exists and is owned by this team — reuse the template
-			opts.ExistingTemplateID = &aliasInfo.TemplateID
-		case err == nil || errors.Is(err, templatecache.ErrTemplateNotFound):
-			// Not found, or owned by a different team — will create a new template with this alias
-		default:
-			// ErrorToAPIError classifies it: CanRetry for a lookup failure, NoRetry otherwise.
-			apiErr := templatecache.ErrorToAPIError(err, identifier)
-			telemetry.ReportCriticalError(ctx, "error resolving snapshot template alias", apiErr.Err)
-
-			return &api.APIError{Code: apiErr.Code, ClientMsg: apiErr.ClientMsg, Retryable: apiErr.Retryable}
 		}
 
 		opts.Alias = &alias
@@ -175,36 +163,41 @@ func (a *APIStore) createSnapshotTemplate(c *gin.Context, sandboxID api.SandboxI
 	}
 
 	if err := backend.EnsureSnapshotSupport(ctx, sbx, opts); err != nil {
-		if featErr, ok := errors.AsType[orchestrator.NodeFeatureMissingError](err); ok {
-			// The node and the two versions stay out of the client message
-			// but must reach the logs: a run of these 409s during a rollout is
-			// a list of nodes still behind, or of binaries built without a
-			// version string, which report the source default and fail the
-			// floor the same way.
-			logger.L().Warn(ctx, "Filesystem-only snapshot refused: node below the orchestrator version floor",
-				logger.WithSandboxID(sandboxID),
-				logger.WithNodeID(featErr.NodeID),
-				zap.String("node_version", featErr.NodeVersion),
-				zap.String("min_version", featErr.MinVersion),
-				zap.String("feature", featErr.Feature),
-			)
-			span.SetAttributes(
-				attribute.String("snapshot.unsupported_node_id", featErr.NodeID),
-				attribute.String("snapshot.unsupported_node_version", featErr.NodeVersion),
-			)
-
+		// The cluster takes no snapshot names: the same request will never succeed.
+		if errors.Is(err, orchestrator.ErrSnapshotNameUnsupported) {
 			return &api.APIError{
-				Code:      http.StatusConflict,
-				ErrorCode: errCodeFilesystemOnlySnapshotUnsupportedNode,
-				ClientMsg: "This sandbox's node cannot make snapshots without memory yet; take a full snapshot, or pause and resume the sandbox and retry",
-				Err:       featErr,
-				Retryable: apierrors.CanRetry,
+				Code:      http.StatusBadRequest,
+				ErrorCode: errCodeSnapshotNameUnsupported,
+				ClientMsg: "Snapshot names are not supported on this sandbox's cluster yet; take the snapshot without a name and use the snapshot ID it returns",
+				Err:       err,
+				Retryable: apierrors.NoRetry,
 			}
+		}
+
+		if featErr, ok := errors.AsType[orchestrator.NodeFeatureMissingError](err); ok {
+			return filesystemOnlySnapshotUnsupportedNodeError(ctx, sandboxID, featErr)
 		}
 
 		telemetry.ReportError(ctx, "error resolving sandbox node for snapshot", err)
 
 		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Failed to get sandbox", Retryable: apierrors.CanRetry}
+	}
+
+	if body.Name != nil {
+		aliasInfo, err := a.templateCache.ResolveAlias(ctx, identifier, teamInfo.Slug)
+		switch {
+		case err == nil && aliasInfo.TeamID == teamID:
+			// Alias exists and is owned by this team — reuse the template
+			opts.ExistingTemplateID = &aliasInfo.TemplateID
+		case err == nil || errors.Is(err, templatecache.ErrTemplateNotFound):
+			// Not found, or owned by a different team — will create a new template with this alias
+		default:
+			// ErrorToAPIError classifies it: CanRetry for a lookup failure, NoRetry otherwise.
+			apiErr := templatecache.ErrorToAPIError(err, identifier)
+			telemetry.ReportCriticalError(ctx, "error resolving snapshot template alias", apiErr.Err)
+
+			return &api.APIError{Code: apiErr.Code, ClientMsg: apiErr.ClientMsg, Retryable: apiErr.Retryable}
+		}
 	}
 
 	telemetry.ReportEvent(ctx, "Creating snapshot template")
@@ -239,6 +232,12 @@ func (a *APIStore) createSnapshotTemplate(c *gin.Context, sandboxID api.SandboxI
 
 		if errors.Is(err, orchestrator.FilesystemOnlyDisabledError{}) {
 			return filesystemOnlySnapshotDisabledError(sandboxID)
+		}
+
+		// The sandbox moved to a node below the floor after the check
+		// above; refused before the snapshot writes anything.
+		if featErr, ok := errors.AsType[orchestrator.NodeFeatureMissingError](err); ok {
+			return filesystemOnlySnapshotUnsupportedNodeError(ctx, sandboxID, featErr)
 		}
 
 		// The node refusals below follow committed snapshot build and template
@@ -305,6 +304,7 @@ func (a *APIStore) createSnapshotTemplate(c *gin.Context, sandboxID api.SandboxI
 const (
 	errCodeFilesystemOnlySnapshotDisabled        = "snapshot_filesystem_only_disabled"
 	errCodeFilesystemOnlySnapshotUnsupportedNode = "snapshot_filesystem_only_unsupported_node"
+	errCodeSnapshotNameUnsupported               = "snapshot_name_unsupported"
 )
 
 // resolveFilesystemOnlySnapshot rejects memory:false while the
@@ -324,6 +324,36 @@ func resolveFilesystemOnlySnapshot(ctx context.Context, flags featureFlagsClient
 	}
 
 	return nil
+}
+
+// filesystemOnlySnapshotUnsupportedNodeError answers memory:false for a
+// sandbox whose node runs an orchestrator below the release that reads the
+// request field. Nothing was written, so the request can be sent again.
+func filesystemOnlySnapshotUnsupportedNodeError(ctx context.Context, sandboxID string, featErr orchestrator.NodeFeatureMissingError) *api.APIError {
+	// The node and the two versions stay out of the client message
+	// but must reach the logs: a run of these 409s during a rollout is
+	// a list of nodes still behind, or of binaries built without a
+	// version string, which report the source default and fail the
+	// floor the same way.
+	logger.L().Warn(ctx, "Filesystem-only snapshot refused: node below the orchestrator version floor",
+		logger.WithSandboxID(sandboxID),
+		logger.WithNodeID(featErr.NodeID),
+		zap.String("node_version", featErr.NodeVersion),
+		zap.String("min_version", featErr.MinVersion),
+		zap.String("feature", featErr.Feature),
+	)
+	trace.SpanFromContext(ctx).SetAttributes(
+		attribute.String("snapshot.unsupported_node_id", featErr.NodeID),
+		attribute.String("snapshot.unsupported_node_version", featErr.NodeVersion),
+	)
+
+	return &api.APIError{
+		Code:      http.StatusConflict,
+		ErrorCode: errCodeFilesystemOnlySnapshotUnsupportedNode,
+		ClientMsg: "This sandbox's node cannot make snapshots without memory yet; take a full snapshot, or pause and resume the sandbox and retry",
+		Err:       featErr,
+		Retryable: apierrors.CanRetry,
+	}
 }
 
 func filesystemOnlySnapshotDisabledError(sandboxID string) *api.APIError {

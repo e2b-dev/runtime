@@ -22,4 +22,8 @@ var (
 	// is sandbox.ErrNotFound too, which the evictor reads as a sandbox that is
 	// gone and not as a failed pause.
 	ErrSandboxDeleted = fmt.Errorf("the sandbox or its project was deleted: %w", sandbox.ErrNotFound)
+	// ErrSnapshotNameUnsupported: a snapshot was asked for under a name on a
+	// cluster listed in cfg.Config.SandboxDataDeletionClusters. Nothing was
+	// saved and the sandbox still runs.
+	ErrSnapshotNameUnsupported = errors.New("snapshot names are not supported on the sandbox's cluster")
 )
