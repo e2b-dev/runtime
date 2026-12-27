@@ -1400,6 +1400,18 @@ sequenceDiagram
   another replica. The wait is bounded by the pause budget plus the terminal build-status write
   it falls through to, plus a short grace. The Redis client closes last, after every other
   shutdown step has returned.
+  - **Guest kept until the capture succeeds** (gated by the `pause-resume-on-failure` flag, off by
+    default; its fallback reads the `PAUSE_RESUME_ON_FAILURE` environment variable): a memory
+    pause takes the sandbox's checkpoint marker instead of marking it stopping, captures it as a
+    retained pause, and marks it stopping only once the capture succeeded. The stop, the upload
+    and the answer are then the ones described above. A capture that fails has resumed the guest,
+    and the sandbox is as it was: live, routed and open to updates. The node answers
+    ResourceExhausted with an ErrorInfo (`PAUSE_FAILED_GUEST_RUNNING`, domain
+    `orchestrator.e2b.dev`), which the API reads as a retryable refusal and restores the record
+    on under `pause-refusal-restore`. During the capture the sandbox stays in the live map with
+    its routing record, so connections wait for the capture instead of being closed before it,
+    and the rootfs export is not deferred. A filesystem-only pause and a powered-off guest are
+    not affected.
   - **Deferred rootfs export** (gated by the `deferred-rootfs-export` flag in
     `packages/shared/pkg/featureflags`): instead of diffing the rootfs on the pause critical
     path, the orchestrator ejects the writable COW cache during pause and returns, then seals it

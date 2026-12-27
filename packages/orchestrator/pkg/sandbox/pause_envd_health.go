@@ -61,6 +61,18 @@ func (s *Sandbox) MarkStoppedForTest() {
 	_ = s.stop.GetOrInit(func() error { return nil })
 }
 
+// FailRootfsSealForTest latches a failed rootfs seal, as the background seal
+// of an in-place checkpoint leaves one: EnsurePausable then reports that the
+// sandbox can never be persisted again.
+func (s *Sandbox) FailRootfsSealForTest(err error) {
+	failed := utils.NewSetOnce[struct{}]()
+	_ = failed.SetError(err)
+
+	s.rootfsSealMu.Lock()
+	s.rootfsSealDone = failed
+	s.rootfsSealMu.Unlock()
+}
+
 // DeclarePowerOffDeviceForTest gives this sandbox a process that took the
 // ACPI power-off device, so PowerOffDeviceDeclared reports true.
 func (s *Sandbox) DeclarePowerOffDeviceForTest() {

@@ -938,6 +938,13 @@ var (
 	// proven the sandbox alive and the refusal ends with the checkpoint. The fallback reads
 	// PAUSE_REFUSAL_RESTORE so a deployment without LaunchDarkly can turn it on.
 	PauseRefusalRestoreFlag = NewBoolFlag("pause-refusal-restore", envBoolOr("PAUSE_REFUSAL_RESTORE", false))
+	// PauseResumeOnFailureFlag makes a memory pause keep its guest until the
+	// capture succeeded: the sandbox is marked stopping only then. A capture
+	// that fails leaves the sandbox running and is answered ResourceExhausted
+	// with the PAUSE_FAILED_GUEST_RUNNING detail, which the API restores the
+	// record on under PauseRefusalRestoreFlag. The fallback reads
+	// PAUSE_RESUME_ON_FAILURE so a deployment without LaunchDarkly can turn it on.
+	PauseResumeOnFailureFlag = NewBoolFlag("pause-resume-on-failure", envBoolOr("PAUSE_RESUME_ON_FAILURE", false))
 	// CreateMemoryRefusalFlag changes what a create answers when the hugepage
 	// pool cannot back its guest memory. On, while a sandbox on the node is
 	// still tearing down, the create is refused with ResourceExhausted, so

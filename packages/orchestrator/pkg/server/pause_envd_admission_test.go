@@ -157,15 +157,27 @@ type fakePauseSteps struct {
 	stops            atomic.Int32
 	filesystemOnly   atomic.Bool
 	envdUnresponsive atomic.Bool
+	keepGuest        atomic.Bool
 	// seal, when set, backs the snapshot's rootfs diff: a harvest then waits on
 	// it instead of resuming, until the test settles it.
 	seal *utils.SetOnce[build.Diff]
+	// during, when set, runs inside the snapshot, before it answers.
+	during func()
+	// err, when set, is what the snapshot answers.
+	err error
 }
 
-func (f *fakePauseSteps) snapshot(_ context.Context, _ *sandbox.Sandbox, in *orchestrator.SandboxPauseRequest, filesystemOnly, _, envdUnresponsive bool) (*snapshotResult, error) {
+func (f *fakePauseSteps) snapshot(_ context.Context, _ *sandbox.Sandbox, in *orchestrator.SandboxPauseRequest, filesystemOnly, _, envdUnresponsive, keepGuest bool) (*snapshotResult, error) {
 	f.snapshots.Add(1)
 	f.filesystemOnly.Store(filesystemOnly)
 	f.envdUnresponsive.Store(envdUnresponsive)
+	f.keepGuest.Store(keepGuest)
+	if f.during != nil {
+		f.during()
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
 
 	var rootfsDiff build.Diff = &build.NoDiff{}
 	if f.seal != nil {
