@@ -10,7 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	storagepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/sandbox/storage"
 )
 
 // snapshotWrites is the set of snapshots this process may still write to
@@ -73,9 +73,9 @@ func (w *snapshotWrites) list() []string {
 // ListSnapshotWrites answers with this process and the snapshots it may still
 // write to storage. It reads memory only, answers in every node status and
 // tracks no work, so asking never keeps a node from stopping.
-func (s *Server) ListSnapshotWrites(context.Context, *orchestrator.ListSnapshotWritesRequest) (*orchestrator.ListSnapshotWritesResponse, error) {
-	return &orchestrator.ListSnapshotWritesResponse{
+func (s *Server) ListSnapshotWrites(context.Context, *storagepb.ListSnapshotWritesRequest) (*storagepb.ListSnapshotWritesResponse, error) {
+	return storagepb.ListSnapshotWritesResponse_builder{
 		ServiceId: s.info.ServiceId,
 		BuildIds:  s.snapshotWrites.list(),
-	}, nil
+	}.Build(), nil
 }

@@ -13,7 +13,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
-	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	storagepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/sandbox/storage"
 )
 
 // Asked over a connection, as a caller asks. The answer names the process
@@ -27,7 +27,7 @@ func TestListSnapshotWrites(t *testing.T) {
 	s := &Server{info: &service.ServiceInfo{ClientId: "node-1", ServiceId: "process-1"}}
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer()
-	orchestrator.RegisterSandboxServiceServer(server, s)
+	storagepb.RegisterSandboxStorageServiceServer(server, s)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 	conn, err := grpc.NewClient("passthrough:///snapshot-writes",
@@ -40,7 +40,7 @@ func TestListSnapshotWrites(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
 
 	list := func() []string {
-		resp, err := orchestrator.NewSandboxServiceClient(conn).ListSnapshotWrites(t.Context(), &orchestrator.ListSnapshotWritesRequest{})
+		resp, err := storagepb.NewSandboxStorageServiceClient(conn).ListSnapshotWrites(t.Context(), storagepb.ListSnapshotWritesRequest_builder{}.Build())
 		require.NoError(t, err)
 		require.Equal(t, "process-1", resp.GetServiceId())
 

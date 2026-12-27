@@ -704,7 +704,7 @@ under `pkg/`, almost all Linux-only.
 
 gRPC services on :5008 (`pkg/server/`, `pkg/service/`, `pkg/template/server/`, `pkg/volumes/`):
 
-- **SandboxService** — `Create`, `Update`, `List`, `Delete`, `Pause`, `Checkpoint`, `ListSnapshotWrites`.
+- **SandboxService** — `Create`, `Update`, `List`, `Delete`, `Pause`, `Checkpoint`.
   `Update` callbacks are serialized per sandbox. A successful transition out of the live
   map closes update admission and joins any admitted callback before stop/checkpoint
   work or stopping notifications begin; `Close` repeats that check for crash cleanup.
@@ -713,6 +713,8 @@ gRPC services on :5008 (`pkg/server/`, `pkg/service/`, `pkg/template/server/`, `
   it cannot preempt one that does not return.
 - **TemplateService** — `TemplateCreate`, `TemplateBuildStatus`, `TemplateBuildDelete` (template-manager role only).
 - **InfoService** — node identity, roles, capacity, health status (used by API node discovery).
+- **SandboxStorageService** (`e2b.sandbox.storage.v1`) — `ListSnapshotWrites`, described below: what
+  a node reports about the files it stores for sandboxes.
 - **ChunkService / VolumeService** — peer-to-peer template chunk serving; persistent volumes.
   A chunk read of a build the node holds as a migration checkpoint is served from that
   checkpoint. On eligible guests the node serves changed RAM directly from the paused
@@ -755,7 +757,7 @@ this report and exposes it as required top-level `outstandingWork` in admin node
 responses, where zero also covers a node that has not reported. This observational count does not
 by itself authorize node deletion.
 
-`SandboxService.ListSnapshotWrites` answers with the ID of the node's process, the `service_id`
+`SandboxStorageService.ListSnapshotWrites` answers with the ID of the node's process, the `service_id`
 that `InfoService.ServiceInfo` reports, and the build IDs of the sandbox snapshots that process may
 still write to object storage, in the canonical form their files are stored under. A snapshot is
 listed from the first statements of the call that takes it, before that call waits for or writes
@@ -764,10 +766,15 @@ of the migration's own call), until that call has returned and every writer of t
 has ended: the upload with its retries, and the metadata rewrite that a prefetch harvest that
 persists makes after it. The list is the process's own memory, sent whole or not at all: a new
 process lists nothing that an earlier one took, and a template build's uploads are never listed.
-Every role serves the call in every node status and reports the capability `list-snapshot-writes`;
-a node that predates it answers gRPC `Unimplemented`. A process that stops closes its gRPC server
-before its last uploads end, so no answer means that it may still be writing, until another
-`service_id` answers for the node or the node is gone.
+Every role serves the call in every node status and reports the capability
+`sandbox-storage-list-snapshot-writes`; a node that predates it answers gRPC `Unimplemented`. A
+process that stops closes its gRPC server before its last uploads end, and the startup lock keeps a
+host to one sandbox runtime only where the processes share the lock file, so a second process can
+answer for a node while the first still writes. No answer, and an answer under another `service_id`,
+both leave the earlier process's writes unknown: the caller establishes by other means that it has
+stopped, as when its node is gone, or waits out the one deadline for a snapshot's writes. A request
+sent before the deadline can still land after it, so a caller that needs the files to be final waits
+a margin longer and confirms with a list of the stored files.
 
 `InfoService.ServiceInfo.max_sandboxes` reports the cached node limit for every service role.
 Admin `/nodes` and `/nodes/{nodeID}` return required `maxSandboxes`, including zero. Admission,
@@ -1984,4 +1991,5 @@ Cross-service contracts are all generated: OpenAPI specs in `spec/`, gRPC protos
 Run `make generate` after changing any of them.
 Scheduling contracts exist in this checkout only as generated Go code in
 `packages/shared/pkg/grpc/contracts/scheduling/`; their protos are not part of this checkout, so `make generate`
-does not regenerate them.
+does not regenerate them. The same holds for the node's `e2b.sandbox.storage.v1`, in
+`packages/shared/pkg/grpc/contracts/sandbox/storage/`.

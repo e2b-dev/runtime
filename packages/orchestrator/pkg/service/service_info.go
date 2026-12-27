@@ -124,9 +124,9 @@ func (s *Server) ServiceInfo(ctx context.Context, _ *emptypb.Empty) (*orchestrat
 	if slices.Contains(info.Roles, orchestratorinfo.ServiceInfoRole_Orchestrator) {
 		resp.Capabilities = append(slices.Clip(resp.GetCapabilities()), sandbox_network.CapabilityProxyEndpointAdmission)
 	}
-	// Every role serves SandboxService, so a node that only builds templates
-	// has the call too.
-	resp.Capabilities = append(slices.Clip(resp.GetCapabilities()), orchestratorinfo.CapabilityListSnapshotWrites)
+	// Every role serves SandboxStorageService, so a node that only builds
+	// templates has the call too.
+	resp.Capabilities = append(slices.Clip(resp.GetCapabilities()), orchestratorinfo.CapabilitySandboxStorageListSnapshotWrites)
 	resp.Capabilities = append(slices.Clip(resp.GetCapabilities()), info.Capabilities...)
 
 	return resp, nil
