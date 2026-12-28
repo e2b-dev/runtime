@@ -10,6 +10,7 @@ import (
 	"net/http/httputil"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"go.uber.org/zap"
@@ -210,15 +211,19 @@ func newProxyClient(
 			}
 
 			if t.DefaultToPortError {
-				err = template.
+				pageErr := template.
 					NewPortClosedError(t.SandboxId, r.Host, t.SandboxPort).
 					HandleError(w, r)
-				if err != nil {
-					logger.L().Error(ctx, "failed to handle error", zap.Error(err))
+				if pageErr != nil {
+					logger.L().Error(ctx, "failed to handle error", zap.Error(pageErr))
 
 					cors.Error(w, "Failed to handle closed port error", http.StatusInternalServerError)
 
 					return
+				}
+
+				if t.OnPortRefused != nil && t.SandboxPort != uint64(consts.DefaultEnvdServerPort) && errors.Is(err, syscall.ECONNREFUSED) {
+					t.OnPortRefused(ctx)
 				}
 
 				return

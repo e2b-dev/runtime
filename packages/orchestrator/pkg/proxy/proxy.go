@@ -43,11 +43,12 @@ const (
 var _ sandbox.MapSubscriber = (*SandboxProxy)(nil)
 
 type SandboxProxy struct {
-	proxy     *reverseproxy.Proxy
-	limiter   *connlimit.ConnectionLimiter
-	sandboxes *sandbox.Map
-	ownersMu  sync.Mutex
-	owners    map[string]*pool.Owner
+	proxy       *reverseproxy.Proxy
+	limiter     *connlimit.ConnectionLimiter
+	sandboxes   *sandbox.Map
+	ownersMu    sync.Mutex
+	owners      map[string]*pool.Owner
+	portRefused metric.Int64Counter
 	// retirement is the budget of one release's wait, retirementTimeout.
 	retirement time.Duration
 }
@@ -79,6 +80,7 @@ func (p *SandboxProxy) resolveDestination(r *http.Request) (*pool.Destination, e
 			Destination: pool.Destination{
 				Url:                                &url.URL{Host: net.JoinHostPort(sbx.Slot.HostIPString(), strconv.FormatUint(port, 10))},
 				DefaultToPortError:                 true,
+				OnPortRefused:                      func(ctx context.Context) { p.portRefused.Add(ctx, 1) },
 				IncludeSandboxIdInProxyErrorLogger: true,
 				ConnectionKey:                      sbx.LifecycleID,
 				Owner:                              owner,
@@ -116,7 +118,15 @@ func NewSandboxProxy(meterProvider metric.MeterProvider, port uint16, sandboxes 
 		OnConnectionBlocked:  metrics.RecordConnectionBlocked,
 	}
 
-	sandboxProxy := &SandboxProxy{limiter: limiter, sandboxes: sandboxes, owners: make(map[string]*pool.Owner), retirement: retirementTimeout}
+	refused, err := telemetry.GetCounter(meter, telemetry.IngressProxyPortRefused)
+	if err != nil {
+		return nil, fmt.Errorf("register refused sandbox port counter: %w", err)
+	}
+
+	sandboxProxy := &SandboxProxy{
+		limiter: limiter, sandboxes: sandboxes, owners: make(map[string]*pool.Owner), retirement: retirementTimeout,
+		portRefused: refused,
+	}
 	proxy := reverseproxy.New(
 		port,
 		// Retry 5 times to handle port forwarding delays in sandbox envd.
@@ -130,7 +140,7 @@ func NewSandboxProxy(meterProvider metric.MeterProvider, port uint16, sandboxes 
 		true,
 	)
 
-	_, err := telemetry.GetObservableUpDownCounter(meter, telemetry.OrchestratorProxyServerConnectionsMeterCounterName, func(_ context.Context, observer metric.Int64Observer) error {
+	_, err = telemetry.GetObservableUpDownCounter(meter, telemetry.OrchestratorProxyServerConnectionsMeterCounterName, func(_ context.Context, observer metric.Int64Observer) error {
 		observer.Observe(proxy.CurrentServerConnections())
 
 		return nil
@@ -166,6 +176,8 @@ func NewSandboxProxy(meterProvider metric.MeterProvider, port uint16, sandboxes 
 }
 
 func (p *SandboxProxy) Start(ctx context.Context) error {
+	p.portRefused.Add(ctx, 0)
+
 	return p.proxy.ListenAndServe(ctx)
 }
 

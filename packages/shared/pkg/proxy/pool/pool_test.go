@@ -12,15 +12,51 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/proxy/tracking"
 )
+
+func TestGuestPortRefusals(t *testing.T) {
+	t.Parallel()
+
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	for _, tc := range []struct {
+		name  string
+		guest bool
+		port  uint64
+		err   error
+		want  int
+	}{
+		{"user port", true, 9000, refused, 1},
+		{"envd", true, uint64(consts.DefaultEnvdServerPort), refused, 0},
+		{"proxy hop", false, 9000, refused, 0},
+		{"timeout", true, 9000, context.DeadlineExceeded, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			d := testDestination("sandbox", false)
+			d.DefaultToPortError = tc.guest
+			d.SandboxPort = tc.port
+			var count int
+			d.OnPortRefused = func(context.Context) { count++ }
+			p := New(1, 1, time.Second, false)
+			req := httptest.NewRequestWithContext(WithDestination(t.Context(), d), http.MethodGet, "http://sandbox/", nil)
+			rr := httptest.NewRecorder()
+			p.Get(t.Context(), d).ErrorHandler(rr, req, tc.err)
+			require.Equal(t, http.StatusBadGateway, rr.Code)
+			assert.Equal(t, tc.want, count)
+		})
+	}
+}
 
 func testDestination(connectionKey string, insecureSkipTLSVerify bool) *Destination {
 	return &Destination{

@@ -1167,6 +1167,43 @@ func TestNewClientProxy_AnswersProbeRequests(t *testing.T) {
 	}
 }
 
+func TestAbsentSandboxResponses(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		catalog catalog.SandboxesCatalog
+		resumer SandboxResumer
+		want    int64
+	}{
+		{"confirmed absent", errorCatalog{err: catalog.ErrSandboxNotFound}, stubResumer{err: status.Error(codes.NotFound, "absent")}, 1},
+		{"lookup failed", errorCatalog{err: errors.New("catalog unavailable")}, nil, 0},
+		{"route unavailable", fixedCatalog{route: &catalog.SandboxInfo{}}, nil, 0},
+		{"miss without resume check", errorCatalog{err: catalog.ErrSandboxNotFound}, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			m := newMetricReader(t)
+			p, closer, err := NewClientProxy(m.provider, "client-proxy", 0, 5007, tc.catalog, tc.resumer, newFF(t), nil)
+			require.NoError(t, err)
+			if closer != nil {
+				t.Cleanup(func() { require.NoError(t, closer.Close(context.WithoutCancel(t.Context()))) })
+			}
+			t.Cleanup(func() { require.NoError(t, p.Close()) })
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://3000-sbx.e2b.app/", nil)
+			rr := httptest.NewRecorder()
+			p.Handler.ServeHTTP(rr, req)
+			require.Equal(t, http.StatusBadGateway, rr.Code)
+			assert.Equal(t, tc.want, m.counter(t, "client_proxy.sandbox.absent"))
+			req.Header.Set(reverseproxy.HeaderProbe, "true")
+			p.Handler.ServeHTTP(httptest.NewRecorder(), req)
+			assert.Equal(t, tc.want, m.counter(t, "client_proxy.sandbox.absent"), "probes must not count as 502s")
+		})
+	}
+}
+
 // lifecycleResumer answers like the API for one sandbox: a route-only lookup
 // routes it only while running, a resume always routes it. It counts both.
 type lifecycleResumer struct {

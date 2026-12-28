@@ -533,6 +533,7 @@ const (
 	// client proxy answered, by answer
 	// (found|claimed|not_found|unknown|canceled).
 	ClientProxyProbeCounterName CounterType = "client_proxy.probe.count"
+	ClientProxySandboxAbsent    CounterType = "client_proxy.sandbox.absent"
 )
 
 const (
@@ -770,6 +771,7 @@ const (
 
 	// Ingress proxy counters
 	IngressProxyConnectionsBlockedTotal CounterType = "orchestrator.proxy.connections.blocked.total"
+	IngressProxyPortRefused             CounterType = "orchestrator.proxy.port.refused"
 
 	// cmux counters
 	CmuxErrorsTotal CounterType = "orchestrator.cmux.errors.total"
@@ -1083,6 +1085,7 @@ var counterDesc = map[CounterType]string{
 	OrchestratorTemplateCacheAncestorResolutionsCounterName: "Ancestor builds resolved by snapshot uploads, labeled by verdict and resolution",
 
 	IngressProxyConnectionsBlockedTotal: "Total number of ingress proxy connections blocked by connection limit",
+	IngressProxyPortRefused:             "502 responses after a sandbox application port refused the connection",
 	CmuxErrorsTotal:                     "Total number of cmux connection multiplexer errors",
 
 	RoutingPublishTotal: "Total number of sandbox routing record writes on MarkRunning (result=ok/error)",
@@ -1114,6 +1117,7 @@ var counterDesc = map[CounterType]string{
 	ClientProxyResumeFlightCounterName:          "Callers of the per-sandbox resume flight at the client proxy (role=leader|joiner|none, result=served|error|canceled)",
 	ClientProxyResumeParkingRejectedCounterName: "Requests shed with a 503 because the client proxy parking lot was full at their flight's first retry",
 	ClientProxyProbeCounterName:                 "Sandbox probe requests the client proxy answered (answer=found|claimed|not_found|unknown|canceled)",
+	ClientProxySandboxAbsent:                    "502 responses for sandboxes confirmed absent by the client proxy",
 
 	ApiOrchestratorPlacementsWithoutHugepageCeiling: "Hugepage sandboxes placed under a hugepage limit on a node the limit could not bound, by node and reason (no_capacity | no_page_size).",
 }
@@ -1199,11 +1203,13 @@ var counterUnits = map[CounterType]string{
 	ClientProxyResumeFlightCounterName:           "{request}",
 	ClientProxyResumeParkingRejectedCounterName:  "{request}",
 	ClientProxyProbeCounterName:                  "{request}",
+	ClientProxySandboxAbsent:                     "{request}",
 	TCPFirewallDecisionsTotal:                    "{decision}",
 
 	OrchestratorTemplateCacheAncestorResolutionsCounterName: "{ancestor}",
 
 	IngressProxyConnectionsBlockedTotal: "{connection}",
+	IngressProxyPortRefused:             "{request}",
 	CmuxErrorsTotal:                     "{error}",
 
 	RoutingPublishTotal: "{record}",

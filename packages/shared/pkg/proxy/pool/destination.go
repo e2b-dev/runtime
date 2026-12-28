@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"context"
 	"net/url"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -22,6 +23,7 @@ type Destination struct {
 	ExpectedExecutionID string
 	// Should we return the error about closed port if there is a problem with a connection to upstream?
 	DefaultToPortError bool
+	OnPortRefused      func(context.Context)
 	RequestLogger      logger.Logger
 	// ConnectionKey uniquely identifies a single sandbox lifecycle. It is
 	// used for two purposes:

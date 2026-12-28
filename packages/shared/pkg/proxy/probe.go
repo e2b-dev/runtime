@@ -41,9 +41,15 @@ type ProbeObserver func(ctx context.Context, answer ProbeAnswer)
 type Option func(*options)
 
 type options struct {
-	probe         bool
-	observeProbe  ProbeObserver
-	transportWrap pool.TransportWrap
+	probe           bool
+	observeProbe    ProbeObserver
+	onSandboxAbsent func(context.Context)
+	transportWrap   pool.TransportWrap
+}
+
+// WithSandboxAbsent reports confirmed misses that produced a 502, excluding probes and preflights.
+func WithSandboxAbsent(observe func(context.Context)) Option {
+	return func(o *options) { o.onSandboxAbsent = observe }
 }
 
 // WithProbe makes the proxy answer HeaderProbe requests and, when observe is

@@ -141,6 +141,8 @@ func handler(p *pool.ProxyPool, getDestination func(r *http.Request) (*pool.Dest
 			if err := writeSandboxError(w, r, sandboxErr); err != nil {
 				l.Error(ctx, "failed to write the sandbox error page", zap.Error(err), logger.WithSandboxID(sandboxErr.SandboxID()))
 				cors.Error(w, "Failed to write the sandbox error page", http.StatusInternalServerError)
+			} else if missing, ok := sandboxErr.(*SandboxNotFoundError); ok && missing.Presence() == PresenceAbsent && o.onSandboxAbsent != nil {
+				o.onSandboxAbsent(ctx)
 			}
 
 			return
