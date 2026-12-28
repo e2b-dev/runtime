@@ -465,7 +465,7 @@ image, which E2B Embed runs on port 3001 against the API alone.
   point and sweeps again, so work admitted before that eviction cannot outlive it. It
   is not unique: a job already running may have read the team before a later ban, so each ban
   that turns on enqueues its own. An attempt is bounded at 10 minutes; retries and discarding
-  follow the teardown's. `expire_paused_sandboxes` is the API's own periodic job, which River
+  follow the teardown's. `expire_paused_sandboxes` is a periodic job of the API's own, which River
   schedules on its elected leader every `PAUSED_EXPIRY_INTERVAL` (default 5m, and once at
   start). It reads the live snapshots whose `expires_at` had passed when it started, in
   `PAUSED_EXPIRY_BATCH_SIZE` pages (default 100), and the `paused-sandbox-expiry-mode` flag
@@ -477,7 +477,19 @@ image, which E2B Embed runs on port 3001 against the API alone.
   clock. No storage is freed. `api.sandbox.paused_expiry.swept` counts each by outcome. A sweep
   stops taking sandboxes after 3m15s, within its 4-minute attempt bound, and keeps where it
   stopped in Redis; the next one, on any replica, resumes there and starts over from the oldest
-  once a sweep reads to the end, so sandboxes it leaves in place cannot hold back the rest. Steps report
+  once a sweep reads to the end, so sandboxes it leaves in place cannot hold back the rest.
+  `sweep_deleted_sandbox_data` is the sandbox data deletion pass, a second periodic job.
+  River schedules it on its elected leader a second after every 5-minute mark of the UTC clock, and
+  once when a leader starts, only if that replica's `SANDBOX_DATA_DELETION_CLUSTERS` is not empty,
+  and only such a replica works its queue, `sandbox_data_deletion`, with one worker. A job names its
+  period, River makes at most one job per period, whatever became of it, and a job works only
+  during the first 4 minutes of its period: a later attempt completes without working, so the jobs
+  of two periods never work at once, whichever leaders made them, while the replicas' clocks agree
+  to within a minute. A job that a stop cut short
+  completes too, and the next period's job goes on. Every replica has the worker, so any leader can
+  rescue a job that a lost replica left running; it then waits for a replica that lists a cluster.
+  The pass reads and deletes nothing: it records `api.sandbox.data_deletion.pass.duration` by
+  result (`reached_end`, `stopped`, `stale`). Steps report
   `api.outbox.steps.finished` and `api.outbox.step.duration`; finished jobs report
   `outbox.jobs.finished`, and the backlog reports `outbox.jobs` and `outbox.oldest_*_age`.
   `OUTBOX_MAX_WORKERS` (default 10) controls the default queue. Each replica configured for
@@ -1485,7 +1497,8 @@ sequenceDiagram
   a name, new or already used: one saved under a name that already has a snapshot would get no
   record of its own that names its sandbox. The API answers 400 (`snapshot_name_unsupported`)
   before the sandbox leaves Running, and writes nothing. The API reads the list when it
-  starts. The three statements name the `FOR KEY SHARE` lock
+  starts. A replica with a list also schedules the sandbox data deletion pass (see the API's
+  Outbox). The three statements name the `FOR KEY SHARE` lock
   in their text, so the API's database role needs `UPDATE` on `teams` on every cluster, also
   with an empty list: without it every pause, snapshot and fork fails.
 - **Resume**: same path as creation, but placement prefers the **origin node** — if the snapshot

@@ -213,7 +213,9 @@ type Config struct {
 	// SandboxDataDeletionClusters lists the clusters on which a pause, snapshot
 	// or fork of a sandbox is refused, and the sandbox ended, once its record
 	// or its project is deleted, and on which a snapshot cannot take a name.
-	// The all-zero ID is this API's own cluster. Empty enrols no cluster.
+	// A replica with a list also schedules the outbox's sandbox data deletion
+	// pass and works its queue. The all-zero ID is this API's own cluster.
+	// Empty enrols no cluster.
 	SandboxDataDeletionClusters []uuid.UUID `env:"SANDBOX_DATA_DELETION_CLUSTERS"`
 
 	// OutboxMaxWorkers limits concurrent jobs on the default queue per replica.

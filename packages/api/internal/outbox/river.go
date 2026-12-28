@@ -1,8 +1,9 @@
 // Package outbox works the API's River jobs: the jobs another service enqueues
 // in the shared database for work only the API can do, because it holds the
 // orchestrator connections, the jobs the API enqueues with its own writes to
-// carry them to another service, and the API's own periodic expiry sweep of
-// paused sandboxes. River schedules periodic jobs on its elected leader only.
+// carry them to another service, and the API's own periodic jobs: the expiry
+// sweep of paused sandboxes and the sandbox data deletion pass. River schedules
+// periodic jobs on its elected leader only.
 package outbox
 
 import (
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -56,6 +58,10 @@ type Config struct {
 	PausedExpiryInterval    time.Duration
 	PausedExpiryBatchSize   int32
 	PausedExpiryConcurrency int
+	// SandboxDataDeletionClusters is cfg.Config.SandboxDataDeletionClusters. A
+	// replica with a list schedules the sandbox data deletion pass and works
+	// its queue.
+	SandboxDataDeletionClusters []uuid.UUID
 	// SoftStopTimeout is how long Stop lets running jobs finish before it
 	// cancels them; zero means softStopTimeout.
 	SoftStopTimeout time.Duration
@@ -156,6 +162,26 @@ func New(deps Dependencies) (*River, error) {
 		})
 		kinds = append(kinds, expirePausedSandboxesKind)
 		periodic = append(periodic, expirePausedSandboxes(deps.Config.PausedExpiryInterval))
+	}
+
+	// A leader discards a stuck job whose kind it has no worker for, so every
+	// replica has this worker. Only a replica that lists a cluster schedules
+	// the job and works its queue.
+	tel := deps.Telemetry
+	if tel == nil {
+		tel = telemetry.NewNoopClient()
+	}
+	meter := tel.MeterProvider.Meter("github.com/e2b-dev/infra/packages/api/internal/outbox")
+	passDuration, err := telemetry.GetHistogram(meter, telemetry.ApiSandboxDataDeletionPassDuration)
+	if err != nil {
+		return nil, fmt.Errorf("create sandbox data deletion pass duration: %w", err)
+	}
+	river.AddWorker(workers, &sandboxDataDeletionWorker{passDuration: passDuration})
+	if len(deps.Config.SandboxDataDeletionClusters) > 0 {
+		kinds = append(kinds, sandboxDataDeletionKind)
+		queues[sandboxDataDeletionQueue] = river.QueueConfig{MaxWorkers: 1}
+		periodic = append(periodic, river.NewPeriodicJob(sandboxDataDeletionSchedule{}, newSweepDeletedSandboxData,
+			&river.PeriodicJobOpts{ID: sandboxDataDeletionID, RunOnStart: true}))
 	}
 
 	if deps.Configure != nil {

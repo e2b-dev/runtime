@@ -499,6 +499,8 @@ func (a *APIStore) NewOutbox(l logger.Logger, configure func(*river.Workers, map
 			PausedExpiryInterval:    a.config.PausedExpiryInterval,
 			PausedExpiryBatchSize:   a.config.PausedExpiryBatchSize,
 			PausedExpiryConcurrency: a.config.PausedExpiryConcurrency,
+
+			SandboxDataDeletionClusters: a.config.SandboxDataDeletionClusters,
 		},
 	})
 	if err != nil {

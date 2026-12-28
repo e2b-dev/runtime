@@ -863,6 +863,11 @@ const (
 	// next run resumes from its cursor) | stopped (cancelled by shutdown) |
 	// failed. Runs near the budget mean the sweep is behind.
 	ApiSandboxPausedExpiryRunDuration HistogramType = "api.sandbox.paused_expiry.run.duration"
+	// ApiSandboxDataDeletionPassDuration is how long one job of the sandbox
+	// data deletion pass took, by result: reached_end | stopped (cancelled by
+	// shutdown) | stale (the job was past its period's work window and did
+	// nothing). Every attempt that ends records a sample.
+	ApiSandboxDataDeletionPassDuration HistogramType = "api.sandbox.data_deletion.pass.duration"
 	// ApiRedisStorageListGets is the commands one bulk record read issued, by
 	// the sandbox list, the evictor or the node reconcile: one GET per record
 	// on the sandbox-tagged keys.
@@ -1451,6 +1456,7 @@ var histogramDesc = map[HistogramType]string{
 	ApiRedisScriptDuration:                  "Round trip of one Lua script run against the sandbox store, by script",
 	ApiSandboxListAge:                       "Age of a served sandbox list: the store sweep's duration for a read, the wait from the sweep's start for a joined (shared) read, the snapshot's lag for a hit",
 	ApiSandboxPausedExpiryRunDuration:       "Duration of one paused-sandbox expiry sweep run, by result",
+	ApiSandboxDataDeletionPassDuration:      "Duration of one job of the sandbox data deletion pass, by result",
 	ApiRedisStorageListGets:                 "Commands one bulk record read issued, by the sandbox list, the evictor or the node reconcile: one GET per record on the sandbox-tagged keys",
 
 	FPHRunDurationName:                                "Duration of a completed free-page-hinting drain or run, labeled by phase",
@@ -1566,6 +1572,7 @@ var histogramUnits = map[HistogramType]string{
 	ApiRedisScriptDuration:                  "ms",
 	ApiSandboxListAge:                       "ms",
 	ApiSandboxPausedExpiryRunDuration:       "ms",
+	ApiSandboxDataDeletionPassDuration:      "ms",
 	ApiRedisStorageListGets:                 "{command}",
 
 	FPHRunDurationName:                                "ms",
