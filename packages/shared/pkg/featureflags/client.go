@@ -225,6 +225,15 @@ func (c *Client) Live() bool {
 	return c != nil && c.ld != nil && !c.static
 }
 
+// Current reports whether the client receives flag changes now. A client that
+// lost its connection still answers every read with its last value and no
+// error, so a caller that must see a flag turned off asks this too. A client
+// that is not Live never receives a change. A connection that broke without
+// notice reads as Current until the client's read timeout shows the break.
+func (c *Client) Current() bool {
+	return c.Live() && c.ld.GetDataSourceStatusProvider().GetStatus().State == interfaces.DataSourceStateValid
+}
+
 // RegisterContextProvider registers a provider whose contexts are appended to
 // every flag evaluation.
 func (c *Client) RegisterContextProvider(provider ContextProvider) {

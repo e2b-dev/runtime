@@ -32,6 +32,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	e2bgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc"
 	storagepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/sandbox/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
@@ -75,13 +76,13 @@ func TestStorageCallsMatch(t *testing.T) {
 
 // Asked over a connection to the node's own server type, with the service's
 // own client. A request that breaks a rule is refused with its first broken
-// rule. One that breaks none reaches the server, which has no handler for the
-// call yet.
+// rule. One that breaks none reaches the handler, which refuses it here: this
+// node has no setting for deletes.
 func TestDeleteSnapshotFilesRequestRules(t *testing.T) {
 	t.Parallel()
 
 	type request = storagepb.DeleteSnapshotFilesRequest
-	client := storagepb.NewSandboxStorageServiceClient(serve(t, &Server{}))
+	client := storagepb.NewSandboxStorageServiceClient(serve(t, &Server{info: &service.ServiceInfo{}}))
 	canonical := wellFormedRequest().GetSnapshots()[0].GetBuildId()
 	buildID := func(id string) func(*request) {
 		return func(r *request) { r.GetSnapshots()[0].SetBuildId(id) }
@@ -122,7 +123,7 @@ func TestDeleteSnapshotFilesRequestRules(t *testing.T) {
 		_, err := client.DeleteSnapshotFiles(t.Context(), request)
 
 		if tc.broken == nil {
-			assert.Equal(t, codes.Unimplemented, status.Code(err), name)
+			assert.Equal(t, codes.FailedPrecondition, status.Code(err), name)
 
 			continue
 		}
@@ -143,7 +144,7 @@ func TestDeleteSnapshotFilesRequestRules(t *testing.T) {
 	large := wellFormedRequest()
 	large.SetSnapshots(slices.Repeat(wellFormedRequest().GetSnapshots(), 1_000))
 	_, err := client.DeleteSnapshotFiles(t.Context(), large)
-	assert.Equal(t, codes.Unimplemented, status.Code(err), "a large request that keeps every rule reaches the server")
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err), "a large request that keeps every rule reaches the handler")
 
 	noBuildID := wellFormedRequest().GetSnapshots()[0]
 	noBuildID.SetBuildId("")

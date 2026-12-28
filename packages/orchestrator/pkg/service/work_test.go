@@ -114,7 +114,7 @@ func TestServiceInfoReportsOutstandingWork(t *testing.T) {
 			if name != "builder" {
 				wantCapabilities = append(wantCapabilities, "egress-proxy-endpoint-admission")
 			}
-			wantCapabilities = append(wantCapabilities, "sandbox-storage-list-snapshot-writes", "edition")
+			wantCapabilities = append(wantCapabilities, "sandbox-storage-list-snapshot-writes", "sandbox-storage-delete-snapshot-files", "edition")
 			require.Equal(t, wantCapabilities, response.GetCapabilities())
 		})
 	}

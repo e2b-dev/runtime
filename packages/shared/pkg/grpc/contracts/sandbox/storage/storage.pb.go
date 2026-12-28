@@ -431,6 +431,8 @@ func (b0 DeleteSnapshotFilesRequest_builder) Build() *DeleteSnapshotFilesRequest
 	return m0
 }
 
+// Gets no further field, as the request: a node that predates a field would
+// ignore it and delete as before.
 type SnapshotFiles struct {
 	state                 protoimpl.MessageState `protogen:"opaque.v1"`
 	xxx_hidden_BuildId    string                 `protobuf:"bytes,1,opt,name=build_id,json=buildId"`

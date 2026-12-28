@@ -725,9 +725,9 @@ gRPC services on :5008 (`pkg/server/`, `pkg/service/`, `pkg/template/server/`, `
   it cannot preempt one that does not return.
 - **TemplateService** — `TemplateCreate`, `TemplateBuildStatus`, `TemplateBuildDelete` (template-manager role only).
 - **InfoService** — node identity, roles, capacity, health status (used by API node discovery).
-- **SandboxStorageService** (`e2b.sandbox.storage.v1`) — `ListSnapshotWrites`, described below: what
-  a node reports about the files it stores for sandboxes. `DeleteSnapshotFiles` is in the contract
-  and has no handler yet: a node answers a well-formed request gRPC `Unimplemented`.
+- **SandboxStorageService** (`e2b.sandbox.storage.v1`) — `ListSnapshotWrites` and
+  `DeleteSnapshotFiles`, described below: what a node reports and does about the files it stores
+  for sandboxes.
 - **ChunkService / VolumeService** — peer-to-peer template chunk serving; persistent volumes.
   A chunk read of a build the node holds as a migration checkpoint is served from that
   checkpoint. On eligible guests the node serves changed RAM directly from the paused
@@ -788,6 +788,26 @@ both leave the earlier process's writes unknown: the caller establishes by other
 stopped, as when its node is gone, or waits out the one deadline for a snapshot's writes. A request
 sent before the deadline can still land after it, so a caller that needs the files to be final waits
 a margin longer and confirms with a list of the stored files.
+
+`SandboxStorageService.DeleteSnapshotFiles` deletes from object storage the files of the sandbox
+snapshots a caller names and answers each entry with one outcome. The rules are in the call's
+contract, the comments of `packages/shared/pkg/grpc/contracts/sandbox/storage`. The caller has
+established that nothing reads or writes the snapshots: a node leaves alone only what its own
+process sees, a snapshot that `ListSnapshotWrites` lists and one that a template cache pin holds. A
+node with `SHARED_CHUNK_CACHE_PATH` set also removes each snapshot's folder under that path, and
+gives one folder's removal at most a minute. A node refuses a whole call, with a typed reason,
+unless all of these hold: the flag `snapshot-file-deletes` is on at a flag client that still
+receives changes (its fallback is off), the node's status is healthy, the request names the node's
+process and the address of its storage, the caller's decision is at most 5 minutes old and at most
+30 seconds ahead by the node's clock, and the node's storage can list and delete a snapshot's files,
+which is Azure Blob Storage only. Every role serves the call and reports the capability
+`sandbox-storage-delete-snapshot-files`. A node reads the flag when a call arrives. A change reaches
+a node within seconds over a live connection. A connection that broke without notice reads as live
+for up to about 5 minutes, the flag client's read timeout, and until then the node acts on its last
+value. Turning the flag off does not stop a call that is under way, which starts no further snapshot
+once the caller's decision is 5 minutes old. To stop deletes at once, stop the caller. The call
+counts in `outstanding_work` until it returns, so a graceful drain waits for it. Nothing calls it
+yet.
 
 `InfoService.ServiceInfo.max_sandboxes` reports the cached node limit for every service role.
 Admin `/nodes` and `/nodes/{nodeID}` return required `maxSandboxes`, including zero. Admission,

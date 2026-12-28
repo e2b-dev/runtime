@@ -356,3 +356,34 @@ func TestStringFlagOverride(t *testing.T) {
 	assert.Equal(t, "default", value)
 	assert.False(t, served)
 }
+
+// A client that lost its connection still answers the last value it got,
+// without an error. Current is what tells that value from a fresh one.
+func TestClientCurrent(t *testing.T) {
+	t.Parallel()
+
+	source := ldtestdata.DataSource()
+	source.Update(source.Flag(NFSCacheIndexWritesFlag.Key()).VariationForAll(true))
+	client, err := NewClientWithDatasource(source)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, client.Close(context.WithoutCancel(t.Context()))) })
+	assert.True(t, client.Current())
+
+	for _, state := range []interfaces.DataSourceState{
+		interfaces.DataSourceStateInterrupted, interfaces.DataSourceStateOff, interfaces.DataSourceStateInitializing,
+	} {
+		source.UpdateStatus(state, interfaces.DataSourceErrorInfo{})
+		on, err := client.BoolFlagWithError(t.Context(), NFSCacheIndexWritesFlag)
+		require.NoError(t, err, state)
+		require.True(t, on, state)
+		assert.False(t, client.Current(), state)
+
+		source.UpdateStatus(interfaces.DataSourceStateValid, interfaces.DataSourceErrorInfo{})
+		assert.True(t, client.Current(), state)
+	}
+
+	var nilClient *Client
+	assert.False(t, nilClient.Current())
+	assert.False(t, (&Client{}).Current())
+	assert.False(t, (&Client{ld: client.ld, static: true}).Current(), "a client without flag credentials receives no changes")
+}

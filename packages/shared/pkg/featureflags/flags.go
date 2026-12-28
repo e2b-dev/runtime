@@ -235,6 +235,12 @@ var (
 	// one flush interval.
 	NFSCacheIndexWritesFlag = NewBoolFlag("nfs-cache-index-writes", false)
 
+	// SnapshotFileDeletesFlag lets an orchestrator delete the stored files of
+	// the snapshots a DeleteSnapshotFiles call names. Read when a call arrives:
+	// off, and at a client that is not Current, the orchestrator refuses that
+	// call. A call that is under way is not stopped.
+	SnapshotFileDeletesFlag = NewBoolFlag("snapshot-file-deletes", false)
+
 	// ClientProxyResumeParkingFlag lets client-proxy retry a wake-on-traffic
 	// resume that failed retryably, read by each request at its own park
 	// transition: off means the first retryable failure is that request's answer.

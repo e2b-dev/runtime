@@ -12,8 +12,12 @@ import (
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	storagepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/sandbox/storage"
+	orchestratorinfo "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
@@ -22,6 +26,10 @@ import (
 // from which a DeleteSnapshotFiles call starts no snapshot. Callers rely on
 // the value: it is part of the call's contract, not a tuning value.
 const maxDecisionAge = 5 * time.Minute
+
+// maxDecisionAhead is how far ahead of this node's clock the caller's decision
+// may lie. As maxDecisionAge, it is part of the call's contract.
+const maxDecisionAhead = 30 * time.Second
 
 // cacheRemovalLimit is how long the node allows the removal of one snapshot's
 // folder from the shared cache.
@@ -37,6 +45,75 @@ const (
 	filesRemain        = storagepb.SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_FILES_REMAIN
 	filesStorageError  = storagepb.SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_STORAGE_ERROR
 )
+
+const (
+	refusedDeletesOff          = storagepb.DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_DELETES_OFF
+	refusedNodeNotAccepting    = storagepb.DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_NODE_NOT_ACCEPTING
+	refusedOtherProcess        = storagepb.DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_OTHER_PROCESS
+	refusedDecisionNotCurrent  = storagepb.DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_DECISION_NOT_CURRENT
+	refusedOtherStorage        = storagepb.DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_OTHER_STORAGE
+	refusedStorageNotSupported = storagepb.DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_STORAGE_NOT_SUPPORTED
+)
+
+// DeleteSnapshotFiles refuses a whole call that this node must not start, and
+// answers every other call entry by entry. The call's contract says what each
+// answer means.
+func (s *Server) DeleteSnapshotFiles(ctx context.Context, req *storagepb.DeleteSnapshotFilesRequest) (*storagepb.DeleteSnapshotFilesResponse, error) {
+	// Counted before the status is read, as Create: a node that is parked
+	// after this line reports the call in its outstanding work.
+	releaseWork := s.info.TrackWork()
+	defer releaseWork()
+
+	// A setting that cannot be read is off. A client that lost its connection
+	// still answers its last value, so the connection is asked, and asked
+	// first: a client that gets it back has replaced that value by then.
+	if !s.featureFlags.Current() {
+		return nil, deleteRefused(refusedDeletesOff, "this node receives no flag changes, so its setting for deleting snapshot files is not known")
+	}
+	on, err := s.featureFlags.BoolFlagWithError(ctx, featureflags.SnapshotFileDeletesFlag)
+	switch {
+	case err != nil:
+		return nil, deleteRefused(refusedDeletesOff, "this node could not read its setting for deleting snapshot files")
+	case !on:
+		return nil, deleteRefused(refusedDeletesOff, "deleting snapshot files is off on this node")
+	}
+	if nodeStatus := s.info.Snapshot().Status; nodeStatus != orchestratorinfo.ServiceInfoStatus_Healthy {
+		return nil, deleteRefused(refusedNodeNotAccepting, fmt.Sprintf("this node's status is %s", nodeStatus))
+	}
+	if req.GetServiceId() != s.info.ServiceId {
+		return nil, deleteRefused(refusedOtherProcess, "the request names another process")
+	}
+	decidedAt := req.GetDecidedAt().AsTime()
+	if age := time.Since(decidedAt); age > maxDecisionAge || age < -maxDecisionAhead {
+		return nil, deleteRefused(refusedDecisionNotCurrent,
+			fmt.Sprintf("the caller's decision is %s old by this node's clock", age.Round(time.Second)))
+	}
+	store, ok := s.persistence.(storage.BuildDeleter)
+	if !ok {
+		return nil, deleteRefused(refusedStorageNotSupported, "this node cannot list and delete in the kind of storage it has")
+	}
+	if address := store.BucketAddress(); req.GetStorageAddress() != address {
+		return nil, deleteRefused(refusedOtherStorage, "this node's storage is "+address)
+	}
+
+	return storagepb.DeleteSnapshotFilesResponse_builder{
+		Results: deleteSnapshots(ctx, store, s.snapshotBusy, s.cachedBuildRemover(), decidedAt, req.GetSnapshots()),
+	}.Build(), nil
+}
+
+// deleteRefused is the answer to a call the node does not start. A caller
+// reads the reason, never the message.
+func deleteRefused(reason storagepb.DeleteSnapshotFilesErrorReason, message string) error {
+	st, err := status.New(codes.FailedPrecondition, message).WithDetails(
+		storagepb.DeleteSnapshotFilesErrorDetail_builder{Reason: reason}.Build(),
+	)
+	if err != nil {
+		// The contract promises the reason with every FailedPrecondition.
+		return status.Error(codes.Internal, "internal error")
+	}
+
+	return st.Err()
+}
 
 // deleteSnapshots answers the entries of a DeleteSnapshotFiles call in their
 // order. An entry is not started once the call is past its limits, or once an
@@ -218,8 +295,9 @@ func (s *Server) removeWithin(ctx context.Context, remove func() error) error {
 // stop is set when the function found that the call must send storage nothing
 // more: storage keeps what was deleted from it, a list or a delete got no
 // answer, or the call had ended when the function was about to send one. The
-// error holds what failed for a snapshot that is not gone: the deletes that
-// storage refused, and what cut the snapshot short.
+// error says why a snapshot is not gone: the file with another label, the
+// first file that remains, the deletes that storage refused, and what cut the
+// snapshot short.
 func deleteStoredFiles(
 	ctx context.Context,
 	store storage.BuildDeleter,
@@ -242,10 +320,10 @@ func deleteStoredFiles(
 		return filesKeptCopies, false, nil
 	}
 	// An unfinished upload has no labels: for it the caller's word stands.
-	if slices.ContainsFunc(objects, func(o storage.BuildObject) bool {
+	if i := slices.IndexFunc(objects, func(o storage.BuildObject) bool {
 		return !o.Unfinished && !isPauseSnapshotOf(o.Metadata, teamID, templateID)
-	}) {
-		return filesLabelMismatch, false, nil
+	}); i >= 0 {
+		return filesLabelMismatch, false, fmt.Errorf("%s is not labelled as a pause's snapshot of the team and template", objects[i].Name)
 	}
 
 	var (
@@ -289,7 +367,7 @@ func deleteStoredFiles(
 	case refused != nil:
 		return filesStorageError, false, refused
 	default:
-		return filesRemain, false, nil
+		return filesRemain, false, fmt.Errorf("%d files are listed after the deletes, the first is %s", len(left), left[0].Name)
 	}
 }
 

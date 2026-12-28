@@ -15,8 +15,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	storagepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/sandbox/storage"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
@@ -46,9 +49,10 @@ var (
 	snapshotB = uuid.MustParse("0b9f1c7e-3d2a-4c55-9a1e-5f6d7c8b9a02")
 	snapshotC = uuid.MustParse("0b9f1c7e-3d2a-4c55-9a1e-5f6d7c8b9a03")
 
-	errRefused  = errors.New("storage refused the request")
-	errNoAnswer = fmt.Errorf("storage did not answer: %w", context.DeadlineExceeded)
-	errCut      = fmt.Errorf("the call ended during the request: %w", context.Canceled)
+	errRefused    = errors.New("storage refused the request")
+	errRefusedToo = errors.New("storage refused another request")
+	errNoAnswer   = fmt.Errorf("storage did not answer: %w", context.DeadlineExceeded)
+	errCut        = fmt.Errorf("the call ended during the request: %w", context.Canceled)
 )
 
 type (
@@ -215,6 +219,8 @@ func TestDeleteStoredFiles(t *testing.T) {
 		wantErr     error
 		// wantAlso is a second error the function reports.
 		wantAlso error
+		// wantNamed is the file the error names, where no request failed.
+		wantNamed string
 	}{
 		"a folder that is empty already is gone, on one list": {
 			bucket: &memoryBucket{}, want: outcomeGone, wantLists: 1,
@@ -294,6 +300,10 @@ func TestDeleteStoredFiles(t *testing.T) {
 			bucket: &memoryBucket{deleteErr: map[string]error{memfile: errRefused}, listErr: map[int]error{2: errNoAnswer}, folders: threeFiles()},
 			want:   outcomeStorageError, wantStop: true, wantDeleted: all, wantLists: 2, wantErr: context.DeadlineExceeded, wantAlso: errRefused,
 		},
+		"two refused deletes: both are reported": {
+			bucket: &memoryBucket{deleteErr: map[string]error{memfile: errRefused, metadata: errRefusedToo}, folders: threeFiles()},
+			want:   outcomeStorageError, wantDeleted: all, wantLists: 2, wantErr: errRefused, wantAlso: errRefusedToo,
+		},
 		"a refused delete: the other names are still sent, and the list shows what is left": {
 			bucket: &memoryBucket{deleteErr: map[string]error{metadata: errRefused}, folders: threeFiles()},
 			want:   outcomeStorageError, wantDeleted: all, wantLists: 2, wantErr: errRefused,
@@ -323,7 +333,7 @@ func TestDeleteStoredFiles(t *testing.T) {
 			arrange: func(b *memoryBucket) {
 				b.afterDelete = map[int]func(){3: func() { b.folders[snapshotA] = pauseFiles(snapshotA, "rootfs.ext4") }}
 			},
-			want: outcomeFilesRemain, wantDeleted: all, wantLists: 2,
+			want: outcomeFilesRemain, wantDeleted: all, wantLists: 2, wantNamed: "rootfs.ext4",
 		},
 		"an unfinished upload that the second list shows is not gone": {
 			bucket: &memoryBucket{folders: threeFiles()},
@@ -332,7 +342,7 @@ func TestDeleteStoredFiles(t *testing.T) {
 					b.folders[snapshotA] = []storage.BuildObject{{Name: snapshotA.String() + "/rootfs.ext4.zstd", Unfinished: true}}
 				}}
 			},
-			want: outcomeFilesRemain, wantDeleted: all, wantLists: 2,
+			want: outcomeFilesRemain, wantDeleted: all, wantLists: 2, wantNamed: "rootfs.ext4.zstd",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -354,10 +364,13 @@ func TestDeleteStoredFiles(t *testing.T) {
 			assert.Equal(t, tc.wantStop, stop, "whether the call must send storage nothing more")
 			assert.Equal(t, wantDeleted, tc.bucket.deletes)
 			assert.Equal(t, tc.wantLists, tc.bucket.lists)
-			if tc.wantErr == nil {
-				require.NoError(t, err)
-			} else {
+			switch {
+			case tc.wantErr != nil:
 				require.ErrorIs(t, err, tc.wantErr)
+			case tc.wantNamed != "":
+				require.ErrorContains(t, err, snapshotA.String()+"/"+tc.wantNamed)
+			default:
+				require.NoError(t, err)
 			}
 			if tc.wantAlso != nil {
 				require.ErrorIs(t, err, tc.wantAlso)
@@ -477,7 +490,7 @@ func TestDeleteStoredFiles(t *testing.T) {
 
 				got, stop, err := deleteStoredFiles(t.Context(), bucket, snapshotA, tc.request, ownTemplate)
 
-				require.NoError(t, err)
+				require.ErrorContains(t, err, other.Name)
 				assert.Equal(t, outcomeLabelMismatch, got)
 				assert.False(t, stop)
 				assert.Empty(t, bucket.deletes)
@@ -495,10 +508,34 @@ func TestDeleteStoredFiles(t *testing.T) {
 
 		got, _, err := deleteStoredFiles(t.Context(), bucket, snapshotA, ownTeam, "")
 
-		require.NoError(t, err)
+		require.ErrorContains(t, err, snapshotA.String()+"/memfile")
 		assert.Equal(t, outcomeLabelMismatch, got)
 		assert.Empty(t, bucket.deletes)
 	})
+}
+
+// The line an operator reads for a snapshot that is not gone: the snapshot,
+// its outcome and the file that caused it. A snapshot that is gone leaves none.
+//
+//nolint:paralleltest // replaces the global logger to read what the node logs
+func TestDeleteSnapshotsLogsWhatIsNotGone(t *testing.T) {
+	core, logs := observer.New(zap.DebugLevel)
+	t.Cleanup(logger.ReplaceGlobals(t.Context(), logger.NewTracedLoggerFromCore(core)))
+	bucket := &memoryBucket{folders: folders{
+		snapshotA: {object(snapshotA, "memfile", labels(otherTeam.String(), pause, ownTemplate))},
+		snapshotB: pauseFiles(snapshotB, "memfile"),
+	}}
+
+	results := deleteSnapshots(t.Context(), bucket, nobodyBusy, nil, time.Now(), snapshotFiles(snapshotA, snapshotB))
+
+	require.Equal(t, outcomes{outcomeLabelMismatch, outcomeGone}, outcomesOf(results))
+	lines := logs.FilterMessage("a snapshot's files are not gone").All()
+	require.Len(t, lines, 1)
+	assert.Equal(t, zap.WarnLevel, lines[0].Level)
+	fields := lines[0].ContextMap()
+	assert.Equal(t, snapshotA.String(), fields["build.id"])
+	assert.Equal(t, outcomeLabelMismatch.String(), fields["outcome"])
+	assert.Contains(t, fields["error"], snapshotA.String()+"/memfile")
 }
 
 func snapshotFiles(ids ...uuid.UUID) []*storagepb.SnapshotFiles {
