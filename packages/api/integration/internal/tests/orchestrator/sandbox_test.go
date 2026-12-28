@@ -7,7 +7,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/e2b-dev/infra/packages/api/integration/internal/setup"
@@ -43,4 +45,17 @@ func TestListSnapshotWrites(t *testing.T) {
 	writes, err := storagepb.NewSandboxStorageServiceClient(conn).ListSnapshotWrites(t.Context(), storagepb.ListSnapshotWritesRequest_builder{}.Build())
 	require.NoError(t, err)
 	assert.Equal(t, info.GetServiceId(), writes.GetServiceId())
+}
+
+// A node checks a DeleteSnapshotFiles request against the contract's field
+// rules before anything else looks at it.
+func TestDeleteSnapshotFilesRefusesAMalformedRequest(t *testing.T) {
+	t.Parallel()
+
+	conn, err := grpc.NewClient(setup.OrchestratorHost, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	_, err = storagepb.NewSandboxStorageServiceClient(conn).DeleteSnapshotFiles(t.Context(), storagepb.DeleteSnapshotFilesRequest_builder{}.Build())
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
 }

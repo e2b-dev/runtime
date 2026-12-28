@@ -1234,15 +1234,21 @@ func run(config cfg.Config, opts Options) (success bool) {
 	})
 	closers = append(closers, closer{"hyperloop server", hyperloopSrv.Shutdown})
 
+	storageInterceptor, err := server.StorageServiceInterceptor()
+	if err != nil {
+		logger.L().Fatal(ctx, "failed to create the storage service interceptor", zap.Error(err))
+	}
+
 	// No connection age: ChunkService and VolumeService streams may outlive the
 	// shared default's age plus grace, and how their clients behave on the
-	// GOAWAY has not been measured.
-	grpcServer := e2bgrpc.NewGRPCServer(tel, append([]e2bgrpc.ServerOption{
+	// GOAWAY has not been measured. The storage interceptor is last, so a
+	// caller the port's TLS check refuses never reaches it.
+	grpcServer := e2bgrpc.NewGRPCServer(tel, append(append([]e2bgrpc.ServerOption{
 		e2bgrpc.WithSandboxMetricAttributes(), e2bgrpc.WithMaxConnectionAge(0, 0),
 		// A forced stop returns only once the handlers have, so the closers
 		// after it do not tear down what a handler still uses.
 		e2bgrpc.WithWaitForHandlers(),
-	}, sharedPortTLS.grpcOptions()...)...)
+	}, sharedPortTLS.grpcOptions()...), e2bgrpc.WithUnaryInterceptors(storageInterceptor))...)
 	orchestrator.RegisterSandboxServiceServer(grpcServer, orchestratorService)
 	orchestrator.RegisterVolumeServiceServer(grpcServer, volumeService)
 	orchestrator.RegisterChunkServiceServer(grpcServer, orchestratorService)

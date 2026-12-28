@@ -7,8 +7,10 @@
 package storage
 
 import (
+	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
 	unsafe "unsafe"
 )
@@ -19,6 +21,165 @@ const (
 	// Verify that runtime/protoimpl is sufficiently up-to-date.
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
+
+type SnapshotFilesOutcome int32
+
+const (
+	SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_UNSPECIFIED SnapshotFilesOutcome = 0
+	// A list showed nothing under the snapshot's folder: after this call's
+	// deletes, or before any when the folder was empty already. Where the node
+	// is set up with a shared cache, its removal of the snapshot's folder from
+	// that cache then succeeded, also when no such folder was there. Neither
+	// before the list, nor after it and after that removal, did this process
+	// list the snapshot as one it may still write or see a reader of it. The
+	// answer does not say whether the node has a shared cache, and says nothing
+	// about a cache it does not have.
+	SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_GONE SnapshotFilesOutcome = 1
+	// Not started: this call sent storage no request for this entry.
+	SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_NOT_ATTEMPTED SnapshotFilesOutcome = 2
+	// This process lists the snapshot as one it may still write. Nothing was
+	// deleted, unless it began to list the snapshot after this call started it.
+	SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_STILL_WRITTEN SnapshotFilesOutcome = 3
+	// This process sees a reader of the snapshot: a sandbox started from it
+	// runs here, or a build or an upload holds it. Nothing was deleted, unless
+	// the reader appeared after this call started the snapshot.
+	SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_IN_USE SnapshotFilesOutcome = 4
+	// The first list showed a complete file that is not labelled as a pause's
+	// snapshot of the team and template the request names. Nothing was deleted.
+	SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_LABEL_MISMATCH SnapshotFilesOutcome = 5
+	// Storage keeps a copy, or did not say that it keeps none. Either the first
+	// list showed a file whose versions storage keeps, an older version or a
+	// deleted file that storage still holds: nothing of the snapshot was
+	// deleted, and the node went on. Or storage carried out a delete without
+	// saying that it was final, or the list that follows the deletes showed
+	// such a copy: the node then sent storage no further delete and stopped,
+	// so every later entry is NOT_ATTEMPTED. The node answers this whenever it
+	// sees it, also when a list or a delete failed or files remain.
+	SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_KEPT_COPIES SnapshotFilesOutcome = 6
+	// The list that follows the deletes still showed files or unfinished
+	// uploads, none of them a copy that storage keeps, and no list and no
+	// delete failed.
+	SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_FILES_REMAIN SnapshotFilesOutcome = 7
+	// The node did not finish a snapshot that it started. A list or a delete
+	// failed or was not answered in time, or the node stopped work on the
+	// snapshot when its time ran out or the call was cancelled, and no list
+	// showed the folder empty and the outcome is not KEPT_COPIES: some files
+	// may have been deleted. Or a list showed the folder empty, and its removal
+	// from the shared cache failed, did not end in time or was not begun.
+	SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_STORAGE_ERROR SnapshotFilesOutcome = 8
+)
+
+// Enum value maps for SnapshotFilesOutcome.
+var (
+	SnapshotFilesOutcome_name = map[int32]string{
+		0: "SNAPSHOT_FILES_OUTCOME_UNSPECIFIED",
+		1: "SNAPSHOT_FILES_OUTCOME_GONE",
+		2: "SNAPSHOT_FILES_OUTCOME_NOT_ATTEMPTED",
+		3: "SNAPSHOT_FILES_OUTCOME_STILL_WRITTEN",
+		4: "SNAPSHOT_FILES_OUTCOME_IN_USE",
+		5: "SNAPSHOT_FILES_OUTCOME_LABEL_MISMATCH",
+		6: "SNAPSHOT_FILES_OUTCOME_KEPT_COPIES",
+		7: "SNAPSHOT_FILES_OUTCOME_FILES_REMAIN",
+		8: "SNAPSHOT_FILES_OUTCOME_STORAGE_ERROR",
+	}
+	SnapshotFilesOutcome_value = map[string]int32{
+		"SNAPSHOT_FILES_OUTCOME_UNSPECIFIED":    0,
+		"SNAPSHOT_FILES_OUTCOME_GONE":           1,
+		"SNAPSHOT_FILES_OUTCOME_NOT_ATTEMPTED":  2,
+		"SNAPSHOT_FILES_OUTCOME_STILL_WRITTEN":  3,
+		"SNAPSHOT_FILES_OUTCOME_IN_USE":         4,
+		"SNAPSHOT_FILES_OUTCOME_LABEL_MISMATCH": 5,
+		"SNAPSHOT_FILES_OUTCOME_KEPT_COPIES":    6,
+		"SNAPSHOT_FILES_OUTCOME_FILES_REMAIN":   7,
+		"SNAPSHOT_FILES_OUTCOME_STORAGE_ERROR":  8,
+	}
+)
+
+func (x SnapshotFilesOutcome) Enum() *SnapshotFilesOutcome {
+	p := new(SnapshotFilesOutcome)
+	*p = x
+	return p
+}
+
+func (x SnapshotFilesOutcome) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SnapshotFilesOutcome) Descriptor() protoreflect.EnumDescriptor {
+	return file_e2b_sandbox_storage_v1_storage_proto_enumTypes[0].Descriptor()
+}
+
+func (SnapshotFilesOutcome) Type() protoreflect.EnumType {
+	return &file_e2b_sandbox_storage_v1_storage_proto_enumTypes[0]
+}
+
+func (x SnapshotFilesOutcome) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+type DeleteSnapshotFilesErrorReason int32
+
+const (
+	DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_UNSPECIFIED DeleteSnapshotFilesErrorReason = 0
+	// The node's setting for deletes is off, or the node could not read it.
+	DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_DELETES_OFF DeleteSnapshotFilesErrorReason = 1
+	// The node's status is not healthy. Another node can take a request that
+	// names its own process.
+	DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_NODE_NOT_ACCEPTING DeleteSnapshotFilesErrorReason = 2
+	// The request names another process.
+	DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_OTHER_PROCESS DeleteSnapshotFilesErrorReason = 3
+	// The caller's decision is more than 5 minutes old or more than 30 seconds
+	// ahead by the node's clock.
+	DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_DECISION_NOT_CURRENT DeleteSnapshotFilesErrorReason = 4
+	// The node's storage has another address than the request names.
+	DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_OTHER_STORAGE DeleteSnapshotFilesErrorReason = 5
+	// The node cannot list and delete in the kind of storage it has.
+	DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_STORAGE_NOT_SUPPORTED DeleteSnapshotFilesErrorReason = 6
+)
+
+// Enum value maps for DeleteSnapshotFilesErrorReason.
+var (
+	DeleteSnapshotFilesErrorReason_name = map[int32]string{
+		0: "DELETE_SNAPSHOT_FILES_ERROR_REASON_UNSPECIFIED",
+		1: "DELETE_SNAPSHOT_FILES_ERROR_REASON_DELETES_OFF",
+		2: "DELETE_SNAPSHOT_FILES_ERROR_REASON_NODE_NOT_ACCEPTING",
+		3: "DELETE_SNAPSHOT_FILES_ERROR_REASON_OTHER_PROCESS",
+		4: "DELETE_SNAPSHOT_FILES_ERROR_REASON_DECISION_NOT_CURRENT",
+		5: "DELETE_SNAPSHOT_FILES_ERROR_REASON_OTHER_STORAGE",
+		6: "DELETE_SNAPSHOT_FILES_ERROR_REASON_STORAGE_NOT_SUPPORTED",
+	}
+	DeleteSnapshotFilesErrorReason_value = map[string]int32{
+		"DELETE_SNAPSHOT_FILES_ERROR_REASON_UNSPECIFIED":           0,
+		"DELETE_SNAPSHOT_FILES_ERROR_REASON_DELETES_OFF":           1,
+		"DELETE_SNAPSHOT_FILES_ERROR_REASON_NODE_NOT_ACCEPTING":    2,
+		"DELETE_SNAPSHOT_FILES_ERROR_REASON_OTHER_PROCESS":         3,
+		"DELETE_SNAPSHOT_FILES_ERROR_REASON_DECISION_NOT_CURRENT":  4,
+		"DELETE_SNAPSHOT_FILES_ERROR_REASON_OTHER_STORAGE":         5,
+		"DELETE_SNAPSHOT_FILES_ERROR_REASON_STORAGE_NOT_SUPPORTED": 6,
+	}
+)
+
+func (x DeleteSnapshotFilesErrorReason) Enum() *DeleteSnapshotFilesErrorReason {
+	p := new(DeleteSnapshotFilesErrorReason)
+	*p = x
+	return p
+}
+
+func (x DeleteSnapshotFilesErrorReason) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DeleteSnapshotFilesErrorReason) Descriptor() protoreflect.EnumDescriptor {
+	return file_e2b_sandbox_storage_v1_storage_proto_enumTypes[1].Descriptor()
+}
+
+func (DeleteSnapshotFilesErrorReason) Type() protoreflect.EnumType {
+	return &file_e2b_sandbox_storage_v1_storage_proto_enumTypes[1]
+}
+
+func (x DeleteSnapshotFilesErrorReason) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
 
 // Has no fields, and gets none: a node that predates a field would ignore it
 // and answer as before. A new question is a new call.
@@ -144,32 +305,497 @@ func (b0 ListSnapshotWritesResponse_builder) Build() *ListSnapshotWritesResponse
 	return m0
 }
 
+// Gets no further field: a node that predates a field would ignore it and
+// answer as before. A new question is a new call.
+type DeleteSnapshotFilesRequest struct {
+	state                     protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_ServiceId      string                 `protobuf:"bytes,1,opt,name=service_id,json=serviceId"`
+	xxx_hidden_DecidedAt      *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=decided_at,json=decidedAt"`
+	xxx_hidden_StorageAddress string                 `protobuf:"bytes,3,opt,name=storage_address,json=storageAddress"`
+	xxx_hidden_Snapshots      *[]*SnapshotFiles      `protobuf:"bytes,4,rep,name=snapshots"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
+}
+
+func (x *DeleteSnapshotFilesRequest) Reset() {
+	*x = DeleteSnapshotFilesRequest{}
+	mi := &file_e2b_sandbox_storage_v1_storage_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteSnapshotFilesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteSnapshotFilesRequest) ProtoMessage() {}
+
+func (x *DeleteSnapshotFilesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_sandbox_storage_v1_storage_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+func (x *DeleteSnapshotFilesRequest) GetServiceId() string {
+	if x != nil {
+		return x.xxx_hidden_ServiceId
+	}
+	return ""
+}
+
+func (x *DeleteSnapshotFilesRequest) GetDecidedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.xxx_hidden_DecidedAt
+	}
+	return nil
+}
+
+func (x *DeleteSnapshotFilesRequest) GetStorageAddress() string {
+	if x != nil {
+		return x.xxx_hidden_StorageAddress
+	}
+	return ""
+}
+
+func (x *DeleteSnapshotFilesRequest) GetSnapshots() []*SnapshotFiles {
+	if x != nil {
+		if x.xxx_hidden_Snapshots != nil {
+			return *x.xxx_hidden_Snapshots
+		}
+	}
+	return nil
+}
+
+func (x *DeleteSnapshotFilesRequest) SetServiceId(v string) {
+	x.xxx_hidden_ServiceId = v
+}
+
+func (x *DeleteSnapshotFilesRequest) SetDecidedAt(v *timestamppb.Timestamp) {
+	x.xxx_hidden_DecidedAt = v
+}
+
+func (x *DeleteSnapshotFilesRequest) SetStorageAddress(v string) {
+	x.xxx_hidden_StorageAddress = v
+}
+
+func (x *DeleteSnapshotFilesRequest) SetSnapshots(v []*SnapshotFiles) {
+	x.xxx_hidden_Snapshots = &v
+}
+
+func (x *DeleteSnapshotFilesRequest) HasDecidedAt() bool {
+	if x == nil {
+		return false
+	}
+	return x.xxx_hidden_DecidedAt != nil
+}
+
+func (x *DeleteSnapshotFilesRequest) ClearDecidedAt() {
+	x.xxx_hidden_DecidedAt = nil
+}
+
+type DeleteSnapshotFilesRequest_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+	// The process the caller means: the ID that InfoService.ServiceInfo reports
+	// as service_id. Another process refuses the whole call.
+	ServiceId string
+	// When the caller began the checks its decision to delete rests on, in the
+	// years 1 to 9999. A time whose nanos are not in 0 to 999999999 is refused
+	// with INVALID_ARGUMENT. The node refuses the whole call when this is more
+	// than 5 minutes before or more than 30 seconds after its own clock, and
+	// starts no snapshot once it is 5 minutes ago.
+	DecidedAt *timestamppb.Timestamp
+	// The full address of the storage the caller means, in the form the node's
+	// storage has it. For Azure Blob Storage that is the container's URL
+	// without a query, such as
+	// https://<account>.blob.core.windows.net/<container>. A node whose storage
+	// has another address refuses the whole call.
+	StorageAddress string
+	Snapshots      []*SnapshotFiles
+}
+
+func (b0 DeleteSnapshotFilesRequest_builder) Build() *DeleteSnapshotFilesRequest {
+	m0 := &DeleteSnapshotFilesRequest{}
+	b, x := &b0, m0
+	_, _ = b, x
+	x.xxx_hidden_ServiceId = b.ServiceId
+	x.xxx_hidden_DecidedAt = b.DecidedAt
+	x.xxx_hidden_StorageAddress = b.StorageAddress
+	x.xxx_hidden_Snapshots = &b.Snapshots
+	return m0
+}
+
+type SnapshotFiles struct {
+	state                 protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_BuildId    string                 `protobuf:"bytes,1,opt,name=build_id,json=buildId"`
+	xxx_hidden_TeamId     string                 `protobuf:"bytes,2,opt,name=team_id,json=teamId"`
+	xxx_hidden_TemplateId string                 `protobuf:"bytes,3,opt,name=template_id,json=templateId"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
+}
+
+func (x *SnapshotFiles) Reset() {
+	*x = SnapshotFiles{}
+	mi := &file_e2b_sandbox_storage_v1_storage_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotFiles) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotFiles) ProtoMessage() {}
+
+func (x *SnapshotFiles) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_sandbox_storage_v1_storage_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+func (x *SnapshotFiles) GetBuildId() string {
+	if x != nil {
+		return x.xxx_hidden_BuildId
+	}
+	return ""
+}
+
+func (x *SnapshotFiles) GetTeamId() string {
+	if x != nil {
+		return x.xxx_hidden_TeamId
+	}
+	return ""
+}
+
+func (x *SnapshotFiles) GetTemplateId() string {
+	if x != nil {
+		return x.xxx_hidden_TemplateId
+	}
+	return ""
+}
+
+func (x *SnapshotFiles) SetBuildId(v string) {
+	x.xxx_hidden_BuildId = v
+}
+
+func (x *SnapshotFiles) SetTeamId(v string) {
+	x.xxx_hidden_TeamId = v
+}
+
+func (x *SnapshotFiles) SetTemplateId(v string) {
+	x.xxx_hidden_TemplateId = v
+}
+
+type SnapshotFiles_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+	// The snapshot's build ID, in the canonical form its files are stored
+	// under (lowercase, with hyphens). No other spelling is accepted.
+	BuildId string
+	// The team the caller found to own the snapshot. The node deletes nothing
+	// of a snapshot whose first list shows a complete file labelled for another
+	// team.
+	TeamId string
+	// The template ID the snapshot's files are labelled with. For a snapshot
+	// that a SandboxService.Pause call took, that is the call's template_id.
+	// The node deletes nothing of a snapshot whose first list shows a complete
+	// file labelled with another.
+	TemplateId string
+}
+
+func (b0 SnapshotFiles_builder) Build() *SnapshotFiles {
+	m0 := &SnapshotFiles{}
+	b, x := &b0, m0
+	_, _ = b, x
+	x.xxx_hidden_BuildId = b.BuildId
+	x.xxx_hidden_TeamId = b.TeamId
+	x.xxx_hidden_TemplateId = b.TemplateId
+	return m0
+}
+
+type DeleteSnapshotFilesResponse struct {
+	state              protoimpl.MessageState  `protogen:"opaque.v1"`
+	xxx_hidden_Results *[]*SnapshotFilesResult `protobuf:"bytes,1,rep,name=results"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *DeleteSnapshotFilesResponse) Reset() {
+	*x = DeleteSnapshotFilesResponse{}
+	mi := &file_e2b_sandbox_storage_v1_storage_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteSnapshotFilesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteSnapshotFilesResponse) ProtoMessage() {}
+
+func (x *DeleteSnapshotFilesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_sandbox_storage_v1_storage_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+func (x *DeleteSnapshotFilesResponse) GetResults() []*SnapshotFilesResult {
+	if x != nil {
+		if x.xxx_hidden_Results != nil {
+			return *x.xxx_hidden_Results
+		}
+	}
+	return nil
+}
+
+func (x *DeleteSnapshotFilesResponse) SetResults(v []*SnapshotFilesResult) {
+	x.xxx_hidden_Results = &v
+}
+
+type DeleteSnapshotFilesResponse_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+	// One result for each entry of the request, in its order.
+	Results []*SnapshotFilesResult
+}
+
+func (b0 DeleteSnapshotFilesResponse_builder) Build() *DeleteSnapshotFilesResponse {
+	m0 := &DeleteSnapshotFilesResponse{}
+	b, x := &b0, m0
+	_, _ = b, x
+	x.xxx_hidden_Results = &b.Results
+	return m0
+}
+
+type SnapshotFilesResult struct {
+	state              protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_BuildId string                 `protobuf:"bytes,1,opt,name=build_id,json=buildId"`
+	xxx_hidden_Outcome SnapshotFilesOutcome   `protobuf:"varint,2,opt,name=outcome,enum=e2b.sandbox.storage.v1.SnapshotFilesOutcome"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *SnapshotFilesResult) Reset() {
+	*x = SnapshotFilesResult{}
+	mi := &file_e2b_sandbox_storage_v1_storage_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotFilesResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotFilesResult) ProtoMessage() {}
+
+func (x *SnapshotFilesResult) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_sandbox_storage_v1_storage_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+func (x *SnapshotFilesResult) GetBuildId() string {
+	if x != nil {
+		return x.xxx_hidden_BuildId
+	}
+	return ""
+}
+
+func (x *SnapshotFilesResult) GetOutcome() SnapshotFilesOutcome {
+	if x != nil {
+		return x.xxx_hidden_Outcome
+	}
+	return SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_UNSPECIFIED
+}
+
+func (x *SnapshotFilesResult) SetBuildId(v string) {
+	x.xxx_hidden_BuildId = v
+}
+
+func (x *SnapshotFilesResult) SetOutcome(v SnapshotFilesOutcome) {
+	x.xxx_hidden_Outcome = v
+}
+
+type SnapshotFilesResult_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+	BuildId string
+	// Every outcome but GONE, also one the caller does not know, means that
+	// files of the snapshot may remain.
+	Outcome SnapshotFilesOutcome
+}
+
+func (b0 SnapshotFilesResult_builder) Build() *SnapshotFilesResult {
+	m0 := &SnapshotFilesResult{}
+	b, x := &b0, m0
+	_, _ = b, x
+	x.xxx_hidden_BuildId = b.BuildId
+	x.xxx_hidden_Outcome = b.Outcome
+	return m0
+}
+
+// Attached to every FAILED_PRECONDITION status DeleteSnapshotFiles returns.
+type DeleteSnapshotFilesErrorDetail struct {
+	state             protoimpl.MessageState         `protogen:"opaque.v1"`
+	xxx_hidden_Reason DeleteSnapshotFilesErrorReason `protobuf:"varint,1,opt,name=reason,enum=e2b.sandbox.storage.v1.DeleteSnapshotFilesErrorReason"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *DeleteSnapshotFilesErrorDetail) Reset() {
+	*x = DeleteSnapshotFilesErrorDetail{}
+	mi := &file_e2b_sandbox_storage_v1_storage_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteSnapshotFilesErrorDetail) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteSnapshotFilesErrorDetail) ProtoMessage() {}
+
+func (x *DeleteSnapshotFilesErrorDetail) ProtoReflect() protoreflect.Message {
+	mi := &file_e2b_sandbox_storage_v1_storage_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+func (x *DeleteSnapshotFilesErrorDetail) GetReason() DeleteSnapshotFilesErrorReason {
+	if x != nil {
+		return x.xxx_hidden_Reason
+	}
+	return DeleteSnapshotFilesErrorReason_DELETE_SNAPSHOT_FILES_ERROR_REASON_UNSPECIFIED
+}
+
+func (x *DeleteSnapshotFilesErrorDetail) SetReason(v DeleteSnapshotFilesErrorReason) {
+	x.xxx_hidden_Reason = v
+}
+
+type DeleteSnapshotFilesErrorDetail_builder struct {
+	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
+
+	Reason DeleteSnapshotFilesErrorReason
+}
+
+func (b0 DeleteSnapshotFilesErrorDetail_builder) Build() *DeleteSnapshotFilesErrorDetail {
+	m0 := &DeleteSnapshotFilesErrorDetail{}
+	b, x := &b0, m0
+	_, _ = b, x
+	x.xxx_hidden_Reason = b.Reason
+	return m0
+}
+
 var File_e2b_sandbox_storage_v1_storage_proto protoreflect.FileDescriptor
 
 const file_e2b_sandbox_storage_v1_storage_proto_rawDesc = "" +
 	"\n" +
-	"$e2b/sandbox/storage/v1/storage.proto\x12\x16e2b.sandbox.storage.v1\"\x1b\n" +
+	"$e2b/sandbox/storage/v1/storage.proto\x12\x16e2b.sandbox.storage.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x1b\n" +
 	"\x19ListSnapshotWritesRequest\"X\n" +
 	"\x1aListSnapshotWritesResponse\x12\x1d\n" +
 	"\n" +
 	"service_id\x18\x01 \x01(\tR\tserviceId\x12\x1b\n" +
-	"\tbuild_ids\x18\x02 \x03(\tR\bbuildIds2\x94\x01\n" +
+	"\tbuild_ids\x18\x02 \x03(\tR\bbuildIds\"\xa7\x02\n" +
+	"\x1aDeleteSnapshotFilesRequest\x12&\n" +
+	"\n" +
+	"service_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x10\x01R\tserviceId\x12`\n" +
+	"\n" +
+	"decided_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampB%\xbaH\"\xc8\x01\x01\xb2\x01\x1c\"\r\b\xff\x82\xd1\xff\xaf\a\x10\xff\x93\xeb\xdc\x032\v\b\x80\x92\xb8Ø\xfe\xff\xff\xff\x01R\tdecidedAt\x120\n" +
+	"\x0fstorage_address\x18\x03 \x01(\tB\a\xbaH\x04r\x02\x10\x01R\x0estorageAddress\x12M\n" +
+	"\tsnapshots\x18\x04 \x03(\v2%.e2b.sandbox.storage.v1.SnapshotFilesB\b\xbaH\x05\x92\x01\x02\b\x01R\tsnapshots\"\xbe\x01\n" +
+	"\rSnapshotFiles\x12`\n" +
+	"\bbuild_id\x18\x01 \x01(\tBE\xbaHBr@2>^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$R\abuildId\x12!\n" +
+	"\ateam_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x06teamId\x12(\n" +
+	"\vtemplate_id\x18\x03 \x01(\tB\a\xbaH\x04r\x02\x10\x01R\n" +
+	"templateId\"d\n" +
+	"\x1bDeleteSnapshotFilesResponse\x12E\n" +
+	"\aresults\x18\x01 \x03(\v2+.e2b.sandbox.storage.v1.SnapshotFilesResultR\aresults\"x\n" +
+	"\x13SnapshotFilesResult\x12\x19\n" +
+	"\bbuild_id\x18\x01 \x01(\tR\abuildId\x12F\n" +
+	"\aoutcome\x18\x02 \x01(\x0e2,.e2b.sandbox.storage.v1.SnapshotFilesOutcomeR\aoutcome\"p\n" +
+	"\x1eDeleteSnapshotFilesErrorDetail\x12N\n" +
+	"\x06reason\x18\x01 \x01(\x0e26.e2b.sandbox.storage.v1.DeleteSnapshotFilesErrorReasonR\x06reason*\xfc\x02\n" +
+	"\x14SnapshotFilesOutcome\x12&\n" +
+	"\"SNAPSHOT_FILES_OUTCOME_UNSPECIFIED\x10\x00\x12\x1f\n" +
+	"\x1bSNAPSHOT_FILES_OUTCOME_GONE\x10\x01\x12(\n" +
+	"$SNAPSHOT_FILES_OUTCOME_NOT_ATTEMPTED\x10\x02\x12(\n" +
+	"$SNAPSHOT_FILES_OUTCOME_STILL_WRITTEN\x10\x03\x12!\n" +
+	"\x1dSNAPSHOT_FILES_OUTCOME_IN_USE\x10\x04\x12)\n" +
+	"%SNAPSHOT_FILES_OUTCOME_LABEL_MISMATCH\x10\x05\x12&\n" +
+	"\"SNAPSHOT_FILES_OUTCOME_KEPT_COPIES\x10\x06\x12'\n" +
+	"#SNAPSHOT_FILES_OUTCOME_FILES_REMAIN\x10\a\x12(\n" +
+	"$SNAPSHOT_FILES_OUTCOME_STORAGE_ERROR\x10\b*\xaa\x03\n" +
+	"\x1eDeleteSnapshotFilesErrorReason\x122\n" +
+	".DELETE_SNAPSHOT_FILES_ERROR_REASON_UNSPECIFIED\x10\x00\x122\n" +
+	".DELETE_SNAPSHOT_FILES_ERROR_REASON_DELETES_OFF\x10\x01\x129\n" +
+	"5DELETE_SNAPSHOT_FILES_ERROR_REASON_NODE_NOT_ACCEPTING\x10\x02\x124\n" +
+	"0DELETE_SNAPSHOT_FILES_ERROR_REASON_OTHER_PROCESS\x10\x03\x12;\n" +
+	"7DELETE_SNAPSHOT_FILES_ERROR_REASON_DECISION_NOT_CURRENT\x10\x04\x124\n" +
+	"0DELETE_SNAPSHOT_FILES_ERROR_REASON_OTHER_STORAGE\x10\x05\x12<\n" +
+	"8DELETE_SNAPSHOT_FILES_ERROR_REASON_STORAGE_NOT_SUPPORTED\x10\x062\x94\x02\n" +
 	"\x15SandboxStorageService\x12{\n" +
-	"\x12ListSnapshotWrites\x121.e2b.sandbox.storage.v1.ListSnapshotWritesRequest\x1a2.e2b.sandbox.storage.v1.ListSnapshotWritesResponseB\x05\x92\x03\x02\b\x02b\beditionsp\xe9\a"
+	"\x12ListSnapshotWrites\x121.e2b.sandbox.storage.v1.ListSnapshotWritesRequest\x1a2.e2b.sandbox.storage.v1.ListSnapshotWritesResponse\x12~\n" +
+	"\x13DeleteSnapshotFiles\x122.e2b.sandbox.storage.v1.DeleteSnapshotFilesRequest\x1a3.e2b.sandbox.storage.v1.DeleteSnapshotFilesResponseB\x05\x92\x03\x02\b\x02b\beditionsp\xe9\a"
 
-var file_e2b_sandbox_storage_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_e2b_sandbox_storage_v1_storage_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_e2b_sandbox_storage_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_e2b_sandbox_storage_v1_storage_proto_goTypes = []any{
-	(*ListSnapshotWritesRequest)(nil),  // 0: e2b.sandbox.storage.v1.ListSnapshotWritesRequest
-	(*ListSnapshotWritesResponse)(nil), // 1: e2b.sandbox.storage.v1.ListSnapshotWritesResponse
+	(SnapshotFilesOutcome)(0),              // 0: e2b.sandbox.storage.v1.SnapshotFilesOutcome
+	(DeleteSnapshotFilesErrorReason)(0),    // 1: e2b.sandbox.storage.v1.DeleteSnapshotFilesErrorReason
+	(*ListSnapshotWritesRequest)(nil),      // 2: e2b.sandbox.storage.v1.ListSnapshotWritesRequest
+	(*ListSnapshotWritesResponse)(nil),     // 3: e2b.sandbox.storage.v1.ListSnapshotWritesResponse
+	(*DeleteSnapshotFilesRequest)(nil),     // 4: e2b.sandbox.storage.v1.DeleteSnapshotFilesRequest
+	(*SnapshotFiles)(nil),                  // 5: e2b.sandbox.storage.v1.SnapshotFiles
+	(*DeleteSnapshotFilesResponse)(nil),    // 6: e2b.sandbox.storage.v1.DeleteSnapshotFilesResponse
+	(*SnapshotFilesResult)(nil),            // 7: e2b.sandbox.storage.v1.SnapshotFilesResult
+	(*DeleteSnapshotFilesErrorDetail)(nil), // 8: e2b.sandbox.storage.v1.DeleteSnapshotFilesErrorDetail
+	(*timestamppb.Timestamp)(nil),          // 9: google.protobuf.Timestamp
 }
 var file_e2b_sandbox_storage_v1_storage_proto_depIdxs = []int32{
-	0, // 0: e2b.sandbox.storage.v1.SandboxStorageService.ListSnapshotWrites:input_type -> e2b.sandbox.storage.v1.ListSnapshotWritesRequest
-	1, // 1: e2b.sandbox.storage.v1.SandboxStorageService.ListSnapshotWrites:output_type -> e2b.sandbox.storage.v1.ListSnapshotWritesResponse
-	1, // [1:2] is the sub-list for method output_type
-	0, // [0:1] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	9, // 0: e2b.sandbox.storage.v1.DeleteSnapshotFilesRequest.decided_at:type_name -> google.protobuf.Timestamp
+	5, // 1: e2b.sandbox.storage.v1.DeleteSnapshotFilesRequest.snapshots:type_name -> e2b.sandbox.storage.v1.SnapshotFiles
+	7, // 2: e2b.sandbox.storage.v1.DeleteSnapshotFilesResponse.results:type_name -> e2b.sandbox.storage.v1.SnapshotFilesResult
+	0, // 3: e2b.sandbox.storage.v1.SnapshotFilesResult.outcome:type_name -> e2b.sandbox.storage.v1.SnapshotFilesOutcome
+	1, // 4: e2b.sandbox.storage.v1.DeleteSnapshotFilesErrorDetail.reason:type_name -> e2b.sandbox.storage.v1.DeleteSnapshotFilesErrorReason
+	2, // 5: e2b.sandbox.storage.v1.SandboxStorageService.ListSnapshotWrites:input_type -> e2b.sandbox.storage.v1.ListSnapshotWritesRequest
+	4, // 6: e2b.sandbox.storage.v1.SandboxStorageService.DeleteSnapshotFiles:input_type -> e2b.sandbox.storage.v1.DeleteSnapshotFilesRequest
+	3, // 7: e2b.sandbox.storage.v1.SandboxStorageService.ListSnapshotWrites:output_type -> e2b.sandbox.storage.v1.ListSnapshotWritesResponse
+	6, // 8: e2b.sandbox.storage.v1.SandboxStorageService.DeleteSnapshotFiles:output_type -> e2b.sandbox.storage.v1.DeleteSnapshotFilesResponse
+	7, // [7:9] is the sub-list for method output_type
+	5, // [5:7] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_e2b_sandbox_storage_v1_storage_proto_init() }
@@ -182,13 +808,14 @@ func file_e2b_sandbox_storage_v1_storage_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_e2b_sandbox_storage_v1_storage_proto_rawDesc), len(file_e2b_sandbox_storage_v1_storage_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   2,
+			NumEnums:      2,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_e2b_sandbox_storage_v1_storage_proto_goTypes,
 		DependencyIndexes: file_e2b_sandbox_storage_v1_storage_proto_depIdxs,
+		EnumInfos:         file_e2b_sandbox_storage_v1_storage_proto_enumTypes,
 		MessageInfos:      file_e2b_sandbox_storage_v1_storage_proto_msgTypes,
 	}.Build()
 	File_e2b_sandbox_storage_v1_storage_proto = out.File

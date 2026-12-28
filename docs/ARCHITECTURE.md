@@ -726,7 +726,8 @@ gRPC services on :5008 (`pkg/server/`, `pkg/service/`, `pkg/template/server/`, `
 - **TemplateService** — `TemplateCreate`, `TemplateBuildStatus`, `TemplateBuildDelete` (template-manager role only).
 - **InfoService** — node identity, roles, capacity, health status (used by API node discovery).
 - **SandboxStorageService** (`e2b.sandbox.storage.v1`) — `ListSnapshotWrites`, described below: what
-  a node reports about the files it stores for sandboxes.
+  a node reports about the files it stores for sandboxes. `DeleteSnapshotFiles` is in the contract
+  and has no handler yet: a node answers a well-formed request gRPC `Unimplemented`.
 - **ChunkService / VolumeService** — peer-to-peer template chunk serving; persistent volumes.
   A chunk read of a build the node holds as a migration checkpoint is served from that
   checkpoint. On eligible guests the node serves changed RAM directly from the paused

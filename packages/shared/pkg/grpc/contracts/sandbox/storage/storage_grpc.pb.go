@@ -19,7 +19,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	SandboxStorageService_ListSnapshotWrites_FullMethodName = "/e2b.sandbox.storage.v1.SandboxStorageService/ListSnapshotWrites"
+	SandboxStorageService_ListSnapshotWrites_FullMethodName  = "/e2b.sandbox.storage.v1.SandboxStorageService/ListSnapshotWrites"
+	SandboxStorageService_DeleteSnapshotFiles_FullMethodName = "/e2b.sandbox.storage.v1.SandboxStorageService/DeleteSnapshotFiles"
 )
 
 // SandboxStorageServiceClient is the client API for SandboxStorageService service.
@@ -54,6 +55,92 @@ type SandboxStorageServiceClient interface {
 	// reports the capability "sandbox-storage-list-snapshot-writes", and one
 	// that predates it answers UNIMPLEMENTED.
 	ListSnapshotWrites(ctx context.Context, in *ListSnapshotWritesRequest, opts ...grpc.CallOption) (*ListSnapshotWritesResponse, error)
+	// Deletes from storage the files of the snapshots the caller names, and
+	// answers for each one with one outcome. A node that is set up with a
+	// shared cache, a folder that a cluster's nodes can mount from one NFS
+	// share to keep copies of stored files, also removes the snapshots' folders
+	// from it. It cannot see what backs the folder or which nodes mount it. The
+	// answer says nothing about the copies a node keeps elsewhere on its own
+	// disk. The caller has established that nothing reads or writes these
+	// snapshots and that nothing will: a node does not see every reader or
+	// writer of a snapshot, and none on another node or in an earlier process,
+	// and refuses only what it sees itself.
+	//
+	// A request that breaks a field rule is refused with INVALID_ARGUMENT, with
+	// the first broken rule in a buf.validate.Violations detail, before anything
+	// else is checked. The node sends no request to storage and answers
+	// FAILED_PRECONDITION, with a DeleteSnapshotFilesErrorDetail that says why,
+	// when its setting for deletes is off or cannot be read, when its status is
+	// not healthy, when it is another process than the caller names, when the
+	// caller's decision is more than 5 minutes old or more than 30 seconds ahead
+	// by the node's clock, when its storage has another address than the caller
+	// names, or when it cannot list and delete in the kind of storage it has.
+	//
+	// Otherwise it takes the entries in the request's order, each on its own,
+	// also when two name the same snapshot. It starts a snapshot only when this
+	// process does not list it as one it may still write, as ListSnapshotWrites
+	// answers, and sees no reader of it. For any other it sends storage no
+	// request, and answers STILL_WRITTEN when it lists the snapshot and IN_USE
+	// otherwise. For a snapshot it starts, it lists the snapshot's folder,
+	// sends storage one delete for each name the list showed and, when it sent
+	// a delete, lists again. A delete goes by name, so it also removes a file
+	// that was written under that name after the list. The node deletes nothing
+	// of a snapshot whose first list shows a copy that storage keeps or a
+	// complete file that is not labelled as a pause's snapshot of the team and
+	// template the caller names. So it deletes from storage no snapshot whose
+	// first list shows a complete file labelled as a checkpoint's. A list that
+	// storage answers with an error is no list: it ends the snapshot as
+	// STORAGE_ERROR, and the node goes on to the next entry.
+	//
+	// It answers GONE only when a list that asks for files, older versions,
+	// deleted files that storage still keeps and unfinished uploads returned
+	// nothing under the folder. A node that is set up with a shared cache
+	// removes the snapshot's folder from it only after such a list, and answers
+	// GONE only when that removal also succeeded. Before it answers GONE, every
+	// node looks once more: for a snapshot that it now lists as one it may
+	// still write it answers STILL_WRITTEN, and otherwise, for one that it now
+	// sees a reader of, IN_USE. It looks again before no other outcome.
+	//
+	// A delete that storage refuses has failed, and one that it answers as not
+	// found has not. Neither counts as carried out, and neither ends the
+	// snapshot: the node sends the other deletes, and the list that follows
+	// decides. As soon as storage carries out a delete without
+	// saying that it was final, or the list that follows the deletes shows a
+	// copy that storage keeps, the node sends storage no further delete, also
+	// for the snapshot at hand, answers KEPT_COPIES for it and stops: it starts
+	// no further snapshot in this call. When storage does not answer a list or
+	// a delete within the time the node allows one request, or the removal
+	// from the shared cache does not end within the time the node allows it,
+	// the node sends storage nothing more for that snapshot, answers
+	// STORAGE_ERROR for it and stops.
+	//
+	// The call counts in InfoService.ServiceInfo.outstanding_work until it
+	// returns. The node works on a call for at most 5 minutes, and for less
+	// when the caller's deadline comes first, which the node counts from the
+	// request's arrival. Once the node has seen that this time has passed, or
+	// that the call is cancelled, it starts no snapshot, sends storage no
+	// delete and begins no removal from the shared cache. A snapshot that it
+	// had started and not finished then ends as STORAGE_ERROR. One with nothing
+	// left to send or remove is finished: the node still looks once more and
+	// answers by that look. A delete that the node has already sent, and a
+	// removal that has begun, can still complete afterwards. It also starts no
+	// snapshot once the caller's
+	// decision is 5 minutes old by the node's clock, which holds only as far as
+	// the two clocks agree. An answer names NOT_ATTEMPTED every entry that the
+	// node reaches after one of these holds or after it stopped, also one that
+	// it lists as still written or sees a reader of, and past its own deadline
+	// the caller gets no answer. A later call follows the same rules: for a
+	// snapshot it starts and whose folder a list shows empty, a node that is
+	// set up with a shared cache removes the folder from it again, and answers
+	// GONE only when that removal succeeded. No answer, and an answer with any
+	// other error, say nothing about the files: the node may have run part of
+	// the call.
+	//
+	// All of this describes a node that reports the capability
+	// "sandbox-storage-delete-snapshot-files". One that does not report it
+	// answers UNIMPLEMENTED, or INVALID_ARGUMENT to a request that breaks a
+	// field rule, and neither says anything about the files.
+	DeleteSnapshotFiles(ctx context.Context, in *DeleteSnapshotFilesRequest, opts ...grpc.CallOption) (*DeleteSnapshotFilesResponse, error)
 }
 
 type sandboxStorageServiceClient struct {
@@ -68,6 +155,16 @@ func (c *sandboxStorageServiceClient) ListSnapshotWrites(ctx context.Context, in
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListSnapshotWritesResponse)
 	err := c.cc.Invoke(ctx, SandboxStorageService_ListSnapshotWrites_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sandboxStorageServiceClient) DeleteSnapshotFiles(ctx context.Context, in *DeleteSnapshotFilesRequest, opts ...grpc.CallOption) (*DeleteSnapshotFilesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteSnapshotFilesResponse)
+	err := c.cc.Invoke(ctx, SandboxStorageService_DeleteSnapshotFiles_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -106,6 +203,92 @@ type SandboxStorageServiceServer interface {
 	// reports the capability "sandbox-storage-list-snapshot-writes", and one
 	// that predates it answers UNIMPLEMENTED.
 	ListSnapshotWrites(context.Context, *ListSnapshotWritesRequest) (*ListSnapshotWritesResponse, error)
+	// Deletes from storage the files of the snapshots the caller names, and
+	// answers for each one with one outcome. A node that is set up with a
+	// shared cache, a folder that a cluster's nodes can mount from one NFS
+	// share to keep copies of stored files, also removes the snapshots' folders
+	// from it. It cannot see what backs the folder or which nodes mount it. The
+	// answer says nothing about the copies a node keeps elsewhere on its own
+	// disk. The caller has established that nothing reads or writes these
+	// snapshots and that nothing will: a node does not see every reader or
+	// writer of a snapshot, and none on another node or in an earlier process,
+	// and refuses only what it sees itself.
+	//
+	// A request that breaks a field rule is refused with INVALID_ARGUMENT, with
+	// the first broken rule in a buf.validate.Violations detail, before anything
+	// else is checked. The node sends no request to storage and answers
+	// FAILED_PRECONDITION, with a DeleteSnapshotFilesErrorDetail that says why,
+	// when its setting for deletes is off or cannot be read, when its status is
+	// not healthy, when it is another process than the caller names, when the
+	// caller's decision is more than 5 minutes old or more than 30 seconds ahead
+	// by the node's clock, when its storage has another address than the caller
+	// names, or when it cannot list and delete in the kind of storage it has.
+	//
+	// Otherwise it takes the entries in the request's order, each on its own,
+	// also when two name the same snapshot. It starts a snapshot only when this
+	// process does not list it as one it may still write, as ListSnapshotWrites
+	// answers, and sees no reader of it. For any other it sends storage no
+	// request, and answers STILL_WRITTEN when it lists the snapshot and IN_USE
+	// otherwise. For a snapshot it starts, it lists the snapshot's folder,
+	// sends storage one delete for each name the list showed and, when it sent
+	// a delete, lists again. A delete goes by name, so it also removes a file
+	// that was written under that name after the list. The node deletes nothing
+	// of a snapshot whose first list shows a copy that storage keeps or a
+	// complete file that is not labelled as a pause's snapshot of the team and
+	// template the caller names. So it deletes from storage no snapshot whose
+	// first list shows a complete file labelled as a checkpoint's. A list that
+	// storage answers with an error is no list: it ends the snapshot as
+	// STORAGE_ERROR, and the node goes on to the next entry.
+	//
+	// It answers GONE only when a list that asks for files, older versions,
+	// deleted files that storage still keeps and unfinished uploads returned
+	// nothing under the folder. A node that is set up with a shared cache
+	// removes the snapshot's folder from it only after such a list, and answers
+	// GONE only when that removal also succeeded. Before it answers GONE, every
+	// node looks once more: for a snapshot that it now lists as one it may
+	// still write it answers STILL_WRITTEN, and otherwise, for one that it now
+	// sees a reader of, IN_USE. It looks again before no other outcome.
+	//
+	// A delete that storage refuses has failed, and one that it answers as not
+	// found has not. Neither counts as carried out, and neither ends the
+	// snapshot: the node sends the other deletes, and the list that follows
+	// decides. As soon as storage carries out a delete without
+	// saying that it was final, or the list that follows the deletes shows a
+	// copy that storage keeps, the node sends storage no further delete, also
+	// for the snapshot at hand, answers KEPT_COPIES for it and stops: it starts
+	// no further snapshot in this call. When storage does not answer a list or
+	// a delete within the time the node allows one request, or the removal
+	// from the shared cache does not end within the time the node allows it,
+	// the node sends storage nothing more for that snapshot, answers
+	// STORAGE_ERROR for it and stops.
+	//
+	// The call counts in InfoService.ServiceInfo.outstanding_work until it
+	// returns. The node works on a call for at most 5 minutes, and for less
+	// when the caller's deadline comes first, which the node counts from the
+	// request's arrival. Once the node has seen that this time has passed, or
+	// that the call is cancelled, it starts no snapshot, sends storage no
+	// delete and begins no removal from the shared cache. A snapshot that it
+	// had started and not finished then ends as STORAGE_ERROR. One with nothing
+	// left to send or remove is finished: the node still looks once more and
+	// answers by that look. A delete that the node has already sent, and a
+	// removal that has begun, can still complete afterwards. It also starts no
+	// snapshot once the caller's
+	// decision is 5 minutes old by the node's clock, which holds only as far as
+	// the two clocks agree. An answer names NOT_ATTEMPTED every entry that the
+	// node reaches after one of these holds or after it stopped, also one that
+	// it lists as still written or sees a reader of, and past its own deadline
+	// the caller gets no answer. A later call follows the same rules: for a
+	// snapshot it starts and whose folder a list shows empty, a node that is
+	// set up with a shared cache removes the folder from it again, and answers
+	// GONE only when that removal succeeded. No answer, and an answer with any
+	// other error, say nothing about the files: the node may have run part of
+	// the call.
+	//
+	// All of this describes a node that reports the capability
+	// "sandbox-storage-delete-snapshot-files". One that does not report it
+	// answers UNIMPLEMENTED, or INVALID_ARGUMENT to a request that breaks a
+	// field rule, and neither says anything about the files.
+	DeleteSnapshotFiles(context.Context, *DeleteSnapshotFilesRequest) (*DeleteSnapshotFilesResponse, error)
 	mustEmbedUnimplementedSandboxStorageServiceServer()
 }
 
@@ -118,6 +301,9 @@ type UnimplementedSandboxStorageServiceServer struct{}
 
 func (UnimplementedSandboxStorageServiceServer) ListSnapshotWrites(context.Context, *ListSnapshotWritesRequest) (*ListSnapshotWritesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListSnapshotWrites not implemented")
+}
+func (UnimplementedSandboxStorageServiceServer) DeleteSnapshotFiles(context.Context, *DeleteSnapshotFilesRequest) (*DeleteSnapshotFilesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteSnapshotFiles not implemented")
 }
 func (UnimplementedSandboxStorageServiceServer) mustEmbedUnimplementedSandboxStorageServiceServer() {}
 func (UnimplementedSandboxStorageServiceServer) testEmbeddedByValue()                               {}
@@ -158,6 +344,24 @@ func _SandboxStorageService_ListSnapshotWrites_Handler(srv interface{}, ctx cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SandboxStorageService_DeleteSnapshotFiles_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteSnapshotFilesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxStorageServiceServer).DeleteSnapshotFiles(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxStorageService_DeleteSnapshotFiles_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxStorageServiceServer).DeleteSnapshotFiles(ctx, req.(*DeleteSnapshotFilesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SandboxStorageService_ServiceDesc is the grpc.ServiceDesc for SandboxStorageService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -168,6 +372,10 @@ var SandboxStorageService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListSnapshotWrites",
 			Handler:    _SandboxStorageService_ListSnapshotWrites_Handler,
+		},
+		{
+			MethodName: "DeleteSnapshotFiles",
+			Handler:    _SandboxStorageService_DeleteSnapshotFiles_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
