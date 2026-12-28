@@ -55,12 +55,12 @@ func (t *indexToucher) touch() {
 	if t == nil {
 		return
 	}
-	now := time.Now().UnixNano()
+	nowNs := time.Now().UnixNano()
 	last := t.last.Load()
-	if last != 0 && now-last < int64(indexTouchInterval) {
+	if last != 0 && nowNs-last < int64(indexTouchInterval) {
 		return
 	}
-	if t.last.CompareAndSwap(last, now) {
+	if t.last.CompareAndSwap(last, nowNs) {
 		t.rec.Touch(t.buildID)
 	}
 }

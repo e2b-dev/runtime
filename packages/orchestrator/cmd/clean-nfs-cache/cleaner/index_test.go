@@ -320,8 +320,8 @@ func TestIndexDeleteOfAMissingFolderOnlyDropsTheEntry(t *testing.T) {
 	ctx := t.Context()
 	idx := newIndex(t)
 	b := uuid.NewString()
-	old := time.Now().Add(-30 * 24 * time.Hour).Unix()
-	require.NoError(t, idx.Seed(ctx, map[string]int64{b: old}))
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	require.NoError(t, idx.Seed(ctx, map[string]int64{b: old.Unix()}))
 	c := indexCleaner(t.TempDir(), idx, func(o *Options) {
 		o.Grace = GracePeriod
 		o.IndexMode = IndexOn
@@ -543,8 +543,8 @@ func TestIndexDeleteKeepsABuildWithARecentChunkRead(t *testing.T) {
 	root := t.TempDir()
 	b := writeBuild(t, root, 1, time.Now()) // read just now
 	idx := newIndex(t)
-	old := time.Now().Add(-30 * 24 * time.Hour).Unix()
-	require.NoError(t, idx.Seed(ctx, map[string]int64{b: old}))
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	require.NoError(t, idx.Seed(ctx, map[string]int64{b: old.Unix()}))
 	c := indexCleaner(root, idx, func(o *Options) {
 		o.Grace = GracePeriod
 		o.IndexMode = IndexOn
@@ -556,7 +556,7 @@ func TestIndexDeleteKeepsABuildWithARecentChunkRead(t *testing.T) {
 	require.DirExists(t, filepath.Join(root, b))
 	score, _, err := idx.Score(ctx, b)
 	require.NoError(t, err)
-	assert.Greater(t, score, old)
+	assert.Greater(t, score, old.Unix())
 }
 
 func TestIndexModeStopsQueueingAfterAReadFailure(t *testing.T) {

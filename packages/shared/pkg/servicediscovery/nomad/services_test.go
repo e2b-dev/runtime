@@ -39,7 +39,7 @@ func newNomadServicesMock(t *testing.T, regsByService map[string][]*nomadapi.Ser
 			regs = []*nomadapi.ServiceRegistration{}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(regs)
+		assert.NoError(t, json.NewEncoder(w).Encode(regs))
 	}))
 	t.Cleanup(srv.Close)
 

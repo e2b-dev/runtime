@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
@@ -24,7 +25,7 @@ func TestAdminJWTAuthenticatorRetainsVerifiedIssuer(t *testing.T) {
 	require.NoError(t, err)
 	keys := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: publicKey, KeyID: "service-test", Algorithm: "EdDSA", Use: "sig"}}})
+		assert.NoError(t, json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: publicKey, KeyID: "service-test", Algorithm: "EdDSA", Use: "sig"}}}))
 	}))
 	t.Cleanup(keys.Close)
 	var config auth.ProviderConfig

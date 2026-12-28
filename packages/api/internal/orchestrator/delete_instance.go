@@ -29,13 +29,13 @@ import (
 // node-refused, restored auto-pause alone before asking the node again.
 const refusalRetryAfter = 10 * time.Second
 
-// The retry window of a disk that lost writes starts at diskRefusalRetryMin and
-// doubles with each refused sweep up to diskRefusalRetryMax. Every retry
+// The retry window of a disk that lost writes starts at minDiskRefusalRetry and
+// doubles with each refused sweep up to maxDiskRefusalRetry. Every retry
 // inserts a build row before the node is asked, so the minimum is also what
 // bounds the failed rows of the sweeps to one an hour.
 const (
-	diskRefusalRetryMin = time.Hour
-	diskRefusalRetryMax = 4 * time.Hour
+	minDiskRefusalRetry = time.Hour
+	maxDiskRefusalRetry = 4 * time.Hour
 )
 
 // keepsSweepRetryAfter is the retry window of a refusal that leaves the next sweep
@@ -530,7 +530,7 @@ func (o *Orchestrator) diskLossLimitReached(ctx context.Context, transition sand
 // first lost writes the given time ago. Counting from the age needs no stored attempt
 // count, and a request's refusal between two sweeps does not double the window.
 func diskRefusalRetryAfter(age time.Duration) time.Duration {
-	return min(age+diskRefusalRetryMin, diskRefusalRetryMax)
+	return min(age+minDiskRefusalRetry, maxDiskRefusalRetry)
 }
 
 // clearRefusedPause removes the cached snapshot of a sandbox whose pause was

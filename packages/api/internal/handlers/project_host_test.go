@@ -43,7 +43,7 @@ func TestProjectHostEnforcement(t *testing.T) {
 	require.NoError(t, err)
 	public := jose.JSONWebKey{Key: key.Public(), KeyID: "plane", Use: "jwt-svid"}
 	sts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{public}})
+		assert.NoError(t, json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{public}}))
 	}))
 	t.Cleanup(sts.Close)
 

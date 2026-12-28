@@ -56,13 +56,13 @@ func TestProjectBundleRefresh(t *testing.T) {
 		if rotate.Load() {
 			kid = "next"
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
 			"spiffe_refresh_hint": 1,
 			"keys": []jose.JSONWebKey{
 				{Key: key.Public(), KeyID: kid, Use: "jwt-svid"},
 				{Key: key.Public(), KeyID: "ordinary", Use: "sig"},
 			},
-		})
+		}))
 	}))
 	t.Cleanup(sts.Close)
 
@@ -90,7 +90,7 @@ func TestProjectBearer(t *testing.T) {
 	require.NoError(t, err)
 	public := jose.JSONWebKey{Key: key.Public(), KeyID: "plane", Use: "jwt-svid"}
 	sts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{public}})
+		assert.NoError(t, json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{public}}))
 	}))
 	t.Cleanup(sts.Close)
 	_, err = newProjectTokenVerifier(t.Context(), sts.URL, "", domain)

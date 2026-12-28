@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	middleware "github.com/oapi-codegen/gin-middleware"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
@@ -260,7 +261,7 @@ func TestProjectSettingsRouteRequiresServiceJWT(t *testing.T) {
 	require.NoError(t, err)
 	keys := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: publicKey, KeyID: "settings-test", Algorithm: "EdDSA", Use: "sig"}}})
+		assert.NoError(t, json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: publicKey, KeyID: "settings-test", Algorithm: "EdDSA", Use: "sig"}}}))
 	}))
 	t.Cleanup(keys.Close)
 	var config auth.ProviderConfig

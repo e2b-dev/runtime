@@ -54,7 +54,7 @@ func NewPods(client kubernetes.Interface, namespace, labelSelector string) servi
 }
 
 // NewReadyPods selects only serving, non-terminating replicas for work distribution.
-func NewReadyPods(client kubernetes.Interface, namespace, labelSelector string) *k8sDiscovery {
+func NewReadyPods(client kubernetes.Interface, namespace, labelSelector string) servicediscovery.Discoverer {
 	return &k8sDiscovery{client: client, namespace: namespace, labelSelector: labelSelector, preferPodIP: true, readyOnly: true}
 }
 

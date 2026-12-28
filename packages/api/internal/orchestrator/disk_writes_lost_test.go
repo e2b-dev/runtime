@@ -317,7 +317,7 @@ func TestAutoPause_LostDiskWritesAreRetriedWithoutARowPerSweep(t *testing.T) {
 	for i, want := range []time.Duration{time.Hour, 2 * time.Hour, 4 * time.Hour, 4 * time.Hour, 4 * time.Hour} {
 		assert.InDelta(t, want, gaps[i], float64(step), "gap %d of %v", i, gaps)
 	}
-	assert.LessOrEqual(t, slices.Max(gaps), diskRefusalRetryMax+step)
+	assert.LessOrEqual(t, slices.Max(gaps), maxDiskRefusalRetry+step)
 
 	stored := f.stored(t)
 	assert.InDelta(t, 24*time.Hour, time.Since(stored.DiskRefusedSince), float64(time.Hour), "the episode's age is on the record")
@@ -344,7 +344,7 @@ func TestAutoPause_LostDiskWritesAreRetriedWithoutARowPerSweep(t *testing.T) {
 	assert.Equal(t, map[string]int64{"disk_writes_lost": int64(pauses)}, withheld)
 
 	node.answer(nil)
-	f.passUnderSweeps(t, diskRefusalRetryMax)
+	f.passUnderSweeps(t, maxDiskRefusalRetry)
 	require.Eventually(t, func() bool {
 		_, err := f.o.sandboxStore.Get(t.Context(), f.sbx.TeamID, f.sbx.SandboxID)
 
@@ -415,7 +415,7 @@ func TestAutoPause_LostDiskWritesOutlastOtherAnswers(t *testing.T) {
 			assert.Equal(t, tc.allowsUnresponsive, allowed)
 
 			node.answer(nil)
-			f.passUnderSweeps(t, diskRefusalRetryMax)
+			f.passUnderSweeps(t, maxDiskRefusalRetry)
 			require.Eventually(t, func() bool {
 				_, err := f.o.sandboxStore.Get(t.Context(), f.sbx.TeamID, f.sbx.SandboxID)
 
@@ -456,7 +456,7 @@ func TestRestoreRefusedPause_LostDiskWritesOutlastOtherRefusals(t *testing.T) {
 	require.ErrorIs(t, f.removePause(t), PauseRefusedDiskWritesLostError{})
 	first := f.stored(t)
 	assert.WithinDuration(t, time.Now(), first.DiskRefusedSince, time.Second)
-	assert.WithinDuration(t, time.Now().Add(diskRefusalRetryMin), first.DiskRefusedUntil, time.Second)
+	assert.WithinDuration(t, time.Now().Add(minDiskRefusalRetry), first.DiskRefusedUntil, time.Second)
 	assert.WithinDuration(t, first.DiskRefusedUntil, first.RefusedUntil, time.Second, "a replica that predates the stamps reads the window from refusedUntil")
 
 	// A user retries at once: not throttled.
@@ -543,7 +543,7 @@ func TestRemoveSandbox_LostDiskWritesEndAtTheLimit(t *testing.T) {
 			require.Zero(t, deletes, "kept until the limit")
 
 			node.answer(tc.answer)
-			f.pass(t, diskRefusalRetryMax)
+			f.pass(t, maxDiskRefusalRetry)
 			require.Error(t, f.sweepPause(t))
 			_, deletes = node.counts()
 			if !tc.killed {

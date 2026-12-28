@@ -32,7 +32,7 @@ func newNomadNodesMock(t *testing.T, stubs []*nomadapi.NodeListStub, gotFilter *
 				stubs = []*nomadapi.NodeListStub{}
 			}
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(stubs)
+			assert.NoError(t, json.NewEncoder(w).Encode(stubs))
 
 			return
 		}

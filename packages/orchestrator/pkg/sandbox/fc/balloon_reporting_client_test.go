@@ -45,7 +45,7 @@ func newBalloonAPIStub(t *testing.T, reporting bool, paused *bool, pauseStatus i
 	})
 	mux.HandleFunc("GET /balloon/reporting/status", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]bool{"paused": *paused})
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]bool{"paused": *paused}))
 	})
 	mux.HandleFunc("GET /balloon", func(w http.ResponseWriter, _ *http.Request) {
 		if !reporting {
@@ -57,10 +57,10 @@ func newBalloonAPIStub(t *testing.T, reporting bool, paused *bool, pauseStatus i
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
 			"amount_mib": 0, "deflate_on_oom": true, "stats_polling_interval_s": 0,
 			"free_page_reporting": true, "free_page_hinting": false,
-		})
+		}))
 	})
 
 	srv := &http.Server{Handler: mux}
