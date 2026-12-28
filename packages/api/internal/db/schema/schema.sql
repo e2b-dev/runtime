@@ -82,10 +82,7 @@ CREATE TABLE public.teams (
     sso_auto_join boolean NOT NULL DEFAULT false,
     deleted_at timestamptz,
     shard integer CONSTRAINT teams_shard_check CHECK (shard BETWEEN 0 AND 1073741823),
-    CONSTRAINT teams_deleted_blocked_check CHECK (deleted_at IS NULL OR is_blocked),
-    -- A team deleted before callers sent shards has none, and must not get an
-    -- invented one.
-    CONSTRAINT teams_live_shard_check CHECK (deleted_at IS NOT NULL OR shard IS NOT NULL)
+    CONSTRAINT teams_deleted_blocked_check CHECK (deleted_at IS NULL OR is_blocked)
 );
 
 CREATE INDEX teams_cluster_id_uq ON public.teams (cluster_id) WHERE cluster_id IS NOT NULL;
