@@ -215,6 +215,7 @@ func run(opts Options) int {
 
 	// Proxy sandbox http traffic to orchestrator nodes
 	trafficProxy, resumeCloser, err := e2bproxy.NewClientProxy(
+		ctx,
 		tel.MeterProvider,
 		serviceName,
 		config.ProxyPort,

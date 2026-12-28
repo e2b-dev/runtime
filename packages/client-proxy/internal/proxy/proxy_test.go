@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	noopmetric "go.opentelemetry.io/otel/metric/noop"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -252,7 +253,7 @@ func TestNewClientProxy_ProjectHost(t *testing.T) {
 	t.Cleanup(orchestrator.Close)
 	node := orchestrator.Listener.Addr().(*net.TCPAddr)
 
-	p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "project-host", 0, uint16(node.Port), fixedCatalog{route: &catalog.SandboxInfo{OrchestratorIP: node.IP.String()}}, nil, newFF(t), nil,
+	p, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "project-host", 0, uint16(node.Port), fixedCatalog{route: &catalog.SandboxInfo{OrchestratorIP: node.IP.String()}}, nil, newFF(t), nil,
 		WithProjectHosts([]string{"hosts.example"}, "plane.example."))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, p.Close()) })
@@ -591,9 +592,19 @@ func TestNewClientProxy_Construction(t *testing.T) {
 	c := catalog.NewRedisSandboxCatalog(redis_utils.SetupInstance(t))
 	ff := newFF(t)
 
-	p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "test-service", 0, 5007, c, nil, ff, nil)
+	type startupKey struct{}
+	ctx := context.WithValue(t.Context(), startupKey{}, true)
+	m := newMetricReader(t, sdkmetric.WithExemplarFilter(func(ctx context.Context) bool {
+		return ctx.Value(startupKey{}) == true
+	}))
+	p, _, err := NewClientProxy(ctx, m.provider, "test-service", 0, 5007, c, nil, ff, nil)
 	require.NoError(t, err)
 	require.NotNil(t, p)
+	t.Cleanup(func() { require.NoError(t, p.Close()) })
+	initial, found := m.lookupCounter(t, "client_proxy.sandbox.absent")
+	require.True(t, found, "the first scrape needs a baseline before any sandbox misses")
+	assert.Zero(t, initial.Value)
+	assert.NotEmpty(t, initial.Exemplars, "the absent counter must use the startup context")
 	require.EqualValues(t, 0, p.CurrentServerConnections())
 	require.EqualValues(t, 0, p.CurrentPoolConnections())
 }
@@ -805,7 +816,7 @@ func TestNewClientProxy_RoutesByNetworkMode(t *testing.T) {
 				if source == "resume" {
 					c, resumer = errorCatalog{err: catalog.ErrSandboxNotFound}, stubResumer{route: route}
 				}
-				p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "network-mode", 0, uint16(node.Port), c, resumer, newFF(t), nil)
+				p, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "network-mode", 0, uint16(node.Port), c, resumer, newFF(t), nil)
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, p.Close()) })
 
@@ -844,7 +855,7 @@ func TestNewClientProxy_RouterHopDialsMutualTLS(t *testing.T) {
 	off := on
 	off.Mode = mtls.StaticClientMode(mtls.ClientOff)
 	newProxy := func(hop mtls.ClientConfig, route *catalog.SandboxInfo) *reverseproxy.Proxy {
-		p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "router-hop", 0, uint16(node.Port), fixedCatalog{route: route}, nil, newFF(t), nil,
+		p, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "router-hop", 0, uint16(node.Port), fixedCatalog{route: route}, nil, newFF(t), nil,
 			WithRouterHop(func(base *http.Transport) *http.Transport { return mtls.NewHTTPTransport(hop, base) }))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, p.Close()) })
@@ -888,7 +899,7 @@ func TestNewClientProxy_ExecutionChangesOnReusedConnection(t *testing.T) {
 	server.Start()
 	t.Cleanup(server.Close)
 	route := fullRouterRoute(server.Listener.Addr().(*net.TCPAddr))
-	p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "execution-routing", 0, 5008, fixedCatalog{route: route}, nil, newFF(t), nil)
+	p, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "execution-routing", 0, 5008, fixedCatalog{route: route}, nil, newFF(t), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, p.Close()) })
 	for _, execution := range []string{"before-resume", "after-resume"} {
@@ -961,7 +972,7 @@ func TestNewClientProxy_FullRouterFollowsANewEndpoint(t *testing.T) {
 	old, oldDials := upgradingRouter(t)
 	moved, movedDials := countingServer(t, "moved", "execution")
 	require.NoError(t, records.StoreSandbox(ctx, "sbx", fullRouterRoute(old), time.Minute))
-	p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "new-endpoint", 0, 1, records, nil, newFF(t), nil)
+	p, _, err := NewClientProxy(ctx, noopmetric.NewMeterProvider(), "new-endpoint", 0, 1, records, nil, newFF(t), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, p.Close()) })
 	frontend := httptest.NewServer(p.Handler)
@@ -1015,7 +1026,7 @@ func TestNewClientProxy_RouterHopUpgradeClosesBothSides(t *testing.T) {
 	t.Cleanup(func() { close(hold) })
 	server, _, ended := newUpgradingRouter(hold)
 	router, hop := serveMutualTLS(t, server)
-	p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "router-hop-upgrade", 0, 1, fixedCatalog{route: fullRouterRoute(router)}, nil, newFF(t), nil,
+	p, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "router-hop-upgrade", 0, 1, fixedCatalog{route: fullRouterRoute(router)}, nil, newFF(t), nil,
 		WithRouterHop(func(base *http.Transport) *http.Transport { return mtls.NewHTTPTransport(hop, base) }))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, p.Close()) })
@@ -1151,7 +1162,7 @@ func TestNewClientProxy_AnswersProbeRequests(t *testing.T) {
 			if tt.resumer != nil {
 				resumer = tt.resumer(node)
 			}
-			p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "probe", 0, uint16(node.Port), c, resumer, newFF(t), nil)
+			p, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "probe", 0, uint16(node.Port), c, resumer, newFF(t), nil)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, p.Close()) })
 
@@ -1185,7 +1196,7 @@ func TestAbsentSandboxResponses(t *testing.T) {
 			t.Parallel()
 
 			m := newMetricReader(t)
-			p, closer, err := NewClientProxy(m.provider, "client-proxy", 0, 5007, tc.catalog, tc.resumer, newFF(t), nil)
+			p, closer, err := NewClientProxy(t.Context(), m.provider, "client-proxy", 0, 5007, tc.catalog, tc.resumer, newFF(t), nil)
 			require.NoError(t, err)
 			if closer != nil {
 				t.Cleanup(func() { require.NoError(t, closer.Close(context.WithoutCancel(t.Context()))) })
@@ -1261,7 +1272,7 @@ func TestNewClientProxy_EnvdHealthCheckDoesNotResume(t *testing.T) {
 
 			node, _ := countingServer(t, "orchestrator", "")
 			resumer := &lifecycleResumer{route: &catalog.SandboxInfo{OrchestratorIP: node.IP.String()}}
-			p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "health", 0, uint16(node.Port), errorCatalog{err: catalog.ErrSandboxNotFound}, resumer, newFF(t), nil)
+			p, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "health", 0, uint16(node.Port), errorCatalog{err: catalog.ErrSandboxNotFound}, resumer, newFF(t), nil)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, p.Close()) })
 
@@ -1304,7 +1315,7 @@ func TestNewClientProxy_EnvdHealthCheckRoutesARunningSandboxWithoutRecord(t *tes
 	addr := node.Listener.Addr().(*net.TCPAddr)
 
 	resumer := &lifecycleResumer{route: &catalog.SandboxInfo{OrchestratorIP: addr.IP.String()}, running: true}
-	p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "health", 0, uint16(addr.Port), errorCatalog{err: catalog.ErrSandboxNotFound}, resumer, newFF(t), nil)
+	p, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "health", 0, uint16(addr.Port), errorCatalog{err: catalog.ErrSandboxNotFound}, resumer, newFF(t), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, p.Close()) })
 
@@ -1554,7 +1565,7 @@ func TestNewClientProxy_HandlerErrors(t *testing.T) {
 
 			c := catalog.NewRedisSandboxCatalog(redis_utils.SetupInstance(t))
 			ff := newFF(t)
-			p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "handler-errors-"+tt.name, uint16(i), 5007, c, tt.resumer, ff, nil)
+			p, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "handler-errors-"+tt.name, uint16(i), 5007, c, tt.resumer, ff, nil)
 			require.NoError(t, err)
 
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tt.url, nil)
@@ -1589,7 +1600,7 @@ func TestNewClientProxy_DuplicateMetricsRegistrationReturnsErrors(t *testing.T) 
 	// noop meter provider should not error; this is a sanity test that NewClientProxy
 	// works repeatedly for separate service names without leaking metric registrations.
 	for range 3 {
-		_, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "service", 0, 5007, c, nil, ff, nil)
+		_, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "service", 0, 5007, c, nil, ff, nil)
 		require.NoError(t, err)
 	}
 }
@@ -1601,7 +1612,7 @@ func TestNewClientProxy_HasIdleTimeout(t *testing.T) {
 	c := catalog.NewRedisSandboxCatalog(redis_utils.SetupInstance(t))
 	ff := newFF(t)
 
-	p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "service-idle", 0, 5007, c, nil, ff, nil)
+	p, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "service-idle", 0, 5007, c, nil, ff, nil)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, p.IdleTimeout, idleTimeout)
 	require.Less(t, p.IdleTimeout, 2*idleTimeout)
@@ -1614,7 +1625,7 @@ func TestNewClientProxy_PoolAccessors(t *testing.T) {
 	c := catalog.NewRedisSandboxCatalog(redis_utils.SetupInstance(t))
 	ff := newFF(t)
 
-	p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "service-pool", 0, 5007, c, nil, ff, nil)
+	p, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "service-pool", 0, 5007, c, nil, ff, nil)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, p.CurrentPoolSize(), 0)
 
@@ -1657,7 +1668,7 @@ func TestClientProxyForRouterIngress(t *testing.T) { //nolint:paralleltest // se
 		NetworkMode: catalog.NetworkModeFullRouter, RouterID: "router", IngressAddress: router.Addr().String(), IngressPort: uint32(router.Port()),
 	}}
 	orchestratorPort := uint16(orchestratorProxy.Addr().(*net.TCPAddr).Port)
-	p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "router-ingress", 0, orchestratorPort, fixedCatalog{route: route}, nil, newFF(t), nil)
+	p, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "router-ingress", 0, orchestratorPort, fixedCatalog{route: route}, nil, newFF(t), nil)
 	require.NoError(t, err)
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", serve.String())
 	require.NoError(t, err)

@@ -128,11 +128,11 @@ type metricReader struct {
 	reader   *sdkmetric.ManualReader
 }
 
-func newMetricReader(t *testing.T) metricReader {
+func newMetricReader(t *testing.T, opts ...sdkmetric.Option) metricReader {
 	t.Helper()
 
 	reader := sdkmetric.NewManualReader()
-	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	provider := sdkmetric.NewMeterProvider(append(opts, sdkmetric.WithReader(reader))...)
 	t.Cleanup(func() { _ = provider.Shutdown(context.WithoutCancel(t.Context())) })
 
 	return metricReader{provider: provider, meter: provider.Meter("github.com/e2b-dev/infra/packages/client-proxy/internal/proxy"), reader: reader}
@@ -150,6 +150,14 @@ func (m metricReader) collect(t *testing.T) metricdata.ResourceMetrics {
 func (m metricReader) counter(t *testing.T, name string, attrs ...attribute.KeyValue) int64 {
 	t.Helper()
 
+	point, _ := m.lookupCounter(t, name, attrs...)
+
+	return point.Value
+}
+
+func (m metricReader) lookupCounter(t *testing.T, name string, attrs ...attribute.KeyValue) (metricdata.DataPoint[int64], bool) {
+	t.Helper()
+
 	want := attribute.NewSet(attrs...)
 	for _, scope := range m.collect(t).ScopeMetrics {
 		for _, metric := range scope.Metrics {
@@ -161,13 +169,13 @@ func (m metricReader) counter(t *testing.T, name string, attrs ...attribute.KeyV
 			require.True(t, ok, "%s is not a counter", name)
 			for _, point := range sum.DataPoints {
 				if point.Attributes.Equals(&want) {
-					return point.Value
+					return point, true
 				}
 			}
 		}
 	}
 
-	return 0
+	return metricdata.DataPoint[int64]{}, false
 }
 
 func (m metricReader) flightCount(t *testing.T, role string, result string) int64 {

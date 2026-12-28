@@ -265,7 +265,7 @@ func WithProjectHosts(domains []string, dataPlaneDomain string) Option {
 // that stops the resume flights still running after the proxy has shut down.
 // forwardedHostDomains lists the domains whose sandbox hosts a request's
 // X-Forwarded-Host may restore (restoreForwardedHost); empty turns that off.
-func NewClientProxy(meterProvider metric.MeterProvider, serviceName string, port, orchestratorProxyPort uint16, sandboxes catalog.SandboxesCatalog, sandboxResumer SandboxResumer, featureFlagsClient *featureflags.Client, forwardedHostDomains []string, opts ...Option) (*reverseproxy.Proxy, ResumeCloser, error) {
+func NewClientProxy(ctx context.Context, meterProvider metric.MeterProvider, serviceName string, port, orchestratorProxyPort uint16, sandboxes catalog.SandboxesCatalog, sandboxResumer SandboxResumer, featureFlagsClient *featureflags.Client, forwardedHostDomains []string, opts ...Option) (*reverseproxy.Proxy, ResumeCloser, error) {
 	var o options
 	for _, opt := range opts {
 		opt(&o)
@@ -294,7 +294,7 @@ func NewClientProxy(meterProvider metric.MeterProvider, serviceName string, port
 	if err != nil {
 		return nil, nil, fmt.Errorf("register absent sandbox counter: %w", err)
 	}
-	absent.Add(context.Background(), 0)
+	absent.Add(ctx, 0)
 
 	proxyOptions := []reverseproxy.Option{
 		reverseproxy.WithProbe(func(ctx context.Context, answer reverseproxy.ProbeAnswer) {

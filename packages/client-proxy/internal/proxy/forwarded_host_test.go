@@ -124,7 +124,7 @@ func TestNewClientProxy_RestoresAForwardedHost(t *testing.T) {
 			t.Cleanup(orchestrator.Close)
 			node := orchestrator.Listener.Addr().(*net.TCPAddr)
 
-			p, _, err := NewClientProxy(noopmetric.NewMeterProvider(), "forwarded-host", 0, uint16(node.Port), fixedCatalog{route: &catalog.SandboxInfo{OrchestratorIP: node.IP.String()}}, nil, newFF(t), tt.domains)
+			p, _, err := NewClientProxy(t.Context(), noopmetric.NewMeterProvider(), "forwarded-host", 0, uint16(node.Port), fixedCatalog{route: &catalog.SandboxInfo{OrchestratorIP: node.IP.String()}}, nil, newFF(t), tt.domains)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, p.Close()) })
 			frontend := httptest.NewServer(p.Handler)
