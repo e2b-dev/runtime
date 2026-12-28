@@ -43,9 +43,10 @@ func Layers(mappings []BuildMap) *map[uuid.UUID]struct{} {
 // Visualize returns a string representation of the mappings as a grid of blocks.
 // It is used for debugging and visualization.
 //
-// You can pass maps to visualize different groups of buildIds.
+// You can pass maps to visualize different groups of buildIds. A size that ends inside
+// a block has that block too, and what a mapping has past the size is left out.
 func Visualize(mappings []BuildMap, size, blockSize, cols uint64, bottomGroup, topGroup *map[uuid.UUID]struct{}) string {
-	output := make([]rune, size/blockSize)
+	output := make([]rune, (size+blockSize-1)/blockSize)
 
 	for outputIdx := range output {
 		output[outputIdx] = SkippedBlockChar
@@ -53,6 +54,10 @@ func Visualize(mappings []BuildMap, size, blockSize, cols uint64, bottomGroup, t
 
 	for _, mapping := range mappings {
 		for block := range mapping.Length / blockSize {
+			if mapping.Offset/blockSize+block >= uint64(len(output)) {
+				break
+			}
+
 			if bottomGroup != nil {
 				if _, ok := (*bottomGroup)[mapping.BuildId]; ok {
 					output[mapping.Offset/blockSize+block] = DirtyBlockChar1
@@ -69,7 +74,7 @@ func Visualize(mappings []BuildMap, size, blockSize, cols uint64, bottomGroup, t
 
 	lineOutput := make([]string, 0)
 
-	for i := uint64(0); i < size/blockSize; i += cols {
+	for i := uint64(0); i < uint64(len(output)); i += cols {
 		if i+cols <= uint64(len(output)) {
 			lineOutput = append(lineOutput, string(output[i:i+cols]))
 		} else {

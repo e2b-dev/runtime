@@ -22,8 +22,10 @@ type EndedSandbox struct {
 	Vcpu        int64
 	RamMB       int64
 	MemoryMB    int64
-	StartedAt   time.Time
-	GuestEvent  fc.GuestEvent
+	// DiskSizeMB is Sandbox.DiskSizeMB, 0 when it is not known.
+	DiskSizeMB int64
+	StartedAt  time.Time
+	GuestEvent fc.GuestEvent
 
 	expiresAt time.Time
 }
@@ -31,6 +33,7 @@ type EndedSandbox struct {
 // AddEnded records that sbx ended without being asked to, so the API learns
 // of it at its next sync. A later end of the same sandbox ID replaces it.
 func (m *Map) AddEnded(sbx *Sandbox, event fc.GuestEvent, now time.Time) {
+	diskSizeMB, _ := sbx.DiskSizeMB()
 	m.registryMu.Lock()
 	defer m.registryMu.Unlock()
 
@@ -41,6 +44,7 @@ func (m *Map) AddEnded(sbx *Sandbox, event fc.GuestEvent, now time.Time) {
 		Vcpu:        sbx.Config.Vcpu,
 		RamMB:       sbx.Config.RamMB,
 		MemoryMB:    sbx.MemoryMB(),
+		DiskSizeMB:  diskSizeMB,
 		StartedAt:   sbx.GetStartedAt(),
 		GuestEvent:  event,
 		expiresAt:   now.Add(EndedLifetime),

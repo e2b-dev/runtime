@@ -42,6 +42,9 @@ type Header struct {
 	// has not yet reached object storage — readers must serve from the local
 	// cache and skip FrameTable lookups for the still-missing self entry.
 	IncompletePendingUpload bool
+
+	// resized marks a header whose mapping does not cover its size yet, see Resized.
+	resized bool
 }
 
 // CloneForUpload returns a clone the upload path can mutate for serialization

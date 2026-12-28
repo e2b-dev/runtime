@@ -2,10 +2,14 @@
 // can abandon when its context is canceled.
 package ctxmutex
 
-import "context"
+import (
+	"context"
+	"sync"
+)
 
 // Mutex hands the lock to one holder at a time through a single buffered token.
-// The zero value is unusable: NewMutex allocates the token channel.
+// The zero value is unusable: NewMutex allocates the token channel. LazyMutex
+// is for a field that nobody initializes.
 type Mutex struct {
 	c chan struct{}
 }
@@ -40,6 +44,18 @@ func (m *Mutex) Lock() {
 	m.c <- struct{}{}
 }
 
+// TryLock takes the lock if it is free, and reports whether it did.
+func (m *Mutex) TryLock() bool {
+	select {
+	case m.c <- struct{}{}:
+
+		return true
+	default:
+
+		return false
+	}
+}
+
 // Unlock releases the lock and panics if it is unlocked. Like sync.Mutex,
 // it does not track goroutine ownership: only a holder may call Unlock.
 func (m *Mutex) Unlock() {
@@ -49,3 +65,30 @@ func (m *Mutex) Unlock() {
 		panic("ctxmutex: unlock of unlocked mutex")
 	}
 }
+
+// LazyMutex is a Mutex whose zero value is unlocked, so that it can be a field of
+// a struct that is built without a constructor. It must not be copied after first use.
+type LazyMutex struct {
+	once sync.Once
+	mu   *Mutex
+}
+
+func (l *LazyMutex) get() *Mutex {
+	l.once.Do(func() { l.mu = NewMutex() })
+
+	return l.mu
+}
+
+// LockWithContext is Mutex.LockWithContext.
+func (l *LazyMutex) LockWithContext(ctx context.Context) error {
+	return l.get().LockWithContext(ctx)
+}
+
+// Lock is Mutex.Lock.
+func (l *LazyMutex) Lock() { l.get().Lock() }
+
+// TryLock is Mutex.TryLock.
+func (l *LazyMutex) TryLock() bool { return l.get().TryLock() }
+
+// Unlock is Mutex.Unlock.
+func (l *LazyMutex) Unlock() { l.get().Unlock() }

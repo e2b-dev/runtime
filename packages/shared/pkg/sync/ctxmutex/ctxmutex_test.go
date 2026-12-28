@@ -2,6 +2,7 @@ package ctxmutex
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -69,4 +70,54 @@ func TestAbandonedWaiterLeavesTheLockForTheNextCaller(t *testing.T) {
 	mutex.Unlock()
 	require.NoError(t, <-acquired)
 	mutex.Unlock()
+}
+
+func TestTryLockTakesOnlyAFreeLock(t *testing.T) {
+	t.Parallel()
+
+	mutex := NewMutex()
+	require.True(t, mutex.TryLock())
+	require.False(t, mutex.TryLock())
+	mutex.Unlock()
+	require.True(t, mutex.TryLock(), "a failed try leaves nothing behind")
+	mutex.Unlock()
+	require.Panics(t, mutex.Unlock)
+}
+
+func TestLazyMutexIsReadyAsAZeroValue(t *testing.T) {
+	t.Parallel()
+
+	require.Panics(t, new(LazyMutex).Unlock)
+
+	var mutex LazyMutex
+	require.NoError(t, mutex.LockWithContext(t.Context()))
+	require.False(t, mutex.TryLock())
+	expired, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, mutex.LockWithContext(expired), context.DeadlineExceeded)
+	mutex.Unlock()
+	require.ErrorIs(t, mutex.LockWithContext(expired), context.DeadlineExceeded, "an ended context gets no lock, not even a free one")
+	require.True(t, mutex.TryLock())
+	mutex.Unlock()
+	mutex.Lock()
+	mutex.Unlock() //nolint:staticcheck // the second Unlock below is under test
+	require.Panics(t, mutex.Unlock)
+}
+
+// The first callers can come at the same time, and have to meet at one lock.
+func TestLazyMutexExcludesItsFirstCallers(t *testing.T) {
+	t.Parallel()
+
+	var mutex LazyMutex
+	var callers sync.WaitGroup
+	held := 0
+	for range 8 {
+		callers.Go(func() {
+			mutex.Lock()
+			defer mutex.Unlock()
+			held++
+		})
+	}
+	callers.Wait()
+	require.Equal(t, 8, held)
 }

@@ -207,7 +207,9 @@ func (d *DiffMetadata) ToDiffHeader(
 	// Dedup emits PageSize-granular mappings; validate at PageSize.
 	err = header.Mapping.Validate(header.Metadata.Size, PageSize)
 	if err != nil {
-		if header.IsNormalizeFixApplied() {
+		// A resized header's own mapping ends short, so a gap in the diff would
+		// be a gap in the disk, whatever the version.
+		if header.IsNormalizeFixApplied() || originalHeader.resized {
 			return nil, fmt.Errorf("invalid header mappings: %w", err)
 		}
 
@@ -215,6 +217,21 @@ func (d *DiffMetadata) ToDiffHeader(
 	}
 
 	return header, nil
+}
+
+// Resized returns h with another logical size, as the header to compose a diff
+// of a resized disk over; h is not changed. Its mapping still ends at the old
+// size, so the diff has to cover everything past it.
+func (t *Header) Resized(size uint64) *Header {
+	if size == t.Metadata.Size {
+		return t
+	}
+	resized, metadata := *t, *t.Metadata
+	metadata.Size = size
+	resized.Metadata = &metadata
+	resized.resized = true
+
+	return &resized
 }
 
 // ToResizedDiffHeader composes the diff over the original header while changing
@@ -226,12 +243,7 @@ func (d *DiffMetadata) ToResizedDiffHeader(
 	buildID uuid.UUID,
 	newSize uint64,
 ) (*Header, error) {
-	resizedHeader := *originalHeader
-	resizedMetadata := *originalHeader.Metadata
-	resizedMetadata.Size = newSize
-	resizedHeader.Metadata = &resizedMetadata
-
-	header, err := d.ToDiffHeader(ctx, &resizedHeader, buildID)
+	header, err := d.ToDiffHeader(ctx, originalHeader.Resized(newSize), buildID)
 	if err != nil {
 		return nil, err
 	}

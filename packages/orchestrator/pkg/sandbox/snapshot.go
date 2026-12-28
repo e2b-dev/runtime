@@ -69,6 +69,10 @@ type Snapshot struct {
 	// MemorySnapshot.BlockSize.)
 	RootfsBlockSize uint64
 
+	// DiskSizeBytes is the size of the root disk it captured, 0 when unknown. The
+	// sandbox's own may be larger by now: a disk can grow after its capture.
+	DiskSizeBytes int64
+
 	// nodeLocalParent is the node-local parent the pause folded, which no
 	// header of the snapshot may map to: only this node holds it.
 	nodeLocalParent uuid.UUID
@@ -117,6 +121,7 @@ func NewFilesystemOnlySnapshot(
 		SchedulingMetadata: scheduling.FromHeaders(buildID, nil, rootfsHeader, 0),
 		FilesystemSnapshot: true,
 		RootfsBlockSize:    rootfsHeader.Metadata.BlockSize,
+		DiskSizeBytes:      int64(rootfsHeader.Metadata.Size),
 		cleanup:            cleanup,
 	}
 }

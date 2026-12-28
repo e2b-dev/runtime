@@ -54,6 +54,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sync/ctxmutex"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -458,6 +459,10 @@ type Sandbox struct {
 
 	updateMu        sync.Mutex
 	updateAdmission updateAdmission
+	// diskSizeMu keeps the root disk's size still while a pause captures it.
+	diskSizeMu ctxmutex.LazyMutex
+	// diskSize is the size of the root disk in bytes, 0 when it is not known.
+	diskSize atomic.Int64
 	// committedUpdates counts the RunUpdate callbacks that succeeded in this
 	// lifecycle. Guarded by updateMu.
 	committedUpdates uint64
@@ -1659,6 +1664,7 @@ func (f *Factory) CreateSandbox(
 	}
 
 	sbx.updateAdmission.initialize()
+	sbx.recordInitialDiskSize(ctx)
 	f.Sandboxes.AssignNetwork(ctx, sbx)
 	f.Sandboxes.reclaimLiveEntryOnCleanup(ctx, cleanup, runtime, sbx.LifecycleID)
 
@@ -2712,6 +2718,7 @@ func (f *Factory) ResumeSandbox(
 	// during the resume (e.g. for TCP firewall lookups). On failure the deferred cleanup
 	// will remove it.
 	sbx.updateAdmission.initialize()
+	sbx.recordInitialDiskSize(ctx)
 	f.Sandboxes.AssignNetwork(ctx, sbx)
 	f.Sandboxes.reclaimLiveEntryOnCleanup(ctx, cleanup, runtime, sbx.LifecycleID)
 
@@ -3431,6 +3438,13 @@ func (s *Sandbox) Pause(
 		return nil, fmt.Errorf("previous memory capture did not complete: %w", err)
 	}
 
+	// Wait out the host's half of a grow, which is bounded, and let none start
+	// until the snapshot has its header.
+	if err := s.diskSizeMu.LockWithContext(ctx); err != nil {
+		return nil, fmt.Errorf("wait for the disk's grow: %w", err)
+	}
+	defer s.diskSizeMu.Unlock()
+
 	// Fold a node-local parent before anything freezes, so a failure
 	// leaves the sandbox running. The server's pause and checkpoint handlers
 	// fold earlier, before they commit and with their disk check, which makes
@@ -3893,6 +3907,7 @@ func (s *Sandbox) Pause(
 		SchedulingMetadata:   schedulingMetadata,
 		FilesystemSnapshot:   pauseOpts.filesystemSnapshot,
 		RootfsBlockSize:      originalRootfs.Header().Metadata.BlockSize,
+		DiskSizeBytes:        s.diskSize.Load(), // still while diskSizeMu is held
 
 		BuildID: buildID,
 
@@ -5085,6 +5100,11 @@ func (s *Sandbox) processRootfsSnapshot(
 				s.teamAttr(),
 			))
 	}()
+
+	originalHeader, e = atCurrentDiskSize(ctx, originalHeader, s.rootfs)
+	if e != nil {
+		return nil, nil, nil, e
+	}
 
 	if pauseOpts.frozen != nil {
 		diff, h, err := pauseOpts.frozen.rootfsSnapshot(ctx, buildID, originalHeader, s.Runtime.TeamID, cleanup)

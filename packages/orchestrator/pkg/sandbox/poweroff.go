@@ -108,6 +108,10 @@ func (s *Sandbox) pausePoweredOff(ctx context.Context, m metadata.Template) (st 
 		return nil, fmt.Errorf("failed to parse build id: %w", err)
 	}
 
+	if err := s.diskSizeMu.LockWithContext(ctx); err != nil {
+		return nil, fmt.Errorf("wait for the disk's grow: %w", err)
+	}
+	defer s.diskSizeMu.Unlock()
 	if err := s.waitForRootfsSeal(ctx); err != nil {
 		return nil, fmt.Errorf("previous rootfs seal did not complete: %w", err)
 	}
@@ -154,6 +158,7 @@ func (s *Sandbox) pausePoweredOff(ctx context.Context, m metadata.Template) (st 
 		SchedulingMetadata: scheduling.FromHeaders(buildID, nil, rootfsHeader, 0),
 		FilesystemSnapshot: true,
 		RootfsBlockSize:    originalRootfs.Header().Metadata.BlockSize,
+		DiskSizeBytes:      s.diskSize.Load(), // still while diskSizeMu is held
 		BuildID:            buildID,
 		nodeLocalParent:    localParent,
 		cleanup:            cleanup,

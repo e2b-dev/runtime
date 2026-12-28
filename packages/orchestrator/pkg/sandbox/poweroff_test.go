@@ -176,6 +176,7 @@ func TestPausePoweredOff(t *testing.T) {
 		cleanup: sandboxCleanup,
 	}
 	s.HoldPoweredOff()
+	s.diskSize.Store(size)
 
 	buildID := uuid.New()
 	m := metadata.Template{Template: metadata.TemplateMetadata{BuildID: buildID.String()}}
@@ -203,6 +204,8 @@ func TestPausePoweredOff(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, rootfsHeader)
 	assert.Equal(t, buildID, rootfsHeader.Metadata.BuildId)
+	s.diskSize.Add(blockSize)
+	assert.EqualValues(t, rootfsHeader.Metadata.Size, snapshot.DiskSizeBytes, "the size it captured, whatever the disk does later")
 
 	diffPath, err := snapshot.RootfsDiff.CachePath(ctx)
 	require.NoError(t, err)
