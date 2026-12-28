@@ -8,10 +8,12 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel"
+	"go.uber.org/zap"
 
 	sqlcdb "github.com/e2b-dev/infra/packages/api/internal/db/client"
 	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/shared/pkg/cache"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
 )
 
@@ -111,6 +113,19 @@ func (c *SnapshotCache) fetchFromDB(ctx context.Context, sandboxID string) (*Sna
 // Invalidate removes the cached snapshot for a sandbox.
 func (c *SnapshotCache) Invalidate(ctx context.Context, sandboxID string) {
 	c.cache.Delete(ctx, sandboxID)
+}
+
+// Drop removes the cached snapshot for a sandbox at once. Invalidate first
+// waits for a writer that holds the entry's lock, which can take longer than
+// its caller has. A refresh that holds the lock cannot put the entry back: it
+// writes only to an entry that exists. A fill can, so Invalidate follows Drop.
+func (c *SnapshotCache) Drop(ctx context.Context, sandboxID string) {
+	ctx, cancel := context.WithTimeout(ctx, cache.RedisDefaultTimeout)
+	defer cancel()
+
+	if err := c.cache.RedisClient().Del(ctx, c.cache.RedisKey(sandboxID)).Err(); err != nil {
+		logger.L().Warn(ctx, "Failed to drop the cached snapshot", zap.Error(err), logger.WithSandboxID(sandboxID))
+	}
 }
 
 func (c *SnapshotCache) Close(ctx context.Context) error {

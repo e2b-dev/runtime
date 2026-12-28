@@ -76,6 +76,10 @@ func (o *Orchestrator) withCheckpoint(ctx context.Context, teamID uuid.UUID, san
 		// answer a later pause or fork as already paused. It is cleared before
 		// the transition is released: from then on a pause can find the
 		// sandbox being killed or gone, and is answered from the cache.
+		// The entry is dropped first: Invalidate can wait for a cache writer
+		// until the transition's marker has run out, and a kill that gets
+		// past the marker leaves a pause to the cache as well.
+		o.snapshotCache.Drop(cleanupCtx, sbx.SandboxID)
 		o.snapshotCache.Invalidate(cleanupCtx, sbx.SandboxID)
 		finish(err)
 

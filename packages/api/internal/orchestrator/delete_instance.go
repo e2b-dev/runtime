@@ -61,6 +61,10 @@ const pauseTimeout = 80 * time.Second
 // belongs to is over.
 const lateWriteTimeout = time.Second
 
+// snapshotDropWait is what the drop of a refused pause's cached snapshot still
+// gets when that time is over: the drop's own limit in Redis.
+const snapshotDropWait = 2 * time.Second
+
 // transitionContext bounds the work that follows the node's answer to bound
 // after the transition began. Once the store's transition marker expires, a
 // request that joined the transition is told that it succeeded, so the outcome
@@ -305,7 +309,12 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 		if preserveRecord {
 			return
 		}
-		o.stampPausedExpiry(context.WithoutCancel(ctx), sbx)
+		// A pause refused for a deleted record or project has no live snapshot
+		// to stamp, and the stamp's cache clear would wait for a cache writer
+		// and hold the refusal back.
+		if !errors.Is(err, ErrSandboxDeleted) {
+			o.stampPausedExpiry(context.WithoutCancel(ctx), sbx)
+		}
 		o.sandboxStore.Remove(context.WithoutCancel(ctx), teamID, sandboxID, sbx.ExecutionID)
 		o.reportSandboxRemoved(context.WithoutCancel(ctx), sbx, opts.Action)
 	}()
@@ -383,6 +392,8 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 		}
 
 		if errors.Is(err, ErrSandboxDeleted) {
+			o.clearRefusedPause(ctx, transition)
+
 			return ErrSandboxDeleted
 		}
 
@@ -520,6 +531,42 @@ func (o *Orchestrator) diskLossLimitReached(ctx context.Context, transition sand
 // count, and a request's refusal between two sweeps does not double the window.
 func diskRefusalRetryAfter(age time.Duration) time.Duration {
 	return min(age+diskRefusalRetryMin, diskRefusalRetryMax)
+}
+
+// clearRefusedPause removes the cached snapshot of a sandbox whose pause was
+// refused for a deleted record or project: the cache may still hold that
+// record, which would answer a later pause or fork as already paused. The
+// entry is dropped first, and the pause waits for that drop for as long as the
+// drop may take, also when it gets here late. The clear that follows waits for
+// a cache writer that holds the entry's lock, and the pause waits for it only
+// until refusalWriteBound after the transition began: once the marker has run
+// out, a pause that joined is told that it succeeded. The clear runs on and
+// removes what that writer still writes, and a drain waits for it.
+func (o *Orchestrator) clearRefusedPause(ctx context.Context, transition sandbox.StateTransition) {
+	ctx = context.WithoutCancel(ctx)
+	sandboxID := transition.Sandbox.SandboxID
+	dropped, cleared := make(chan struct{}), make(chan struct{})
+	o.background.Go(func() {
+		defer close(cleared)
+		o.snapshotCache.Drop(ctx, sandboxID)
+		close(dropped)
+		o.snapshotCache.Invalidate(ctx, sandboxID)
+	})
+
+	dropCtx, cancelDrop := context.WithDeadline(ctx, later(transition.BegunAt.Add(refusalWriteBound), time.Now().Add(snapshotDropWait)))
+	defer cancelDrop()
+	select {
+	case <-dropped:
+	case <-dropCtx.Done():
+		return
+	}
+
+	clearCtx, cancelClear := context.WithDeadline(ctx, transition.BegunAt.Add(refusalWriteBound))
+	defer cancelClear()
+	select {
+	case <-cleared:
+	case <-clearCtx.Done():
+	}
 }
 
 // restoreRefusedPause puts the record back to Running after the node refused
@@ -706,9 +753,6 @@ func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx sandbox.Sa
 					zap.String("kill_reason", sandbox.KillReasonSaveIntoDeleted.String()),
 					zap.NamedError("kill_error", killErr),
 				)
-				// The cached snapshot may still hold the deleted record, which
-				// would answer a later pause or fork as already paused.
-				o.snapshotCache.Invalidate(context.WithoutCancel(ctx), sbx.SandboxID)
 
 				return ran, err
 			}

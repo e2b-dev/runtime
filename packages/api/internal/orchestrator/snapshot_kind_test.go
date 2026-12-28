@@ -30,6 +30,8 @@ type noopSnapshotCache struct{}
 
 func (noopSnapshotCache) Invalidate(context.Context, string) {}
 
+func (noopSnapshotCache) Drop(context.Context, string) {}
+
 // seedFilesystemOnlyBuild leaves the sandbox with one ready filesystem-only build, as
 // a completed memory:false pause or snapshot would.
 func seedFilesystemOnlyBuild(t *testing.T, o *Orchestrator, node *nodemanager.Node, sbx sandbox.Sandbox) {

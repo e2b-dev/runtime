@@ -58,6 +58,8 @@ func (c *saveStubClient) Invalidate(ctx context.Context, sandboxID string) {
 	c.invalidatedHeld = append(c.invalidatedHeld, stored.State == sandbox.StateSnapshotting && len(markers) > 0)
 }
 
+func (c *saveStubClient) Drop(context.Context, string) {}
+
 func (c *saveStubClient) Pause(context.Context, *orchestrator.SandboxPauseRequest, ...grpc.CallOption) (*orchestrator.SandboxPauseResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

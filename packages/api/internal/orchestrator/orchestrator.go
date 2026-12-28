@@ -55,6 +55,9 @@ var ErrDraining = sandbox.ErrDraining
 // SnapshotCacheInvalidator invalidates cached snapshot entries.
 type SnapshotCacheInvalidator interface {
 	Invalidate(ctx context.Context, sandboxID string)
+	// Drop removes the entry at once, where Invalidate first waits for a
+	// writer that holds the entry's lock.
+	Drop(ctx context.Context, sandboxID string)
 }
 
 type Orchestrator struct {
@@ -112,9 +115,10 @@ type Orchestrator struct {
 	// project, and a snapshot name.
 	sandboxDataDeletionClusters []uuid.UUID
 
-	// background runs the evictor and the node sync, and the evictions the
-	// sync starts. They use Redis, so Drain stops them and waits before
-	// shutdown closes it.
+	// background runs the evictor and the node sync, the evictions the sync
+	// starts, and the cache clear a refused pause leaves behind. They use
+	// Redis, so Drain stops the loops and waits for all of it before shutdown
+	// closes it.
 	background     sync.WaitGroup
 	stopBackground context.CancelFunc
 
