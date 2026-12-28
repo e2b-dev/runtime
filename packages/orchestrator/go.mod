@@ -18,7 +18,7 @@ require (
 	github.com/RoaringBitmap/roaring/v2 v2.33.3
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.7
 	github.com/aws/aws-sdk-go-v2/service/ecr v1.70.1
-	github.com/bits-and-blooms/bitset v1.30.0
+	github.com/bits-and-blooms/bitset v1.30.1
 	github.com/bmatcuk/doublestar/v4 v4.10.7
 	github.com/caarlos0/env/v11 v11.4.2
 	github.com/containernetworking/plugins v1.10.0
