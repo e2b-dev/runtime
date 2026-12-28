@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
@@ -25,6 +28,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/sas"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
@@ -211,6 +215,119 @@ func (s *azureStorage) DeleteObjectsWithPrefix(ctx context.Context, prefix strin
 
 func (s *azureStorage) GetDetails() string {
 	return fmt.Sprintf("[Azure Storage, container set to %s]", s.containerName)
+}
+
+var _ BuildDeleter = (*azureStorage)(nil)
+
+// azureDeleteWasFinalHeader is documented as "true" for a permanent delete
+// and "false" for a soft delete. Under blob versioning a delete turns the
+// current version into a previous version instead.
+const azureDeleteWasFinalHeader = "x-ms-delete-type-permanent"
+
+// BucketAddress is the container's URL without its query: a connection string
+// that authenticates with a SAS keeps the token there.
+func (s *azureStorage) BucketAddress() string {
+	address, _, _ := strings.Cut(s.container.URL(), "?")
+
+	return address
+}
+
+func (s *azureStorage) ListBuild(ctx context.Context, buildID uuid.UUID) ([]BuildObject, error) {
+	// The closing slash bounds the list to this build's folder.
+	prefix := buildID.String() + "/"
+	pager := s.container.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
+		Prefix: &prefix,
+		Include: container.ListBlobsInclude{
+			Metadata: true, Versions: true, Deleted: true, Snapshots: true, UncommittedBlobs: true,
+		},
+		// The SDK's default format will change in a later release. This list
+		// is a proof, so it stays on the format its tests answer in.
+		ResponseFormat: container.StorageResponseFormatXML,
+	})
+
+	var objects []BuildObject
+	for pager.More() {
+		pageCtx, cancel := context.WithTimeout(ctx, azureOperationTimeout)
+		page, err := pager.NextPage(pageCtx)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("list blobs under %q: %w", prefix, withoutURLQuery(err))
+		}
+		// An answer without the list element is not an empty folder.
+		if page.Segment == nil {
+			return nil, fmt.Errorf("list blobs under %q: the answer holds no list", prefix)
+		}
+		for _, item := range page.Segment.BlobItems {
+			if item.Name == nil || !strings.HasPrefix(*item.Name, prefix) {
+				return nil, fmt.Errorf("list blobs under %q: an entry's name does not start with it", prefix)
+			}
+			p := item.Properties
+			if p == nil {
+				return nil, fmt.Errorf("list blobs under %q: an entry has no properties", prefix)
+			}
+			metadata := decodeAzureMetadata(item.Metadata)
+			objects = append(objects, BuildObject{
+				Name:     *item.Name,
+				Metadata: metadata,
+				Kept:     (item.VersionID != nil && *item.VersionID != "") || (item.Deleted != nil && *item.Deleted),
+				// A blob that has only uncommitted blocks is listed without an
+				// ETag, a modification time or metadata.
+				Unfinished: (p.ETag == nil || *p.ETag == "") && (p.LastModified == nil || p.LastModified.IsZero()) && len(metadata) == 0,
+			})
+		}
+	}
+
+	return objects, nil
+}
+
+func (s *azureStorage) DeleteBuildObject(ctx context.Context, buildID uuid.UUID, name string) (bool, error) {
+	if !strings.HasPrefix(name, buildID.String()+"/") {
+		return false, fmt.Errorf("blob %q is not in the folder of build %s", name, buildID)
+	}
+	// Storage may resolve a ".." element, and the name would then be outside the folder.
+	if err := validateObjectPath(name); err != nil {
+		return false, err
+	}
+	// A front end that treats "\" as a path separator would resolve "..\" out of the folder.
+	if strings.Contains(name, `\`) {
+		return false, fmt.Errorf("blob %q holds a backslash", name)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, azureOperationTimeout)
+	defer cancel()
+
+	// The SDK's reply type leaves out the header that tells a final delete
+	// from a kept one, so the raw answer is read.
+	var answer *http.Response
+	_, err := s.container.NewBlobClient(name).Delete(policy.WithCaptureResponse(ctx, &answer), &blob.DeleteOptions{
+		DeleteSnapshots: new(blob.DeleteSnapshotsOptionTypeInclude),
+	})
+	if err != nil {
+		// Storage answers "not found" for a blob that is gone and for one
+		// that a recovery window keeps. The SDK's second try meets the latter
+		// when the first try's answer was lost. A missing container is an
+		// error: it must not read as an empty one.
+		if bloberror.HasCode(err, bloberror.BlobNotFound) {
+			return false, nil
+		}
+
+		return false, fmt.Errorf("delete blob %q: %w", name, withoutURLQuery(err))
+	}
+
+	return answer == nil || answer.Header.Get(azureDeleteWasFinalHeader) != "true", nil
+}
+
+// withoutURLQuery drops the query from the URL that the error of an
+// unanswered request quotes: a connection string that authenticates with a
+// SAS keeps the token there. An answered refusal is the SDK's own error: its
+// text names the method, host and path without the query, and carries
+// Azure's answer body.
+func withoutURLQuery(err error) error {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		urlErr.URL, _, _ = strings.Cut(urlErr.URL, "?")
+	}
+
+	return err
 }
 
 // Put Blob also requires the "x-ms-blob-type" request header, which a SAS cannot carry, so it travels back in Headers for the external client to send.

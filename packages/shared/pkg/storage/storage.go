@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -169,6 +170,37 @@ func BlobCustomMetadata(ctx context.Context, b Blob) (ObjectMetadata, error) {
 	}
 
 	return mr.Metadata(ctx)
+}
+
+// BuildObject is one entry of a build's folder as storage lists it.
+type BuildObject struct {
+	Name     string
+	Metadata ObjectMetadata
+	// Kept is set when storage holds the entry's data beyond a delete by
+	// name: an older version, an object whose versions storage keeps, or a
+	// deleted object inside a recovery window.
+	Kept bool
+	// Unfinished is set for an upload that was never completed. Such an entry
+	// has no metadata.
+	Unfinished bool
+}
+
+// BuildDeleter is an optional StorageProvider capability: delete one build's
+// objects and see what storage still holds of the build.
+type BuildDeleter interface {
+	// BucketAddress is the bucket's full address, its account included.
+	BucketAddress() string
+	// ListBuild returns every entry under the build's folder: its objects,
+	// what storage keeps of overwritten and deleted ones, and unfinished
+	// uploads. An error is never an empty folder.
+	ListBuild(ctx context.Context, buildID uuid.UUID) ([]BuildObject, error)
+	// DeleteBuildObject deletes the current object of that name with its blob
+	// snapshots. Older versions and copies inside a recovery window are not
+	// deleted by it. kept means something only when err is nil: it is true
+	// unless storage said the delete was final or did not find the object.
+	// False does not prove that nothing is kept: storage also does not find
+	// an object that it has just kept. Only ListBuild shows what is kept.
+	DeleteBuildObject(ctx context.Context, buildID uuid.UUID, name string) (kept bool, err error)
 }
 
 // ReadStats is what a RangeReader did over its lifetime; returned from Close.

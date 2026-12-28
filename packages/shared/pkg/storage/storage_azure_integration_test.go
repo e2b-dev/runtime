@@ -8,6 +8,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"math/rand"
@@ -15,11 +16,15 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
@@ -372,6 +377,102 @@ func TestAzureIntegration(t *testing.T) {
 		require.True(t, ok, "azure seekable must support Delete")
 		assert.NoError(t, deleter.Delete(ctx), "deleting a missing blob must succeed (S3 DeleteObject semantics)")
 	})
+
+	t.Run("ListAndDeleteOneBuild", func(t *testing.T) {
+		store, ok := provider.(*azureStorage)
+		require.True(t, ok)
+
+		build := uuid.New()
+		dir := build.String() + "/"
+		writeAzureBuild(ctx, t, store, build)
+		// Without the delete's snapshot option a blob that has a snapshot cannot be deleted.
+		_, err := store.container.NewBlobClient(dir+"memfile.header").CreateSnapshot(ctx, nil)
+		require.NoError(t, err)
+
+		// A list or a delete bounded by the ID alone, without its closing slash,
+		// would reach the first of these.
+		untouched := []string{build.String() + "-x/memfile", uuid.NewString() + "/memfile"}
+		for _, path := range untouched {
+			blob, err := provider.OpenBlob(ctx, path)
+			require.NoError(t, err)
+			require.NoError(t, blob.Put(ctx, []byte("keep-me")))
+		}
+
+		// The emulator lists an unfinished upload as a complete file, so
+		// Unfinished is asserted on the fake server only.
+		objects, err := store.ListBuild(ctx, build)
+		require.NoError(t, err)
+		names := make([]string, len(objects))
+		for i, object := range objects {
+			names[i] = object.Name
+			if object.Name == dir+azureTestUnfinished {
+				assert.Empty(t, object.Metadata)
+			} else {
+				assert.Equal(t, azureTestLabels, object.Metadata, object.Name)
+			}
+		}
+		assert.ElementsMatch(t, []string{
+			dir + "memfile", dir + "memfile.header", dir + "memfile.header", dir + azureTestUnfinished,
+		}, names)
+
+		require.NoError(t, deleteAzureBuild(ctx, t, store, build, "gone", true))
+
+		for _, name := range []string{dir + "memfile", dir + "memfile.header", dir + azureTestUnfinished} {
+			kept, err := store.DeleteBuildObject(ctx, build, name)
+			require.NoError(t, err, "a second delete of %q", name)
+			assert.False(t, kept, "a second delete of %q", name)
+		}
+
+		for _, path := range untouched {
+			blob, err := provider.OpenBlob(ctx, path)
+			require.NoError(t, err)
+			exists, err := blob.Exists(ctx)
+			require.NoError(t, err)
+			assert.True(t, exists, "blob %q must survive", path)
+		}
+
+		neverWritten, err := store.ListBuild(ctx, uuid.New())
+		require.NoError(t, err)
+		assert.Empty(t, neverWritten)
+	})
+
+	// deleteAzureBuild is also the delete step of TestAzureBuildDeleteOnARealAccount.
+	t.Run("DeleteAzureBuildRefusesWhatTheTestsDidNotWrite", func(t *testing.T) {
+		store, ok := provider.(*azureStorage)
+		require.True(t, ok)
+
+		for name, tc := range map[string]struct {
+			// The labels of one more file in the folder; nil adds none.
+			foreign  ObjectMetadata
+			emulator bool
+			refused  string
+		}{
+			"a file without the marker":             {foreign: ObjectMetadata{}, emulator: true, refused: "/snapfile"},
+			"a file whose marker has another value": {foreign: ObjectMetadata{azureTestMarker: "false"}, emulator: true, refused: "/snapfile"},
+			// The emulator lists the upload that was never completed as a
+			// complete blob. A real account must refuse such a blob.
+			"a complete blob under the name of the upload that was never completed": {refused: "/" + azureTestUnfinished},
+		} {
+			t.Run(name, func(t *testing.T) {
+				build := uuid.New()
+				writeAzureBuild(ctx, t, store, build)
+				if tc.foreign != nil {
+					blob, err := provider.OpenBlob(ctx, build.String()+"/snapfile")
+					require.NoError(t, err)
+					require.NoError(t, blob.Put(ctx, []byte("keep-me"), WithMetadata(tc.foreign)))
+				}
+
+				before, err := store.ListBuild(ctx, build)
+				require.NoError(t, err)
+
+				require.ErrorContains(t, deleteAzureBuild(ctx, t, store, build, "gone", tc.emulator), tc.refused)
+
+				after, err := store.ListBuild(ctx, build)
+				require.NoError(t, err)
+				assert.Equal(t, before, after, "a refused folder must lose nothing")
+			})
+		}
+	})
 }
 
 // A missing container must NOT look like a missing object. Mapping ContainerNotFound to
@@ -418,6 +519,225 @@ func TestAzureIntegrationMissingContainerIsNotObjectNotExist(t *testing.T) {
 		require.Error(t, err)
 		assert.NotErrorIs(t, err, ErrObjectNotExist)
 	})
+
+	store, ok := provider.(BuildDeleter)
+	require.True(t, ok)
+	build := uuid.New()
+
+	t.Run("ListBuild", func(t *testing.T) {
+		objects, err := store.ListBuild(ctx, build)
+		require.Truef(t, bloberror.HasCode(err, bloberror.ContainerNotFound), "a missing container must not list as an empty folder, got %v", err)
+		assert.Nil(t, objects)
+	})
+
+	t.Run("DeleteBuildObject", func(t *testing.T) {
+		kept, err := store.DeleteBuildObject(ctx, build, build.String()+"/memfile")
+		require.Truef(t, bloberror.HasCode(err, bloberror.ContainerNotFound), "a missing container must not read as a blob that is already gone, got %v", err)
+		assert.False(t, kept)
+	})
+}
+
+const (
+	// azureTestMarker is the label by which deleteAzureBuild knows a file that
+	// writeAzureBuild wrote.
+	azureTestMarker = "written_by_storage_test"
+	// azureTestUnfinished names the upload that is never completed: uncommitted
+	// blocks carry no labels, so its name is its marker.
+	azureTestUnfinished = "storage-test-unfinished-upload"
+)
+
+// azureTestLabels are the labels a pause writes on the files of its snapshot,
+// and the marker.
+var azureTestLabels = ObjectMetadata{
+	ObjectMetadataTeamID:      "5a1c3f0e-7d42-4b8a-9c6e-2f1d0b3a4c5d",
+	ObjectMetadataTemplateID:  "storage-test-template",
+	ObjectMetadataBuildOrigin: string(ObjectOriginPause),
+	azureTestMarker:           "true",
+}
+
+// stageAzureBlock stages one block under name and leaves it uncommitted.
+func stageAzureBlock(ctx context.Context, t *testing.T, store *azureStorage, name string, block int) string {
+	t.Helper()
+
+	id := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "block-%04d", block))
+	_, err := store.container.NewBlockBlobClient(name).StageBlock(ctx, id, streaming.NopCloser(strings.NewReader("staged")), nil)
+	require.NoError(t, err)
+
+	return id
+}
+
+// writeAzureBuild puts a snapshot's folder under buildID: a labelled small
+// file, a labelled file committed from one block with a second block staged
+// after the commit, and an upload that was never completed.
+func writeAzureBuild(ctx context.Context, t *testing.T, store *azureStorage, buildID uuid.UUID) {
+	t.Helper()
+
+	dir := buildID.String() + "/"
+
+	header, err := store.OpenBlob(ctx, dir+"memfile.header")
+	require.NoError(t, err)
+	require.NoError(t, header.Put(ctx, []byte("header"), WithMetadata(azureTestLabels)))
+
+	labels, err := encodeAzureMetadata(azureTestLabels)
+	require.NoError(t, err)
+	committed := stageAzureBlock(ctx, t, store, dir+"memfile", 1)
+	_, err = store.container.NewBlockBlobClient(dir+"memfile").CommitBlockList(ctx, []string{committed}, &blockblob.CommitBlockListOptions{Metadata: labels})
+	require.NoError(t, err)
+	stageAzureBlock(ctx, t, store, dir+"memfile", 2)
+
+	stageAzureBlock(ctx, t, store, dir+azureTestUnfinished, 1)
+}
+
+// deleteAzureBuild empties one build's folder the way BuildDeleter is meant to
+// be used: list, one delete per listed name, list. It deletes nothing and
+// returns an error when the first list holds an entry that these tests did
+// not write: a mistyped build ID must not delete someone's files. Their own
+// entries carry the marker with its exact value, or are their upload that was
+// never completed; emulator says that storage lists that upload as a complete
+// blob, which only the emulator does. It logs
+// every entry and every delete's answer, and checks them against expect:
+//   - "gone": the first list shows entries and none is kept, every delete is
+//     final and the second list is empty.
+//   - "kept": no delete fails, and a kept copy shows in the first list, in a
+//     delete's answer or in the second list. A second delete of a blob that
+//     storage kept is answered as final.
+//   - "report": nothing is checked.
+func deleteAzureBuild(ctx context.Context, t *testing.T, store BuildDeleter, buildID uuid.UUID, expect string, emulator bool) error {
+	t.Helper()
+
+	list := func(when string) []BuildObject {
+		objects, err := store.ListBuild(ctx, buildID)
+		require.NoError(t, err, "the %s list", when)
+		t.Logf("the %s list: %d entries", when, len(objects))
+		for _, object := range objects {
+			t.Logf("  %s kept=%t unfinished=%t labels=%v", object.Name, object.Kept, object.Unfinished, object.Metadata)
+		}
+
+		return objects
+	}
+	isKept := func(object BuildObject) bool { return object.Kept }
+
+	first := list("first")
+	for _, object := range first {
+		ownUnfinished := object.Name == buildID.String()+"/"+azureTestUnfinished && (object.Unfinished || emulator)
+		if object.Metadata[azureTestMarker] != azureTestLabels[azureTestMarker] && !ownUnfinished {
+			return fmt.Errorf("%s was not written by these tests: nothing is deleted", object.Name)
+		}
+	}
+	// A folder that lists empty, as under a mistyped build ID, shows nothing of a delete.
+	if expect == "gone" {
+		require.NotEmpty(t, first, "the folder lists empty before any delete")
+	}
+	// A kept copy cannot be removed by name, so nothing is deleted.
+	if slices.ContainsFunc(first, isKept) {
+		require.NotEqual(t, "gone", expect, "the first list shows a kept copy")
+
+		return nil
+	}
+
+	var tried []string
+	for _, object := range first {
+		// A snapshot of a blob is listed under the blob's name and goes with it.
+		if slices.Contains(tried, object.Name) {
+			continue
+		}
+		tried = append(tried, object.Name)
+
+		kept, err := store.DeleteBuildObject(ctx, buildID, object.Name)
+		t.Logf("delete %s: kept=%t err=%v", object.Name, kept, err)
+		if expect != "report" {
+			require.NoError(t, err)
+		}
+		if expect == "gone" {
+			require.False(t, kept, "the delete of %s was not final", object.Name)
+		}
+		// Storage keeps what is deleted from it now, so nothing more is deleted.
+		if kept {
+			// It no longer finds the blob it has just kept: a second delete
+			// of the name is answered as final, which is why only a list
+			// shows what is kept.
+			again, err := store.DeleteBuildObject(ctx, buildID, object.Name)
+			t.Logf("delete %s again: kept=%t err=%v", object.Name, again, err)
+			if expect == "kept" {
+				require.NoError(t, err)
+				require.False(t, again, "a second delete of %s, which storage kept, was not answered as final", object.Name)
+			}
+
+			after := list("next")
+			if expect == "kept" {
+				require.True(t, slices.ContainsFunc(after, isKept), "a delete was answered as kept and the list shows no kept copy")
+			}
+
+			return nil
+		}
+	}
+
+	second := list("second")
+	switch expect {
+	case "gone":
+		require.Empty(t, second)
+	case "kept":
+		require.True(t, slices.ContainsFunc(second, isKept), "neither list and no delete showed a kept copy")
+	}
+
+	return nil
+}
+
+// TestAzureBuildDeleteOnARealAccount runs against a real storage account,
+// which the emulator cannot stand in for: it keeps nothing that is deleted
+// and lists an unfinished upload as a complete file. The provider is built as
+// on a node, from AZURE_STORAGE_ACCOUNT_NAME and the default credential:
+//
+//	E2B_LIVE_AZURE_CONTAINER=<container> E2B_LIVE_AZURE_STEP=<step> \
+//	  E2B_LIVE_AZURE_EXPECT=<expectation> E2B_LIVE_AZURE_BUILD_ID=<build id> \
+//	  go test -count=1 ./pkg/storage -run TestAzureBuildDeleteOnARealAccount -v
+//
+// Without -count=1 Go answers a repeated step from its test cache and sends
+// nothing. The step is one of:
+//   - write: put a folder under a new build ID and log the ID.
+//   - write-unfinished: the same, with a folder that holds only an unfinished upload.
+//   - delete: run deleteAzureBuild on the folder of E2B_LIVE_AZURE_BUILD_ID
+//     with the expectation "gone", "kept" or "report". A folder that holds a
+//     file that no write step wrote is refused, and nothing is deleted.
+//   - both: write a folder and run deleteAzureBuild on it.
+func TestAzureBuildDeleteOnARealAccount(t *testing.T) {
+	t.Parallel()
+
+	containerName := os.Getenv("E2B_LIVE_AZURE_CONTAINER")
+	if containerName == "" {
+		t.Skip("E2B_LIVE_AZURE_CONTAINER not set, skipping the test against a real storage account")
+	}
+
+	ctx := t.Context()
+	store, err := newAzureStorage(ctx, containerName, nil)
+	require.NoError(t, err)
+	// A key or a connection string in the environment would show what another
+	// identity may do, not the node's.
+	require.True(t, store.canDelegate, "unset AZURE_STORAGE_CONNECTION_STRING and AZURE_STORAGE_ACCOUNT_KEY")
+
+	step, expect := os.Getenv("E2B_LIVE_AZURE_STEP"), os.Getenv("E2B_LIVE_AZURE_EXPECT")
+	deletes := step == "delete" || step == "both"
+	if deletes {
+		require.Contains(t, []string{"gone", "kept", "report"}, expect, "E2B_LIVE_AZURE_EXPECT")
+	}
+
+	buildID := uuid.New()
+	switch step {
+	case "write", "both":
+		writeAzureBuild(ctx, t, store, buildID)
+	case "write-unfinished":
+		stageAzureBlock(ctx, t, store, buildID.String()+"/"+azureTestUnfinished, 1)
+	case "delete":
+		buildID, err = uuid.Parse(os.Getenv("E2B_LIVE_AZURE_BUILD_ID"))
+		require.NoError(t, err, "E2B_LIVE_AZURE_BUILD_ID")
+	default:
+		require.Failf(t, "unknown E2B_LIVE_AZURE_STEP", "%q is not write, write-unfinished, delete or both", step)
+	}
+	t.Logf("build id: %s", buildID)
+
+	if deletes {
+		require.NoError(t, deleteAzureBuild(ctx, t, store, buildID, expect, false))
+	}
 }
 
 // putSignedURL PUTs body to a signed upload URL with exactly the given headers.
