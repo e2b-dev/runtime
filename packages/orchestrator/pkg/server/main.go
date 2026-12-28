@@ -138,6 +138,9 @@ type Server struct {
 	// snapshotWrites lists the snapshots this process may still write to
 	// storage (ListSnapshotWrites).
 	snapshotWrites snapshotWrites
+	// cacheRemovalRunning is set while a removal from the shared cache has not
+	// ended (DeleteSnapshotFiles).
+	cacheRemovalRunning atomic.Bool
 
 	// detachedCheckpoints are the resume-fresh checkpoints and pauses past
 	// their reservation, by sandbox ID; Delete, Pause and Checkpoint consult

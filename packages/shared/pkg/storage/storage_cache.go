@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"go.uber.org/zap"
@@ -172,6 +173,13 @@ func (c cache) OpenSeekable(ctx context.Context, path string) (Seekable, error) 
 func (c cache) GetDetails() string {
 	return fmt.Sprintf("[Caching file storage, base path set to %s, which wraps %s]",
 		c.rootPath, c.inner.GetDetails())
+}
+
+// RemoveCachedBuild removes what the cache under rootPath keeps of one build:
+// the folder named by the build's ID in its canonical spelling, and no other
+// name. A folder that is not there is removed already.
+func RemoveCachedBuild(rootPath string, buildID uuid.UUID) error {
+	return os.RemoveAll(filepath.Join(rootPath, buildID.String()))
 }
 
 func (c cache) deleteCachedObjectsWithPrefix(ctx context.Context, prefix string) {

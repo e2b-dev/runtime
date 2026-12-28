@@ -6,11 +6,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -892,6 +894,35 @@ func TestInvalidate_PinnedBuildResolvesToAFreshInstance(t *testing.T) {
 
 	assert.False(t, found, "invalidated build must miss and be refetched")
 	assert.Same(t, replacement, got)
+}
+
+// A pin holds its build whatever spelling of the ID its taker gave, also
+// once Invalidate has taken the held instance out of the cache: a sandbox
+// still runs on that one. An entry that nothing holds is not a pin.
+func TestPinsBuild(t *testing.T) {
+	t.Parallel()
+
+	build := uuid.MustParse("0b9f1c7e-3d2a-4c55-9a1e-5f6d7c8b9a01")
+	other := uuid.MustParse("0b9f1c7e-3d2a-4c55-9a1e-5f6d7c8b9a02")
+	c, evicted := newPinTestCache(time.Hour)
+	tmpl := newPinTestTemplate(t, strings.ToUpper(strings.ReplaceAll(build.String(), "-", "")))
+	c.cache.Set(tmpl.key, tmpl, ttlcache.DefaultTTL)
+	releaseOther := pinForTest(t, c, newPinTestTemplate(t, "not-a-build-id"))
+	defer releaseOther()
+	assert.False(t, c.PinsBuild(build))
+
+	release := pinForTest(t, c, tmpl)
+	assert.True(t, c.PinsBuild(build))
+	assert.False(t, c.PinsBuild(other))
+
+	c.Invalidate(tmpl.key)
+	waitEvicted(t, evicted, tmpl.key)
+	require.False(t, c.isPinned(tmpl.key), "the held instance is no longer the cache's entry")
+	assert.True(t, c.PinsBuild(build))
+	assert.False(t, c.PinsBuild(other))
+
+	release()
+	assert.False(t, c.PinsBuild(build))
 }
 
 // The last release of an invalidated template closes it rather than re-admitting

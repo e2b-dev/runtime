@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -22,9 +23,15 @@ import (
 // the value: it is part of the call's contract, not a tuning value.
 const maxDecisionAge = 5 * time.Minute
 
+// cacheRemovalLimit is how long the node allows the removal of one snapshot's
+// folder from the shared cache.
+const cacheRemovalLimit = time.Minute
+
 const (
 	filesGone          = storagepb.SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_GONE
 	filesNotAttempted  = storagepb.SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_NOT_ATTEMPTED
+	filesStillWritten  = storagepb.SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_STILL_WRITTEN
+	filesInUse         = storagepb.SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_IN_USE
 	filesLabelMismatch = storagepb.SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_LABEL_MISMATCH
 	filesKeptCopies    = storagepb.SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_KEPT_COPIES
 	filesRemain        = storagepb.SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_FILES_REMAIN
@@ -124,6 +131,84 @@ func deleteSnapshot(
 	}
 
 	return outcome, stop
+}
+
+// snapshotBusy is the look deleteSnapshots takes at a snapshot. A snapshot
+// that this process may still write is answered as written, also when
+// something here reads it.
+func (s *Server) snapshotBusy(buildID string) (storagepb.SnapshotFilesOutcome, bool) {
+	id, err := uuid.Parse(buildID)
+	if err != nil {
+		return 0, false
+	}
+
+	// Both reads under the write set's lock, so that no writer can begin
+	// between them: one that began as the last pin went would be seen by
+	// neither.
+	s.snapshotWrites.mu.Lock()
+	defer s.snapshotWrites.mu.Unlock()
+
+	switch {
+	case s.snapshotWrites.holds[id.String()] > 0:
+		return filesStillWritten, true
+	case s.templateCache.PinsBuild(id):
+		return filesInUse, true
+	default:
+		return 0, false
+	}
+}
+
+// cachedBuildRemover is the removal deleteSnapshots runs for a snapshot, and
+// nil on a node without a shared cache path.
+func (s *Server) cachedBuildRemover() func(ctx context.Context, buildID uuid.UUID) error {
+	root := s.config.SharedChunkCacheDir
+	if root == "" {
+		return nil
+	}
+
+	return func(ctx context.Context, buildID uuid.UUID) error {
+		return s.removeWithin(ctx, func() error {
+			return storage.RemoveCachedBuild(root, buildID)
+		})
+	}
+}
+
+// removeWithin answers for remove, unless cacheRemovalLimit passes or the call
+// ends first. A removal cannot be interrupted: it is then left behind on its
+// own goroutine, for as long as the folder's filesystem keeps it, and the
+// answer is that of a request that got none. A call that has ended begins no
+// removal, and while a removal has not ended no other begins: a share that
+// stopped answering holds one goroutine, not one for each call.
+func (s *Server) removeWithin(ctx context.Context, remove func() error) error {
+	if err := callEnded(ctx); err != nil {
+		return fmt.Errorf("remove from the shared cache: %w", err)
+	}
+	if !s.cacheRemovalRunning.CompareAndSwap(false, true) {
+		return errors.New("remove from the shared cache: an earlier removal has not ended")
+	}
+
+	limited, cancel := context.WithTimeout(ctx, cacheRemovalLimit)
+	defer cancel()
+
+	// Buffered, so that a removal left behind can end.
+	done := make(chan error, 1)
+	go func() {
+		// The call can end between the check above and this goroutine's start.
+		err := callEnded(ctx)
+		if err == nil {
+			err = remove()
+		}
+		// Before the answer: the next removal can begin as soon as it is read.
+		s.cacheRemovalRunning.Store(false)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-limited.Done():
+		return fmt.Errorf("remove from the shared cache: %w", limited.Err())
+	}
 }
 
 // deleteStoredFiles deletes what storage lists under one snapshot's folder and

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jellydator/ttlcache/v3"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -588,6 +589,33 @@ func (c *Cache) buildIsPinned(key string) bool {
 
 	for e := range c.retired {
 		if e.key == key {
+			return true
+		}
+	}
+
+	return false
+}
+
+// PinsBuild reports whether a pin holds any instance of the build, retired
+// ones included. A pin is kept under the text its taker gave the build ID, so
+// this compares the IDs and not their spelling.
+func (c *Cache) PinsBuild(buildID uuid.UUID) bool {
+	same := func(key string) bool {
+		id, err := uuid.Parse(key)
+
+		return err == nil && id == buildID
+	}
+
+	c.pinMu.Lock()
+	defer c.pinMu.Unlock()
+
+	for key := range c.pinned {
+		if same(key) {
+			return true
+		}
+	}
+	for e := range c.retired {
+		if same(e.key) {
 			return true
 		}
 	}
