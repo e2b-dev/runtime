@@ -651,3 +651,50 @@ func TestNodeStatusChangeOwnerSchema(t *testing.T) {
 		})
 	}
 }
+
+func TestManagementProjectWritesRequireAShard(t *testing.T) {
+	t.Parallel()
+
+	spec, err := GetSpec()
+	require.NoError(t, err)
+	spec.Servers = nil
+	router := gin.New()
+	router.Use(middleware.OapiRequestValidatorWithOptions(spec, &middleware.Options{
+		Options: openapi3filter.Options{AuthenticationFunc: openapi3filter.NoopAuthenticationFunc},
+	}))
+	accept := func(c *gin.Context) { c.Status(http.StatusOK) }
+	router.PUT("/unstable/management/projects/:projectID", accept)
+	router.PUT("/unstable/management/projects/:projectID/provision", accept)
+
+	const (
+		path   = "/unstable/management/projects/00000000-0000-4000-8000-000000000001"
+		limits = `{"revision":1,"concurrent_sandboxes":0,"max_sandbox_length_hours":12,"max_vcpu":16,"max_ram_mb":32768,"disk_mb":20480,` +
+			`"concurrent_template_builds":30,"events_ttl_days":14,"default_free_disk_size_mb":10240,"api_team_rps_list":60,"api_team_rps_delete":100,"max_secrets":25,"max_free_disk_size_mb":51200}`
+	)
+	for name, tc := range map[string]struct {
+		shard  string
+		status int
+	}{
+		"missing":          {status: http.StatusBadRequest},
+		"null":             {shard: `"shard":null,`, status: http.StatusBadRequest},
+		"above the limit":  {shard: `"shard":1073741824,`, status: http.StatusBadRequest},
+		"the lowest shard": {shard: `"shard":0,`, status: http.StatusOK},
+	} {
+		project := `{` + tc.shard + `"name":"Acme","slug":"acme","email":"ops@acme.test"}`
+		for route, body := range map[string]string{
+			path:                project,
+			path + "/provision": `{"project":` + project + `,"limits":` + limits + `}`,
+		} {
+			t.Run(name+" "+route, func(t *testing.T) {
+				t.Parallel()
+
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodPut, route, strings.NewReader(body))
+				request.Header.Set("Content-Type", "application/json")
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, request)
+
+				require.Equal(t, tc.status, response.Code, response.Body.String())
+			})
+		}
+	}
+}

@@ -79,8 +79,8 @@ func (s *Service) writeProjectProvision(ctx context.Context, provision ProjectPr
 		if project.ClusterID != nil && (current.ClusterID == nil || *project.ClusterID != *current.ClusterID) {
 			return Project{}, false, false, ErrProjectClusterFixed
 		}
-		if current.Shard != nil && project.Shard != nil && *current.Shard != *project.Shard {
-			return Project{}, false, false, fmt.Errorf("%w: stored %d, requested %d", ErrProjectShardFixed, *current.Shard, *project.Shard)
+		if current.Shard != nil && *current.Shard != project.Shard {
+			return Project{}, false, false, fmt.Errorf("%w: stored %d, requested %d", ErrProjectShardFixed, *current.Shard, project.Shard)
 		}
 		stored, err = reconcileProvisionProject(ctx, txDB, project, current.Slug)
 	case dberrors.IsNotFoundError(err):

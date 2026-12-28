@@ -1587,8 +1587,8 @@ type ManagementProject struct {
 	Id    openapi_types.UUID `json:"id"`
 	Name  string             `json:"name"`
 
-	// Shard The shard the project's sandbox IDs carry. Set on a project that has none. Omit to preserve an existing project's shard. A different shard returns 409. The response reports the stored shard; projects without one omit it.
-	Shard *int32 `json:"shard,omitempty"`
+	// Shard The shard the project's sandbox IDs carry. Set on a project that has none. A different shard returns 409.
+	Shard int32 `json:"shard"`
 
 	// Slug Changing it renames the project, and its template names follow: each name held under an earlier slug is also given under the new one, and the old names keep working. A name the new slug already holds is left as it is. A slug already held on this control plane is a 409, on a rename as much as on a create.
 	Slug string `json:"slug"`
@@ -1732,8 +1732,8 @@ type ManagementProjectUpsertRequest struct {
 	Email string `json:"email"`
 	Name  string `json:"name"`
 
-	// Shard The shard the project's sandbox IDs carry. Set on a project that has none. Omit to preserve an existing project's shard. A different shard returns 409. The response reports the stored shard; projects without one omit it.
-	Shard *int32 `json:"shard,omitempty"`
+	// Shard The shard the project's sandbox IDs carry. Set on a project that has none. A different shard returns 409.
+	Shard int32 `json:"shard"`
 
 	// Slug Changing it renames the project, and its template names follow: each name held under an earlier slug is also given under the new one, and the old names keep working. A name the new slug already holds is left as it is. A slug already held on this control plane is a 409, on a rename as much as on a create.
 	Slug string `json:"slug"`

@@ -180,8 +180,8 @@ func TestUpsertProjectReconcilesSynchronizedProperties(t *testing.T) {
 }
 
 // The response and the team that auth loads carry every stored property. A
-// push without the cluster or the shard keeps the stored one, and a different
-// shard is refused.
+// push without the cluster keeps the stored one, and a different shard is
+// refused.
 func TestUpsertProjectEchoesTheStoredProject(t *testing.T) {
 	t.Parallel()
 
@@ -189,11 +189,9 @@ func TestUpsertProjectEchoesTheStoredProject(t *testing.T) {
 	store, _ := newManagementStore(t, db)
 	project := newProjectFixture()
 	cluster := createCluster(t, db)
-	shard := int32(1<<30 - 1)
 	request := project.request()
 	request.ClusterId = &cluster
-	request.Shard = &shard
-	stored := api.ManagementProject{Id: project.id, ClusterId: &cluster, Shard: &shard, Name: "Acme", Slug: project.slug, Email: "ops@acme.test"}
+	stored := api.ManagementProject{Id: project.id, ClusterId: &cluster, Shard: project.shard, Name: "Acme", Slug: project.slug, Email: "ops@acme.test"}
 
 	created := callUpsertProject(t, store, project.id, request)
 	require.Equal(t, http.StatusCreated, created.Code, created.Body.String())
@@ -203,15 +201,15 @@ func TestUpsertProjectEchoesTheStoredProject(t *testing.T) {
 	require.Equal(t, http.StatusOK, reconciled.Code, reconciled.Body.String())
 	require.Equal(t, stored, decodeManagementProject(t, reconciled))
 
-	other := shard - 1
-	request.Shard = &other
+	request.Shard = project.shard - 1
 	refused := callUpsertProject(t, store, project.id, request)
 	require.Equal(t, http.StatusConflict, refused.Code, refused.Body.String())
 
 	row, err := db.AuthDB.GetTeamByTeamID(t.Context(), project.id)
 	require.NoError(t, err)
 	team := readmodel.NewTeam(row)
-	loaded := api.ManagementProject{Id: team.ID, ClusterId: team.ClusterID, Shard: team.Shard, Name: team.Name, Slug: team.Slug, Email: team.Email}
+	require.NotNil(t, team.Shard)
+	loaded := api.ManagementProject{Id: team.ID, ClusterId: team.ClusterID, Shard: *team.Shard, Name: team.Name, Slug: team.Slug, Email: team.Email}
 	require.Equal(t, stored, loaded)
 }
 
@@ -227,18 +225,20 @@ func decodeManagementProject(t *testing.T, recorder *httptest.ResponseRecorder) 
 // projectFixture is a valid project with a slug unique to its test, so cases
 // that care about one field can change that one and send the rest.
 type projectFixture struct {
-	id   uuid.UUID
-	slug string
+	id    uuid.UUID
+	shard int32
+	slug  string
 }
 
 func newProjectFixture() projectFixture {
 	id := uuid.New()
 
-	return projectFixture{id: id, slug: "acme-" + id.String()[:8]}
+	return projectFixture{id: id, shard: 1<<30 - 1, slug: "acme-" + id.String()[:8]}
 }
 
 func (p projectFixture) request() api.ManagementProjectUpsertRequest {
 	return api.ManagementProjectUpsertRequest{
+		Shard: p.shard,
 		Name:  "Acme",
 		Slug:  p.slug,
 		Email: "ops@acme.test",

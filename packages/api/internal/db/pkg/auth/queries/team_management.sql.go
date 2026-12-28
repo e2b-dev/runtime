@@ -93,7 +93,7 @@ VALUES (
     $6::integer
 )
 ON CONFLICT (id) DO NOTHING
-RETURNING id, name, slug, email, cluster_id, shard
+RETURNING id, name, slug, email, cluster_id, shard::integer AS shard
 `
 
 type InsertManagedTeamParams struct {
@@ -102,7 +102,7 @@ type InsertManagedTeamParams struct {
 	Slug      string
 	Email     string
 	ClusterID *uuid.UUID
-	Shard     *int32
+	Shard     int32
 }
 
 type InsertManagedTeamRow struct {
@@ -111,7 +111,7 @@ type InsertManagedTeamRow struct {
 	Slug      string
 	Email     string
 	ClusterID *uuid.UUID
-	Shard     *int32
+	Shard     int32
 }
 
 // DO NOTHING covers the case where the lock above found nothing and another
@@ -175,14 +175,14 @@ SET
     email = $3::text,
     shard = COALESCE(shard, $4::integer)
 WHERE id = $5::uuid
-RETURNING id, name, slug, email, cluster_id, shard
+RETURNING id, name, slug, email, cluster_id, shard::integer AS shard
 `
 
 type UpdateManagedTeamParams struct {
 	Name  string
 	Slug  string
 	Email string
-	Shard *int32
+	Shard int32
 	ID    uuid.UUID
 }
 
@@ -192,7 +192,7 @@ type UpdateManagedTeamRow struct {
 	Slug      string
 	Email     string
 	ClusterID *uuid.UUID
-	Shard     *int32
+	Shard     int32
 }
 
 // Touches only the properties the caller synchronizes. is_blocked stays because

@@ -20,10 +20,10 @@ VALUES (
     sqlc.arg(email)::text,
     false,
     sqlc.narg(cluster_id)::uuid,
-    sqlc.narg(shard)::integer
+    sqlc.arg(shard)::integer
 )
 ON CONFLICT (id) DO NOTHING
-RETURNING id, name, slug, email, cluster_id, shard;
+RETURNING id, name, slug, email, cluster_id, shard::integer AS shard;
 
 -- Touches only the properties the caller synchronizes. is_blocked stays because
 -- an operator's decision must outlive a routine push. A shard is only ever
@@ -34,9 +34,9 @@ SET
     name = sqlc.arg(name)::text,
     slug = sqlc.arg(slug)::text,
     email = sqlc.arg(email)::text,
-    shard = COALESCE(shard, sqlc.narg(shard)::integer)
+    shard = COALESCE(shard, sqlc.arg(shard)::integer)
 WHERE id = sqlc.arg(id)::uuid
-RETURNING id, name, slug, email, cluster_id, shard;
+RETURNING id, name, slug, email, cluster_id, shard::integer AS shard;
 
 -- Follows a slug change: every alias the project holds under an earlier
 -- namespace is also given under the new one, so templates stay reachable by the

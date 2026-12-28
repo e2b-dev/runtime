@@ -37,7 +37,7 @@ var (
 // reference a user has already scripted.
 type Project struct {
 	ClusterID *uuid.UUID
-	Shard     *int32
+	Shard     int32
 	ID        uuid.UUID
 	Name      string
 	Slug      string
@@ -92,8 +92,8 @@ func (s *Service) writeProject(ctx context.Context, project Project) (stored Pro
 		if project.ClusterID != nil && (current.ClusterID == nil || *project.ClusterID != *current.ClusterID) {
 			return Project{}, false, ErrProjectClusterFixed
 		}
-		if current.Shard != nil && project.Shard != nil && *current.Shard != *project.Shard {
-			return Project{}, false, fmt.Errorf("%w: stored %d, requested %d", ErrProjectShardFixed, *current.Shard, *project.Shard)
+		if current.Shard != nil && *current.Shard != project.Shard {
+			return Project{}, false, fmt.Errorf("%w: stored %d, requested %d", ErrProjectShardFixed, *current.Shard, project.Shard)
 		}
 		stored, err = reconcileProject(ctx, txDB, project, current.Slug)
 	case dberrors.IsNotFoundError(err):

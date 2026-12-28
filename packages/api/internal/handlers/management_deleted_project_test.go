@@ -25,8 +25,8 @@ func TestWritesToADeletedProjectAnswerNotFoundAndChangeNothing(t *testing.T) {
 		path   string
 		body   string
 	}{
-		"project upsert":    {http.MethodPut, "/unstable/management/projects/%s", `{"name":"restored","slug":"restored","email":"restored@example.test"}`},
-		"project provision": {http.MethodPut, "/unstable/management/projects/%s/provision", `{"project":{"name":"restored","slug":"restored","email":"restored@example.test"},"limits":` + validLimitsBody + `}`},
+		"project upsert":    {http.MethodPut, "/unstable/management/projects/%s", `{"shard":42,"name":"restored","slug":"restored","email":"restored@example.test"}`},
+		"project provision": {http.MethodPut, "/unstable/management/projects/%s/provision", `{"project":{"shard":42,"name":"restored","slug":"restored","email":"restored@example.test"},"limits":` + validLimitsBody + `}`},
 		"member delivery":   {http.MethodPut, "/unstable/management/projects/%s/members/" + uuid.NewString(), `{"revision":1,"present":true,"identities":[{"issuer":"https://issuer.test","subject":"member"}]}`},
 		"limits delivery":   {http.MethodPut, "/unstable/management/projects/%s/limits", validLimitsBody},
 		"block delivery":    {http.MethodPut, "/unstable/management/projects/%s/block", `{"revision":1,"blocked":false}`},
@@ -58,7 +58,7 @@ func TestALiveProjectPassesTheDeletedProjectCheck(t *testing.T) {
 	projectID := testutils.CreateTestTeam(t, db)
 
 	response := callManagement(t, store, http.MethodPut, "/unstable/management/projects/"+projectID.String(),
-		`{"name":"renamed","slug":"renamed-`+projectID.String()[:8]+`","email":"renamed@example.test"}`)
+		`{"shard":42,"name":"renamed","slug":"renamed-`+projectID.String()[:8]+`","email":"renamed@example.test"}`)
 
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 }

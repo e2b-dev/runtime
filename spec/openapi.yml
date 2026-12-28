@@ -4961,7 +4961,7 @@ components:
 
         A project's tier is not among them, and this side assigns none. Limits
         arrive separately and in full through managementUpsertProjectLimits.
-      required: [name, slug, email]
+      required: [shard, name, slug, email]
       properties:
         cluster_id:
           type: string
@@ -4976,9 +4976,8 @@ components:
           minimum: 0
           maximum: 1073741823
           description: >-
-            The shard the project's sandbox IDs carry. Set on a project that has none. Omit to
-            preserve an existing project's shard. A different shard returns 409. The response
-            reports the stored shard; projects without one omit it.
+            The shard the project's sandbox IDs carry. Set on a project that has none. A
+            different shard returns 409.
         name:
           type: string
           minLength: 1
