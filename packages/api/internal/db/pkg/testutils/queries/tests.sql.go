@@ -93,12 +93,13 @@ func (q *Queries) InsertTestEnv(ctx context.Context, arg InsertTestEnvParams) er
 }
 
 const insertTestTeam = `-- name: InsertTestTeam :exec
-INSERT INTO public.teams (id, name, email, slug)
+INSERT INTO public.teams (id, name, email, slug, shard)
 VALUES (
     $1::uuid,
     $2::text,
     $3::text,
-    $4::text
+    $4::text,
+    $5::integer
 )
 `
 
@@ -107,6 +108,7 @@ type InsertTestTeamParams struct {
 	Name  string
 	Email string
 	Slug  string
+	Shard int32
 }
 
 // Inserts a team for tests with explicit id/slug and no tier, as the
@@ -117,6 +119,7 @@ func (q *Queries) InsertTestTeam(ctx context.Context, arg InsertTestTeamParams) 
 		arg.Name,
 		arg.Email,
 		arg.Slug,
+		arg.Shard,
 	)
 	return err
 }

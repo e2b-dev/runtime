@@ -29,7 +29,10 @@ import (
 // Dedicated owner team for public default templates (distinct from local-dev team).
 var e2bTeamID = uuid.MustParse("e2b00000-0000-4000-8000-000000000001")
 
-const e2bNamespace = "e2b"
+const (
+	e2bNamespace = "e2b"
+	e2bTeamShard = 2
+)
 
 type defaultTemplate struct {
 	id          string
@@ -75,10 +78,10 @@ func run(ctx context.Context) error {
 	defer func() { _ = db.Close() }()
 
 	if err := db.TestsRawSQL(ctx, `
-INSERT INTO public.teams (id, email, name, is_blocked, slug)
-VALUES ($1, $2, $3, FALSE, $4)
+INSERT INTO public.teams (id, email, name, is_blocked, slug, shard)
+VALUES ($1, $2, $3, FALSE, $4, $5)
 ON CONFLICT (id) DO UPDATE SET slug = EXCLUDED.slug, name = EXCLUDED.name;
-`, e2bTeamID, "defaults@e2b-dev.local", "E2B", e2bNamespace); err != nil {
+`, e2bTeamID, "defaults@e2b-dev.local", "E2B", e2bNamespace, e2bTeamShard); err != nil {
 		return fmt.Errorf("upsert e2b owner team: %w", err)
 	}
 

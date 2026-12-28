@@ -33,8 +33,8 @@ func insertAdminTestTeam(t *testing.T, db *testutils.Database, team adminTestTea
 	teamID := uuid.New()
 
 	require.NoError(t, db.SqlcClient.TestsRawSQL(t.Context(),
-		`INSERT INTO public.teams (id, name, email, slug, is_banned, is_blocked, created_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		`INSERT INTO public.teams (id, name, email, slug, is_banned, is_blocked, created_at, shard)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, 1)`,
 		teamID, team.name, strings.ToLower(strings.ReplaceAll(team.name, " ", "."))+"@example.com",
 		"slug-"+teamID.String()[:8], team.banned, team.blocked, team.createdAt,
 	))

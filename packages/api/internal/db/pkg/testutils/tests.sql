@@ -16,12 +16,13 @@ where c.relkind in (
 -- name: InsertTestTeam :exec
 -- Inserts a team for tests with explicit id/slug and no tier, as the
 -- management API creates them.
-INSERT INTO public.teams (id, name, email, slug)
+INSERT INTO public.teams (id, name, email, slug, shard)
 VALUES (
     sqlc.arg(id)::uuid,
     sqlc.arg(name)::text,
     sqlc.arg(email)::text,
-    sqlc.arg(slug)::text
+    sqlc.arg(slug)::text,
+    sqlc.arg(shard)::integer
 );
 
 -- name: InsertTestEnv :exec

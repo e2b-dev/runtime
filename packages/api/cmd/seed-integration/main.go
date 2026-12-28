@@ -113,8 +113,8 @@ func seed(ctx context.Context, db *client.Client, authdb *authdb.Client, data Se
 
 	// Team
 	err = authdb.TestsRawSQL(ctx, `
-INSERT INTO teams (id, email, name, is_blocked, slug)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO teams (id, email, name, is_blocked, slug, shard)
+VALUES ($1, $2, $3, $4, $5, floor(random() * 1073741824)::integer)
 `, data.TeamID, "test-integration@e2b.dev", "E2B", false, "e2b-integration")
 	if err != nil {
 		return fmt.Errorf("failed to create team: %w", err)

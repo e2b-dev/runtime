@@ -17,6 +17,9 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 )
 
+// TestTeamShard is the shard of every team CreateTestTeam creates.
+const TestTeamShard int32 = 42
+
 // CreateTestTeam creates a test team in the database.
 func CreateTestTeam(t *testing.T, db *Database) uuid.UUID {
 	t.Helper()
@@ -29,6 +32,7 @@ func CreateTestTeam(t *testing.T, db *Database) uuid.UUID {
 		Name:  "Test Team " + teamID.String(),
 		Email: "test-" + teamID.String() + "@example.com",
 		Slug:  slug,
+		Shard: TestTeamShard,
 	})
 	require.NoError(t, err, "Failed to create test team")
 

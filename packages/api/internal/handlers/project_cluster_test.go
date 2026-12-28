@@ -81,8 +81,8 @@ func TestConcurrentProjectCreationCannotReplaceTheFirstCluster(t *testing.T) {
 	tx, err := db.SqlcClient.Pool().Begin(t.Context())
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback(context.WithoutCancel(t.Context())) }()
-	_, err = tx.Exec(t.Context(), `INSERT INTO public.teams (id, name, slug, email, is_blocked) VALUES ($1,$2,$3,$4,false)`,
-		project.id, request.Name, request.Slug, request.Email)
+	_, err = tx.Exec(t.Context(), `INSERT INTO public.teams (id, name, slug, email, is_blocked, shard) VALUES ($1,$2,$3,$4,false,$5)`,
+		project.id, request.Name, request.Slug, request.Email, request.Shard)
 	require.NoError(t, err)
 
 	reply := startPlacementWrite(t, store, http.MethodPut, "/unstable/management/projects/"+project.id.String(), mustJSON(t, request))

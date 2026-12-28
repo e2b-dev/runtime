@@ -31,6 +31,9 @@ const (
 	// seedTeamAPIKeyName marks the rows this program manages, so a rotation
 	// revokes earlier seed keys and never a key someone created elsewhere.
 	seedTeamAPIKeyName = "local dev seed token"
+	// teamShard is fixed, so that a local caller of the management API can send
+	// the same one.
+	teamShard = 1
 )
 
 var (
@@ -347,13 +350,13 @@ func ignoreConstraints(err error) error {
 
 func upsertTeam(ctx context.Context, db *authdb.Client) (uuid.UUID, error) {
 	err := db.TestsRawSQL(ctx, `
-INSERT INTO teams (id, email, name, is_blocked, slug)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO teams (id, email, name, is_blocked, slug, shard)
+VALUES ($1, $2, $3, $4, $5, $6)
 ON CONFLICT (id) DO UPDATE SET
 	email = EXCLUDED.email,
 	name = EXCLUDED.name,
 	slug = EXCLUDED.slug
-`, teamID, "team@e2b-dev.local", "local-dev team", false, "local-dev-team")
+`, teamID, "team@e2b-dev.local", "local-dev team", false, "local-dev-team", teamShard)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("failed to upsert team: %w", err)
 	}

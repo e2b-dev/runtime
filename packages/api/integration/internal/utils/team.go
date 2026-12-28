@@ -32,8 +32,8 @@ func CreateTeamWithUser(
 	slug := fmt.Sprintf("test-%s", teamID.String()[:8])
 
 	err := db.AuthDb.TestsRawSQL(t.Context(), `
-INSERT INTO teams (id, email, name, is_blocked, slug)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO teams (id, email, name, is_blocked, slug, shard)
+VALUES ($1, $2, $3, $4, $5, floor(random() * 1073741824)::integer)
 `, teamID, fmt.Sprintf("test-integration-%s@e2b.dev", teamID), teamName, false, slug)
 	require.NoError(t, err)
 
