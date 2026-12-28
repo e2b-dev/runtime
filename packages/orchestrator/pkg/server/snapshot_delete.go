@@ -10,10 +10,17 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.uber.org/zap"
 
 	storagepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/sandbox/storage"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
+
+// maxDecisionAge is the age of the caller's decision, by this node's clock,
+// from which a DeleteSnapshotFiles call starts no snapshot. Callers rely on
+// the value: it is part of the call's contract, not a tuning value.
+const maxDecisionAge = 5 * time.Minute
 
 const (
 	filesGone          = storagepb.SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_GONE
@@ -24,6 +31,101 @@ const (
 	filesStorageError  = storagepb.SnapshotFilesOutcome_SNAPSHOT_FILES_OUTCOME_STORAGE_ERROR
 )
 
+// deleteSnapshots answers the entries of a DeleteSnapshotFiles call in their
+// order. An entry is not started once the call is past its limits, or once an
+// earlier entry has stopped the call.
+//
+// busy says why this process must not delete a snapshot: it may still write
+// the snapshot's files, or something in it reads them. removeCached removes a
+// snapshot's folder from the shared cache, and is nil on a node without one.
+func deleteSnapshots(
+	ctx context.Context,
+	store storage.BuildDeleter,
+	busy func(buildID string) (storagepb.SnapshotFilesOutcome, bool),
+	removeCached func(ctx context.Context, buildID uuid.UUID) error,
+	decidedAt time.Time,
+	snapshots []*storagepb.SnapshotFiles,
+) []*storagepb.SnapshotFilesResult {
+	results := make([]*storagepb.SnapshotFilesResult, 0, len(snapshots))
+	stopped := false
+	for _, snapshot := range snapshots {
+		// A limit that has held once holds for the rest of the call, also when
+		// the node's clock is then set back.
+		stopped = stopped || pastLimits(ctx, decidedAt)
+		outcome := filesNotAttempted
+		if !stopped {
+			outcome, stopped = deleteSnapshot(ctx, store, busy, removeCached, decidedAt, snapshot)
+		}
+		results = append(results, storagepb.SnapshotFilesResult_builder{
+			BuildId: snapshot.GetBuildId(),
+			Outcome: outcome,
+		}.Build())
+	}
+
+	return results
+}
+
+// pastLimits reports whether a call may start no further snapshot: it has
+// ended, or the caller's decision is maxDecisionAge old.
+func pastLimits(ctx context.Context, decidedAt time.Time) bool {
+	return callEnded(ctx) != nil || time.Since(decidedAt) >= maxDecisionAge
+}
+
+// deleteSnapshot takes one entry: it deletes the snapshot's stored files and,
+// once a list shows none, removes its folder from the shared cache. stop is
+// set when the call must start no further snapshot.
+func deleteSnapshot(
+	ctx context.Context,
+	store storage.BuildDeleter,
+	busy func(buildID string) (storagepb.SnapshotFilesOutcome, bool),
+	removeCached func(ctx context.Context, buildID uuid.UUID) error,
+	decidedAt time.Time,
+	snapshot *storagepb.SnapshotFiles,
+) (_ storagepb.SnapshotFilesOutcome, stop bool) {
+	// The call's field rules accept only IDs that parse and a template ID that
+	// is not empty. An entry that came past them is not started: its folder
+	// cannot be named, or its template ID would match a file that has none.
+	buildID, buildErr := uuid.Parse(snapshot.GetBuildId())
+	teamID, teamErr := uuid.Parse(snapshot.GetTeamId())
+	if buildErr != nil || teamErr != nil || snapshot.GetTemplateId() == "" {
+		return filesNotAttempted, false
+	}
+
+	busyOutcome, isBusy := busy(buildID.String())
+	// A snapshot is started within the call's limits, and the look takes time.
+	if pastLimits(ctx, decidedAt) {
+		return filesNotAttempted, true
+	}
+	if isBusy {
+		return busyOutcome, false
+	}
+
+	outcome, stop, err := deleteStoredFiles(ctx, store, buildID, teamID, snapshot.GetTemplateId())
+	if outcome == filesGone && removeCached != nil {
+		// A removal that has begun can still complete after the call, so none
+		// begins once the call has ended.
+		if err = callEnded(ctx); err == nil {
+			err = removeCached(ctx, buildID)
+		}
+		if err != nil {
+			outcome, stop = filesStorageError, unanswered(err)
+		}
+	}
+	// A writer or a reader that arrived while the folder was emptied: the
+	// list showed nothing, and the snapshot is not gone.
+	if outcome == filesGone {
+		if late, nowBusy := busy(buildID.String()); nowBusy {
+			outcome = late
+		}
+	}
+	if outcome != filesGone {
+		logger.L().Warn(ctx, "a snapshot's files are not gone",
+			logger.WithBuildID(buildID.String()), zap.Stringer("outcome", outcome), zap.Error(err))
+	}
+
+	return outcome, stop
+}
+
 // deleteStoredFiles deletes what storage lists under one snapshot's folder and
 // answers with what a list then showed: filesGone only for a list that showed
 // nothing. A call that has ended sends storage nothing: filesNotAttempted
@@ -31,7 +133,8 @@ const (
 // stop is set when the function found that the call must send storage nothing
 // more: storage keeps what was deleted from it, a list or a delete got no
 // answer, or the call had ended when the function was about to send one. The
-// error is what failed behind a filesStorageError.
+// error holds what failed for a snapshot that is not gone: the deletes that
+// storage refused, and what cut the snapshot short.
 func deleteStoredFiles(
 	ctx context.Context,
 	store storage.BuildDeleter,
@@ -70,34 +173,34 @@ func deleteStoredFiles(
 			continue
 		}
 		if err := callEnded(ctx); err != nil {
-			return filesStorageError, true, err
+			return filesStorageError, true, errors.Join(refused, err)
 		}
 		sent = append(sent, object.Name)
 
 		keptIt, err := store.DeleteBuildObject(ctx, buildID, object.Name)
 		switch {
 		case unanswered(err):
-			return filesStorageError, true, err
+			return filesStorageError, true, errors.Join(refused, err)
 		case err != nil:
 			// One name that cannot be deleted must not keep the others.
 			refused = errors.Join(refused, err)
 		case keptIt:
-			return filesKeptCopies, true, nil
+			return filesKeptCopies, true, refused
 		}
 	}
 
 	// The list decides, not what the deletes answered.
 	if err := callEnded(ctx); err != nil {
-		return filesStorageError, true, err
+		return filesStorageError, true, errors.Join(refused, err)
 	}
 	left, err := store.ListBuild(ctx, buildID)
 	switch {
 	case err != nil:
-		return filesStorageError, unanswered(err), err
+		return filesStorageError, unanswered(err), errors.Join(refused, err)
 	case len(left) == 0:
 		return filesGone, false, nil
 	case slices.ContainsFunc(left, isKeptCopy):
-		return filesKeptCopies, true, nil
+		return filesKeptCopies, true, refused
 	case refused != nil:
 		return filesStorageError, false, refused
 	default:
