@@ -119,6 +119,7 @@ const (
 	opWrite       = "write"
 	opWriteZeroes = "write-zeroes"
 	opTrim        = "trim"
+	opFlush       = "flush"
 )
 
 // punchOp names the command a punch came from: a failed WRITE_ZEROES leaves
@@ -181,6 +182,8 @@ type Dispatch struct {
 	asyncWriteZeroes bool
 	// inflight holds this dispatcher's backend calls while they wait.
 	inflight *inflightTracker
+	// lost is shared by every connection of one device.
+	lost *lostWrites
 }
 
 func NewDispatch(fp io.ReadWriter, prov Provider, asyncWriteZeroes bool, lg logger.Logger) *Dispatch {
@@ -192,6 +195,7 @@ func NewDispatch(fp io.ReadWriter, prov Provider, asyncWriteZeroes bool, lg logg
 		fatal:            make(chan error, 1),
 		asyncWriteZeroes: asyncWriteZeroes,
 		inflight:         nbdInflight,
+		lost:             &lostWrites{},
 	}
 
 	binary.BigEndian.PutUint32(d.responseHeader, NBDResponseMagic)
@@ -327,7 +331,11 @@ func (d *Dispatch) Handle(ctx context.Context) error {
 			case NBDCmdDisconnect:
 				return nil // All done
 			case NBDCmdFlush:
-				return errors.New("not supported: Flush")
+				rp += 28
+				err := d.cmdFlush(ctx, cmdOf(opFlush, request))
+				if err != nil {
+					return err
+				}
 			case NBDCmdRead:
 				rp += 28
 				err := d.cmdRead(ctx, cmdOf(opRead, request))
@@ -405,11 +413,14 @@ func (d *Dispatch) cmdRead(ctx context.Context, cmd command) error {
 		d.backendCalls.Go(func() {
 			id := d.inflight.begin(opRead)
 			start := time.Now()
-			err := block.RunFaultSafe(ctx, func() error {
-				_, readErr := d.prov.ReadAt(ctx, data, int64(cmd.offset))
+			err := d.lost.checkRead(cmd)
+			if err == nil {
+				err = block.RunFaultSafe(ctx, func() error {
+					_, readErr := d.prov.ReadAt(ctx, data, int64(cmd.offset))
 
-				return readErr
-			})
+					return readErr
+				})
+			}
 			d.inflight.end(id)
 
 			attrs := nbdReadSuccess
@@ -439,8 +450,12 @@ func (d *Dispatch) cmdRead(ctx context.Context, cmd command) error {
 			// Per-request backend failure: signal it to the NBD client via the
 			// response error byte and keep the dispatch loop alive. Only
 			// writeResponse errors (dead NBD socket) escalate through d.fatal.
-			d.logger.Error(ctx, "nbd backend read failed", append(cmd.fields(), zap.Error(readErr))...)
-			recordLegFault(ctx)
+			// A lost write was reported when the backend refused it, and the
+			// guest can read its range in a loop.
+			if !errors.Is(readErr, ErrLostWrite) {
+				d.logger.Error(ctx, "nbd backend read failed", append(cmd.fields(), zap.Error(readErr))...)
+				recordLegFault(ctx)
+			}
 
 			return d.writeResponse(1, cmd.handle, []byte{})
 		}
@@ -465,12 +480,8 @@ func (d *Dispatch) cmdWrite(ctx context.Context, cmd command, cmdData []byte) er
 		d.backendCalls.Go(func() {
 			// Even a write can fault: a store to a non-resident page pages
 			// it in first.
-			errchan <- d.track(cmd.op, func() error {
-				return block.RunFaultSafe(ctx, func() error {
-					_, writeErr := d.prov.WriteAt(cmdData, int64(cmd.offset))
-
-					return writeErr
-				})
+			errchan <- d.mutate(ctx, cmd, func() (int, error) {
+				return d.prov.WriteAt(cmdData, int64(cmd.offset))
 			})
 		})
 
@@ -499,6 +510,54 @@ func (d *Dispatch) cmdWrite(ctx context.Context, cmd command, cmdData []byte) er
 	return nil
 }
 
+// mutate performs a write, zeroing or trim and records whether the backend
+// took all of it. A refused TRIM loses nothing: the content of a trimmed range
+// is unspecified.
+func (d *Dispatch) mutate(ctx context.Context, cmd command, perform func() (int, error)) error {
+	m := d.lost.begin(cmd)
+	err := d.track(cmd.op, func() error {
+		return block.RunFaultSafe(ctx, func() error {
+			n, err := perform()
+			if err == nil && int64(n) < cmd.length {
+				return fmt.Errorf("%w: %d of %d bytes", io.ErrShortWrite, n, cmd.length)
+			}
+
+			return err
+		})
+	})
+	switch {
+	case err == nil:
+		d.lost.store(m)
+	case cmd.op == opTrim:
+		d.lost.drop(m)
+	default:
+		d.lost.lose(m)
+	}
+
+	return err
+}
+
+// cmdFlush answers whether the backend holds every write it was sent. The
+// kernel sends a flush only after the writes it covers were answered. It makes
+// no fsync of the backend: a writable cache does not outlive its host, so the
+// promise is that a read returns the data, not that it survives a host crash.
+func (d *Dispatch) cmdFlush(ctx context.Context, cmd command) error {
+	if err := d.admit(); err != nil {
+		return err
+	}
+
+	d.completeAsync(ctx, cmd, func() error {
+		var respErr uint32
+		if d.lost.checkFlush() != nil {
+			respErr = 1
+		}
+
+		return d.writeResponse(respErr, cmd.handle, nil)
+	})
+
+	return nil
+}
+
 // cmdWriteZeroes handles NBD WRITE_ZEROES and TRIM. The backend WriteZeroesAt
 // call is cheap (mmap + bitmap), but the following writeResponse takes the
 // shared writeLock and writes to the socket. Running this inline on the read
@@ -520,12 +579,8 @@ func (d *Dispatch) cmdWriteZeroes(ctx context.Context, cmd command) error {
 		d.backendCalls.Go(func() {
 			// The punch-hole fallback clears the mmap in-process, so this
 			// can fault like a write.
-			errchan <- d.track(cmd.op, func() error {
-				return block.RunFaultSafe(ctx, func() error {
-					_, zeroErr := d.prov.WriteZeroesAt(int64(cmd.offset), cmd.length)
-
-					return zeroErr
-				})
+			errchan <- d.mutate(ctx, cmd, func() (int, error) {
+				return d.prov.WriteZeroesAt(int64(cmd.offset), cmd.length)
 			})
 		})
 

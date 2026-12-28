@@ -20,6 +20,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
+	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 // pauseSnapfileAllowance bounds what a pause writes besides the two diffs: the
@@ -321,6 +322,12 @@ func (s *Server) admitPauseDisk(ctx context.Context, sbx *sandbox.Sandbox, files
 	return reservation, nil
 }
 
+// diskShortRefusalError is the answer of refuseDiskShort.
+type diskShortRefusalError struct{ st *status.Status }
+
+func (r *diskShortRefusalError) Error() string              { return r.st.Err().Error() }
+func (r *diskShortRefusalError) GRPCStatus() *status.Status { return r.st }
+
 // refuseDiskShort is the retryable refusal of a snapshot (rpc) the build
 // filesystem cannot hold, counted and logged. It is a bare ResourceExhausted,
 // a busy node to the API, whose own refusal handling decides what follows.
@@ -337,8 +344,45 @@ func (s *Server) refuseDiskShort(ctx context.Context, sbx *sandbox.Sandbox, rpc 
 		zap.Int64("headroom_bytes", short.headroom),
 	)
 
-	return status.Errorf(codes.ResourceExhausted, "node is short of disk for the snapshot of sandbox '%s' (%d MiB needed, %d MiB free), please retry",
-		sbx.Runtime.SandboxID, short.need>>20, (short.available-short.reserved)>>20)
+	return &diskShortRefusalError{status.Newf(codes.ResourceExhausted, "node is short of disk for the snapshot of sandbox '%s' (%d MiB needed, %d MiB free), please retry",
+		sbx.Runtime.SandboxID, short.need>>20, (short.available-short.reserved)>>20)}
+}
+
+// lossBehindDiskShort answers a pause refused for want of disk with the writes
+// the sandbox's own disk lost, if it did. On a node that stays full the API
+// would only ever read that it is busy, and it ends no sandbox for that. Any
+// other refusal is returned as it is, without asking the disk.
+//
+// The check does not end with its context, and the API gives up a sandbox whose
+// pause gets no answer, so the refusal is given in time without it. The check
+// then ends by itself: the disk's Close waits for it, and until it has ended a
+// later refusal waits for the same one instead of starting another. A wait that
+// expired leaves nothing behind, as the check may hang for good.
+func (s *Server) lossBehindDiskShort(ctx context.Context, steps pauseSteps, sbx *sandbox.Sandbox, refusal error) error {
+	if _, short := errors.AsType[*diskShortRefusalError](refusal); !short {
+		return refusal
+	}
+	waitCtx, cancel := s.pauseWaitCtx(ctx)
+	defer cancel()
+	running, joined := s.diskShortChecks.LoadOrStore(sbx.LifecycleID, utils.NewSetOnce[struct{}]())
+	check, _ := running.(*utils.SetOnce[struct{}])
+	if !joined {
+		go func() {
+			err := steps.checkDisk(ctx, sbx)
+			s.diskShortChecks.Delete(sbx.LifecycleID)
+			_ = check.SetResult(struct{}{}, err)
+		}()
+	}
+	select {
+	case <-check.Done:
+		if _, err := check.Result(); errors.Is(err, sandbox.ErrDiskWritesLost) {
+			return refuseLostDiskWrites(ctx, sbx, err, "pause")
+		}
+	case <-waitCtx.Done():
+		sbxlogger.I(sbx).Warn(ctx, "Refusing pause without knowing whether the disk lost writes: its check has not ended")
+	}
+
+	return refusal
 }
 
 // reserveBuildDisk holds need bytes of the build filesystem whatever the

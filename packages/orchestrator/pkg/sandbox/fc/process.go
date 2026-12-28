@@ -1815,6 +1815,13 @@ func (p *Process) Exited() bool {
 	}
 }
 
+// ReopenDisk has Firecracker open the rootfs drive's device again. A descriptor
+// reports a writeback error of its device once, even after the data was
+// written again; one opened later does not.
+func (p *Process) ReopenDisk(ctx context.Context) error {
+	return p.client.reopenDrive(ctx, p.Versions.RootfsDriveIDOrDefault(), p.rootfsPath)
+}
+
 // CreateSnapshot VM needs to be paused before creating a snapshot.
 func (p *Process) CreateSnapshot(ctx context.Context, snapfilePath string) error {
 	ctx, childSpan := tracer.Start(ctx, "create-snapshot-fc")

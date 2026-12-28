@@ -14,11 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -26,8 +29,10 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
+	"github.com/e2b-dev/infra/packages/shared/pkg/events"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -160,12 +165,26 @@ type fakePauseSteps struct {
 	// seal, when set, backs the snapshot's rootfs diff: a harvest then waits on
 	// it instead of resuming, until the test settles it.
 	seal *utils.SetOnce[build.Diff]
+	// diskErr is what the disk could not store.
+	diskErr    error
+	diskChecks atomic.Int32
+	// snapshotErr, when set, is what the snapshot fails with.
+	snapshotErr error
+}
+
+func (f *fakePauseSteps) checkDisk(context.Context, *sandbox.Sandbox) error {
+	f.diskChecks.Add(1)
+
+	return f.diskErr
 }
 
 func (f *fakePauseSteps) snapshot(_ context.Context, _ *sandbox.Sandbox, in *orchestrator.SandboxPauseRequest, filesystemOnly, _, envdUnresponsive bool) (*snapshotResult, error) {
 	f.snapshots.Add(1)
 	f.filesystemOnly.Store(filesystemOnly)
 	f.envdUnresponsive.Store(envdUnresponsive)
+	if f.snapshotErr != nil {
+		return nil, f.snapshotErr
+	}
 
 	var rootfsDiff build.Diff = &build.NoDiff{}
 	if f.seal != nil {
@@ -372,6 +391,129 @@ func TestPause_EnvdHealthyAdmits(t *testing.T) {
 	attrs := attrsAsMap(t, points[0].Attributes)
 	assert.Equal(t, string(sandbox.SnapshotAdmissionEnvdHealthy), attrs["outcome"])
 	assert.NotContains(t, attrs, "cause", "an admitted probe names no cause")
+}
+
+// A sandbox whose disk misses writes is refused before anything destructive,
+// with the code after which the API keeps it running.
+func TestPause_LostDiskWritesAreRefused(t *testing.T) {
+	t.Parallel()
+
+	s, _ := envdProbePauseServer(t, new(envdAnsweringProbeMs))
+	sbx := envdProbeSandbox(t, "sbx-disk-lost", 44)
+	registerEnvd(t, sbx, &envdAnswer{status: http.StatusNoContent})
+	s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx)
+
+	steps := &fakePauseSteps{diskErr: sandbox.ErrDiskWritesLost}
+	_, err := s.pauseWith(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: "sbx-disk-lost"}, steps)
+	requireLostWritesRefusal(t, err)
+	assert.EqualValues(t, 1, steps.diskChecks.Load(), "each check writes the disk back")
+	assert.Zero(t, steps.snapshots.Load())
+	assert.Zero(t, steps.stops.Load())
+	_, live := s.sandboxFactory.Sandboxes.Get("sbx-disk-lost")
+	assert.True(t, live, "the sandbox goes on running")
+}
+
+// Once the guest powered off nothing can write the lost data again. A refusal
+// would be repeated for ever, so the pause ends the sandbox and names the cause.
+func TestPause_LostDiskWritesOfAPoweredOffGuestEndTheSandbox(t *testing.T) {
+	t.Parallel()
+
+	s, _ := envdProbePauseServer(t, new(envdAnsweringProbeMs))
+	kills := &killRecorder{}
+	s.sbxEventsService = internalevents.NewEventsService([]events.Delivery[events.SandboxEvent]{sandboxEventDeliveryFunc(kills.deliver)})
+	s.sandboxKilledCounter = noop.Int64Counter{}
+	sbx := envdProbeSandbox(t, "sbx-disk-lost-poweroff", 97)
+	sbx.Runtime.TeamID = uuid.NewString()
+	sbx.Runtime.ExecutionID = "execution-1"
+	exit := sbx.ExitSignalForTest()
+	require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+	require.NoError(t, exit.SetSuccess())
+	sbx.HoldPoweredOff()
+	sbx.MarkStoppedForTest()
+
+	steps := &fakePauseSteps{diskErr: sandbox.ErrDiskWritesLost}
+	_, err := s.pauseWith(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: "sbx-disk-lost-poweroff"}, steps)
+	require.Equal(t, codes.Internal, status.Code(err), "%v", err)
+	assert.Empty(t, status.Convert(err).Details(), "no detail the API would keep the sandbox on")
+	assert.Zero(t, steps.snapshots.Load(), "the incomplete disk is not captured")
+	assert.Equal(t, sandbox.StopReasonKilled, sbx.GetStopReason())
+	require.Eventually(t, func() bool { return s.info.OutstandingWork() == 0 }, 2*time.Second, time.Millisecond)
+	assert.Equal(t, []string{killReasonDiskWritesLost}, kills.killed())
+}
+
+// requireLostWritesRefusal checks for the detail the API keeps the sandbox on.
+func requireLostWritesRefusal(t *testing.T, err error) {
+	t.Helper()
+	st := status.Convert(err)
+	require.Equal(t, codes.ResourceExhausted, st.Code(), "%v", err)
+	require.Len(t, st.Details(), 1)
+	info, ok := st.Details()[0].(*errdetails.ErrorInfo)
+	require.True(t, ok)
+	assert.Equal(t, sandboxtypes.PauseRefusalDomain, info.GetDomain())
+	assert.Equal(t, sandboxtypes.PauseRefusedDiskWritesLostReason, info.GetReason())
+}
+
+// A check that ended before it could tell is no verdict on the disk.
+func TestPause_UnfinishedDiskCheckIsNotALoss(t *testing.T) {
+	t.Parallel()
+
+	s, _ := envdProbePauseServer(t, new(envdAnsweringProbeMs))
+	sbx := envdProbeSandbox(t, "sbx-disk-unread", 45)
+	registerEnvd(t, sbx, &envdAnswer{status: http.StatusNoContent})
+	s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx)
+
+	steps := &fakePauseSteps{diskErr: context.DeadlineExceeded}
+	_, err := s.pauseWith(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: "sbx-disk-unread"}, steps)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err), "%v", err)
+	assert.Empty(t, status.Convert(err).Details())
+	assert.Zero(t, steps.stops.Load())
+}
+
+// Writes the disk refuses after the check, while the pause is under way, give
+// the sandbox back to the live map. Only a guest the capture could not resume
+// is stopped.
+func TestPause_LateLostDiskWritesGiveTheSandboxBack(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		slot int
+		err  error
+		lost bool
+	}{
+		"guest runs on": {slot: 46, err: sandbox.ErrDiskWritesLost},
+		"guest is lost": {slot: 47, err: errors.Join(sandbox.ErrDiskWritesLost, sandbox.ErrSandboxLost), lost: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			s, _ := envdProbePauseServer(t, new(envdAnsweringProbeMs))
+			s.sandboxKilledCounter = noop.Int64Counter{}
+			sbx := envdProbeSandbox(t, "sbx-disk-late", c.slot)
+			registerEnvd(t, sbx, &envdAnswer{status: http.StatusNoContent})
+			s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx)
+
+			steps := &fakePauseSteps{snapshotErr: c.err}
+			_, err := s.pauseWith(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: "sbx-disk-late"}, steps)
+			assert.EqualValues(t, 1, steps.snapshots.Load())
+			_, live := s.sandboxFactory.Sandboxes.Get("sbx-disk-late")
+			if c.lost {
+				require.Equal(t, codes.Internal, status.Code(err), "%v", err)
+				assert.EqualValues(t, 1, steps.stops.Load())
+				assert.False(t, live)
+
+				return
+			}
+			requireLostWritesRefusal(t, err)
+			assert.Zero(t, steps.stops.Load(), "the sandbox is not stopped")
+			assert.True(t, live, "the sandbox is live again")
+			assert.Equal(t, sandbox.StopReasonCrashed, sbx.GetStopReason(), "no stop reason is left behind")
+
+			steps.snapshotErr = nil
+			_, err = s.pauseWith(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: "sbx-disk-late"}, steps)
+			require.NoError(t, err, "a later pause goes through")
+			assert.Equal(t, sandbox.StopReasonPaused, sbx.GetStopReason())
+		})
+	}
 }
 
 // A filesystem-only pause is always strict, whatever the request says: its

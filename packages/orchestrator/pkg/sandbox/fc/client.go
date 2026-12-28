@@ -385,6 +385,20 @@ func (c *apiClient) setTxRateLimit(ctx context.Context, ifaceID string, config R
 	})
 }
 
+func (c *apiClient) reopenDrive(ctx context.Context, driveID, path string) error {
+	return telemetry.Observe0(ctx, tracer, "reopen-drive-fc", func(ctx context.Context) error {
+		_, err := c.client.Operations.PatchGuestDriveByIDContext(ctx, &operations.PatchGuestDriveByIDParams{
+			DriveID: driveID,
+			Body:    &models.PartialDrive{DriveID: &driveID, PathOnHost: path},
+		})
+		if err != nil {
+			return fmt.Errorf("error reopening the drive: %w", err)
+		}
+
+		return nil
+	})
+}
+
 // setDriveRateLimit applies or clears a Firecracker VMM-level block device rate limit.
 // Both buckets are disabled when their BucketSize < 0; if all are disabled an empty
 // RateLimiter is sent to reset any limit persisted in a snapshot.

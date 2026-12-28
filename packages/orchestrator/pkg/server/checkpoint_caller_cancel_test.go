@@ -2052,6 +2052,27 @@ func TestCheckpointResumeFresh_PowerOffAfterTheReservationRestoresTheSandbox(t *
 	assert.Zero(t, s.info.OutstandingWork())
 }
 
+// Writes the disk refused after the reservation leave the guest running: the
+// original goes back to the live map and nothing is torn down.
+func TestCheckpointResumeFresh_LateLostDiskWritesRestoreTheSandbox(t *testing.T) {
+	t.Parallel()
+
+	s, sbx, steps, _ := slowResumeServer(t)
+	defer steps.releaseAll()
+	steps.snapshotErr = sandbox.ErrDiskWritesLost
+
+	err := awaitCheckpoint(t, startSlowCheckpoint(t.Context(), s, steps, sbx))
+
+	requireLostWritesRefusal(t, err)
+	assert.Zero(t, steps.stopAndCloses.Load(), "the original is not closed")
+	assert.Zero(t, steps.asyncStops.Load(), "the original is not stopped")
+	assert.Equal(t, sandbox.StopReasonCrashed, sbx.GetStopReason(), "no stop reason is left behind")
+	live, ok := s.sandboxFactory.Sandboxes.Get(sbx.Runtime.SandboxID)
+	require.True(t, ok, "the original is live again")
+	assert.Same(t, sbx, live)
+	assert.Nil(t, s.detachedCheckpointFor(sbx.Runtime.SandboxID), "the claim is released")
+}
+
 // A Delete that ends the checkpoint while a late power-off gives the original
 // back owns the one terminal event, whether it waits for the checkpoint or
 // answers at its deadline first: the restored original counts as live, so

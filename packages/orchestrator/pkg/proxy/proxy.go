@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -49,6 +50,9 @@ type SandboxProxy struct {
 	ownersMu    sync.Mutex
 	owners      map[string]*pool.Owner
 	portRefused metric.Int64Counter
+	// replaced holds, by lifecycle, the stopped owners that a fresh one took
+	// over from before their work settled. The network release waits for them.
+	replaced map[string][]*pool.Owner
 	// retirement is the budget of one release's wait, retirementTimeout.
 	retirement time.Duration
 }
@@ -70,6 +74,13 @@ func (p *SandboxProxy) resolveDestination(r *http.Request) (*pool.Destination, e
 			return reverseproxy.IngressTarget{}, reverseproxy.NewErrSandboxPlacementRefused(id, "full-router ingress is not served by the orchestrator proxy", proxygrpc.PlacementFeatureUnsupported, http.StatusServiceUnavailable)
 		}
 		owner := p.owners[sbx.LifecycleID]
+		if owner != nil && owner.Stopped() {
+			// Its stop follows the sandbox's removal from the live registry,
+			// so the sandbox was put back since, as after a refused pause.
+			unsettled := slices.DeleteFunc(append(p.replaced[sbx.LifecycleID], owner), (*pool.Owner).Settled)
+			p.replaced[sbx.LifecycleID] = unsettled
+			owner = nil
+		}
 		if owner == nil {
 			owner = p.proxy.NewOwner()
 			p.owners[sbx.LifecycleID] = owner
@@ -124,7 +135,7 @@ func NewSandboxProxy(meterProvider metric.MeterProvider, port uint16, sandboxes 
 	}
 
 	sandboxProxy := &SandboxProxy{
-		limiter: limiter, sandboxes: sandboxes, owners: make(map[string]*pool.Owner), retirement: retirementTimeout,
+		limiter: limiter, sandboxes: sandboxes, owners: make(map[string]*pool.Owner), replaced: make(map[string][]*pool.Owner), retirement: retirementTimeout,
 		portRefused: refused,
 	}
 	proxy := reverseproxy.New(
@@ -264,33 +275,41 @@ func (p *SandboxProxy) OnNetworkRelease(ctx context.Context, sbx *sandbox.Sandbo
 	return nil
 }
 
-// closeOwner retires the lifecycle's owner for its network release. The
-// sealed owner stays discoverable until its work has settled, so a request
-// for the ending lifecycle is refused meanwhile and a failed release can be
-// retried against the same work.
+// closeOwner retires the lifecycle's owner for its network release, with those
+// it took over from. The sealed owner stays discoverable until its work has
+// settled, so a request for the ending lifecycle is refused meanwhile and a
+// failed release can be retried against the same work.
 func (p *SandboxProxy) closeOwner(ctx context.Context, lifecycleID string) error {
 	p.ownersMu.Lock()
 	owner := p.owners[lifecycleID]
+	owners := slices.Clone(p.replaced[lifecycleID])
 	p.ownersMu.Unlock()
-	if owner == nil {
-		return nil
+	if owner != nil {
+		owners = append(owners, owner)
 	}
-	if err := p.retire(ctx, owner); err != nil {
+	if err := p.retire(ctx, owners...); err != nil {
 		return err
 	}
 	p.ownersMu.Lock()
 	defer p.ownersMu.Unlock()
-	if p.owners[lifecycleID] == owner {
+	delete(p.replaced, lifecycleID)
+	if owner != nil && p.owners[lifecycleID] == owner {
 		delete(p.owners, lifecycleID)
 	}
 
 	return nil
 }
 
-// retire stops the owner and waits for its work on the proxy's own budget.
-func (p *SandboxProxy) retire(ctx context.Context, owner *pool.Owner) error {
+// retire stops the owners and waits for their work on the proxy's own budget.
+func (p *SandboxProxy) retire(ctx context.Context, owners ...*pool.Owner) error {
 	retireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.retirement)
 	defer cancel()
 
-	return owner.Close(retireCtx)
+	for _, owner := range owners {
+		if err := owner.Close(retireCtx); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

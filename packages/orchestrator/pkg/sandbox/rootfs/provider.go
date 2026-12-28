@@ -91,6 +91,24 @@ func NewProvider(disk Disk, attachment Attachment, lg logger.Logger) *AttachedDi
 func (p *AttachedDisk) Start(ctx context.Context) error { return p.attachment.Start(ctx) }
 func (p *AttachedDisk) Path() (string, error)           { return p.attachment.Path() }
 
+func (p *AttachedDisk) Writeback(ctx context.Context) error {
+	if a, ok := p.attachment.(interface {
+		Writeback(ctx context.Context) error
+	}); ok {
+		return a.Writeback(ctx)
+	}
+
+	return p.attachment.Sync(ctx)
+}
+
+func (p *AttachedDisk) WriteRefusals() uint64 {
+	if a, ok := p.attachment.(interface{ WriteRefusals() uint64 }); ok {
+		return a.WriteRefusals()
+	}
+
+	return 0
+}
+
 func (p *AttachedDisk) Close(ctx context.Context) error {
 	return telemetry.Observe0(ctx, tracer, "cow-close", func(ctx context.Context) error {
 		a, nbd := p.attachment.(*NBDAttachment)

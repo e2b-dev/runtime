@@ -1476,9 +1476,23 @@ sequenceDiagram
     copy of its disk. Once it has run past its end time for
     `auto-pause-disk-writes-lost-kill-milliseconds`, a refused sweep kills it, unless the
     node was only busy or checkpointing it, the guest had just powered off, or its agent
-    missed a first check. A requested pause never does, and does not put off the sweep. On
-    the wire the node is strict unless the API says it can persist the mark, so an API from
-    before the mark keeps today's refusal against a newer node.
+    missed a first check. That limit is the sweep's: a requested pause never applies it, and
+    does not put off the sweep. On the wire the node is strict unless the API says it can
+    persist the mark, so an API from before the mark keeps today's refusal against a newer node.
+  - **Lost disk writes**: the node refuses a pause or a checkpoint while the sandbox's disk misses
+    a write its guest was told had landed, as after its cache volume filled up. The refusal
+    (`ResourceExhausted` with the reason `DISK_WRITES_LOST`; the API answers 503) leaves the
+    sandbox running, also when the disk refuses the write only during the capture: the node then
+    resumes the guest and puts the sandbox back. The guest can repair the disk by writing the data
+    again. In three cases the sandbox and its disk end instead, whether a request or the sweep
+    asked. Once the guest has powered off nothing can write the data again, so the next pause ends
+    the sandbox, with the kill reason `disk_writes_lost` unless an earlier permanent fold or seal
+    failure decides the reason. When the disk refuses a write during the capture, a guest that then
+    does not resume is lost with `resume_failed`, and one whose root filesystem cannot be thawed
+    with `thaw_failed`. In all three the node answers `Internal`, the API answers 500 and drops the
+    sandbox, and one killed event carries the reason. When a Delete ends a pause or a resume-fresh
+    checkpoint that then loses its sandbox to a failed resume or thaw, that one event carries the
+    Delete's reason instead.
 - **Saves into a deleted record or project**: `SANDBOX_DATA_DELETION_CLUSTERS` lists cluster IDs,
   separated by commas with no spaces; the all-zero ID is the API's own cluster, and the list is
   empty by default. For a sandbox that runs on a listed cluster, the statement that records a
@@ -1528,7 +1542,9 @@ sequenceDiagram
 - **Resume-fresh checkpoint ownership**: when the in-place route is not available, a checkpoint
   snapshots the sandbox and resumes a fresh VM from the new build under the same execution. From
   the reservation on, the old VM is lost on any failure and the resume is the only way the sandbox
-  survives, so that work belongs to the node, not to the caller. The node claims the sandbox for
+  survives, so that work belongs to the node, not to the caller. Two failures of the snapshot give
+  the old VM back instead: a guest that powered off, and a disk that lost writes while its guest
+  can run on. The node claims the sandbox for
   the checkpoint at the reservation, while its live entry still exists, and holds the claim until
   the resumed sandbox is live or, on failure, until the rollback has run and the reservation is
   released, so no interleaving finds the sandbox neither live nor in flight. Everything past the
@@ -1552,7 +1568,9 @@ sequenceDiagram
   While a checkpoint is in flight, Pause answers the same retryable refusal a busy node gives,
   and a second Checkpoint answers operation-in-progress. The checkpoint marker is the sandbox's
   own and is shared by both routes, so an in-place checkpoint and a resume-fresh one on the same
-  sandbox refuse each other. Shutdown cancels a detached checkpoint after the sandbox drain, as
+  sandbox refuse each other. An in-place checkpoint holds the marker until its guest runs again,
+  not while it uploads. A pause takes the same claim, and holds it until the sandbox is live again
+  or being stopped. Shutdown cancels a detached checkpoint after the sandbox drain, as
   the gRPC server closes, so it cannot hold a handler open for minutes. The kill accounting
   follows the cause: a checkpoint a Delete ended records the kill and publishes the killed event
   and counter with the Delete's reason, as the in-place path does for its own teardown, whereas
@@ -1672,8 +1690,9 @@ sequenceDiagram
   refuses it boots without; a restore declares it only when its profile asks, which the default
   guest does not), and a powered-off guest is held, disk included: the node lists it as ended with its disk kept, and
   the API runs its timeout action early, a kill with reason `guest_poweroff` or a pause the node
-  captures disk-only (every pause of a held guest is that capture, one that requires a healthy
-  guest included: there is no agent to probe and no memory for the unresponsive mark), recording
+  captures disk-only (every pause of a held guest whose disk lost no writes is that capture, one
+  that requires a healthy guest included: there is no agent to probe and no memory for the
+  unresponsive mark), recording
   the captured kind on the build. A pause whose envd probe finds the guest powered off is
   refused like an unresponsive agent, with an extra `GUEST_POWERED_OFF` detail, so the eviction
   sweep pauses again at once, which the node takes as the disk-only capture. A process that took the device

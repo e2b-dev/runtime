@@ -132,3 +132,25 @@ func TestSandboxConcurrentCloseIsIdempotentAndPreservesCleanupError(t *testing.T
 	require.ErrorIs(t, err, ErrSandboxUpdateClosed)
 	assert.Zero(t, updateCalls.Load())
 }
+
+// Only an operation that leaves the sandbox running reopens its updates; a
+// teardown that has begun keeps them closed.
+func TestSandboxUpdateAdmissionReopens(t *testing.T) {
+	t.Parallel()
+
+	sbx := testMapSandbox(t, "lifecycle-1")
+	sbx.cleanup = NewCleanup()
+	sbx.updateAdmission.initialize()
+	sandboxes := NewSandboxesMap()
+	require.NoError(t, sandboxes.MarkRunning(t.Context(), sbx))
+	reservation, err := sandboxes.MarkStoppingReserved(t.Context(), sbx.Runtime.SandboxID, sbx.LifecycleID)
+	require.NoError(t, err)
+	defer reservation.Release()
+	require.ErrorIs(t, sbx.RunUpdate(func() error { return nil }), ErrSandboxUpdateClosed)
+	require.NoError(t, reservation.MarkRunning(t.Context(), sbx))
+	require.NoError(t, sbx.RunUpdate(func() error { return nil }), "a sandbox put back takes updates")
+
+	require.NoError(t, sbx.Close(t.Context()))
+	sbx.updateAdmission.reopen()
+	require.ErrorIs(t, sbx.RunUpdate(func() error { return nil }), ErrSandboxUpdateClosed)
+}

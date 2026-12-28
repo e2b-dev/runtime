@@ -3,8 +3,11 @@ package server
 import (
 	"context"
 
+	"google.golang.org/grpc/codes"
+
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
 	sbxtemplate "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
@@ -79,4 +82,29 @@ func (r serverResumeFreshSteps) stopAndClose(ctx context.Context, sbx *sandbox.S
 
 func (r serverResumeFreshSteps) stopAsync(ctx context.Context, sbx *sandbox.Sandbox) {
 	r.s.stopSandboxAsync(ctx, sbx)
+}
+
+// inPlaceSteps are the steps of an in-place checkpoint that act on a real
+// Firecracker VM or on the storage behind it.
+type inPlaceSteps interface {
+	snapshot(ctx context.Context, sbx *sandbox.Sandbox, in *orchestrator.SandboxCheckpointRequest) (*snapshotResult, error)
+	upload(ctx context.Context, sbx *sandbox.Sandbox, res *snapshotResult, in *orchestrator.SandboxCheckpointRequest) error
+}
+
+type serverInPlaceSteps struct {
+	s *Server
+}
+
+func (p serverInPlaceSteps) snapshot(ctx context.Context, sbx *sandbox.Sandbox, in *orchestrator.SandboxCheckpointRequest) (*snapshotResult, error) {
+	// Gate the rootfs seal deferral on the existing defer-rootfs-export flag: when
+	// on, the rootfs is swapped to a fresh COW cache and sealed (reflinked) in the
+	// background after the guest resumes; when off, the in-place export is
+	// synchronous.
+	deferRootfsExport := p.s.featureFlags.BoolFlag(ctx, featureflags.DeferRootfsExportFlag)
+
+	return p.s.snapshotAndCacheSandbox(ctx, sbx, in.GetBuildId(), in.GetMetadata(), storage.ObjectOriginSnapshotTemplate, in.GetFilesystemOnly(), deferRootfsExport, false, sandboxKeepsRunning)
+}
+
+func (p serverInPlaceSteps) upload(ctx context.Context, sbx *sandbox.Sandbox, res *snapshotResult, in *orchestrator.SandboxCheckpointRequest) error {
+	return p.s.runCheckpointUpload(ctx, sbx, res, in, codes.FailedPrecondition, nil)
 }

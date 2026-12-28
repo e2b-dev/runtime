@@ -376,6 +376,8 @@ type updateAdmission struct {
 
 	updatesClosed chan struct{}
 	activeDone    chan struct{}
+	// ended keeps the admission of a sandbox being torn down closed.
+	ended bool
 }
 
 func (a *updateAdmission) initialize() {
@@ -443,6 +445,31 @@ func (a *updateAdmission) closeAndSnapshotActive() <-chan struct{} {
 	a.stateMu.Unlock()
 
 	return activeDone
+}
+
+// end is closeAndSnapshotActive for a teardown, which nothing reopens.
+func (a *updateAdmission) end() <-chan struct{} {
+	a.stateMu.Lock()
+	a.ended = true
+	a.stateMu.Unlock()
+
+	return a.closeAndSnapshotActive()
+}
+
+// reopen admits callbacks again on a sandbox that goes back to the live map
+// after an operation that had taken it out left it running.
+func (a *updateAdmission) reopen() {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+
+	if a.ended {
+		return
+	}
+	select {
+	case <-a.closedSignalLocked():
+		a.updatesClosed = make(chan struct{})
+	default:
+	}
 }
 
 // active returns the callback running now, nil for none.
@@ -558,6 +585,11 @@ type Sandbox struct {
 	// resume's target or what its snapshot had asked for, or a cold boot's request. Pause
 	// records it.
 	memoryHotplugRequestedMB atomic.Int64
+	// diskErrorPending is set once the disk refused a write, until Firecracker's
+	// descriptor of it is replaced.
+	diskErrorPending atomic.Bool
+	// diskRefusalsReopened is the disk's WriteRefusals when Firecracker opened it.
+	diskRefusalsReopened atomic.Uint64
 	// memoryShrink is this start's shrink towards a smaller memory size than its snapshot had,
 	// which the start runs once envd answered; nil when the start keeps or grows its size.
 	memoryShrink atomic.Pointer[memoryShrink]
@@ -985,13 +1017,30 @@ func (m *Metadata) MarkKilledDuringCheckpoint() {
 	}
 }
 
-// ClearCheckpointingStopReason drops a checkpointing stop reason whose
-// checkpoint gave the sandbox back untouched; any other reason stays.
-func (m *Metadata) ClearCheckpointingStopReason() {
+// MarkLostDuringCapture replaces the stop reason a pause or a checkpoint sets
+// before its capture with killed: the capture lost the sandbox. Any other
+// recorded reason stays.
+func (m *Metadata) MarkLostDuringCapture() {
 	m.rwmu.Lock()
 	defer m.rwmu.Unlock()
 
-	if m.stopReason == StopReasonCheckpointing {
+	if m.stopReason == "" || m.stopReason == StopReasonPaused || m.stopReason == StopReasonCheckpointing {
+		m.stopReason = StopReasonKilled
+	}
+}
+
+// ClearCheckpointingStopReason drops a checkpointing stop reason whose
+// checkpoint gave the sandbox back untouched; any other reason stays.
+func (m *Metadata) ClearCheckpointingStopReason() { m.clearStopReason(StopReasonCheckpointing) }
+
+// ClearPausedStopReason is ClearCheckpointingStopReason for a pause.
+func (m *Metadata) ClearPausedStopReason() { m.clearStopReason(StopReasonPaused) }
+
+func (m *Metadata) clearStopReason(reason StopReason) {
+	m.rwmu.Lock()
+	defer m.rwmu.Unlock()
+
+	if m.stopReason == reason {
 		m.stopReason = ""
 	}
 }
@@ -3088,7 +3137,7 @@ func (s *Sandbox) Close(ctx context.Context) error {
 	s.stopMemoryRelease()
 	// Stop admission, then join the exact live callback before any teardown.
 	// No admission or update lock is held across resource cleanup.
-	if activeDone := s.updateAdmission.closeAndSnapshotActive(); activeDone != nil {
+	if activeDone := s.updateAdmission.end(); activeDone != nil {
 		<-activeDone
 	}
 
@@ -3317,6 +3366,98 @@ func WithDeferredRootfsExport() PauseOption {
 	return func(o *pauseOptions) { o.deferRootfsExport = true }
 }
 
+// ErrDiskWritesLost refuses a capture of a disk that misses writes its guest
+// was told had landed, as when the node's cache volume is full.
+var ErrDiskWritesLost = errors.New("the sandbox's disk could not store every write")
+
+// CheckDiskStored writes the disk's buffered writes back and reports
+// ErrDiskWritesLost when the disk could not store all of them. A check that
+// ended before it could tell is another error. A sandbox without a disk has
+// nothing to store.
+func (s *Sandbox) CheckDiskStored(ctx context.Context) error {
+	if s.rootfs == nil {
+		return nil
+	}
+
+	err := diskStoredError(s.rootfs.Writeback(ctx))
+	if errors.Is(err, ErrDiskWritesLost) {
+		s.diskErrorPending.Store(true)
+	}
+
+	return err
+}
+
+// diskReadyForSnapshot checks the disk of a paused guest. A disk that is whole
+// again after it refused writes is reopened, whether or not a check saw the
+// refusal: Firecracker's descriptor may still hold the error of a write that
+// has been replaced since, and the flush of the snapshot would get it and end
+// Firecracker.
+func (s *Sandbox) diskReadyForSnapshot(ctx context.Context) error {
+	if err := s.CheckDiskStored(ctx); err != nil {
+		return err
+	}
+	refusals, stale := s.diskDescriptorStale()
+	if !stale {
+		return nil
+	}
+	if err := s.process.ReopenDisk(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrDiskWritesLost, err)
+	}
+	s.diskErrorPending.Store(false)
+	s.diskRefusalsReopened.Store(refusals)
+
+	return nil
+}
+
+// diskDescriptorStale reports whether the disk refused a write since
+// Firecracker opened it, and how many it has refused.
+func (s *Sandbox) diskDescriptorStale() (refusals uint64, stale bool) {
+	refusals = s.diskWriteRefusals()
+
+	return refusals, s.diskErrorPending.Load() || refusals != s.diskRefusalsReopened.Load()
+}
+
+func (s *Sandbox) diskWriteRefusals() uint64 {
+	if s.rootfs == nil {
+		return 0
+	}
+
+	return s.rootfs.WriteRefusals()
+}
+
+// recoverFailedQuiesce tells a quiesce that failed because the disk refused a
+// write from any other failure, which it returns as it is. The guest of the
+// first runs on: whatever the freeze left is thawed, and a guest that cannot be
+// is lost. refusals is the disk's count from before the quiesce.
+func (s *Sandbox) recoverFailedQuiesce(ctx context.Context, quiesceErr error, refusals uint64) error {
+	diskErr := s.CheckDiskStored(ctx)
+	if !errors.Is(diskErr, ErrDiskWritesLost) {
+		if s.diskWriteRefusals() == refusals {
+			return quiesceErr
+		}
+		// Refused during the quiesce and stored since.
+		diskErr = ErrDiskWritesLost
+	}
+
+	err := errors.Join(diskErr, quiesceErr)
+	if errors.Is(quiesceErr, errFsfreeze) {
+		err = errors.Join(err, s.thawAfterFailedFreeze(ctx))
+	}
+
+	return err
+}
+
+func diskStoredError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, nbd.ErrDeviceNotOpen), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("checking that the disk stored every write: %w", err)
+	default:
+		return fmt.Errorf("%w: %w", ErrDiskWritesLost, err)
+	}
+}
+
 // ErrSandboxLost reports that an operation destroyed the sandbox in the
 // process of failing (e.g. the final in-place resume failed and the frozen VM
 // was torn down). Callers translating errors into API status codes must map
@@ -3374,7 +3515,7 @@ func (s *Sandbox) Pause(
 	defer func() {
 		runsOn := pauseOpts.maintainSandbox && !pauseOpts.retainPaused
 		if e != nil {
-			runsOn = pauseOpts.maintainSandbox || !pauseLanded
+			runsOn = pauseOpts.maintainSandbox || !pauseLanded || errors.Is(e, ErrDiskWritesLost)
 		}
 		if runsOn {
 			s.restartMemoryRelease(ctx)
@@ -3436,6 +3577,12 @@ func (s *Sandbox) Pause(
 	// are only installed further down this same function).
 	if err := s.waitForMemorySeal(ctx); err != nil {
 		return nil, fmt.Errorf("previous memory capture did not complete: %w", err)
+	}
+
+	// Before anything freezes, for the same reason: the guest keeps running on
+	// what its disk does hold.
+	if err := s.CheckDiskStored(ctx); err != nil {
+		return nil, err
 	}
 
 	// Wait out the host's half of a grow, which is bounded, and let none start
@@ -3532,8 +3679,14 @@ func (s *Sandbox) Pause(
 		// preserve it, so the rootfs must be quiesced before pause or it would
 		// persist missing acknowledged writes. This is mandatory, unlike the
 		// best-effort reclaim above.
+		refusals := s.diskWriteRefusals()
 		frozen, err = s.guestPrepareFsForPause(ctx, cleanup, &thawOrLose)
 		if err != nil {
+			err = s.recoverFailedQuiesce(ctx, err, refusals)
+			if errors.Is(err, ErrDiskWritesLost) {
+				restartChecksOnError = true
+			}
+
 			return nil, err
 		}
 
@@ -3608,60 +3761,58 @@ func (s *Sandbox) Pause(
 	memExportDeferred := false
 	var freezeStart time.Time
 	resumeOnError := pauseOpts.maintainSandbox
-	if pauseOpts.maintainSandbox {
-		cleanup.Add(ctx, func(ctx context.Context) error {
-			if !resumeOnError {
-				return nil
-			}
-
-			// WithoutCancel: this runs when the pause is already failing —
-			// often BECAUSE the request context died (client disconnect).
-			// The resume must not inherit that cancellation or the VM is
-			// left frozen forever. The fresh timeout is the call's ONLY
-			// bound (nothing in the FC client stack sets one): without it
-			// a wedged FC API socket would hang this cleanup forever.
-			resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inPlaceStateFlipTimeout)
-			err := s.resumeInPlace(resumeCtx)
-			cancel()
-			if err != nil {
-				restartChecksOnError = false
-				// Same failure mode and same handling as the success-path
-				// resume below: the VM is stuck paused and unrecoverable,
-				// so tear it down and tag ErrSandboxLost. Returning a
-				// plain error instead would surface as FailedPrecondition,
-				// which the API answers by restoring a permanently frozen
-				// VM to Running — routed, billed, checks off, unreapable.
-				// The stop reason must land BEFORE the Close or the
-				// lifecycle goroutine reads this orchestrator-chosen
-				// teardown as a guest crash.
-				s.SetStopReason(StopReasonKilled)
-
-				return fmt.Errorf(
-					"resume in place failed during pause cleanup, sandbox torn down: %w",
-					errors.Join(ErrSandboxLost, err, s.Close(context.WithoutCancel(ctx))))
-			}
-
-			if pauseLanded {
-				// The freeze window ended on the failure path; success=false
-				// keeps these samples separable from clean checkpoints.
-				guestFreezeDurationHistogram.Record(ctx, time.Since(freezeStart).Milliseconds(),
-					metric.WithAttributes(
-						attribute.Bool("deferred", memExportDeferred),
-						attribute.Bool("fs_only", pauseOpts.filesystemSnapshot),
-						attribute.String("balloon_mode", s.BalloonMode()),
-						attribute.Bool("success", false),
-						s.teamAttr(),
-					))
-
-				// The failed checkpoint restores a live sandbox, so it needs
-				// the same clock re-sync as the success path — the guest was
-				// paused just as long.
-				s.startEnvdReinit(ctx)
-			}
-
+	cleanup.Add(ctx, func(ctx context.Context) error {
+		if !resumeOnError {
 			return nil
-		})
-	}
+		}
+
+		// WithoutCancel: this runs when the pause is already failing —
+		// often BECAUSE the request context died (client disconnect).
+		// The resume must not inherit that cancellation or the VM is
+		// left frozen forever. The fresh timeout is the call's ONLY
+		// bound (nothing in the FC client stack sets one): without it
+		// a wedged FC API socket would hang this cleanup forever.
+		resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inPlaceStateFlipTimeout)
+		err := s.resumeInPlace(resumeCtx)
+		cancel()
+		if err != nil {
+			restartChecksOnError = false
+			// Same failure mode and same handling as the success-path
+			// resume below: the VM is stuck paused and unrecoverable,
+			// so tear it down and tag ErrSandboxLost. Returning a
+			// plain error instead would surface as FailedPrecondition,
+			// which the API answers by restoring a permanently frozen
+			// VM to Running — routed, billed, checks off, unreapable.
+			// The stop reason must land BEFORE the Close or the
+			// lifecycle goroutine reads this orchestrator-chosen
+			// teardown as a guest crash.
+			s.MarkLostDuringCapture()
+
+			return fmt.Errorf(
+				"resume in place failed during pause cleanup, sandbox torn down: %w",
+				errors.Join(ErrSandboxLost, err, s.Close(context.WithoutCancel(ctx))))
+		}
+
+		if pauseLanded {
+			// The freeze window ended on the failure path; success=false
+			// keeps these samples separable from clean checkpoints.
+			guestFreezeDurationHistogram.Record(ctx, time.Since(freezeStart).Milliseconds(),
+				metric.WithAttributes(
+					attribute.Bool("deferred", memExportDeferred),
+					attribute.Bool("fs_only", pauseOpts.filesystemSnapshot),
+					attribute.String("balloon_mode", s.BalloonMode()),
+					attribute.Bool("success", false),
+					s.teamAttr(),
+				))
+
+			// The failed checkpoint restores a live sandbox, so it needs
+			// the same clock re-sync as the success path — the guest was
+			// paused just as long.
+			s.startEnvdReinit(ctx)
+		}
+
+		return nil
+	})
 
 	freezeStart = time.Now()
 	if pauseOpts.maintainSandbox {
@@ -3680,8 +3831,8 @@ func (s *Sandbox) Pause(
 		}
 		landed()
 	} else {
-		// Destroy path: no resume cleanup exists (resumeOnError is false), so
-		// the ambiguity above has no resume to drive; keep the plain
+		// Destroy path: a failure here resumes nothing (resumeOnError is
+		// false), so the ambiguity above has no resume to drive; keep the plain
 		// request-scoped call. pauseLanded still tells the re-init restart that
 		// the guest stopped.
 		if err := s.process.Pause(ctx); err != nil {
@@ -3690,18 +3841,35 @@ func (s *Sandbox) Pause(
 		landed()
 	}
 
+	stoppedAt := time.Now()
+
+	// Best-effort flush before the rootfs export goroutine closes the FC API
+	// socket. Non-blocking on the reader; trades precision for pause latency.
+	_ = s.process.FlushMetrics(ctx)
+
+	// The guest wrote on until the pause above. Firecracker exits when its own
+	// flush of the disk fails, so a write the disk refused has to be found
+	// before it is asked for a snapshot. Nothing is torn down yet: the only copy
+	// of what the disk did store is this sandbox, so it runs on whatever the
+	// pause was for. After a call to Firecracker, whose one event loop has by
+	// then taken up the disk requests the guest queued before it was paused.
+	// Those a rate limit holds back it leaves to the resumed guest.
+	if err := s.diskReadyForSnapshot(ctx); err != nil {
+		if errors.Is(err, ErrDiskWritesLost) {
+			resumeOnError, restartChecksOnError, thawOrLose = true, true, true
+		}
+
+		return nil, err
+	}
+
 	// The guest stops executing here; the snapshot, rootfs export and upload
 	// that follow run against a paused VM. Not recorded for an in-place
 	// checkpoint: the sandbox resumes and keeps running, and SetStoppedAt is
 	// first-call-wins — recording now would freeze the stop time at the
 	// checkpoint and undercount the execution.
 	if !pauseOpts.maintainSandbox {
-		s.SetStoppedAt(time.Now())
+		s.SetStoppedAt(stoppedAt)
 	}
-
-	// Best-effort flush before the rootfs export goroutine closes the FC API
-	// socket. Non-blocking on the reader; trades precision for pause latency.
-	_ = s.process.FlushMetrics(ctx)
 
 	// Snapfile is not closed as it's returned and cached for later use (like resume)
 	snapfile := template.NewLocalFileLink(cachePaths.CacheSnapfile())

@@ -193,8 +193,9 @@ func (s *Sandbox) guestSyncTimeout(ctx context.Context) time.Duration {
 // frozen as a lost sandbox: the VM is resumed in place on the error path and
 // a frozen rootfs would hang it. Pause clears it once the success path owns
 // the thaw, because the cleanup chain is handed back with the snapshot and
-// can run again later; nil (a destroy-path pause discards the VM with its
-// frozen state) keeps the thaw best-effort.
+// can run again later. A destroy-path pause discards the VM with its frozen
+// state and leaves it false, unless it refuses and resumes the guest; false or
+// nil keeps the thaw best-effort.
 func (s *Sandbox) guestPrepareFsForPause(ctx context.Context, cleanup *Cleanup, thawOrLose *bool) (frozen bool, e error) {
 	// The quiesce is what makes a filesystem-only snapshot safe to cold-boot.
 	// Refuse on a guest that offers none rather than persist a rootfs with
@@ -256,7 +257,7 @@ func (s *Sandbox) guestPrepareFsForPause(ctx context.Context, cleanup *Cleanup, 
 			return s.thawRootfsOrLose(ctx)
 		})
 		if err := s.callEnvdFsfreeze(ctx, timeout); err != nil {
-			return false, fmt.Errorf("fsfreeze before filesystem-only pause: %w", err)
+			return false, fmt.Errorf("%w before filesystem-only pause: %w", errFsfreeze, err)
 		}
 		froze = true
 
@@ -300,7 +301,7 @@ func (s *Sandbox) guestPrepareFsForPause(ctx context.Context, cleanup *Cleanup, 
 			// would then block on the frozen fs, so abort the pause like the native
 			// path does and let the registered cleanup thaw it — do not sync.
 			if err := s.guestFsfreezeViaExec(ctx, timeout); err != nil {
-				return false, fmt.Errorf("fsfreeze via exec before filesystem-only pause: %w", err)
+				return false, fmt.Errorf("%w via exec before filesystem-only pause: %w", errFsfreeze, err)
 			}
 
 			froze = true
@@ -316,6 +317,10 @@ func (s *Sandbox) guestPrepareFsForPause(ctx context.Context, cleanup *Cleanup, 
 
 	return false, nil
 }
+
+// errFsfreeze tags a freeze that failed or was not answered, which may have
+// left the rootfs frozen.
+var errFsfreeze = errors.New("fsfreeze")
 
 // guestSync runs sync in the guest via envd so ext4 flushes dirty pages to the
 // virtio disk. Mandatory before a filesystem-only pause: without a memory
@@ -403,8 +408,8 @@ func (s *Sandbox) guestFsfreezeViaExec(ctx context.Context, timeout time.Duratio
 
 // bestEffortFsthawViaExec thaws the guest rootfs with `fsfreeze -u /` through the
 // exec API on the pause-failure rollback, so a frozen filesystem can't leave the
-// live VM deadlocked. Bounded and detached; FITHAW on a non-frozen filesystem is
-// a harmless no-op, so it is safe even when no freeze actually happened.
+// live VM deadlocked. Bounded and detached; it succeeds on a filesystem that is
+// not frozen, so it is safe even when no freeze actually happened.
 //
 // Caveat: the thaw spawns a process against a possibly-frozen rootfs. If the exec
 // path writes to that rootfs it would block; the bounded timeout ensures we
@@ -416,9 +421,13 @@ func (s *Sandbox) bestEffortFsthawViaExec(ctx context.Context) {
 	}
 }
 
+// fsthawCommand succeeds only if the rootfs is known not to be frozen. The
+// kernel answers a thaw with EINVAL when there is nothing to thaw.
+const fsthawCommand = `e=$(LC_ALL=C fsfreeze -u / 2>&1) && exit 0; case "$e" in *"Invalid argument"*) exit 0;; esac; echo "$e" >&2; exit 1`
+
 func (s *Sandbox) fsthawViaExec(ctx context.Context) error {
 	exitCode, err := s.runGuestShellCommand(context.WithoutCancel(ctx), fsthawViaExecTimeout,
-		"command -v fsfreeze >/dev/null 2>&1 && fsfreeze -u /")
+		fsthawCommand)
 	if err != nil {
 		return err
 	}
@@ -473,14 +482,26 @@ var ErrRootfsThawFailed = errors.New("rootfs thaw failed")
 // guest runs but cannot write, and its health check, a read, keeps passing.
 // Same exit as a failed in-place resume, so the API reaps the record.
 func (s *Sandbox) thawRootfsOrLose(ctx context.Context) error {
-	err := s.thawRootfs(ctx)
-	if err == nil {
-		return nil
+	if err := s.thawRootfs(ctx); err != nil {
+		return s.loseFrozen(ctx, err)
 	}
-	s.SetStopReason(StopReasonKilled)
+
+	return nil
+}
+
+func (s *Sandbox) loseFrozen(ctx context.Context, err error) error {
+	s.MarkLostDuringCapture()
 
 	return fmt.Errorf("rootfs thaw failed after in-place resume, sandbox torn down: %w",
 		errors.Join(ErrSandboxLost, ErrRootfsThawFailed, err, s.Close(context.WithoutCancel(ctx))))
+}
+
+// thawAfterFailedFreeze makes sure that the rootfs of a guest whose freeze
+// failed is not frozen, and takes a guest it cannot tell this of for lost.
+func (s *Sandbox) thawAfterFailedFreeze(ctx context.Context) error {
+	s.bestEffortUnfreeze(ctx)
+
+	return s.thawRootfsOrLose(ctx)
 }
 
 // envdSupportsCgroupFreeze reports whether the sandbox's envd exposes the

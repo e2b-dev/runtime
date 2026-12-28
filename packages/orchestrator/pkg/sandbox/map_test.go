@@ -1513,3 +1513,83 @@ func TestMapLifecycleTracked(t *testing.T) {
 	sandboxes.MarkStopped(t.Context(), sbx)
 	assert.False(t, sandboxes.LifecycleTracked(sbx.Runtime.SandboxID, sbx.LifecycleID))
 }
+
+type holdRecorder struct {
+	insertRecorder
+
+	events []string
+}
+
+func (r *holdRecorder) OnHold(context.Context, *Sandbox)     { r.events = append(r.events, "hold") }
+func (r *holdRecorder) OnStopping(context.Context, *Sandbox) { r.events = append(r.events, "stopping") }
+
+// A subscriber that keeps its state through a hold learns of the end once, and
+// not at all when the sandbox comes back. Every other subscriber sees the
+// sandbox stop at the hold.
+func TestMapHoldSubscriberLearnsTheEndOfAHold(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		stop       func(t *testing.T, m *Map, sbx *Sandbox)
+		held, rest []string
+	}{
+		"put back": {
+			stop: func(t *testing.T, m *Map, sbx *Sandbox) {
+				t.Helper()
+				r, err := m.MarkStoppingReserved(t.Context(), sbx.Runtime.SandboxID, sbx.LifecycleID)
+				require.NoError(t, err)
+				require.NoError(t, r.MarkRunning(t.Context(), sbx))
+				r.End(t.Context())
+				r.Release()
+			},
+			held: []string{"hold"}, rest: []string{"reclaim"},
+		},
+		"ended": {
+			stop: func(t *testing.T, m *Map, sbx *Sandbox) {
+				t.Helper()
+				r, err := m.MarkStoppingReserved(t.Context(), sbx.Runtime.SandboxID, sbx.LifecycleID)
+				require.NoError(t, err)
+				r.End(t.Context())
+				r.End(t.Context())
+				r.Release()
+			},
+			held: []string{"hold", "stopping"}, rest: []string{"reclaim"},
+		},
+		"put back, then stopped": {
+			stop: func(t *testing.T, m *Map, sbx *Sandbox) {
+				t.Helper()
+				r, err := m.MarkStoppingReserved(t.Context(), sbx.Runtime.SandboxID, sbx.LifecycleID)
+				require.NoError(t, err)
+				require.NoError(t, r.MarkRunning(t.Context(), sbx))
+				r.Release()
+				require.True(t, m.MarkStopping(t.Context(), sbx.Runtime.SandboxID, sbx.LifecycleID))
+			},
+			held: []string{"hold", "stopping"}, rest: []string{"reclaim", "reclaim"},
+		},
+		"rebooted in place": {
+			stop: func(t *testing.T, m *Map, sbx *Sandbox) {
+				t.Helper()
+				end, err := m.BeginBootForTest(t.Context(), sbx)
+				require.NoError(t, err)
+				_, err = end(nil)
+				require.NoError(t, err)
+			},
+			held: []string{"stopping"}, rest: []string{"reclaim"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			m := NewSandboxesMap()
+			holds := &holdRecorder{}
+			var rest []string
+			m.Subscribe(holds)
+			m.Subscribe(&stoppingRecorder{mu: &sync.Mutex{}, events: &rest})
+			sbx := testMapSandbox(t, "lifecycle-1")
+			require.NoError(t, m.MarkRunning(t.Context(), sbx))
+			tc.stop(t, m, sbx)
+			require.Equal(t, tc.held, holds.events)
+			require.Equal(t, tc.rest, rest)
+		})
+	}
+}

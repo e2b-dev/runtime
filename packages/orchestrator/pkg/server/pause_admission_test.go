@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -1242,7 +1244,8 @@ func TestPause_FoldThatEndsKillsWithItsReason(t *testing.T) {
 				sbx.SetNodeLocalParent(uuid.New())()
 				require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
 
-				_, err := s.Pause(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: id})
+				// A disk that misses writes too does not turn the end into a refusal.
+				_, err := s.pauseWith(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: id}, &fakePauseSteps{diskErr: sandbox.ErrDiskWritesLost})
 				synctest.Wait()
 
 				require.Equal(t, codes.Internal, status.Code(err))
@@ -1251,4 +1254,252 @@ func TestPause_FoldThatEndsKillsWithItsReason(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A sandbox whose disk is already known to miss writes loses its guest while the
+// node has no room. The refusals of a busy node would keep it for ever, so the
+// loss is told before them; only a fold that failed for good comes first.
+func TestPause_LostDiskWritesOfAPoweredOffGuestOnABusyNode(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		slot      int
+		parentErr error
+		reason    string
+	}{
+		"no room for the capture": {slot: 92, reason: killReasonDiskWritesLost},
+		"fold did not finish":     {slot: 93, parentErr: errors.New("read chunk: service unavailable"), reason: killReasonDiskWritesLost},
+		"fold failed for good":    {slot: 94, parentErr: storage.ErrObjectNotExist, reason: killReasonFoldFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var available atomic.Int64
+			available.Store(100 * testGiB)
+			s := diskAdmissionTestServer(t, 1024, 0)
+			s.buildDisk.available = func() (int64, error) { return available.Load(), nil }
+			kills := &killRecorder{}
+			s.sbxEventsService = internalevents.NewEventsService([]events.Delivery[events.SandboxEvent]{sandboxEventDeliveryFunc(kills.deliver)})
+			s.sandboxKilledCounter = noop.Int64Counter{}
+			const id = "sbx-lost-poweroff-busy"
+			sbx := admissionTestSandbox(t, id, tc.slot, utils.NewSetOnce[*header.Header]())
+			sbx.Runtime.TeamID = uuid.NewString()
+			sbx.Runtime.ExecutionID = "execution-1"
+			exit := sbx.ExitSignalForTest()
+			require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+
+			steps := &fakePauseSteps{diskErr: sandbox.ErrDiskWritesLost}
+			pause := func() error {
+				_, err := s.pauseWith(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: id}, steps)
+
+				return err
+			}
+			requireLostWritesRefusal(t, pause())
+
+			available.Store(0)
+			if tc.parentErr != nil {
+				parent := templatemocks.NewMockTemplate(t)
+				parent.EXPECT().Rootfs(mock.Anything).Return(nil, tc.parentErr)
+				sbx.Template = parent
+				sbx.SetNodeLocalParent(uuid.New())()
+			}
+			require.NoError(t, exit.SetSuccess())
+			sbx.HoldPoweredOff()
+			sbx.MarkStoppedForTest()
+
+			err := pause()
+			require.Equal(t, codes.Internal, status.Code(err), "%v", err)
+			assert.Empty(t, status.Convert(err).Details())
+			assert.Zero(t, steps.snapshots.Load())
+			assert.Equal(t, sandbox.StopReasonKilled, sbx.GetStopReason())
+			require.Eventually(t, func() bool { return s.info.OutstandingWork() == 0 }, 2*time.Second, time.Millisecond)
+			assert.Equal(t, []string{tc.reason}, kills.killed())
+		})
+	}
+}
+
+// A full node names the lost writes of a running guest, not its own lack of
+// room: the API ends a sandbox that stays refused only for the former. What the
+// disk holds is asked when the refusal is given, since the guest may write the
+// lost data again while the fold runs.
+func TestPause_LostDiskWritesOnANodeShortOfDisk(t *testing.T) {
+	t.Parallel()
+
+	const shortOfDisk, stillFolding, writesLost = "short of disk", "still preparing its snapshot", "could not store every write"
+	lost := sandbox.ErrDiskWritesLost
+	noRoom := &buildDiskShortError{need: 2 << 20}
+	for name, tc := range map[string]struct {
+		slot    int
+		foldErr error
+		// before is what the disk answers until the fold has run.
+		before, after error
+		want          string
+	}{
+		"capture, disk whole":            {slot: 95, want: shortOfDisk},
+		"capture, writes lost":           {slot: 96, before: lost, want: writesLost},
+		"capture, disk check unfinished": {slot: 97, before: context.DeadlineExceeded, want: shortOfDisk},
+		"fold, disk whole":               {slot: 98, foldErr: noRoom, want: shortOfDisk},
+		"fold, writes lost":              {slot: 99, foldErr: noRoom, before: lost, after: lost, want: writesLost},
+		"fold, writes lost meanwhile":    {slot: 100, foldErr: noRoom, after: lost, want: writesLost},
+		"fold, disk repaired meanwhile":  {slot: 101, foldErr: noRoom, before: lost, want: shortOfDisk},
+		"fold refused for another cause": {slot: 102, foldErr: errors.New("read chunk: service unavailable"), before: lost, after: lost, want: stillFolding},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			headroomMiB := 1024
+			if tc.foldErr != nil {
+				// The fold reserves its room with the pause disk check off, too.
+				headroomMiB = -1
+			}
+			s := diskAdmissionTestServer(t, headroomMiB, 0)
+			const id = "sbx-lost-full-node"
+			sbx := admissionTestSandbox(t, id, tc.slot, utils.NewSetOnce[*header.Header]())
+			steps := &fakePauseSteps{diskErr: tc.before}
+			if tc.foldErr != nil {
+				parent := templatemocks.NewMockTemplate(t)
+				parent.EXPECT().Rootfs(mock.Anything).
+					Run(func(context.Context) { steps.diskErr = tc.after }).
+					Return(nil, tc.foldErr)
+				sbx.Template = parent
+				sbx.SetNodeLocalParent(uuid.New())()
+			}
+			require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+
+			_, err := s.pauseWith(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: id}, steps)
+			require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+			require.ErrorContains(t, err, tc.want)
+			if tc.want == writesLost {
+				requireLostWritesRefusal(t, err)
+			}
+			_, live := s.sandboxFactory.Sandboxes.Get(id)
+			assert.True(t, live)
+			assert.Zero(t, steps.snapshots.Load())
+		})
+	}
+}
+
+// hangingDiskSteps check a disk that answers only once released, whatever
+// becomes of the request that asked.
+type hangingDiskSteps struct {
+	*fakePauseSteps
+
+	release chan struct{}
+}
+
+func (h *hangingDiskSteps) checkDisk(ctx context.Context, sbx *sandbox.Sandbox) error {
+	err := h.fakePauseSteps.checkDisk(ctx, sbx)
+	<-h.release
+
+	return err
+}
+
+// A refusal for want of disk reaches the API before its deadline though the
+// disk check hangs, also after a fold that used a part of the request's time,
+// and retries do not pile up checks. The bubble fails if a check outlives the
+// disk's answer.
+func TestPause_ShortOfDiskIsAnsweredWhileTheDiskCheckHangs(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		slot, headroomMiB int
+		foldTakes         time.Duration
+	}{
+		"capture": {slot: 103, headroomMiB: 1024},
+		"fold":    {slot: 104, headroomMiB: -1, foldTakes: 30 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			flags := diskAdmissionFlags(t, tc.headroomMiB)
+			synctest.Test(t, func(t *testing.T) {
+				s := admissionTestServer(t, nil)
+				s.featureFlags = flags
+				s.sbxEventsService = internalevents.NewEventsService(nil)
+				var available int64
+				s.buildDisk = &buildDisk{
+					available:     func() (int64, error) { return available, nil },
+					storageShares: func() bool { return false },
+				}
+				const id = "sbx-hanging-check"
+				sbx := admissionTestSandbox(t, id, tc.slot, utils.NewSetOnce[*header.Header]())
+				sbx.Runtime.TeamID = uuid.NewString()
+				if tc.foldTakes > 0 {
+					parent := templatemocks.NewMockTemplate(t)
+					parent.EXPECT().Rootfs(mock.Anything).
+						Run(func(context.Context) { time.Sleep(tc.foldTakes) }).
+						Return(nil, &buildDiskShortError{need: 2 << 20})
+					sbx.Template = parent
+					sbx.SetNodeLocalParent(uuid.New())()
+				}
+				require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+				steps := &hangingDiskSteps{fakePauseSteps: &fakePauseSteps{diskErr: sandbox.ErrDiskWritesLost}, release: make(chan struct{})}
+				pause := func() (time.Duration, error) {
+					ctx, cancel := context.WithTimeout(t.Context(), 80*time.Second)
+					defer cancel()
+					start := time.Now()
+					_, err := s.pauseWith(ctx, &orchestrator.SandboxPauseRequest{SandboxId: id}, steps)
+
+					return time.Since(start), err
+				}
+
+				for range 2 {
+					took, err := pause()
+					require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+					require.ErrorContains(t, err, "short of disk")
+					assert.Equal(t, 80*time.Second-defaultPauseReplyMargin, took)
+				}
+				assert.EqualValues(t, 1, steps.diskChecks.Load())
+
+				close(steps.release)
+				synctest.Wait()
+				took, err := pause()
+				requireLostWritesRefusal(t, err)
+				assert.Equal(t, tc.foldTakes, took)
+				assert.EqualValues(t, 2, steps.diskChecks.Load())
+				if tc.foldTakes > 0 {
+					return
+				}
+
+				steps.diskErr = nil
+				available = 100 * testGiB
+				_, err = pause()
+				require.NoError(t, err)
+				assert.EqualValues(t, 1, steps.snapshots.Load())
+			})
+		})
+	}
+}
+
+// A disk check may hang for good while the API retries the pause, so a refusal
+// that stopped waiting for it must leave no memory held.
+//
+//nolint:paralleltest // counts the objects of the whole heap
+func TestLossBehindDiskShort_ExpiredWaitsHoldNoMemory(t *testing.T) {
+	s := admissionTestServer(t, nil)
+	sbx := admissionTestSandbox(t, "sbx-expired-waits", 105, utils.NewSetOnce[*header.Header]())
+	steps := &hangingDiskSteps{fakePauseSteps: &fakePauseSteps{}, release: make(chan struct{})}
+	defer close(steps.release)
+	expired, cancel := context.WithDeadline(t.Context(), time.Now())
+	defer cancel()
+	refusal := s.refuseDiskShort(t.Context(), sbx, "pause", &buildDiskShortError{need: 1})
+	heapObjects := func() uint64 {
+		runtime.GC() //nolint:revive // what the waits left must be all that is counted
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+
+		return m.HeapObjects
+	}
+	const waits = 10_000
+	refuse := func() {
+		for range waits {
+			require.Equal(t, refusal, s.lossBehindDiskShort(expired, steps, sbx, refusal))
+		}
+	}
+
+	refuse()
+	before := heapObjects()
+	refuse()
+	assert.Less(t, heapObjects(), before+waits/2)
+	assert.EqualValues(t, 1, steps.diskChecks.Load())
 }

@@ -115,6 +115,19 @@ func (o *Owner) refused() bool {
 	return o.closed
 }
 
+// Stopped reports whether the owner refuses further admission.
+func (o *Owner) Stopped() bool { return o.refused() }
+
+// Settled reports whether the owner is stopped and all its work has finished.
+func (o *Owner) Settled() bool {
+	select {
+	case <-o.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // Close stops the owner and waits for the admitted work to finish, or for
 // ctx to end, in which case the wait may be retried.
 func (o *Owner) Close(ctx context.Context) error {

@@ -22,6 +22,8 @@ import (
 type nbdMount interface {
 	Open(ctx context.Context) (uint32, error)
 	Flush(ctx context.Context) error
+	Writeback(ctx context.Context) error
+	WriteRefusals() uint64
 	HandlerJoinTimedOut() <-chan struct{}
 	CloseStage() nbd.CloseStage
 	Close(ctx context.Context) error
@@ -83,6 +85,18 @@ func (a *NBDAttachment) Sync(ctx context.Context) error {
 		return nil
 	})
 }
+
+func (a *NBDAttachment) Writeback(ctx context.Context) error {
+	return telemetry.Observe0(ctx, tracer, "writeback", func(ctx context.Context) error {
+		if _, err := a.ready.WaitWithContext(ctx); err != nil {
+			return fmt.Errorf("failed to get cow path: %w", err)
+		}
+
+		return a.mnt.Writeback(ctx)
+	})
+}
+
+func (a *NBDAttachment) WriteRefusals() uint64 { return a.mnt.WriteRefusals() }
 
 func (a *NBDAttachment) Close(ctx context.Context) error {
 	a.closeOnce.Do(func() {

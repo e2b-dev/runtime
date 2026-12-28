@@ -141,7 +141,7 @@ func TestSandboxProxyRefusesFullRouterIngress(t *testing.T) {
 			require.NoError(t, err)
 
 			sandboxes := sandbox.NewSandboxesMap()
-			p := &SandboxProxy{sandboxes: sandboxes, owners: make(map[string]*pool.Owner), limiter: connlimit.NewConnectionLimiter(), retirement: retirementTimeout}
+			p := &SandboxProxy{sandboxes: sandboxes, owners: make(map[string]*pool.Owner), replaced: make(map[string][]*pool.Owner), limiter: connlimit.NewConnectionLimiter(), retirement: retirementTimeout}
 			p.proxy = reverseproxy.New(0, 1, time.Minute, p.resolveDestination, nil, true)
 			defer p.proxy.Close()
 			frontend := httptest.NewServer(p.proxy.Handler)
@@ -195,7 +195,7 @@ func TestSandboxProxyResetAndLifecycleRetirement(t *testing.T) {
 	address, err := url.Parse(backend.URL)
 	require.NoError(t, err)
 	sandboxes := sandbox.NewSandboxesMap()
-	p := &SandboxProxy{sandboxes: sandboxes, owners: make(map[string]*pool.Owner), limiter: connlimit.NewConnectionLimiter(), retirement: 50 * time.Millisecond}
+	p := &SandboxProxy{sandboxes: sandboxes, owners: make(map[string]*pool.Owner), replaced: make(map[string][]*pool.Owner), limiter: connlimit.NewConnectionLimiter(), retirement: 50 * time.Millisecond}
 	// A gate holds one real handler after owner admission but before limiter
 	// acquisition. Each holder defers its release so that, on a failed
 	// assertion, it runs before the deferred server closes wait on the handler.
@@ -339,6 +339,76 @@ func TestSandboxProxyResetAndLifecycleRetirement(t *testing.T) {
 	require.NoError(t, third.Body.Close())
 	require.NoError(t, p.OnNetworkRelease(t.Context(), next))
 	assert.Zero(t, p.proxy.CurrentPoolConnections())
+}
+
+// A lifecycle that is put back after its stop is served through a fresh owner,
+// and its network release still waits for the work of the one it took over from.
+func TestSandboxProxyServesARepublishedLifecycle(t *testing.T) {
+	t.Parallel()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("guest"))
+	}))
+	defer backend.Close()
+	address, err := url.Parse(backend.URL)
+	require.NoError(t, err)
+	sandboxes := sandbox.NewSandboxesMap()
+	p := &SandboxProxy{sandboxes: sandboxes, owners: make(map[string]*pool.Owner), replaced: make(map[string][]*pool.Owner), limiter: connlimit.NewConnectionLimiter(), retirement: 50 * time.Millisecond}
+	g := &limitGate{reachedCh: make(chan struct{}), releaseCh: make(chan struct{})}
+	var gated atomic.Bool
+	gated.Store(true)
+	p.proxy = reverseproxy.New(0, 1, time.Minute, p.resolveDestination, &reverseproxy.ConnectionLimitConfig{Limiter: p.limiter, GetMaxLimit: func(context.Context) int {
+		if gated.CompareAndSwap(true, false) {
+			close(g.reachedCh)
+			<-g.releaseCh
+		}
+
+		return 8
+	}}, true)
+	defer p.proxy.Close()
+	sandboxes.Subscribe(p)
+	frontend := httptest.NewServer(p.proxy.Handler)
+	defer frontend.Close()
+	defer g.release()
+	sbx := &sandbox.Sandbox{LifecycleID: "lifetime", Metadata: &sandbox.Metadata{Config: sandbox.NewConfig(sandbox.Config{}), Runtime: sandboxtypes.RuntimeMetadata{SandboxID: testSandboxID, ExecutionID: "execution"}}, Resources: &sandbox.Resources{Slot: &network.Slot{HostIP: net.ParseIP("127.0.0.1")}}}
+	require.NoError(t, sandboxes.MarkRunning(t.Context(), sbx))
+	sandboxes.AssignNetwork(t.Context(), sbx)
+	releaseNetwork := sandboxes.NetworkRelease(testSandboxID, sbx.LifecycleID)
+	request := func() int {
+		r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, frontend.URL, nil)
+		if err != nil {
+			return 0
+		}
+		r.Host = fmt.Sprintf("%s-%s.e2b.app", address.Port(), testSandboxID)
+		response, err := http.DefaultClient.Do(r)
+		if err != nil {
+			return 0
+		}
+		defer response.Body.Close()
+
+		return response.StatusCode
+	}
+	held := make(chan int, 1)
+	go func() { held <- request() }()
+	<-g.reachedCh
+
+	for range 2 {
+		reservation, err := sandboxes.MarkStoppingReserved(t.Context(), testSandboxID, sbx.LifecycleID)
+		require.NoError(t, err)
+		require.NotEqual(t, http.StatusOK, request())
+		require.NoError(t, reservation.MarkRunning(t.Context(), sbx))
+		reservation.Release()
+		require.Equal(t, http.StatusOK, request())
+	}
+	require.Len(t, p.replaced[sbx.LifecycleID], 1, "only the owner that still works is kept")
+
+	require.True(t, sandboxes.MarkStopping(t.Context(), testSandboxID, sbx.LifecycleID))
+	require.ErrorIs(t, releaseNetwork(t.Context(), "127.0.0.1"), context.DeadlineExceeded, "the first owner still works")
+	g.release()
+	require.NotEqual(t, http.StatusOK, <-held)
+	require.NoError(t, releaseNetwork(t.Context(), "127.0.0.1"))
+	require.Empty(t, p.owners)
+	require.Empty(t, p.replaced)
+	require.Zero(t, p.proxy.CurrentPoolConnections())
 }
 
 // limitGate holds a handler inside the limiter's limit lookup.

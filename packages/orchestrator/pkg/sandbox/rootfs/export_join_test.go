@@ -233,6 +233,12 @@ func (m *heldRootfsMount) Flush(context.Context) error {
 	return m.flushErr
 }
 
+func (m *heldRootfsMount) WriteRefusals() uint64 { return 0 }
+
+func (m *heldRootfsMount) Writeback(context.Context) error {
+	return m.flushErr
+}
+
 func (m *heldRootfsMount) Close(context.Context) error {
 	m.calls.Add(1)
 	m.closing.Store(true)

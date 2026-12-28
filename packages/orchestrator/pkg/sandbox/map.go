@@ -36,6 +36,15 @@ type MapSubscriber interface {
 	OnNetworkRelease(ctx context.Context, sbx *Sandbox) error
 }
 
+// HoldSubscriber is a MapSubscriber with state that a held sandbox still
+// needs: MarkStoppingReserved took it out of the live registry and may yet put
+// it back. It gets OnHold in place of OnStopping, and OnStopping from
+// Reservation.End. A sandbox can release its network without either.
+type HoldSubscriber interface {
+	MapSubscriber
+	OnHold(ctx context.Context, sandbox *Sandbox)
+}
+
 // Map tracks live sandboxes, outstanding lifecycle cleanup, and network assignments.
 //
 //   - live: keyed by sandboxID, holds the current routable lifecycle per
@@ -237,6 +246,9 @@ var ErrNodeAtCapacity = errors.New("node is at its sandbox limit")
 type Reservation struct {
 	m         *Map
 	sandboxID string
+	// held is the sandbox that can still be put back, nil once it was or its
+	// end was published. Guarded by Map.registryMu.
+	held *Sandbox
 }
 
 // Reserve takes the sandbox ID for a create that is about to start a VM.
@@ -298,6 +310,24 @@ func (r *Reservation) Release() {
 	}
 }
 
+// End publishes the end of the held sandbox to the subscribers that OnHold told
+// it may come back. It does nothing once the sandbox is live again or ended.
+func (r *Reservation) End(ctx context.Context) {
+	r.m.registryMu.Lock()
+	held := r.held
+	r.held = nil
+	r.m.registryMu.Unlock()
+	if held == nil {
+		return
+	}
+
+	r.m.trigger(ctx, func(ctx context.Context, s MapSubscriber) {
+		if _, ok := s.(HoldSubscriber); ok {
+			s.OnStopping(ctx, held)
+		}
+	})
+}
+
 func (r *Reservation) MarkRunning(ctx context.Context, sbx *Sandbox) error {
 	return r.m.markRunning(ctx, sbx, r, false)
 }
@@ -346,8 +376,12 @@ func (m *Map) markRunning(ctx context.Context, sbx *Sandbox, reservation *Reserv
 		return errors.New("sandbox cleanup has already started")
 	}
 	m.TrackLifecycle(ctx, sbx)
+	sbx.updateAdmission.reopen()
 	m.live.Insert(sbx.Runtime.SandboxID, sbx)
 	sbx.wentLive.Store(true)
+	if reservation != nil && reservation.held == sbx {
+		reservation.held = nil
+	}
 	m.registryMu.Unlock()
 
 	m.trigger(ctx, func(ctx context.Context, s MapSubscriber) {
@@ -482,6 +516,7 @@ func (m *Map) reclaimLiveEntryOnCleanup(ctx context.Context, cleanup *Cleanup, r
 }
 
 // MarkStoppingReserved exchanges the matching live entry for a checkpoint hold before notifying subscribers.
+// The caller puts the sandbox back with MarkRunning or calls Reservation.End once it no longer can.
 func (m *Map) MarkStoppingReserved(ctx context.Context, sandboxID, lifecycleID string) (*Reservation, error) {
 	return m.markStopping(ctx, sandboxID, lifecycleID, true, nil, false, false)
 }
@@ -734,6 +769,8 @@ func (m *Map) markStopping(ctx context.Context, sandboxID, lifecycleID string, r
 		m.reservations[sandboxID] = reservation
 		if b != nil {
 			m.boots[sandboxID] = b
+		} else {
+			reservation.held = stopped
 		}
 	}
 	m.registryMu.Unlock()
@@ -778,7 +815,13 @@ func (m *Map) markStopping(ctx context.Context, sandboxID, lifecycleID string, r
 		<-activeUpdateDone
 	}
 
+	held := reservation != nil && b == nil
 	m.trigger(ctx, func(ctx context.Context, s MapSubscriber) {
+		if h, ok := s.(HoldSubscriber); ok && held {
+			h.OnHold(ctx, stopped)
+
+			return
+		}
 		s.OnStopping(ctx, stopped)
 	})
 

@@ -56,6 +56,9 @@ var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/san
 // ErrFlushFailed identifies writeback failures that make a disk export unsafe.
 var ErrFlushFailed = errors.New("NBD flush failed")
 
+// ErrDeviceNotOpen refuses to sync a device that is not attached or is closing.
+var ErrDeviceNotOpen = errors.New("no NBD device open")
+
 var (
 	nbdFlushCounter = utils.Must(meter.Int64Counter("orchestrator.nbd.device.flush",
 		metric.WithDescription("Flushes of the kernel NBD device buffers, by outcome. A sync failure means the backend is missing writes the guest was told had landed, so a snapshot exported from it is incomplete."),
@@ -103,6 +106,7 @@ type DirectPathMount struct {
 	logger logger.Logger
 
 	Backend           block.Device
+	lost              lostWrites
 	deviceIndex       uint32
 	blockSize         uint64
 	ioTimeout         time.Duration
@@ -116,6 +120,9 @@ type DirectPathMount struct {
 	// opened at flush time is blind to a backend failure that happened while the
 	// guest was running - which is the failure worth reporting.
 	deviceFile *os.File
+	// deviceMu guards deviceFile. Its readers hold it for as long as they use
+	// the descriptor: once Close has it, a stale one could name another device.
+	deviceMu sync.RWMutex
 
 	// ioctlSession is set when the device was attached through the ioctl
 	// interface; Close then detaches through the same interface.
@@ -221,6 +228,11 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 		connections := d.featureFlags.IntFlag(ctx, featureflags.NBDConnectionsPerDevice)
 		asyncWriteZeroes := d.featureFlags.BoolFlag(ctx, featureflags.NBDAsyncWriteZeroesFlag)
 
+		// live counts this attempt's handlers; connected is set once the
+		// kernel serves the device through them.
+		live, connected := new(atomic.Int64), new(atomic.Bool)
+		live.Store(int64(connections))
+
 		for i := range connections {
 			// Create the socket pairs
 			sockPair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
@@ -254,6 +266,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 			)
 
 			dispatch := NewDispatch(serverc, d.Backend, asyncWriteZeroes, connLogger)
+			dispatch.lost = &d.lost
 			// Start reading commands on the socket and dispatching them to our provider
 			d.handlersWg.Go(func() {
 				defer dispatch.Drain()
@@ -261,6 +274,9 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 				handleErr := dispatch.Handle(handlerCtx)
 				// The error is expected to happen if the nbd (socket connection) is closed
 				connLogger.Info(handlerCtx, "closing handler for NBD commands", zap.Error(handleErr))
+				if live.Add(-1) == 0 && connected.Load() && handlerCtx.Err() == nil {
+					d.lost.disconnect()
+				}
 			})
 
 			d.socksServer = append(d.socksServer, serverc)
@@ -310,6 +326,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 			// The idx should be the same as deviceIndex, because we are connecting to it,
 			// but we will use the one returned by nbdnl
 			deviceIndex = idx
+			connected.Store(true)
 
 			break
 		}
@@ -425,7 +442,9 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 		)
 	}
 
+	d.deviceMu.Lock()
 	d.deviceFile = deviceFile
+	d.deviceMu.Unlock()
 
 	// The open can wait on the device, for a partition scan among other
 	// things, so a caller that went away during it still gets no device, and
@@ -477,8 +496,8 @@ func (d *DirectPathMount) closeConnected(ctx context.Context, deviceIndex uint32
 // kernel's block-device buffers. Call this before reading or exporting the
 // backend directly so it cannot observe writes that are still cached by Linux.
 //
-// The fsync is the part that can report a failure: writeback errors are
-// recorded on the block device's mapping and handed to whoever fsyncs it, so a
+// The sync is the part that can report a failure: writeback errors are
+// recorded on the block device's mapping and handed to whoever syncs it, so a
 // write the kernel acknowledged to the guest but could not deliver to the
 // backend surfaces here and nowhere else. It syncs the descriptor Open kept -
 // one opened here would only see errors from its own writeback, missing the
@@ -486,22 +505,21 @@ func (d *DirectPathMount) closeConnected(ctx context.Context, deviceIndex uint32
 // the device back as well, but blkdev_flushbuf() discards sync_blockdev()'s
 // return value and always reports success, so it is kept for the invalidation
 // that has to follow - by the time it runs, its own writeback has nothing left
-// to do. The device is connected without NBD_FLAG_SEND_FLUSH (see Open), which
-// leaves the queue without a write cache, so the block layer completes the
-// empty flush bio itself and the fsync never turns into an NBD_CMD_FLUSH the
-// dispatcher would reject.
+// to do.
 func (d *DirectPathMount) Flush(ctx context.Context) error {
 	ctx, span := tracer.Start(ctx, "direct-path-mount-flush")
 	defer span.End()
 
+	d.deviceMu.RLock()
+	defer d.deviceMu.RUnlock()
 	file := d.deviceFile
 	if file == nil {
 		nbdFlushCounter.Add(ctx, 1, nbdFlushOpenFailure)
 
-		return errors.New("no NBD device open to flush")
+		return fmt.Errorf("%w to flush", ErrDeviceNotOpen)
 	}
 
-	syncErr := file.Sync()
+	syncErr := d.syncDevice(file)
 	if syncErr != nil {
 		// The backend is now missing writes the guest was told had landed, so
 		// anything exported from it is incomplete. Mark the span - the counter
@@ -535,6 +553,55 @@ func (d *DirectPathMount) Flush(ctx context.Context) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// Writeback writes all pending data to the backend and reports whether the
+// backend holds every write, without dropping the kernel's buffers as Flush
+// does, so it is cheap enough for a device whose guest goes on running.
+func (d *DirectPathMount) Writeback(ctx context.Context) error {
+	_, span := tracer.Start(ctx, "direct-path-mount-writeback")
+	defer span.End()
+
+	d.deviceMu.RLock()
+	defer d.deviceMu.RUnlock()
+	if d.deviceFile == nil {
+		return fmt.Errorf("%w to write back", ErrDeviceNotOpen)
+	}
+	if err := d.syncDevice(d.deviceFile); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "NBD device writeback failed, backend is missing acknowledged writes")
+
+		return fmt.Errorf("%w: sync NBD device: %w", ErrFlushFailed, err)
+	}
+
+	return nil
+}
+
+// WriteRefusals counts the writes the backend refused. Each left an error on
+// every descriptor of the device that was open then, whatever was written since.
+func (d *DirectPathMount) WriteRefusals() uint64 { return d.lost.refusals.Load() }
+
+// syncDevice writes the device's dirty pages back and reports whether the
+// backend holds every write. The kernel reports a failed writeback to a
+// descriptor only once, so the record of lost writes is asked as well, and
+// keeps a failure the kernel reports for which the backend refused nothing. It
+// is not an fsync: on a device that takes flushes that ends in an
+// NBD_CMD_FLUSH, which fails once the handlers are gone, though nothing was
+// left to write.
+func (d *DirectPathMount) syncDevice(file *os.File) error {
+	const writeAndWait = unix.SYNC_FILE_RANGE_WAIT_BEFORE | unix.SYNC_FILE_RANGE_WRITE | unix.SYNC_FILE_RANGE_WAIT_AFTER
+
+	return d.lost.checkSync(func() error {
+		for {
+			err := unix.SyncFileRange(int(file.Fd()), 0, 0, writeAndWait)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, unix.EINTR) {
+				return &os.PathError{Op: "sync", Path: file.Name(), Err: err}
+			}
+		}
+	})
 }
 
 // invalidateDevice drops the kernel's block-device cache for the device
@@ -590,22 +657,31 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 	// several. The watchdog fires while the stall is happening -- tagging the
 	// step in progress -- then accounts the total on return, so a stuck
 	// teardown is visible during the incident and not only after it.
-	if d.deviceFile != nil {
-		closeStart := time.Now()
-
-		var stage atomic.Value
-		stage.Store("sync")
-		watchdog := time.AfterFunc(deviceCloseWarnThreshold, func() {
-			nbdSlowCloseCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("stage", stage.Load().(string))))
-			d.logger.Warn(ctx, "NBD device descriptor close stalled",
-				zap.Duration("threshold", deviceCloseWarnThreshold),
-				zap.Uint32("device_index", idx),
-			)
-		})
-
+	//
+	// It starts before the lock: a Writeback or Flush that still syncs holds
+	// the descriptor, and Close waits for it.
+	d.closeStage.Store(uint32(CloseStageFlushing))
+	closeStart := time.Now()
+	var stage atomic.Value
+	stage.Store("sync")
+	watchdog := time.AfterFunc(deviceCloseWarnThreshold, func() {
+		nbdSlowCloseCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("stage", stage.Load().(string))))
+		d.logger.Warn(ctx, "NBD device descriptor close stalled",
+			zap.Duration("threshold", deviceCloseWarnThreshold),
+			zap.Uint32("device_index", idx),
+		)
+	})
+	d.deviceMu.Lock()
+	deviceFile := d.deviceFile
+	d.deviceFile = nil
+	d.deviceMu.Unlock()
+	if deviceFile == nil {
+		watchdog.Stop()
+		d.closeStage.Store(uint32(closeStageIdle))
+	} else {
 		telemetry.ReportEvent(ctx, "flushing NBD device writeback")
 		d.closeStage.Store(uint32(CloseStageFlushing))
-		if syncErr := d.deviceFile.Sync(); syncErr != nil {
+		if syncErr := d.syncDevice(deviceFile); syncErr != nil {
 			// Mark the span the way Flush does: the backend is missing writes
 			// the guest was told had landed. The error also returns below.
 			span.SetAttributes(attribute.Int64("nbd.device_index", int64(idx)))
@@ -616,13 +692,13 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 		}
 
 		stage.Store("invalidate")
-		if invalidateErr := invalidateDevice(d.deviceFile); invalidateErr != nil {
+		if invalidateErr := invalidateDevice(deviceFile); invalidateErr != nil {
 			errs = append(errs, fmt.Errorf("%w: flush NBD device buffers: %w", ErrFlushFailed, invalidateErr))
 		}
 
 		stage.Store("descriptor_close")
 		telemetry.ReportEvent(ctx, "closing NBD device descriptor")
-		if err := d.deviceFile.Close(); err != nil {
+		if err := deviceFile.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("error closing NBD device: %w", err))
 		}
 		d.closeStage.Store(uint32(closeStageIdle))
@@ -635,8 +711,6 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 		}
 
 		nbdCloseDuration.Record(ctx, time.Since(closeStart).Milliseconds())
-
-		d.deviceFile = nil
 	}
 
 	// Closing the server sockets below ends an ioctl session from the kernel's
@@ -689,6 +763,10 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 		<-d.handlerJoinTimedOut
 	}
 	joinWatchdog.Stop()
+	// A request that was cancelled above may have been refused only now.
+	if lostErr := d.lost.checkFlush(); lostErr != nil && !errors.Is(errors.Join(errs...), ErrLostWrite) {
+		errs = append(errs, fmt.Errorf("%w: %w", ErrFlushFailed, lostErr))
+	}
 	backingOK := len(errs) == 0
 
 	// Disconnect NBD

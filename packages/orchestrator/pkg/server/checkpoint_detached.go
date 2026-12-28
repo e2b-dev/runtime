@@ -34,7 +34,8 @@ func (d *deletedDuringCheckpointError) Is(target error) bool { return target == 
 
 // detachedCheckpoint is a resume-fresh checkpoint from before its
 // reservation until the resumed sandbox is live or, on failure, until its
-// rollback has run and the reservation is released.
+// rollback has run and the reservation is released. A pause holds one as well,
+// from before its reservation until the sandbox is live again or being stopped.
 type detachedCheckpoint struct {
 	cancel context.CancelCauseFunc
 	// cause is what ended the checkpoint's context, once it has.
@@ -87,6 +88,14 @@ func (op *detachedCheckpoint) reserve(ctx context.Context, sandboxes *sandbox.Ma
 	op.reserved = true
 
 	return reservation, nil
+}
+
+// endedByPause records that the pause ended the lifecycle itself: a Delete that
+// waited for it finds the sandbox gone, not killed.
+func (op *detachedCheckpoint) endedByPause() {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	op.reserved = false
 }
 
 // reservedSandbox reports whether the checkpoint holds the sandbox's
@@ -158,19 +167,19 @@ func (op *detachedCheckpoint) acknowledgedDelete() (string, bool) {
 	return op.acknowledged, op.acknowledged != ""
 }
 
-// registerDetachedCheckpoint claims sbx's ID for a resume-fresh checkpoint
-// before the reservation takes it out of the live map, so Delete, Checkpoint
-// and Pause find the operation on every interleaving: the claim is taken
-// while the sandbox is still live and released once the resumed sandbox is
-// live or, on failure, after the reservation is, so at no point is the ID
-// in neither registry. The returned context keeps the caller's values but
-// not its cancellation; it ends on server shutdown or on a Delete for the
-// sandbox, and the phase budgets are derived from it. The caller cancels it
-// when done. Refused while another checkpoint of the ID is in flight on
-// either route: the sandbox's own checkpoint marker is taken with the claim
-// and held as long as it, so an in-place checkpoint, which leaves the
-// sandbox live, cannot start on the same VM while the claim stands, and
-// the claim is refused while one runs.
+// registerDetachedCheckpoint claims sbx's ID for a resume-fresh checkpoint or
+// a pause before the reservation takes it out of the live map, so Delete,
+// Checkpoint and Pause find the operation on every interleaving: the claim is
+// taken while the sandbox is still live and released once the resumed sandbox
+// is live or, on failure, after the reservation is, so at no point is the ID
+// in neither registry. The returned context keeps the caller's values but not
+// its cancellation; it ends on server shutdown or on a Delete for the sandbox,
+// and the phase budgets are derived from it. The caller cancels it when done.
+// Refused while another checkpoint of the ID is in flight on either route: the
+// sandbox's own checkpoint marker is taken with the claim and held as long as
+// it, so an in-place checkpoint, which leaves the sandbox live, cannot start
+// on the same VM while the claim stands, and the claim is refused while one
+// runs.
 func (s *Server) registerDetachedCheckpoint(ctx context.Context, sbx *sandbox.Sandbox) (context.Context, *detachedCheckpoint, bool) {
 	detached, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	op := &detachedCheckpoint{cancel: cancel, cause: func() error { return context.Cause(detached) }, done: make(chan struct{}), original: sbx.LifecycleID}
@@ -274,13 +283,17 @@ func (s *Server) endCheckpointForDelete(ctx context.Context, sandboxID, killReas
 	return nil, op.endedWithTheDeletesKill()
 }
 
+type sandboxStopper interface {
+	stopAsync(ctx context.Context, sbx *sandbox.Sandbox)
+}
+
 // killForAcknowledgedDelete kills a sandbox of the checkpoint's that is live
 // after a Delete answered success with none in hand: the resumed sandbox a
 // publication made live past the cancellation, or the original the map put
 // back after a subscriber panic in the reservation. Run after the
 // publication and as the checkpoint ends; a sandbox another operation has
 // taken meanwhile is left to it.
-func (s *Server) killForAcknowledgedDelete(ctx context.Context, op *detachedCheckpoint, steps resumeFreshSteps, sandboxID string) {
+func (s *Server) killForAcknowledgedDelete(ctx context.Context, op *detachedCheckpoint, steps sandboxStopper, sandboxID string) {
 	killReason, ok := op.acknowledgedDelete()
 	if !ok {
 		return
@@ -314,6 +327,20 @@ func deleteKillToPublish(cause error, checkpointErr error, reserved, wentLive bo
 	}
 
 	return deleted.killReason, true
+}
+
+// killToPublish names the one kill a pause or a resume-fresh checkpoint
+// publishes as it ends: that of the Delete that ended it, or the loss of the
+// sandbox by its own capture, whose error is lost.
+func killToPublish(cause, captureErr, lost error, reserved, settled bool) (string, bool) {
+	if killReason, ok := deleteKillToPublish(cause, captureErr, reserved, settled); ok {
+		return killReason, true
+	}
+	if !errors.Is(lost, sandbox.ErrSandboxLost) {
+		return "", false
+	}
+
+	return lostSandboxKillReason(lost), true
 }
 
 // checkpointEnded reports a cancellation that a step did not observe, so a

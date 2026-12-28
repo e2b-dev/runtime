@@ -128,6 +128,18 @@ func (o *DirectProvider) SwapForBackgroundSeal(_ context.Context) (*block.Cache,
 	return nil, ErrDeferredExportNotSupported
 }
 
+// WriteRefusals is always 0: the kernel serves the device without this process.
+func (o *DirectProvider) WriteRefusals() uint64 { return 0 }
+
+func (o *DirectProvider) Writeback(ctx context.Context) error {
+	path, err := o.Path()
+	if err != nil {
+		return err
+	}
+
+	return flush(ctx, path)
+}
+
 func (o *DirectProvider) FoldSealed(_ context.Context) (*block.Cache, error) {
 	return nil, nil
 }

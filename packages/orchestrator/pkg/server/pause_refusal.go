@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 
+	"go.uber.org/zap"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -10,6 +12,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/guest"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 )
 
@@ -27,6 +30,35 @@ func refuseUnsupportedFilesystemOnly(sbx *sandbox.Sandbox, filesystemOnly bool) 
 	st := unsupportedFilesystemOnlyStatus(codes.FailedPrecondition, g, "sandbox '%s' runs a %s guest, which offers no filesystem quiesce: a filesystem-only pause is not supported", sbx.Runtime.SandboxID, g.Label())
 
 	return st.Err()
+}
+
+// refuseLostDiskWrites refuses the capture of a disk that misses writes, as on
+// a full cache volume, while the sandbox still runs: stopping it would lose
+// what its disk does hold. The API keys on the detail to keep the sandbox.
+func refuseLostDiskWrites(ctx context.Context, sbx *sandbox.Sandbox, checkErr error, operation string) error {
+	if checkErr == nil {
+		return nil
+	}
+	if !errors.Is(checkErr, sandbox.ErrDiskWritesLost) {
+		return status.Errorf(status.FromContextError(checkErr).Code(), "sandbox '%s' cannot be persisted: %s", sbx.Runtime.SandboxID, checkErr)
+	}
+	sbxlogger.E(sbx).Warn(ctx, "Refusing capture: the disk could not store every write", zap.String("operation", operation), zap.Error(checkErr))
+
+	st := status.Newf(codes.ResourceExhausted, "sandbox '%s' cannot be persisted: %s", sbx.Runtime.SandboxID, checkErr)
+	if detailed, err := st.WithDetails(&errdetails.ErrorInfo{
+		Reason: sandboxtypes.PauseRefusedDiskWritesLostReason,
+		Domain: sandboxtypes.PauseRefusalDomain,
+	}); err == nil {
+		st = detailed
+	}
+
+	return st.Err()
+}
+
+// runsOnAfterLostWrites reports whether a capture failed because the disk
+// misses writes and left the guest running.
+func runsOnAfterLostWrites(err error) bool {
+	return errors.Is(err, sandbox.ErrDiskWritesLost) && !errors.Is(err, sandbox.ErrSandboxLost)
 }
 
 // autoPauseRefusal refuses a sandbox whose timeout auto-pause is to persist

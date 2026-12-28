@@ -30,6 +30,12 @@ type Provider interface {
 	Start(ctx context.Context) error
 	Close(ctx context.Context) error
 	Path() (string, error)
+	// Writeback writes what the host still buffers for the device to the disk
+	// and fails while the disk misses a write the guest was told had landed.
+	// The guest may go on running.
+	Writeback(ctx context.Context) error
+	// WriteRefusals counts the writes the disk refused so far, stored since or not.
+	WriteRefusals() uint64
 	ExportDiff(ctx context.Context, out *os.File, closeSandbox func(context.Context) error) (*header.DiffMetadata, error)
 	// PrepareExportDiff ejects the writable cache and stops the sandbox, returning
 	// the frozen ejected cache without reflinking it, so the caller can seal it

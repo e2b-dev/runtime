@@ -100,6 +100,9 @@ type Server struct {
 	// buildDisk is the filesystem holding the build directory, as the pause
 	// disk admission sees it (pause_disk_admission.go).
 	buildDisk *buildDisk
+	// diskShortChecks holds the running disk checks of lossBehindDiskShort, a
+	// *utils.SetOnce[struct{}] by lifecycle ID.
+	diskShortChecks sync.Map
 
 	// hugePages is nil when the node's host metrics are not wired in.
 	hugePages *hugePageAdmission
@@ -136,9 +139,9 @@ type Server struct {
 	// storage (ListSnapshotWrites).
 	snapshotWrites snapshotWrites
 
-	// detachedCheckpoints are the resume-fresh checkpoints past their
-	// reservation, by sandbox ID; Delete and Checkpoint consult them while
-	// the sandbox is out of the live map.
+	// detachedCheckpoints are the resume-fresh checkpoints and pauses past
+	// their reservation, by sandbox ID; Delete, Pause and Checkpoint consult
+	// them while the sandbox is out of the live map.
 	detachedCheckpointsMu sync.Mutex
 	detachedCheckpoints   map[string]*detachedCheckpoint
 

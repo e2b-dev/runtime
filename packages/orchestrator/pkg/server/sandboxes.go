@@ -126,8 +126,12 @@ const (
 	// retried fold made no progress for longer than its grace
 	// (featureflags.NodeLocalParentFoldGraceMs).
 	killReasonFoldGraceExpired = "fold_grace_expired"
-	// killReasonResumeFailed: the in-place resume after a checkpoint failed
-	// and the orchestrator tore the stuck-paused VM down (ErrSandboxLost).
+	// killReasonDiskWritesLost: the pause-path kill of a sandbox whose guest
+	// powered off after its disk lost writes, so nothing can write them again.
+	killReasonDiskWritesLost = "disk_writes_lost"
+	// killReasonResumeFailed: the in-place resume after a checkpoint, or after
+	// a capture that found lost disk writes, failed and the orchestrator tore
+	// the stuck-paused VM down (ErrSandboxLost).
 	// Accurate for BOTH teardown sites even when the chain started with a
 	// pause failure: a failed pause alone is survived via the cleanup resume,
 	// so the resume failing is always the lethal step; the full chain is in
@@ -152,8 +156,8 @@ const (
 	resumeModeReboot  = "reboot"
 )
 
-// lostSandboxKillReason names the kill behind an ErrSandboxLost from the
-// in-place checkpoint: thaw_failed when the VM resumed but its rootfs stayed
+// lostSandboxKillReason names the kill behind an ErrSandboxLost from a
+// capture: thaw_failed when the VM resumed but its rootfs stayed
 // frozen, resume_failed for every other lethal step.
 func lostSandboxKillReason(err error) string {
 	if errors.Is(err, sandbox.ErrRootfsThawFailed) {
@@ -1184,7 +1188,7 @@ func (s *Server) reportCheckpointStepError(ctx context.Context, msg string, err 
 // killed lifecycle event and the kill counter, with a bounded reason. Callers
 // are the Delete RPC and the paths that destroy a live-registered sandbox
 // in-request without passing through it: the pause-path seal-failure kill and
-// the in-place resume-failure teardown.
+// the teardown of a sandbox its capture lost.
 func (s *Server) emitSandboxKilled(ctx context.Context, sbx *sandbox.Sandbox, killReason string) {
 	teamID, buildId, eventsTTLDays, eventData := s.prepareSandboxEventData(ctx, sbx)
 	eventData[executionEventDataKey] = s.getSandboxExecutionData(sbx)
@@ -1965,10 +1969,20 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 		envdUnresponsive = unresponsive
 	}
 
+	// Permanent: a guest that powered off never writes the lost data again.
+	// Known before the fold and the disk admission, whose refusals on a full
+	// node would otherwise keep the sandbox for ever.
+	var endedLoss error
+	if persistable && sbx.GuestPoweredOff() {
+		if checkErr := steps.checkDisk(ctx, sbx); errors.Is(checkErr, sandbox.ErrDiskWritesLost) {
+			endedLoss = checkErr
+		}
+	}
+
 	if persistable {
 		refusal, foldErr := s.foldBeforeSnapshot(ctx, sbx, !filesystemOnly, "pause")
-		if refusal != nil {
-			return nil, refusal
+		if refusal != nil && (endedLoss == nil || ctx.Err() != nil) {
+			return nil, s.lossBehindDiskShort(ctx, steps, sbx, refusal)
 		}
 		// Permanent: killed below like a latched seal failure.
 		latchedErr = foldErr
@@ -1977,6 +1991,8 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 			killReason = killReasonFoldGraceExpired
 		case foldErr != nil:
 			killReason = killReasonFoldFailed
+		case endedLoss != nil:
+			latchedErr, killReason = endedLoss, killReasonDiskWritesLost
 		}
 	}
 
@@ -1986,7 +2002,7 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 	if persistable && latchedErr == nil {
 		reservation, refuseErr := s.admitPauseDisk(ctx, sbx, filesystemOnly)
 		if refuseErr != nil {
-			return nil, refuseErr
+			return nil, s.lossBehindDiskShort(ctx, steps, sbx, refuseErr)
 		}
 		diskReservation = reservation
 	}
@@ -1997,18 +2013,66 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 		}
 	}()
 
-	marked := s.sandboxFactory.Sandboxes.MarkStopping(ctx, sbx.Runtime.SandboxID, sbx.LifecycleID)
-	if !marked && sbx.MigrationInFlight() {
-		return nil, migratingRetryStatus(sbx.Runtime.SandboxID)
-	}
-	if !marked {
-		// A checkpoint or a reboot in place that took the sandbox between
-		// the read above and the marking gets the same retryable answer as a
-		// read that missed.
-		if err := s.pauseHeldElsewhere(in.GetSandboxId()); err != nil {
+	if persistable && latchedErr == nil {
+		checkErr := steps.checkDisk(ctx, sbx)
+		if sbx.GuestPoweredOff() && errors.Is(checkErr, sandbox.ErrDiskWritesLost) {
+			// Lost, or the guest powered off, since the check above.
+			latchedErr, killReason = checkErr, killReasonDiskWritesLost
+		} else if err := refuseLostDiskWrites(ctx, sbx, checkErr, "pause"); err != nil {
 			return nil, err
 		}
-		telemetry.ReportCriticalError(ctx, "failed to mark sandbox as stopping", nil, telemetry.WithSandboxID(in.GetSandboxId()))
+	}
+
+	// Claimed like a resume-fresh checkpoint: a Delete that finds the sandbox
+	// neither live nor claimed answers that it is gone, and a pause whose disk
+	// refuses a write puts it back.
+	opCtx, op, claimed := s.registerDetachedCheckpoint(ctx, sbx)
+	if !claimed {
+		if sbx.MigrationInFlight() {
+			return nil, migratingRetryStatus(sbx.Runtime.SandboxID)
+		}
+
+		return nil, checkpointInProgressStatus(codes.ResourceExhausted, "an operation is already in progress for sandbox '%s', please retry", in.GetSandboxId()).Err()
+	}
+	var reservation *sandbox.Reservation
+	// settled is set once the lifecycle's end is published or not this
+	// pause's to publish.
+	settled := false
+	var snapshotErr error
+	defer func() {
+		cause := err
+		if cause == nil {
+			cause = context.Canceled
+		}
+		op.cancel(cause)
+		if killReason, ok := killToPublish(op.cause(), err, snapshotErr, op.reservedSandbox(), settled); ok {
+			sbx.ClearPausedStopReason()
+			sbx.MarkKilledDuringCheckpoint()
+			sbxlogger.E(sbx).Info(ctx, "Killed sandbox during pause", zap.String("kill_reason", killReason))
+			s.emitSandboxKilled(ctx, sbx, killReason)
+		}
+		s.killForAcknowledgedDelete(ctx, op, steps, in.GetSandboxId())
+		if reservation != nil {
+			reservation.Release()
+		}
+		op.release()
+	}()
+
+	reservation, markErr := op.reserve(ctx, s.sandboxFactory.Sandboxes, sbx)
+	if markErr != nil {
+		if sbx.MigrationInFlight() {
+			return nil, migratingRetryStatus(sbx.Runtime.SandboxID)
+		}
+		// A reboot in place that took the sandbox between the read above and
+		// the marking gets the same retryable answer as a read that missed. A
+		// checkpoint cannot have: this pause holds the claim.
+		if s.sandboxFactory.Sandboxes.Rebooting(in.GetSandboxId()) {
+			return nil, checkpointInProgressStatus(codes.ResourceExhausted, "sandbox '%s' is rebooting, please retry", in.GetSandboxId()).Err()
+		}
+		if _, live := s.sandboxFactory.Sandboxes.Get(in.GetSandboxId()); live {
+			return nil, checkpointInProgressStatus(codes.ResourceExhausted, "sandbox '%s' is live again, please retry", in.GetSandboxId()).Err()
+		}
+		telemetry.ReportCriticalError(ctx, "failed to mark sandbox as stopping", markErr, telemetry.WithSandboxID(in.GetSandboxId()))
 
 		return nil, status.Error(codes.Internal, "failed to pause sandbox")
 	}
@@ -2017,7 +2081,8 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 
 	// A latched in-place seal failure — or a parent memfile dedup that failed
 	// for good, found by the pre-flight, or a fold of a node-local parent
-	// that failed for good or outlasted its grace — means this sandbox can
+	// that failed for good or outlasted its grace, or lost disk writes that no
+	// guest is left to repair — means this sandbox can
 	// never be validly persisted again. Kill it promptly and name the cause: refusing would NOT
 	// preserve it — the API pause chain has already deleted the routing entry
 	// and removes the store record regardless of this RPC's result, so a
@@ -2034,6 +2099,7 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 	if persistErr != nil {
 		telemetry.ReportCriticalError(ctx, "sandbox cannot be persisted, killing it", persistErr, telemetry.WithSandboxID(in.GetSandboxId()))
 		sbx.SetStopReason(sandbox.StopReasonKilled)
+		reservation.End(context.WithoutCancel(ctx))
 		s.stopSandboxAsync(context.WithoutCancel(ctx), sbx)
 
 		// This kill replaces a Delete-RPC death, so it must produce the same
@@ -2043,6 +2109,7 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 		// (MarkStopping above hides it from the orphan reconciler, so nothing
 		// downstream fills the gap).
 		s.emitSandboxKilled(ctx, sbx, killReason)
+		settled = true
 
 		return nil, status.Errorf(codes.Internal, "sandbox '%s' cannot be persisted, killing it: %s", in.GetSandboxId(), persistErr)
 	}
@@ -2052,7 +2119,13 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 	sbx.SetStopReason(sandbox.StopReasonPaused)
 
 	// Stop the old sandbox in background after we're done
-	defer steps.stopAsync(context.WithoutCancel(ctx), sbx)
+	restored := false
+	defer func() {
+		if !restored {
+			reservation.End(context.WithoutCancel(ctx))
+			steps.stopAsync(context.WithoutCancel(ctx), sbx)
+		}
+	}()
 
 	// Defer the rootfs reflink off the pause critical path when enabled: pause is a
 	// suspend, so nothing reads the diff until a later resume (which waits on the
@@ -2061,11 +2134,33 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 
 	// Fire and forget - upload completes in the background
 	res, err := steps.snapshot(ctx, sbx, in, filesystemOnly, deferRootfsExport, envdUnresponsive)
+	snapshotErr = err
+	// The disk refused a write after the check above. The guest runs again and
+	// the sandbox goes back to the live map.
+	if runsOnAfterLostWrites(err) {
+		// Cleared before the entry is published: a Delete that takes it must
+		// record its kill.
+		sbx.ClearPausedStopReason()
+		restoreErr := reservation.MarkRunningUnlessEnded(opCtx, sbx)
+		if restoreErr != nil && opCtx.Err() != nil && !errors.Is(op.cause(), errCheckpointDeleted) {
+			// Only a Delete makes the end of the claim the end of the sandbox.
+			restoreErr = reservation.MarkRunning(context.WithoutCancel(ctx), sbx)
+		}
+		if restoreErr == nil {
+			restored = true
+			settled = true
+
+			return nil, refuseLostDiskWrites(ctx, sbx, err, "pause")
+		}
+		sbx.SetStopReason(sandbox.StopReasonPaused)
+		err = errors.Join(err, restoreErr)
+	}
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error snapshotting sandbox", err, telemetry.WithSandboxID(in.GetSandboxId()))
 
 		return nil, status.Errorf(codes.Internal, "error snapshotting sandbox '%s': %s", in.GetSandboxId(), err)
 	}
+	op.endedByPause()
 	// A guest that powered off after the read above was captured disk-only.
 	filesystemOnly = res.filesystemOnly
 
@@ -2346,6 +2441,11 @@ func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpo
 		return nil, status.Errorf(codes.FailedPrecondition, "sandbox '%s' cannot be persisted: %s", in.GetSandboxId(), foldErr)
 	}
 
+	// The resume-fresh route stops the original before it captures it.
+	if err := refuseLostDiskWrites(ctx, sbx, sbx.CheckDiskStored(ctx), "checkpoint"); err != nil {
+		return nil, err
+	}
+
 	// Acquire the starting semaphore before resuming, same as Create/Pause.
 	if err := s.waitForAcquire(ctx, startGateCheckpoint); err != nil {
 		return nil, err
@@ -2565,6 +2665,11 @@ func (s *Server) runCheckpointUpload(ctx context.Context, sbx *sandbox.Sandbox, 
 // went through the CoW window (true) or the synchronous copy (false); false
 // as well when the snapshot failed before that was decided.
 func (s *Server) checkpointInPlace(ctx context.Context, sbx *sandbox.Sandbox, in *orchestrator.SandboxCheckpointRequest) (_ *orchestrator.SandboxCheckpointResponse, deferred bool, _ error) {
+	return s.checkpointInPlaceWith(ctx, serverInPlaceSteps{s: s}, sbx, in)
+}
+
+// checkpointInPlaceWith is checkpointInPlace with the VM steps given.
+func (s *Server) checkpointInPlaceWith(ctx context.Context, steps inPlaceSteps, sbx *sandbox.Sandbox, in *orchestrator.SandboxCheckpointRequest) (_ *orchestrator.SandboxCheckpointResponse, deferred bool, _ error) {
 	// The sandbox stays live and addressable through an in-place checkpoint —
 	// that is the point — so there is no MarkStopping to naturally exclude
 	// concurrent lifecycle RPCs. The API already serializes them (checkpoint,
@@ -2580,24 +2685,10 @@ func (s *Server) checkpointInPlace(ctx context.Context, sbx *sandbox.Sandbox, in
 	if !sbx.BeginCheckpoint() {
 		return nil, false, checkpointInProgressStatus(codes.FailedPrecondition, "a checkpoint is already in progress for sandbox '%s'", in.GetSandboxId()).Err()
 	}
-	defer sbx.EndCheckpoint()
+	endCheckpoint := sync.OnceFunc(sbx.EndCheckpoint)
+	defer endCheckpoint()
 
-	// Gate the rootfs seal deferral on the existing defer-rootfs-export flag: when
-	// on, the rootfs is swapped to a fresh COW cache and sealed (reflinked) in the
-	// background after the guest resumes; when off, the in-place export is
-	// synchronous.
-	deferRootfsExport := s.featureFlags.BoolFlag(ctx, featureflags.DeferRootfsExportFlag)
-	res, err := s.snapshotAndCacheSandbox(
-		ctx,
-		sbx,
-		in.GetBuildId(),
-		in.GetMetadata(),
-		storage.ObjectOriginSnapshotTemplate,
-		in.GetFilesystemOnly(),
-		deferRootfsExport,
-		false,
-		sandboxKeepsRunning,
-	)
+	res, err := steps.snapshot(ctx, sbx, in)
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error snapshotting sandbox for checkpoint", err, telemetry.WithSandboxID(in.GetSandboxId()))
 
@@ -2616,6 +2707,9 @@ func (s *Server) checkpointInPlace(ctx context.Context, sbx *sandbox.Sandbox, in
 			s.emitSandboxKilled(ctx, sbx, lostSandboxKillReason(err))
 
 			return nil, false, status.Errorf(codes.Internal, "error snapshotting sandbox '%s': %s", in.GetSandboxId(), err)
+		}
+		if runsOnAfterLostWrites(err) {
+			return nil, false, refuseLostDiskWrites(ctx, sbx, err, "checkpoint")
 		}
 
 		// FailedPrecondition, not Internal, for everything else: Pause's
@@ -2640,8 +2734,12 @@ func (s *Server) checkpointInPlace(ctx context.Context, sbx *sandbox.Sandbox, in
 	// default resume-prefetch-source, and every sandbox from it demand-faults its
 	// working set.
 
+	// The guest runs again and the upload can take minutes: a pause must not
+	// wait for it. A later capture waits for this one's background exports.
+	endCheckpoint()
+
 	deferred = res.memoryExportDeferred
-	if err := s.runCheckpointUpload(ctx, sbx, res, in, codes.FailedPrecondition, nil); err != nil {
+	if err := steps.upload(ctx, sbx, res, in); err != nil {
 		return nil, deferred, err
 	}
 
@@ -2704,6 +2802,7 @@ func (s *Server) checkpointResumeFreshWith(callerCtx context.Context, steps resu
 		rollback    *sandbox.Cleanup
 		handoff     *checkpointHandoff
 		wentLive    bool
+		snapshotErr error
 	)
 	// A panic must not leak the claim, the reservation or the VMs: it is
 	// turned into the error that drives the rollback and raised again once
@@ -2718,8 +2817,8 @@ func (s *Server) checkpointResumeFreshWith(callerCtx context.Context, steps resu
 		op.cancel(checkpointErr)
 		// A checkpoint a Delete ended is that kill: it records the reason
 		// and publishes the kill's terminal surfaces, as the in-place path
-		// does for its own teardown.
-		if killReason, ok := deleteKillToPublish(op.cause(), checkpointErr, op.reservedSandbox(), wentLive); ok {
+		// does for its own teardown. So does one that lost its sandbox.
+		if killReason, ok := killToPublish(op.cause(), checkpointErr, snapshotErr, op.reservedSandbox(), wentLive); ok {
 			sbx.MarkKilledDuringCheckpoint()
 			sbxlogger.E(sbx).Info(ctx, "Killed sandbox during checkpoint", zap.String("kill_reason", killReason))
 			s.emitSandboxKilled(ctx, sbx, killReason)
@@ -2763,11 +2862,13 @@ func (s *Server) checkpointResumeFreshWith(callerCtx context.Context, steps resu
 	// Always stop the old sandbox when done — on success the resumed sandbox
 	// takes over, on failure this prevents a leaked sandbox that is running
 	// but no longer addressable through the map. Stop is idempotent.
-	// A sandbox the snapshot gave back to the live map because its guest
-	// powered off (ErrPoweredOffHasNoMemory below) is not stopped.
+	// A sandbox the snapshot gave back to the live map, because its guest
+	// powered off (ErrPoweredOffHasNoMemory below) or its disk misses writes
+	// (runsOnAfterLostWrites), is not stopped.
 	restored := false
 	defer func() {
 		if !restored {
+			reservation.End(context.WithoutCancel(ctx))
 			steps.stopAsync(context.WithoutCancel(ctx), sbx)
 		}
 	}()
@@ -2778,11 +2879,13 @@ func (s *Server) checkpointResumeFreshWith(callerCtx context.Context, steps resu
 	snapshotCtx, cancelSnapshotBudget := context.WithTimeoutCause(ctx, checkpointSnapshotTimeout, errCheckpointSnapshotTimeout)
 	res, err := steps.snapshot(snapshotCtx, sbx, in)
 	err = withContextCause(snapshotCtx, err)
+	snapshotErr = err
 	cancelSnapshotBudget()
 	// A guest that powered off after the check above had nothing captured:
 	// the sandbox goes back to the live map as it was, held for its timeout
-	// action, instead of through the rollback that would close it.
-	if errors.Is(err, sandbox.ErrPoweredOffHasNoMemory) {
+	// action, instead of through the rollback that would close it. So does one
+	// whose disk refused a write after the handler's check, running.
+	if errors.Is(err, sandbox.ErrPoweredOffHasNoMemory) || runsOnAfterLostWrites(err) {
 		// Cleared before the entry is published: a Delete that takes it must
 		// record its kill, which the checkpointing reason would suppress.
 		sbx.ClearCheckpointingStopReason()
@@ -2793,6 +2896,9 @@ func (s *Server) checkpointResumeFreshWith(callerCtx context.Context, steps resu
 			// Live again: a Delete that ended this checkpoint, or its
 			// acknowledged-delete cleanup, owns the one terminal event.
 			wentLive = true
+			if runsOnAfterLostWrites(err) {
+				return nil, refuseLostDiskWrites(ctx, sbx, err, "checkpoint")
+			}
 
 			return nil, status.Errorf(codes.FailedPrecondition, "the guest of sandbox '%s' powered off", in.GetSandboxId())
 		}
@@ -2805,6 +2911,9 @@ func (s *Server) checkpointResumeFreshWith(callerCtx context.Context, steps resu
 
 		return nil, status.Errorf(codes.Internal, "error snapshotting sandbox '%s': %s", in.GetSandboxId(), err)
 	}
+
+	// The checkpoint can no longer put the old sandbox back.
+	reservation.End(context.WithoutCancel(ctx))
 
 	// Every return before runCheckpointUpload leaves the registered upload
 	// unrun. The settle above abandons it, so its waiters fail instead of
@@ -4416,7 +4525,7 @@ func (s *Server) pauseHeldElsewhere(sandboxID string) error {
 	case s.sandboxFactory.Sandboxes.Rebooting(sandboxID):
 		return checkpointInProgressStatus(codes.ResourceExhausted, "sandbox '%s' is rebooting, please retry", sandboxID).Err()
 	case s.detachedCheckpointFor(sandboxID) != nil:
-		return checkpointInProgressStatus(codes.ResourceExhausted, "sandbox '%s' is being checkpointed, please retry", sandboxID).Err()
+		return checkpointInProgressStatus(codes.ResourceExhausted, "sandbox '%s' is being paused or checkpointed, please retry", sandboxID).Err()
 	default:
 		// Read last: a reboot or a checkpoint makes the sandbox live before
 		// it lets go of it, so one that ended since the checks above is
