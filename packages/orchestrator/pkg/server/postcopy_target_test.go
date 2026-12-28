@@ -110,7 +110,8 @@ func TestCheckpointCopyAsksAgainForAChunkThatFailed(t *testing.T) {
 }
 
 // restoreUnderTest is a restore of an empty checkpoint from source, in
-// state. Its template closes once, and never under a running copy.
+// state. Its template closes once, never under a running copy and never
+// before a copy's last step.
 func restoreUnderTest(t *testing.T, source orchestrator.ChunkServiceClient, state restoreState) *postCopyRestore {
 	t.Helper()
 	template := templatemocks.NewMockTemplate(t)
@@ -118,16 +119,24 @@ func restoreUnderTest(t *testing.T, source orchestrator.ChunkServiceClient, stat
 	r := &postCopyRestore{
 		server:  &Server{info: &service.ServiceInfo{}, shutdownCtx: t.Context()},
 		buildID: uuid.New(), source: source, template: template, state: state,
-		cancelCopy: cancelCopy, copyDone: make(chan struct{}), complete: func() {},
+		cancelCopy: cancelCopy, copyDone: make(chan struct{}),
 	}
-	var copying atomic.Bool
+	var started, closed atomic.Bool
+	r.complete = func() {
+		assert.False(t, closed.Load(), "the template closed before the copy's last step")
+	}
 	r.runCopy = func() {
-		copying.Store(true)
+		started.Store(true)
 		r.copy(copyCtx)
-		copying.Store(false)
 	}
 	template.EXPECT().Close(mock.Anything).Run(func(context.Context) {
-		assert.False(t, copying.Load(), "the template closed under a running copy")
+		closed.Store(true)
+		// A copy runs from its start until it closes copyDone.
+		select {
+		case <-r.copyDone:
+		default:
+			assert.False(t, started.Load(), "the template closed under a running copy")
+		}
 	}).Return(nil).Once()
 
 	return r
