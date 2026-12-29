@@ -62,6 +62,9 @@ enum UserErrorCode {
   // waited. The node keeps its disk and captures it on the next pause without
   // a probe, so the sandbox must not be killed for the refusal.
   GUEST_POWERED_OFF = 13;
+  // A disk grow refused because the guest's filesystem cannot grow while
+  // mounted. Nothing was changed.
+  DISK_RESIZE_RESTART_REQUIRED = 14;
 }
 
 message UserError {

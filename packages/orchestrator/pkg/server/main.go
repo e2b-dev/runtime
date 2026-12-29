@@ -104,6 +104,10 @@ type Server struct {
 	// *utils.SetOnce[struct{}] by lifecycle ID.
 	diskShortChecks sync.Map
 
+	diskGrower     DiskGrower
+	diskResizes    diskResizes
+	endedDiskSizes endedDiskSizes
+
 	// hugePages is nil when the node's host metrics are not wired in.
 	hugePages *hugePageAdmission
 
@@ -181,6 +185,8 @@ type ServiceConfig struct {
 	TemplateStorage storage.Spec
 	// HostMetrics reads the node's hugepage pool for the create admission.
 	HostMetrics *metrics.HostMetrics
+	// DiskGrower grows a running sandbox's disk; nil refuses every resize.
+	DiskGrower DiskGrower
 	// CheckpointPeers finds the peer holding a migration checkpoint, nil when
 	// this node has no peer registry.
 	CheckpointPeers peerclient.Resolver
@@ -222,6 +228,7 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 
 		buildDisk: newBuildDisk(cfg.Config.DefaultCacheDir, cfg.TemplateStorage),
 	}
+	server.diskGrower = cfg.DiskGrower
 	if cfg.HostMetrics != nil {
 		server.hugePages = &hugePageAdmission{read: cfg.HostMetrics.GetMemoryMetrics}
 	}

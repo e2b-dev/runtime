@@ -74,6 +74,9 @@ func (s *SandboxServer) Create(_ context.Context, req *orchestrator.SandboxCreat
 	if sbxID == "" {
 		return nil, status.Error(codes.InvalidArgument, "sandbox_id is required")
 	}
+	if req.GrowDiskToMb != nil {
+		return nil, status.Error(codes.FailedPrecondition, "this node cannot grow a sandbox's disk when it starts")
+	}
 
 	// The same refusal as the real orchestrator's, detail included: the api
 	// retries elsewhere and leaves this node out of its next sample.

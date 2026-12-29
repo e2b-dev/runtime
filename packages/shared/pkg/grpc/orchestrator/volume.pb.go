@@ -57,6 +57,9 @@ const (
 	// waited. The node keeps its disk and captures it on the next pause without
 	// a probe, so the sandbox must not be killed for the refusal.
 	UserErrorCode_GUEST_POWERED_OFF UserErrorCode = 13
+	// A disk grow refused because the guest's filesystem cannot grow while
+	// mounted. Nothing was changed.
+	UserErrorCode_DISK_RESIZE_RESTART_REQUIRED UserErrorCode = 14
 )
 
 // Enum value maps for UserErrorCode.
@@ -75,6 +78,7 @@ var (
 		11: "ENVD_UNRESPONSIVE",
 		12: "NODE_NOT_ACCEPTING_SANDBOXES",
 		13: "GUEST_POWERED_OFF",
+		14: "DISK_RESIZE_RESTART_REQUIRED",
 	}
 	UserErrorCode_value = map[string]int32{
 		"UNKNOWN_USER_ERROR_CODE":             0,
@@ -90,6 +94,7 @@ var (
 		"ENVD_UNRESPONSIVE":                   11,
 		"NODE_NOT_ACCEPTING_SANDBOXES":        12,
 		"GUEST_POWERED_OFF":                   13,
+		"DISK_RESIZE_RESTART_REQUIRED":        14,
 	}
 )
 
@@ -1917,7 +1922,7 @@ const file_volume_proto_rawDesc = "" +
 	"\x04_gid\"6\n" +
 	"\x12UpdatePathResponse\x12 \n" +
 	"\x05entry\x18\x01 \x01(\v2\n" +
-	".EntryInfoR\x05entry*\xe2\x02\n" +
+	".EntryInfoR\x05entry*\x84\x03\n" +
 	"\rUserErrorCode\x12\x1b\n" +
 	"\x17UNKNOWN_USER_ERROR_CODE\x10\x00\x12\x12\n" +
 	"\x0ePATH_NOT_FOUND\x10\x01\x12\x17\n" +
@@ -1932,7 +1937,8 @@ const file_volume_proto_rawDesc = "" +
 	"\x12\x15\n" +
 	"\x11ENVD_UNRESPONSIVE\x10\v\x12 \n" +
 	"\x1cNODE_NOT_ACCEPTING_SANDBOXES\x10\f\x12\x15\n" +
-	"\x11GUEST_POWERED_OFF\x10\r*i\n" +
+	"\x11GUEST_POWERED_OFF\x10\r\x12 \n" +
+	"\x1cDISK_RESIZE_RESTART_REQUIRED\x10\x0e*i\n" +
 	"\bFileType\x12\x19\n" +
 	"\x15FILE_TYPE_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eFILE_TYPE_FILE\x10\x01\x12\x17\n" +

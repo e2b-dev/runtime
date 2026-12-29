@@ -22,6 +22,8 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	SandboxService_Create_FullMethodName     = "/SandboxService/Create"
 	SandboxService_Update_FullMethodName     = "/SandboxService/Update"
+	SandboxService_ResizeDisk_FullMethodName = "/SandboxService/ResizeDisk"
+	SandboxService_DiskSize_FullMethodName   = "/SandboxService/DiskSize"
 	SandboxService_List_FullMethodName       = "/SandboxService/List"
 	SandboxService_Delete_FullMethodName     = "/SandboxService/Delete"
 	SandboxService_Pause_FullMethodName      = "/SandboxService/Pause"
@@ -34,6 +36,14 @@ const (
 type SandboxServiceClient interface {
 	Create(ctx context.Context, in *SandboxCreateRequest, opts ...grpc.CallOption) (*SandboxCreateResponse, error)
 	Update(ctx context.Context, in *SandboxUpdateRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Not a field of Update: a node that predates it must refuse, and Update
+	// would drop an unknown field and answer OK.
+	// It never restarts the guest: a disk that cannot grow while the guest runs is
+	// refused with DISK_RESIZE_RESTART_REQUIRED and nothing is changed. The caller
+	// may then pause the sandbox and start it with grow_disk_to_mb.
+	ResizeDisk(ctx context.Context, in *SandboxResizeDiskRequest, opts ...grpc.CallOption) (*SandboxResizeDiskResponse, error)
+	// The size of one disk, also for a while after its sandbox ended on its own.
+	DiskSize(ctx context.Context, in *SandboxDiskSizeRequest, opts ...grpc.CallOption) (*SandboxDiskSizeResponse, error)
 	List(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*SandboxListResponse, error)
 	Delete(ctx context.Context, in *SandboxDeleteRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	Pause(ctx context.Context, in *SandboxPauseRequest, opts ...grpc.CallOption) (*SandboxPauseResponse, error)
@@ -62,6 +72,26 @@ func (c *sandboxServiceClient) Update(ctx context.Context, in *SandboxUpdateRequ
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
 	err := c.cc.Invoke(ctx, SandboxService_Update_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sandboxServiceClient) ResizeDisk(ctx context.Context, in *SandboxResizeDiskRequest, opts ...grpc.CallOption) (*SandboxResizeDiskResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SandboxResizeDiskResponse)
+	err := c.cc.Invoke(ctx, SandboxService_ResizeDisk_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sandboxServiceClient) DiskSize(ctx context.Context, in *SandboxDiskSizeRequest, opts ...grpc.CallOption) (*SandboxDiskSizeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SandboxDiskSizeResponse)
+	err := c.cc.Invoke(ctx, SandboxService_DiskSize_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -114,6 +144,14 @@ func (c *sandboxServiceClient) Checkpoint(ctx context.Context, in *SandboxCheckp
 type SandboxServiceServer interface {
 	Create(context.Context, *SandboxCreateRequest) (*SandboxCreateResponse, error)
 	Update(context.Context, *SandboxUpdateRequest) (*emptypb.Empty, error)
+	// Not a field of Update: a node that predates it must refuse, and Update
+	// would drop an unknown field and answer OK.
+	// It never restarts the guest: a disk that cannot grow while the guest runs is
+	// refused with DISK_RESIZE_RESTART_REQUIRED and nothing is changed. The caller
+	// may then pause the sandbox and start it with grow_disk_to_mb.
+	ResizeDisk(context.Context, *SandboxResizeDiskRequest) (*SandboxResizeDiskResponse, error)
+	// The size of one disk, also for a while after its sandbox ended on its own.
+	DiskSize(context.Context, *SandboxDiskSizeRequest) (*SandboxDiskSizeResponse, error)
 	List(context.Context, *emptypb.Empty) (*SandboxListResponse, error)
 	Delete(context.Context, *SandboxDeleteRequest) (*emptypb.Empty, error)
 	Pause(context.Context, *SandboxPauseRequest) (*SandboxPauseResponse, error)
@@ -133,6 +171,12 @@ func (UnimplementedSandboxServiceServer) Create(context.Context, *SandboxCreateR
 }
 func (UnimplementedSandboxServiceServer) Update(context.Context, *SandboxUpdateRequest) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method Update not implemented")
+}
+func (UnimplementedSandboxServiceServer) ResizeDisk(context.Context, *SandboxResizeDiskRequest) (*SandboxResizeDiskResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ResizeDisk not implemented")
+}
+func (UnimplementedSandboxServiceServer) DiskSize(context.Context, *SandboxDiskSizeRequest) (*SandboxDiskSizeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DiskSize not implemented")
 }
 func (UnimplementedSandboxServiceServer) List(context.Context, *emptypb.Empty) (*SandboxListResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method List not implemented")
@@ -199,6 +243,42 @@ func _SandboxService_Update_Handler(srv interface{}, ctx context.Context, dec fu
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SandboxServiceServer).Update(ctx, req.(*SandboxUpdateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SandboxService_ResizeDisk_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SandboxResizeDiskRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxServiceServer).ResizeDisk(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxService_ResizeDisk_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxServiceServer).ResizeDisk(ctx, req.(*SandboxResizeDiskRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SandboxService_DiskSize_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SandboxDiskSizeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxServiceServer).DiskSize(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxService_DiskSize_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxServiceServer).DiskSize(ctx, req.(*SandboxDiskSizeRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -289,6 +369,14 @@ var SandboxService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Update",
 			Handler:    _SandboxService_Update_Handler,
+		},
+		{
+			MethodName: "ResizeDisk",
+			Handler:    _SandboxService_ResizeDisk_Handler,
+		},
+		{
+			MethodName: "DiskSize",
+			Handler:    _SandboxService_DiskSize_Handler,
 		},
 		{
 			MethodName: "List",

@@ -186,6 +186,15 @@ message SandboxCreateRequest {
   // Absent = the snapshot's own metadata alone selects the boot path, so
   // existing callers are unaffected. Request-scoped: nothing durable records it.
   optional bool filesystem_boot = 4;
+
+  // Grow the root disk to this total size, in MiB, before the guest boots. Only
+  // for a start that boots from the rootfs. A disk that already has the size
+  // still gets its filesystem grown to fill it. A node that cannot must fail the
+  // start instead of booting with the smaller disk. Request-scoped, like
+  // filesystem_boot; the response's disk_size_mb confirms it. A node that
+  // predates the field boots with the smaller disk and leaves disk_size_mb out,
+  // so a caller must take a response without it as a disk that did not grow.
+  optional int64 grow_disk_to_mb = 5;
 }
 
 message SandboxCreateResponse {
@@ -219,6 +228,10 @@ message SandboxCreateResponse {
   // asked for. Absent otherwise, from orchestrators that predate it and from nodes
   // whose shrinking is off; the caller then keeps the memory_mb it sent.
   optional int64 memory_mb = 6;
+
+  // Total size of the root disk the guest booted with, in MiB. Set when the
+  // start honoured grow_disk_to_mb.
+  optional int64 disk_size_mb = 7;
 }
 
 // The network placement of one execution of a sandbox: its mode, the router
@@ -239,6 +252,34 @@ message SandboxUpdateRequest {
   // All fields are optional — only set fields are applied.
   optional google.protobuf.Timestamp end_time = 2;
   optional SandboxNetworkEgressConfig egress = 3;
+}
+
+message SandboxResizeDiskRequest {
+  string sandbox_id = 1;
+  // New total size of the root disk, in MiB. A disk only grows.
+  int64 disk_size_mb = 2;
+  // The total size the caller has on record, in MiB, for the lifecycle event.
+  int64 previous_disk_size_mb = 3;
+  // The execution the resize is for. Another execution of the sandbox, or none
+  // named, is answered with NOT_FOUND and left as it is.
+  string execution_id = 4;
+}
+
+message SandboxResizeDiskResponse {
+  // The total size the disk has now, in MiB. Unset when the node cannot say.
+  optional int64 disk_size_mb = 1;
+}
+
+message SandboxDiskSizeRequest {
+  string sandbox_id = 1;
+  // Another execution of the sandbox, or none, is answered with NOT_FOUND.
+  string execution_id = 2;
+}
+
+message SandboxDiskSizeResponse {
+  // Total size of the root disk, in MiB. Unset when the node cannot say: it has
+  // no way to grow a disk, or a grow of this one has not ended yet.
+  optional int64 disk_size_mb = 1;
 }
 
 message SandboxDeleteRequest {
@@ -302,6 +343,11 @@ message SandboxPauseResponse {
   // The snapshot is disk-only. True when the request asked for it, and also
   // when the node took a full pause of a powered-off guest as disk-only.
   bool filesystem_only = 3;
+
+  // Total size of the captured root disk, in MiB. The caller records it instead
+  // of the size it has on record. Unset when the node cannot say, which a node
+  // that can grow a disk never answers.
+  optional int64 disk_size_mb = 4;
 }
 
 message SandboxCheckpointRequest {
@@ -325,6 +371,9 @@ message SandboxCheckpointResponse {
   // orchestrators that predate the field: callers then keep the placement
   // they recorded.
   optional SandboxCheckpointNetwork network = 2;
+
+  // As in SandboxPauseResponse.
+  optional int64 disk_size_mb = 3;
 }
 
 // The network placement of a checkpoint's running execution.
@@ -373,6 +422,8 @@ message RunningSandbox {
   // snapshot. ram_mb keeps meaning boot RAM; a node that predates this field
   // leaves it unset, and ram_mb is then the whole size.
   optional int64 memory_mb = 13;
+  // As in SandboxDiskSizeResponse. For an ended sandbox, the size it ended with.
+  optional int64 disk_size_mb = 14;
 }
 
 // What the host saw of a guest whose sandbox ended.
@@ -400,6 +451,14 @@ message SandboxListResponse {
 service SandboxService {
   rpc Create(SandboxCreateRequest) returns (SandboxCreateResponse);
   rpc Update(SandboxUpdateRequest) returns (google.protobuf.Empty);
+  // Not a field of Update: a node that predates it must refuse, and Update
+  // would drop an unknown field and answer OK.
+  // It never restarts the guest: a disk that cannot grow while the guest runs is
+  // refused with DISK_RESIZE_RESTART_REQUIRED and nothing is changed. The caller
+  // may then pause the sandbox and start it with grow_disk_to_mb.
+  rpc ResizeDisk(SandboxResizeDiskRequest) returns (SandboxResizeDiskResponse);
+  // The size of one disk, also for a while after its sandbox ended on its own.
+  rpc DiskSize(SandboxDiskSizeRequest) returns (SandboxDiskSizeResponse);
   rpc List(google.protobuf.Empty) returns (SandboxListResponse);
   rpc Delete(SandboxDeleteRequest) returns (google.protobuf.Empty);
   rpc Pause(SandboxPauseRequest) returns (SandboxPauseResponse);

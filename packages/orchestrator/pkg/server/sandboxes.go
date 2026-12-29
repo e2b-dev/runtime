@@ -268,6 +268,9 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	if err := fc.ValidateVcpus(vcpu, maxVcpus, "vcpu", "max_vcpus"); err != nil {
 		return nil, createRefused(ctx, codes.InvalidArgument, "%s", err.Error())
 	}
+	if req.GrowDiskToMb != nil {
+		return nil, createRefused(ctx, codes.FailedPrecondition, "this node cannot grow a sandbox's disk when it starts")
+	}
 	// fsOnly reports the ARTIFACT kind (filesystem-only snapshot), mirroring the
 	// fs_only pause label, so the historical fs-only latency cohort stays pure.
 	// Combined with fs_boot_requested the population decomposes fully: the boot
@@ -983,6 +986,7 @@ func (s *Server) List(ctx context.Context, _ *emptypb.Empty) (*orchestrator.Sand
 			Vcpu:        sbx.Config.Vcpu,
 			RamMb:       sbx.Config.RamMB,
 			MemoryMb:    new(sbx.MemoryMB()),
+			DiskSizeMb:  s.settledDiskSizeMB(sbx),
 		}
 		if sbx.GuestPoweredOff() {
 			entry.Ended = true
@@ -1004,6 +1008,7 @@ func (s *Server) List(ctx context.Context, _ *emptypb.Empty) (*orchestrator.Sand
 			MemoryMb:    new(e.MemoryMB),
 			Ended:       true,
 			GuestEvent:  guestEventProto(e.GuestEvent),
+			DiskSizeMb:  s.endedDiskSizes.get(e.ExecutionID, time.Now()),
 		})
 	}
 
@@ -2224,6 +2229,7 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 		// captured disk-only, which carries no memory and no mark.
 		EnvdUnresponsive: envdUnresponsive && !filesystemOnly,
 		FilesystemOnly:   filesystemOnly,
+		DiskSizeMb:       s.diskSizeMB(sbx),
 	}, nil
 }
 
@@ -2752,6 +2758,7 @@ func (s *Server) checkpointInPlaceWith(ctx context.Context, steps inPlaceSteps, 
 	return &orchestrator.SandboxCheckpointResponse{
 		SchedulingMetadata: res.schedulingMetadata,
 		Network:            &orchestrator.SandboxCheckpointNetwork{Placement: sbx.NetworkPlacement},
+		DiskSizeMb:         s.diskSizeMB(sbx),
 	}, deferred, nil
 }
 
@@ -3042,6 +3049,7 @@ func (s *Server) checkpointResumeFreshWith(callerCtx context.Context, steps resu
 	return &orchestrator.SandboxCheckpointResponse{
 		SchedulingMetadata: res.schedulingMetadata,
 		Network:            &orchestrator.SandboxCheckpointNetwork{Placement: resumedSbx.NetworkPlacement},
+		DiskSizeMb:         s.diskSizeMB(sbx),
 	}, nil
 }
 
@@ -3527,6 +3535,7 @@ func (s *Server) setupSandboxLifecycle(ctx context.Context, sbx *sandbox.Sandbox
 
 		stoppedAt := time.Now()
 		sbx.SetStoppedAt(stoppedAt)
+		s.keepEndedDiskSize(sbx, stoppedAt)
 
 		// A guest that dies cleanly leaves no wait error, so the log above
 		// misses it.
@@ -3572,6 +3581,7 @@ func (s *Server) setupSandboxLifecycle(ctx context.Context, sbx *sandbox.Sandbox
 		// List reports the end now that Close has released everything the
 		// sandbox held.
 		if s.listsAsEnded(ctx, sbx) {
+			s.keepEndedDiskSize(sbx, time.Now())
 			s.sandboxFactory.Sandboxes.AddEnded(sbx, cause.GuestEvent(), time.Now())
 		}
 

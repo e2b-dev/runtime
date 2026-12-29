@@ -51,6 +51,16 @@ func TestDummySandbox_RefusesWhileStandbyAndAtCapacity(t *testing.T) {
 	assert.Equal(t, codes.ResourceExhausted, status.Code(err), "a limit of zero closes the node")
 }
 
+// A start with the smaller disk would be taken for a grown one.
+func TestDummySandbox_RefusesToGrowADisk(t *testing.T) {
+	t.Parallel()
+
+	s := NewSandbox(servicestatus.New(servicestatus.NopStore{}, time.Now), 100)
+	_, err := s.Create(t.Context(), &orchestrator.SandboxCreateRequest{Sandbox: &orchestrator.SandboxConfig{SandboxId: "sbx-1"}, GrowDiskToMb: new(int64(2048))})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.Zero(t, s.Count())
+}
+
 func TestDummySandbox_CreateListDelete(t *testing.T) {
 	t.Parallel()
 
