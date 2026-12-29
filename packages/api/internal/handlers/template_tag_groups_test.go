@@ -375,6 +375,7 @@ func TestGetTemplatesTemplateIDTagsGroups_NotFoundForOtherTeam(t *testing.T) {
 	ownerTeamID := testutils.CreateTestTeam(t, testDB)
 	otherTeamID := testutils.CreateTestTeam(t, testDB)
 	templateID := testutils.CreateTestTemplate(t, testDB, ownerTeamID)
+	testutils.CreateTestTemplate(t, testDB, otherTeamID)
 
 	recorder, ginCtx := newTemplateTagsTestContext(t, ctx, otherTeamID)
 	store := &APIStore{sqlcDB: testDB.SqlcClient}
@@ -398,6 +399,22 @@ func TestGetTemplatesTemplateIDTagsGroups_NotFoundForDeletedTemplate(t *testing.
 	recorder, ginCtx := newTemplateTagsTestContext(t, ctx, teamID)
 	store := &APIStore{sqlcDB: testDB.SqlcClient}
 
+	store.GetTemplatesTemplateIDTagsGroups(ginCtx, templateID, api.GetTemplatesTemplateIDTagsGroupsParams{})
+
+	assert.Equal(t, http.StatusNotFound, recorder.Code)
+}
+
+func TestGetTemplatesTemplateIDTagsGroups_NotFoundForSnapshotTemplate(t *testing.T) {
+	t.Parallel()
+
+	testDB := testutils.SetupDatabase(t)
+	ctx := t.Context()
+	teamID := testutils.CreateTestTeam(t, testDB)
+	templateID := testutils.CreateTestTemplate(t, testDB, teamID)
+	require.NoError(t, testDB.SqlcClient.TestsRawSQL(ctx, `UPDATE public.envs SET source = 'snapshot_template' WHERE id = $1`, templateID))
+
+	recorder, ginCtx := newTemplateTagsTestContext(t, ctx, teamID)
+	store := &APIStore{sqlcDB: testDB.SqlcClient}
 	store.GetTemplatesTemplateIDTagsGroups(ginCtx, templateID, api.GetTemplatesTemplateIDTagsGroupsParams{})
 
 	assert.Equal(t, http.StatusNotFound, recorder.Code)
