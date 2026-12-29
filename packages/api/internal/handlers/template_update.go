@@ -107,9 +107,9 @@ func (a *APIStore) updateTemplate(ctx context.Context, c *gin.Context, aliasOrTe
 	}
 
 	_, err = a.sqlcDB.UpdateTemplate(ctx, queries.UpdateTemplateParams{
-		TemplateIDOrAlias: aliasInfo.TemplateID,
-		TeamID:            team.ID,
-		Public:            *body.Public,
+		TemplateID: aliasInfo.TemplateID,
+		TeamID:     team.ID,
+		Public:     *body.Public,
 	})
 	if err != nil {
 		if dberrors.IsNotFoundError(err) {
