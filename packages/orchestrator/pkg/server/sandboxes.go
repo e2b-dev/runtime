@@ -1997,7 +1997,30 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 		}
 	}()
 
-	marked := s.sandboxFactory.Sandboxes.MarkStopping(ctx, sbx.Runtime.SandboxID, sbx.LifecycleID)
+	// With pause-resume-on-failure a memory pause keeps its guest until the
+	// capture succeeded. It takes the sandbox's checkpoint marker here, as an
+	// in-place checkpoint does, and marks the sandbox stopping only after the
+	// capture (settleKeptCapture), so a capture that fails leaves it running.
+	keepGuest := !filesystemOnly && latchedErr == nil && sbx.EnsurePausable() == nil &&
+		s.featureFlags.BoolFlag(ctx, featureflags.PauseResumeOnFailureFlag)
+
+	var marked bool
+	if keepGuest {
+		if !sbx.BeginCheckpoint() {
+			if sbx.MigrationInFlight() {
+				return nil, migratingRetryStatus(sbx.Runtime.SandboxID)
+			}
+
+			return nil, checkpointInProgressStatus(codes.ResourceExhausted, "sandbox '%s' is being checkpointed, please retry", in.GetSandboxId()).Err()
+		}
+		defer sbx.EndCheckpoint()
+		// MarkStopping would have checked that this is still the live
+		// sandbox. The marker does not, so the map is read again.
+		cur, live := s.sandboxFactory.Sandboxes.Get(sbx.Runtime.SandboxID)
+		marked = live && cur == sbx
+	} else {
+		marked = s.sandboxFactory.Sandboxes.MarkStopping(ctx, sbx.Runtime.SandboxID, sbx.LifecycleID)
+	}
 	if !marked && sbx.MigrationInFlight() {
 		return nil, migratingRetryStatus(sbx.Runtime.SandboxID)
 	}
@@ -2028,7 +2051,9 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 	// a seal that only fails while Pause waits on it below: the deferred stop
 	// tears the sandbox down and the seal error is returned.
 	persistErr := latchedErr
-	if persistErr == nil {
+	// A pause that keeps its guest made this check when it decided to, and
+	// makes it again if its capture fails (settleKeptCapture).
+	if persistErr == nil && !keepGuest {
 		persistErr = sbx.EnsurePausable()
 	}
 	if persistErr != nil {
@@ -2049,10 +2074,19 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 
 	// Set before the snapshot, not after it succeeds: snapshotting suspends the
 	// guest and can close the sandbox, which would read as a crash.
-	sbx.SetStopReason(sandbox.StopReasonPaused)
+	// A pause that keeps its guest sets it once the capture succeeded.
+	if !keepGuest {
+		sbx.SetStopReason(sandbox.StopReasonPaused)
+	}
 
-	// Stop the old sandbox in background after we're done
-	defer steps.stopAsync(context.WithoutCancel(ctx), sbx)
+	// Stop the old sandbox in background after we're done. A pause that keeps
+	// its guest stops it only once the capture is settled.
+	stop := !keepGuest
+	defer func() {
+		if stop {
+			steps.stopAsync(context.WithoutCancel(ctx), sbx)
+		}
+	}()
 
 	// Defer the rootfs reflink off the pause critical path when enabled: pause is a
 	// suspend, so nothing reads the diff until a later resume (which waits on the
@@ -2060,7 +2094,14 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 	deferRootfsExport := s.featureFlags.BoolFlag(ctx, featureflags.DeferRootfsExportFlag)
 
 	// Fire and forget - upload completes in the background
-	res, err := steps.snapshot(ctx, sbx, in, filesystemOnly, deferRootfsExport, envdUnresponsive)
+	captureStart := time.Now()
+	res, err := steps.snapshot(ctx, sbx, in, filesystemOnly, deferRootfsExport, envdUnresponsive, keepGuest)
+	if keepGuest {
+		var answer error
+		if stop, answer = s.settleKeptCapture(ctx, sbx, res, err, captureStart); answer != nil {
+			return nil, answer
+		}
+	}
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error snapshotting sandbox", err, telemetry.WithSandboxID(in.GetSandboxId()))
 
@@ -3048,6 +3089,69 @@ type snapshotResult struct {
 	advertised bool
 }
 
+// settleKeptCapture ends the capture of a pause that kept its guest
+// (pause-resume-on-failure). It reports whether the sandbox must now be
+// stopped, and the pause's answer when the pause ends here: a nil answer
+// means the sandbox is captured and marked stopping.
+func (s *Server) settleKeptCapture(ctx context.Context, sbx *sandbox.Sandbox, res *snapshotResult, captureErr error, captureStart time.Time) (bool, error) {
+	sandboxID := sbx.Runtime.SandboxID
+
+	if captureErr == nil {
+		if !s.sandboxFactory.Sandboxes.MarkStopping(ctx, sandboxID, sbx.LifecycleID) {
+			// A kill took the sandbox during the capture, so nothing will
+			// resume from it.
+			res.abandonUpload(context.WithoutCancel(ctx), errors.New("the sandbox left the live map during its pause"))
+
+			return true, status.Error(codes.Internal, "failed to pause sandbox")
+		}
+		// A retained pause records no stop time.
+		sbx.SetStoppedAt(captureStart)
+		sbx.SetStopReason(sandbox.StopReasonPaused)
+
+		return true, nil
+	}
+
+	telemetry.ReportCriticalError(ctx, "error snapshotting sandbox", captureErr, telemetry.WithSandboxID(sandboxID))
+
+	switch {
+	case errors.Is(captureErr, sandbox.ErrSandboxLost):
+		// The guest could not be resumed and was torn down inside Pause:
+		// emit its end here, as checkpointInPlace does.
+		s.emitSandboxKilled(ctx, sbx, lostSandboxKillReason(captureErr))
+
+		return false, status.Errorf(codes.Internal, "error snapshotting sandbox '%s': %s", sandboxID, captureErr)
+	case errors.Is(captureErr, errRetainedPaused):
+		// Captured but not cached or registered for upload: the guest is
+		// still paused, so the sandbox stops as after any failed pause.
+		s.sandboxFactory.Sandboxes.MarkStopping(ctx, sandboxID, sbx.LifecycleID)
+		sbx.SetStoppedAt(captureStart)
+		sbx.SetStopReason(sandbox.StopReasonPaused)
+
+		return true, status.Errorf(codes.Internal, "error snapshotting sandbox '%s': %s", sandboxID, captureErr)
+	case errors.Is(captureErr, sandbox.ErrPoweredOffKeepsNothingRunning):
+		// The guest powered off since Pause read it: refused as the envd
+		// probe refuses it, and the next pause captures its disk.
+		return false, guestPoweredOffStatus(sandboxID).Err()
+	}
+
+	// A sandbox that can never be persisted again is killed with its cause,
+	// as on the order without the flag, unless a kill took it meanwhile.
+	if persistErr := sbx.EnsurePausable(); persistErr != nil {
+		stop := s.sandboxFactory.Sandboxes.MarkStopping(ctx, sandboxID, sbx.LifecycleID)
+		if stop {
+			sbx.SetStopReason(sandbox.StopReasonKilled)
+			s.emitSandboxKilled(ctx, sbx, killReasonSealFailed)
+		}
+
+		return stop, status.Errorf(codes.Internal, "sandbox '%s' cannot be persisted, killing it: %s", sandboxID, persistErr)
+	}
+
+	// Sandbox.Pause resumed the guest: the sandbox is as it was.
+	sbxlogger.E(sbx).Warn(ctx, "Pause failed, the sandbox keeps running", zap.Error(captureErr))
+
+	return false, pauseFailedGuestRunningStatus(sandboxID, captureErr).Err()
+}
+
 // afterSnapshot is what happens to a sandbox once its snapshot is taken.
 type afterSnapshot int
 
@@ -3058,14 +3162,19 @@ const (
 	sandboxKeepsRunning
 	// sandboxStaysPaused leaves it paused for the caller (sandbox.WithRetainedPause).
 	sandboxStaysPaused
+	// sandboxStopsOnceCaptured is sandboxStops for a pause that keeps its
+	// guest: it stays paused after a capture that succeeded, for the caller
+	// to stop, and runs again after one that failed (sandbox.WithRetainedPause).
+	sandboxStopsOnceCaptured
 )
 
 // snapshotAndCacheSandbox creates a snapshot of a sandbox and adds it to the
 // local template cache. The caller is responsible for starting the remote
 // storage upload via uploadSnapshotAsync.
 //
-// With sandboxStaysPaused, the caller owns the paused sandbox whenever Pause
-// succeeded, including when this returns a cache or upload setup error.
+// With sandboxStaysPaused and sandboxStopsOnceCaptured, the caller owns the
+// paused sandbox whenever Pause succeeded, including when this returns a
+// cache or upload setup error.
 func (s *Server) snapshotAndCacheSandbox(
 	ctx context.Context,
 	sbx *sandbox.Sandbox,
@@ -3102,7 +3211,7 @@ func (s *Server) snapshotAndCacheSandbox(
 	switch after {
 	case sandboxKeepsRunning:
 		pauseOpts = append(pauseOpts, sandbox.WithMaintainSandbox())
-	case sandboxStaysPaused:
+	case sandboxStaysPaused, sandboxStopsOnceCaptured:
 		pauseOpts = append(pauseOpts, sandbox.WithRetainedPause())
 	}
 	pauseOpts = append(pauseOpts, extra...)
@@ -3118,7 +3227,7 @@ func (s *Server) snapshotAndCacheSandbox(
 	// The caller owns a retained guest from here, failed or not, and must
 	// know it is paused.
 	pausedFor := func(err error) error {
-		if after == sandboxStaysPaused {
+		if after == sandboxStaysPaused || after == sandboxStopsOnceCaptured {
 			return errors.Join(errRetainedPaused, err)
 		}
 
@@ -3128,7 +3237,7 @@ func (s *Server) snapshotAndCacheSandbox(
 	finishUpload, err := s.templateCache.AddSnapshot(
 		ctx,
 		meta.Template.BuildID,
-		snapshotLineage(buildOrigin, sbx.Template, after != sandboxStops),
+		snapshotLineage(buildOrigin, sbx.Template, after != sandboxStops && after != sandboxStopsOnceCaptured),
 		snapshot.MemorySnapshot.DiffHeader,
 		snapshot.RootfsDiffHeader,
 		snapshot.Snapfile,

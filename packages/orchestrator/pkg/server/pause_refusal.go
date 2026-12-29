@@ -64,3 +64,19 @@ func unsupportedFilesystemOnlyStatus(code codes.Code, g guest.Profile, format st
 
 	return detailed
 }
+
+// pauseFailedGuestRunningStatus answers a pause whose capture failed and whose
+// guest runs again (pause-resume-on-failure). ResourceExhausted is the code
+// the API restores the record on.
+func pauseFailedGuestRunningStatus(sandboxID string, cause error) *status.Status {
+	st := status.Newf(codes.ResourceExhausted, "pause of sandbox '%s' failed and the sandbox keeps running, please retry: %s", sandboxID, cause)
+	detailed, err := st.WithDetails(&errdetails.ErrorInfo{
+		Reason: sandboxtypes.PauseFailedGuestRunningReason,
+		Domain: sandboxtypes.PauseRefusalDomain,
+	})
+	if err != nil {
+		return st
+	}
+
+	return detailed
+}
