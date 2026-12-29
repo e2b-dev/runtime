@@ -484,6 +484,7 @@ func (s *Sandbox) takeForReboot(ctx context.Context) (*handedOver, error) {
 	}
 
 	h := &handedOver{
+		diskID:             s.diskID,
 		slot:               s.Slot,
 		rootfs:             s.rootfs,
 		releaseSlot:        releaseSlot,

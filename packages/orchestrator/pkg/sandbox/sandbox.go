@@ -498,6 +498,10 @@ type Sandbox struct {
 	diskSizeMu ctxmutex.LazyMutex
 	// diskSize is the size of the root disk in bytes, 0 when it is not known.
 	diskSize atomic.Int64
+	// diskBudget is the node's; it admits a larger disk.
+	diskBudget *diskBudget
+	// diskID names the root disk in diskBudget. A reboot in place keeps it.
+	diskID string
 	// committedUpdates counts the RunUpdate callbacks that succeeded in this
 	// lifecycle. Guarded by updateMu.
 	committedUpdates uint64
@@ -1104,6 +1108,8 @@ type Factory struct {
 	// in-process handler and NBD unless an edition set another.
 	dataPlane DataPlane
 
+	diskBudget *diskBudget
+
 	// swapEnvdBinary is the offline envd upgrade's one call into the host. Nil
 	// means rootfs.SwapEnvdBinary; a test substitutes it to drive the decision
 	// flow around the call -- which refusal defers, which failure still boots the
@@ -1183,6 +1189,7 @@ func NewFactory(
 		envdBinCache: newEnvdBinCache(config.OrchestratorBaseDir),
 		envdTargets:  &envdTargetVersions{},
 		dataPlane:    NewInProcessDataPlane(),
+		diskBudget:   newDiskBudget(),
 	}
 
 	// Warm the promoted binary now rather than leaving it to the first resume that
@@ -1395,6 +1402,7 @@ type createOptions struct {
 // handedOver is the network slot and the started rootfs overlay a reboot in
 // place moves from one Firecracker process to the next, with their releases.
 type handedOver struct {
+	diskID        string
 	slot          *network.Slot
 	rootfs        rootfs.Provider
 	releaseSlot   func(ctx context.Context) error
@@ -1533,7 +1541,9 @@ func (f *Factory) CreateSandbox(
 	// a boot that fails on its cgroup still returns them.
 	var slotRelease, rootfsRelease, planeRelease *handover
 	var networkRelease network.ReleaseNotify
+	diskID := lifecycleID
 	if h := createOpts.handedOver; h != nil {
+		diskID = h.diskID
 		// The slot's release carries this lifecycle's identity: the network
 		// entry and its subscribers are per lifecycle, and the previous one
 		// released its own when it handed the slot over.
@@ -1579,6 +1589,7 @@ func (f *Factory) CreateSandbox(
 		if err != nil {
 			return nil, err
 		}
+		f.retireDisk(diskID, rootfsProvider, rootfsRelease, planeRelease)
 	}
 
 	memfile, err := template.Memfile(ctx)
@@ -1681,6 +1692,8 @@ func (f *Factory) CreateSandbox(
 		LifecycleID:        lifecycleID,
 		LifecycleStartedAt: time.Now().UTC(),
 		envdTargets:        f.envdTargets,
+		diskBudget:         f.diskBudget,
+		diskID:             diskID,
 
 		Resources:    resources,
 		Metadata:     metadata,
@@ -2565,6 +2578,7 @@ func (f *Factory) ResumeSandbox(
 	if err != nil {
 		return nil, err
 	}
+	f.retireDisk(lifecycleID, overlay, rootfsRelease, planeRelease)
 
 	_, err = memoryPromise.Wait(ctx)
 	if err != nil {
@@ -2696,6 +2710,8 @@ func (f *Factory) ResumeSandbox(
 		LifecycleID:        lifecycleID,
 		LifecycleStartedAt: time.Now().UTC(),
 		envdTargets:        f.envdTargets,
+		diskBudget:         f.diskBudget,
+		diskID:             lifecycleID,
 
 		Resources:    resources,
 		Metadata:     metadata,

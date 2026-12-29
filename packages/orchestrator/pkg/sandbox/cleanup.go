@@ -165,6 +165,18 @@ func (h *handover) set(release func(ctx context.Context) error) {
 	h.release = release
 }
 
+func (h *handover) wrap(with func(release func(ctx context.Context) error) func(ctx context.Context) error) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.release != nil && !h.taken && !h.released {
+		h.release = with(h.release)
+	}
+}
+
 // run releases the resource unless it was taken or already released. A nil
 // handover holds nothing.
 func (h *handover) run(ctx context.Context) error {
