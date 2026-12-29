@@ -39,42 +39,49 @@ WITH scored AS (
           OR strpos(eba.tag, $3::text) > 0
       )
 ),
-tag_window AS (
-    SELECT tag, latest_assigned_at
+paged AS (
+    SELECT
+        assignment_id,
+        tag,
+        build_id,
+        assigned_at,
+        build_created_at,
+        build_finished_at,
+        latest_assigned_at,
+        assignment_rank,
+        -- Numbers the tags in page order. The assignment limit keeps at least one row per tag.
+        DENSE_RANK() OVER (ORDER BY latest_assigned_at ASC, tag ASC) AS tag_rank
     FROM scored
-    WHERE assignment_rank = 1
+    WHERE assignment_rank <= $4::int
       AND (
-          $4::timestamptz IS NULL
-          OR latest_assigned_at > $4::timestamptz
+          $5::timestamptz IS NULL
+          OR latest_assigned_at > $5::timestamptz
           OR (
-              latest_assigned_at = $4::timestamptz
-              AND tag > $5::text
+              latest_assigned_at = $5::timestamptz
+              AND tag > $6::text
           )
       )
-    ORDER BY latest_assigned_at ASC, tag ASC
-    LIMIT $6::int
 )
 SELECT
-    s.assignment_id,
-    s.tag,
-    s.build_id,
-    s.assigned_at,
-    s.build_created_at,
-    s.build_finished_at,
-    s.latest_assigned_at
-FROM scored s
-JOIN tag_window tw ON tw.tag = s.tag
-WHERE s.assignment_rank <= $1::int
-ORDER BY s.latest_assigned_at ASC, s.tag ASC, s.assignment_rank ASC
+    assignment_id,
+    tag,
+    build_id,
+    assigned_at,
+    build_created_at,
+    build_finished_at,
+    latest_assigned_at
+FROM paged
+WHERE tag_rank <= $1::int
+ORDER BY latest_assigned_at ASC, tag ASC, assignment_rank ASC
 `
 
 type ListTemplateTagGroupsByLatestAscParams struct {
-	AssignmentLimitPlusOne int32
+	TagsLimitPlusOne       int32
 	TemplateID             string
 	Search                 string
+	AssignmentLimitPlusOne int32
 	CursorTime             *time.Time
 	CursorTag              *string
-	TagsLimitPlusOne       int32
 }
 
 type ListTemplateTagGroupsByLatestAscRow struct {
@@ -89,12 +96,12 @@ type ListTemplateTagGroupsByLatestAscRow struct {
 
 func (q *Queries) ListTemplateTagGroupsByLatestAsc(ctx context.Context, arg ListTemplateTagGroupsByLatestAscParams) ([]ListTemplateTagGroupsByLatestAscRow, error) {
 	rows, err := q.db.Query(ctx, listTemplateTagGroupsByLatestAsc,
-		arg.AssignmentLimitPlusOne,
+		arg.TagsLimitPlusOne,
 		arg.TemplateID,
 		arg.Search,
+		arg.AssignmentLimitPlusOne,
 		arg.CursorTime,
 		arg.CursorTag,
-		arg.TagsLimitPlusOne,
 	)
 	if err != nil {
 		return nil, err

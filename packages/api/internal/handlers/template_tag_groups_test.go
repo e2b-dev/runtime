@@ -19,6 +19,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
 	dbtypes "github.com/e2b-dev/infra/packages/api/internal/db/pkg/types"
+	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
 	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 )
@@ -421,6 +422,92 @@ func TestGetTemplatesTemplateIDTagsGroups_Search(t *testing.T) {
 			assert.ElementsMatch(t, tc.want, got)
 		})
 	}
+}
+
+func TestGetTemplatesTemplateIDTagsGroups_PagesByLatestTimeListEachTagOnce(t *testing.T) {
+	t.Parallel()
+
+	testDB := testutils.SetupDatabase(t)
+	ctx := t.Context()
+	teamID := testutils.CreateTestTeam(t, testDB)
+	templateID := testutils.CreateTestTemplate(t, testDB, teamID)
+	ready := testutils.CreateTestBuild(t, ctx, testDB, templateID, dbtypes.BuildStatusGroupReady)
+	failed := testutils.CreateTestBuild(t, ctx, testDB, templateID, dbtypes.BuildStatusGroupFailed)
+
+	type group struct {
+		tag         string
+		assignments []uuid.UUID
+		hasMore     bool
+	}
+
+	// Three tags share a latest time, so a page of one or two tags ends between them.
+	// The later the latest assignment of a tag, the earlier its first one.
+	baseTime := time.Date(2026, 5, 28, 10, 0, 0, 0, time.UTC)
+	add := func(tag string, latest time.Time) group {
+		insertTemplateTagAssignment(t, ctx, testDB, templateID, ready, tag, baseTime.Add(-time.Hour-latest.Sub(baseTime)))
+		middle := insertTemplateTagAssignment(t, ctx, testDB, templateID, ready, tag, latest.Add(-time.Minute))
+		newest := insertTemplateTagAssignment(t, ctx, testDB, templateID, ready, tag, latest)
+
+		return group{tag, []uuid.UUID{newest, middle}, true}
+	}
+	charlie := add("v-charlie", baseTime)
+	alpha := add("v-alpha", baseTime)
+	bravo := add("v-bravo", baseTime)
+	first := add("v-first", baseTime.Add(-time.Minute))
+	last := add("v-last", baseTime.Add(time.Minute))
+
+	// An undated assignment is listed first but does not date its tag.
+	undated := insertTemplateTagAssignment(t, ctx, testDB, templateID, ready, first.tag, baseTime)
+	require.NoError(t, testDB.SqlcClient.TestsRawSQL(ctx, `UPDATE public.env_build_assignments SET created_at = NULL WHERE id = $1`, undated))
+	first.assignments = []uuid.UUID{undated, first.assignments[0]}
+
+	// Builds that are not ready neither date a tag nor list one, and the search leaves out the last tag.
+	insertTemplateTagAssignment(t, ctx, testDB, templateID, failed, first.tag, baseTime.Add(time.Hour))
+	insertTemplateTagAssignment(t, ctx, testDB, templateID, failed, "v-failed", baseTime)
+	insertTemplateTagAssignment(t, ctx, testDB, templateID, ready, "other", baseTime)
+
+	for sort, want := range map[api.GetTemplatesTemplateIDTagsGroupsParamsSort][]group{
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortLatestDesc: {last, alpha, bravo, charlie, first},
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortLatestAsc:  {first, alpha, bravo, charlie, last},
+	} {
+		for _, size := range []int{1, 2, 5} {
+			var got []group
+			params := api.GetTemplatesTemplateIDTagsGroupsParams{
+				Sort:            &sort,
+				Search:          new("v-"),
+				TagsLimit:       new(api.TagGroupsLimit(size)),
+				AssignmentLimit: new(api.TagAssignmentLimit(2)),
+			}
+			for range want {
+				page := callTagGroupsHandler(t, ctx, testDB, teamID, templateID, params)
+				require.LessOrEqual(t, len(page.Tags), size)
+				for _, listed := range page.Tags {
+					var ids []uuid.UUID
+					for _, assignment := range listed.Assignments {
+						ids = append(ids, assignment.AssignmentId)
+					}
+					got = append(got, group{listed.Tag, ids, listed.HasMore})
+				}
+				if params.TagsCursor = page.NextCursor; page.NextCursor == nil {
+					break
+				}
+			}
+			assert.Nil(t, params.TagsCursor, "%s, pages of %d", sort, size)
+			assert.Equal(t, want, got, "%s, pages of %d", sort, size)
+		}
+	}
+
+	// The handler cuts a page to its limit, so it cannot show that a query read more.
+	desc, err := testDB.SqlcClient.ListTemplateTagGroupsByLatestDesc(ctx, queries.ListTemplateTagGroupsByLatestDescParams{
+		TemplateID: templateID, Search: "v-", TagsLimitPlusOne: 2, AssignmentLimitPlusOne: 1,
+	})
+	require.NoError(t, err)
+	assert.Len(t, desc, 2)
+	asc, err := testDB.SqlcClient.ListTemplateTagGroupsByLatestAsc(ctx, queries.ListTemplateTagGroupsByLatestAscParams{
+		TemplateID: templateID, Search: "v-", TagsLimitPlusOne: 2, AssignmentLimitPlusOne: 1,
+	})
+	require.NoError(t, err)
+	assert.Len(t, asc, 2)
 }
 
 func TestGetTemplatesTemplateIDTagsGroups_InvalidInputs(t *testing.T) {

@@ -24,10 +24,20 @@ WITH scored AS (
           OR strpos(eba.tag, sqlc.arg(search)::text) > 0
       )
 ),
-tag_window AS (
-    SELECT tag, latest_assigned_at
+paged AS (
+    SELECT
+        assignment_id,
+        tag,
+        build_id,
+        assigned_at,
+        build_created_at,
+        build_finished_at,
+        latest_assigned_at,
+        assignment_rank,
+        -- Numbers the tags in page order. The assignment limit keeps at least one row per tag.
+        DENSE_RANK() OVER (ORDER BY latest_assigned_at ASC, tag ASC) AS tag_rank
     FROM scored
-    WHERE assignment_rank = 1
+    WHERE assignment_rank <= sqlc.arg(assignment_limit_plus_one)::int
       AND (
           sqlc.narg(cursor_time)::timestamptz IS NULL
           OR latest_assigned_at > sqlc.narg(cursor_time)::timestamptz
@@ -36,18 +46,15 @@ tag_window AS (
               AND tag > sqlc.narg(cursor_tag)::text
           )
       )
-    ORDER BY latest_assigned_at ASC, tag ASC
-    LIMIT sqlc.arg(tags_limit_plus_one)::int
 )
 SELECT
-    s.assignment_id,
-    s.tag,
-    s.build_id,
-    s.assigned_at,
-    s.build_created_at,
-    s.build_finished_at,
-    s.latest_assigned_at
-FROM scored s
-JOIN tag_window tw ON tw.tag = s.tag
-WHERE s.assignment_rank <= sqlc.arg(assignment_limit_plus_one)::int
-ORDER BY s.latest_assigned_at ASC, s.tag ASC, s.assignment_rank ASC;
+    assignment_id,
+    tag,
+    build_id,
+    assigned_at,
+    build_created_at,
+    build_finished_at,
+    latest_assigned_at
+FROM paged
+WHERE tag_rank <= sqlc.arg(tags_limit_plus_one)::int
+ORDER BY latest_assigned_at ASC, tag ASC, assignment_rank ASC;
