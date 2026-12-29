@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"sync"
@@ -72,6 +73,13 @@ func (s *cowHarnessSink) snapshot() []byte {
 	defer s.mu.Unlock()
 
 	return append([]byte(nil), s.buf...)
+}
+
+// cowHarnessCache writes to a mapped cache the way the export does.
+type cowHarnessCache struct{ cache *block.Cache }
+
+func (s cowHarnessCache) WriteAt(p []byte, off int64) (int, error) {
+	return s.cache.WriteAtShared(p, off)
 }
 
 // slowSource delays every read and records how many run at once.
@@ -489,11 +497,20 @@ func (c *CoW) Begin(args *testharness.CoWBeginArgs, _ *testharness.Empty) error 
 		return err
 	}
 	sink := &cowHarnessSink{buf: make([]byte, size)}
-
+	var dst io.WriterAt = sink
 	// Pre-images come from the bootstrap source: correct for pages installed
 	// from source and not yet written, which is what the parent tests use.
-	src := bytes.NewReader(c.state.data.Content())
-	w, err := uffd.BeginCoWExport(pages, src, sink)
+	var src io.ReaderAt = bytes.NewReader(c.state.data.Content())
+	if args.CachePath != "" {
+		cache, cacheErr := block.NewCache(size, int64(uffd.pageSize), args.CachePath, false)
+		if cacheErr != nil {
+			return cacheErr
+		}
+		dst = cowHarnessCache{cache}
+		src = sliceSrc{memSrc(c.state.data.Content())}
+	}
+
+	w, err := uffd.BeginCoWExport(pages, src, dst)
 	if err != nil {
 		return err
 	}

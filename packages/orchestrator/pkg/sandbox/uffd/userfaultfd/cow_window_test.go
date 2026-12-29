@@ -4,16 +4,22 @@ package userfaultfd
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
@@ -265,6 +271,74 @@ func TestCoWWindowSinkErrorCancelsWindow(t *testing.T) {
 	// The guest-facing path must stay unblocked after the failure.
 	_, err = w.EnsureCopied(t.Context(), 7)
 	require.NoError(t, err)
+}
+
+// faultingSink stores into a mapping of an empty file, which is a memory fault,
+// once it is let go.
+type faultingSink struct {
+	mapped []byte
+	letGo  chan struct{}
+}
+
+func (s faultingSink) WriteAt(p []byte, off int64) (int, error) {
+	<-s.letGo
+
+	return copy(s.mapped[off:], p), nil
+}
+
+// TestCoWWindowSinkFaultReleasesWaiters holds a copy in the sink until a second
+// resolve waits for it, then lets it fault: the window is canceled, the waiter
+// goes on, and the export's error names the fault.
+func TestCoWWindowSinkFaultReleasesWaiters(t *testing.T) {
+	t.Parallel()
+
+	for name, src := range map[string]io.ReaderAt{
+		"slice":  sliceSrc{make(memSrc, testCoWPageSize)},
+		"reader": make(memSrc, testCoWPageSize),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			empty, err := os.Create(filepath.Join(t.TempDir(), "empty"))
+			require.NoError(t, err)
+			defer empty.Close()
+			mapped, err := unix.Mmap(int(empty.Fd()), 0, int(testCoWPageSize), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, unix.Munmap(mapped)) }()
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				sink := faultingSink{mapped: mapped, letGo: make(chan struct{})}
+				w := NewCoWWindow(roaring.BitmapOf(0), testCoWPageSize, src, sink, nil)
+
+				resolved := make(chan error, 2)
+				for range 2 {
+					go func() {
+						_, err := w.EnsureCopied(ctx, 0)
+						resolved <- err
+					}()
+				}
+				synctest.Wait()
+				require.Empty(t, resolved, "one resolve copies, the other waits for it")
+
+				close(sink.letGo)
+				synctest.Wait()
+				require.Len(t, resolved, 2, "a resolve still waits for the failed copy")
+				require.NoError(t, <-resolved)
+				require.NoError(t, <-resolved)
+
+				err := w.Wait(ctx)
+				require.ErrorIs(t, err, ErrCoWWindowCanceled)
+				var fault *block.MemoryFaultError
+				require.ErrorAs(t, err, &fault)
+				assert.Zero(t, w.Copied())
+				handled, err := w.EnsureCopied(ctx, 0)
+				require.NoError(t, err)
+				assert.False(t, handled, "a canceled window owns no pages")
+			})
+		})
+	}
 }
 
 // TestCoWWindowTrackerRebaseline verifies the tracker interplay: captured

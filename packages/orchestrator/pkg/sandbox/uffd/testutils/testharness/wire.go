@@ -112,6 +112,9 @@ type FaultOffsetsReply struct {
 // CoWBeginArgs installs a CoW export window over the given page indices.
 type CoWBeginArgs struct {
 	Pages []uint64
+	// CachePath, when set, makes the sink a sparse mapped cache file there, as
+	// an export's is, instead of a buffer.
+	CachePath string
 }
 
 // CoWStateReply is a snapshot of the child's active (or finished) window.

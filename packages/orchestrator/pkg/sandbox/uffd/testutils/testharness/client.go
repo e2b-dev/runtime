@@ -141,6 +141,11 @@ func (c *Client) CoWBegin(pages []uint64) error {
 	return c.rpc.Call("CoW.Begin", &CoWBeginArgs{Pages: pages}, &Empty{})
 }
 
+// CoWBeginInCache is CoWBegin with the pages captured into a cache file at path.
+func (c *Client) CoWBeginInCache(pages []uint64, path string) error {
+	return c.rpc.Call("CoW.Begin", &CoWBeginArgs{Pages: pages, CachePath: path}, &Empty{})
+}
+
 // CoWSweep drives the child's window Sweep to completion and uninstalls it
 // (real EndCoWExport through the serve loop's locks).
 func (c *Client) CoWSweep() (CoWSweepReply, error) {

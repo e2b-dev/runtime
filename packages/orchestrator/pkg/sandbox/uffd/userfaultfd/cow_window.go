@@ -215,7 +215,7 @@ func (w *CoWWindow) copyPage(ctx context.Context, idx uint32) {
 		// faults and blocks until this page's EnsureCopied returns, so the
 		// bytes cannot change while the sink reads them. A source whose
 		// content can mutate mid-capture must NOT expose Slice.
-		if _, err := w.dst.WriteAt(src, off); err != nil {
+		if err := w.store(ctx, src, off); err != nil {
 			recordCoWCancel(ctx, "sink_write_error")
 			w.Cancel(fmt.Errorf("CoW window: write page %d: %w", idx, err))
 
@@ -241,7 +241,7 @@ func (w *CoWWindow) copyPage(ctx context.Context, idx uint32) {
 
 		return
 	}
-	if _, err := w.dst.WriteAt(buf, off); err != nil {
+	if err := w.store(ctx, buf, off); err != nil {
 		recordCoWCancel(ctx, "sink_write_error")
 		w.Cancel(fmt.Errorf("CoW window: write page %d: %w", idx, err))
 
@@ -249,6 +249,17 @@ func (w *CoWWindow) copyPage(ctx context.Context, idx uint32) {
 	}
 
 	w.finishCopy(idx)
+}
+
+// store writes one page to the sink. The export's sink is a mapped sparse file,
+// which refuses a page on a full volume with a memory fault: on the sweep's and
+// the fault workers' goroutines that would end the process.
+func (w *CoWWindow) store(ctx context.Context, page []byte, off int64) error {
+	return block.RunFaultSafe(ctx, func() error {
+		_, err := w.dst.WriteAt(page, off)
+
+		return err
+	})
 }
 
 // finishCopy does the post-copy bookkeeping shared by both copyPage paths.

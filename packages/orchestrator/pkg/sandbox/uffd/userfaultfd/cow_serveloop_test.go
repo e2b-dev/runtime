@@ -4,11 +4,14 @@ package userfaultfd
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
@@ -123,4 +126,50 @@ func TestServeLoopRemoveTripwire(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, sweep.SweepError, "memory CoW window canceled")
 	assert.Contains(t, sweep.CancelCause, "REMOVE zapped window pages")
+}
+
+// TestServeLoopCoWOnAFullVolume captures into a sparse mapped file on a volume
+// with no room, where storing a page is a memory fault. Both the resolve of a
+// guest write and the sweep fail the export and nothing else: the process
+// lives and the writer goes on.
+func TestServeLoopCoWOnAFullVolume(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() != 0 {
+		t.Skip("mounting a volume requires root")
+	}
+
+	for _, path := range []string{"guest write", "sweep"} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+
+			volume := t.TempDir()
+			require.NoError(t, unix.Mount("tmpfs", volume, "tmpfs", 0, "size=64k"))
+			t.Cleanup(func() { require.NoError(t, unix.Unmount(volume, unix.MNT_DETACH)) })
+			require.ErrorIs(t, os.WriteFile(filepath.Join(volume, "ballast"), make([]byte, 128<<10), 0o600), unix.ENOSPC)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			defer cancel()
+			cfg := testConfig{name: path, pagesize: header.PageSize, numberOfPages: 4, alwaysWP: true, syncWP: true}
+			h, err := configureCrossProcessTest(ctx, t, cfg)
+			require.NoError(t, err)
+			for i := range int64(cfg.numberOfPages) {
+				require.NoError(t, h.executeOperation(ctx, operation{offset: i * int64(cfg.pagesize), mode: operationModeRead}))
+			}
+			require.NoError(t, h.client.CoWBeginInCache([]uint64{0, 1, 2, 3}, filepath.Join(volume, "memfile")))
+
+			if path == "guest write" {
+				require.NoError(t, h.executeOperation(ctx, operation{offset: 0, mode: operationModeWrite}))
+				state, err := h.client.CoWState()
+				require.NoError(t, err)
+				require.True(t, state.Canceled, "the write's page could not be captured")
+				require.Zero(t, state.Copied)
+			}
+			sweep, err := h.client.CoWSweep()
+			require.NoError(t, err)
+			assert.Contains(t, sweep.SweepError, "memory CoW window canceled")
+			assert.Contains(t, sweep.SweepError, "memory fault")
+
+			require.NoError(t, h.executeOperation(ctx, operation{offset: int64(cfg.pagesize), mode: operationModeWrite}), "a write after the failed export")
+		})
+	}
 }
