@@ -20,6 +20,9 @@ type fakeRecordUpdates struct {
 	commits   []Sandbox
 	committed []UpdateToken
 	aborted   []UpdateToken
+
+	abortBounded bool
+	abortErr     error
 }
 
 func (f *fakeRecordUpdates) BeginUpdate(context.Context, uuid.UUID, string) (Sandbox, UpdateToken, error) {
@@ -37,8 +40,10 @@ func (f *fakeRecordUpdates) CommitUpdate(_ context.Context, _ uuid.UUID, _ strin
 	return updated, nil
 }
 
-func (f *fakeRecordUpdates) AbortUpdate(_ context.Context, _ uuid.UUID, _ string, token UpdateToken) error {
+func (f *fakeRecordUpdates) AbortUpdate(ctx context.Context, _ uuid.UUID, _ string, token UpdateToken) error {
 	f.aborted = append(f.aborted, token)
+	_, f.abortBounded = ctx.Deadline()
+	f.abortErr = ctx.Err()
 
 	return nil
 }
@@ -77,6 +82,23 @@ func TestUpdateRecord(t *testing.T) {
 		require.EqualError(t, err, "failed to update sandbox: refused")
 		assert.Equal(t, []UpdateToken{fakeToken}, f.aborted)
 		assert.Empty(t, f.committed)
+	})
+
+	// Its own timeouts and retries end the release. A shorter limit would leave the
+	// lock to expire when one connection to Redis is lost.
+	t.Run("leaves the time of the release to the store", func(t *testing.T) {
+		t.Parallel()
+
+		f := &fakeRecordUpdates{}
+		ctx, cancel := context.WithCancel(t.Context())
+		_, err := UpdateRecord(ctx, f, teamID, "sbx", func(Sandbox) (Sandbox, error) {
+			cancel()
+
+			return Sandbox{}, errors.New("refused")
+		})
+		require.Error(t, err)
+		require.NoError(t, f.abortErr)
+		assert.False(t, f.abortBounded)
 	})
 
 	t.Run("a failed begin skips the function", func(t *testing.T) {

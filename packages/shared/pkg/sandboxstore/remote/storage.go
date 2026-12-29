@@ -192,6 +192,9 @@ func (s *Storage) CommitUpdate(ctx context.Context, teamID uuid.UUID, sandboxID 
 
 func (s *Storage) AbortUpdate(ctx context.Context, teamID uuid.UUID, sandboxID string, token sandboxtypes.UpdateToken) error {
 	const method = statepb.StateService_AbortUpdate_FullMethodName
+	ctx, cancel := context.WithTimeout(ctx, sandboxtypes.AbortUpdateTimeout)
+	defer cancel()
+
 	resp, err := unary(ctx, method, s.client.AbortUpdate, statepb.AbortUpdateRequest_builder{
 		TeamId: teamID.String(), SandboxId: sandboxID, Token: []byte(token),
 	}.Build())

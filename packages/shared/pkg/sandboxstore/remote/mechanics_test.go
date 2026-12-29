@@ -2,6 +2,7 @@ package remote_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -592,4 +593,35 @@ func TestReconcile(t *testing.T) {
 
 	none := s.Reconcile(callContext(t), []sandboxtypes.NodeSandbox{first}, "node-1")
 	assert.Nil(t, none, "no orphans: a reference to a sandbox the caller did not send is ignored")
+}
+
+// A failed update releases the record's lock after its caller's time is up. A
+// store that does not answer must not hold the caller for a call's own deadline.
+func TestUpdateRecord_ReleaseIsBoundedWhenTheStoreHangs(t *testing.T) {
+	t.Parallel()
+
+	released := make(chan time.Duration, 1)
+	storage := remote.NewStorage(dial(t, func(ctx context.Context, method string, _ proto.Message, _ func(proto.Message) error) (proto.Message, error) {
+		if method != statepb.StateService_AbortUpdate_FullMethodName {
+			return statepb.BeginUpdateResponse_builder{Outcome: statepb.StateOutcome_STATE_OUTCOME_OK, Record: encode(t, testRecord()), Token: []byte("token")}.Build(), nil
+		}
+		deadline, _ := ctx.Deadline()
+		released <- time.Until(deadline)
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}))
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	refused := errors.New("refused")
+	start := time.Now()
+	_, err := sandboxtypes.UpdateRecord(ctx, storage, teamID, sandboxID, func(current sandboxtypes.Sandbox) (sandboxtypes.Sandbox, error) {
+		<-ctx.Done()
+
+		return current, refused
+	})
+	require.ErrorIs(t, err, refused)
+	assert.LessOrEqual(t, <-released, sandboxtypes.AbortUpdateTimeout)
+	assert.Less(t, time.Since(start), time.Second+sandboxtypes.AbortUpdateTimeout+2*time.Second)
 }

@@ -86,6 +86,10 @@ type RecordUpdates interface {
 	AbortUpdate(ctx context.Context, teamID uuid.UUID, sandboxID string, token UpdateToken) error
 }
 
+// AbortUpdateTimeout bounds a remote store's release of the record's lock after a
+// failed update, which runs on past the caller. A lock not released by then expires.
+const AbortUpdateTimeout = 2 * time.Second
+
 // UpdateRecord applies updateFunc to the record while its lock is held and
 // stores the result. A failed or panicking updateFunc stores nothing and
 // releases the lock.
