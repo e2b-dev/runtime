@@ -55,7 +55,8 @@ func TestSandboxListMetricsRegistered(t *testing.T) {
 	// A hit's age is bounded by the lag flag and a read's by the request
 	// timeout, so the buckets must resolve the second or two a flag is set to:
 	// one bucket from 1 s to 3 s cannot tell a 1.2 s hit from a 2.9 s one.
-	for _, bound := range []float64{500, 750, 1_000, 1_250, 1_500, 1_750, 2_000, 2_250, 2_500, 2_750, 3_000, 5_000, 70_000} {
+	// 250 is a boundary that dashboards and alerts select by name.
+	for _, bound := range []float64{250, 500, 750, 1_000, 1_250, 1_500, 1_750, 2_000, 2_250, 2_500, 2_750, 3_000, 5_000, 70_000} {
 		assert.Containsf(t, data.DataPoints[0].Bounds, bound, "bound %v ms", bound)
 	}
 	assert.NotContains(t, data.DataPoints[0].Bounds, float64(0), "a 0 bound only catches sub-millisecond sweeps of empty teams")
