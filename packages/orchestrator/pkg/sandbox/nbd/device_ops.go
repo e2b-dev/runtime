@@ -15,6 +15,8 @@ import (
 type deviceOps struct {
 	// netlinkConnect attaches the device through the netlink interface.
 	netlinkConnect func(index uint32, socks []*os.File, size uint64, serverFlags nbdnl.ServerFlags, opts ...nbdnl.ConnectOption) (uint32, error)
+	// netlinkResize sets the size of a device attached through netlink.
+	netlinkResize func(index uint32, size uint64) error
 	// openConnected opens the attached device for the mount's descriptor.
 	openConnected func(path string) (*os.File, error)
 
@@ -37,6 +39,7 @@ func linuxDeviceOps() *deviceOps {
 		netlinkConnect: func(index uint32, socks []*os.File, size uint64, serverFlags nbdnl.ServerFlags, opts ...nbdnl.ConnectOption) (uint32, error) {
 			return nbdnl.Connect(index, socks, size, 0, serverFlags, opts...)
 		},
+		netlinkResize: resizeNetlink,
 		openConnected: os.Open,
 		openForSession: func(index uint32) (*os.File, error) {
 			return os.OpenFile(GetDevicePath(index), os.O_RDWR, 0)

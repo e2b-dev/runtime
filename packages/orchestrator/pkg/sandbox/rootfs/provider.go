@@ -72,21 +72,62 @@ type AttachedDisk struct {
 	attachment Attachment
 	logger     logger.Logger
 
-	custody      atomic.Uint32
-	closeOnce    sync.Once
-	closeErr     error
-	detachFailed bool
-	stopFailed   bool
-	closed       chan struct{}
-	quarantineMu sync.Mutex // Serializes counting a timeout with completing Close.
-	quarantined  bool
+	// growMu lets a Grow finish before the attachment closes under it. Nobody
+	// waits for the device to open while holding it, because it is Close that
+	// ends a stuck open.
+	growMu sync.Mutex
+	// captureMu keeps a Grow apart from the flush of a capture and from the swap
+	// of the cache it does. Neither waits for the other, and a Close for neither.
+	captureMu sync.RWMutex
+	// deviceHeld is closed when the attachment waits for growMu to close.
+	deviceHeld chan struct{}
+	// deviceFreed is closed when it has it, and begins to close.
+	deviceFreed chan struct{}
+	// heldBudget is how long a Close waits for it then.
+	heldBudget time.Duration
+	// leaveStuckOpen is set before Close.
+	leaveStuckOpen bool
+	custody        atomic.Uint32
+	closeOnce      sync.Once
+	closeErr       error
+	detachFailed   bool
+	stopFailed     bool
+	closed         chan struct{}
+	quarantineMu   sync.Mutex // Serializes counting a timeout with completing Close.
+	quarantined    bool
+	retained       bool // guarded by quarantineMu
 }
+
+// deviceHeldBudget is short, because the rest of a sandbox's cleanup, its
+// network slot included, waits behind Close. Who holds the device had its own
+// time to let go of it before.
+const deviceHeldBudget = 2 * time.Second
+
+// retainedDevices counts the devices a Close left with their holder.
+var retainedDevices atomic.Int64
+
+// RetainedDevices is how many devices this process keeps because a grow, a tool
+// or the open for a start with a grow did not end in time. Each goes back to the
+// pool when its holder returns. One whose holder never does is lost until the
+// process restarts, with the disk behind it, its cache file and the data plane
+// that serves it. A node where the number stays above zero wants draining and
+// then a restart of the host, because what holds the device is in the kernel.
+func RetainedDevices() int64 { return retainedDevices.Load() }
 
 // NewProvider owns disk and attachment. Start must run before Close. An export
 // takes ownership of the disk while Close still retires the attachment.
 func NewProvider(disk Disk, attachment Attachment, lg logger.Logger) *AttachedDisk {
-	return &AttachedDisk{disk: disk, attachment: attachment, logger: lg, closed: make(chan struct{})}
+	return &AttachedDisk{
+		disk: disk, attachment: attachment, logger: lg, closed: make(chan struct{}),
+		deviceHeld: make(chan struct{}), deviceFreed: make(chan struct{}), heldBudget: deviceHeldBudget,
+	}
 }
+
+// LeaveStuckOpen makes Close treat a device that is still being opened like one
+// a grow holds: it leaves it after deviceHeldBudget, with everything that serves
+// it, and counts it. For a start that promises to fail in time. Others wait
+// openBudget and then close what serves the device. Call it before Close.
+func (p *AttachedDisk) LeaveStuckOpen() { p.leaveStuckOpen = true }
 
 func (p *AttachedDisk) Start(ctx context.Context) error { return p.attachment.Start(ctx) }
 func (p *AttachedDisk) Path() (string, error)           { return p.attachment.Path() }
@@ -137,8 +178,18 @@ func (p *AttachedDisk) finishClose(ctx context.Context) {
 		if p.quarantined {
 			quarantinedNBDAttachments.Add(-1)
 		}
+		if p.retained {
+			retainedDevices.Add(-1)
+		}
 		close(p.closed)
 	}()
+	// The custody no longer admits a Grow; wait out one that was admitted.
+	if !p.growMu.TryLock() {
+		close(p.deviceHeld)
+		p.growMu.Lock()
+	}
+	p.growMu.Unlock()
+	close(p.deviceFreed)
 	p.closeErr = p.attachment.Close(ctx)
 	if !p.custody.CompareAndSwap(diskExportRequested, diskExportTransferred) {
 		diskErr := p.disk.Close()
@@ -172,10 +223,43 @@ func (p *AttachedDisk) quarantineNBD() {
 	}
 }
 
+// retainDevice leaves the device, and the disk behind it, with its holder.
+// finishClose retires both once the holder returned.
+func (p *AttachedDisk) retainDevice() {
+	p.quarantineNBD()
+	p.quarantineMu.Lock()
+	defer p.quarantineMu.Unlock()
+	select {
+	case <-p.closed:
+		return
+	default:
+	}
+	if !p.retained {
+		p.retained = true
+		retainedDevices.Add(1)
+	}
+}
+
+// Retired is closed when the attachment and, unless it was exported, the disk
+// behind it are closed. Close can return before that with an error.
+func (p *AttachedDisk) Retired() <-chan struct{} { return p.closed }
+
+// DeviceRetained reports whether Close left the device with its holder, which
+// may still use the disk and all that serves it until Retired.
+func (p *AttachedDisk) DeviceRetained() bool {
+	p.quarantineMu.Lock()
+	defer p.quarantineMu.Unlock()
+
+	return p.retained
+}
+
 func (p *AttachedDisk) waitForNBDClose(ctx context.Context, a *NBDAttachment) error {
 	// Close cancels Open. If a backing call still prevents Open from exiting,
 	// leave physical teardown to the sole owner instead of blocking cleanup.
-	const openBudget = 90 * time.Second
+	openBudget, retain := 90*time.Second, p.quarantineNBD
+	if p.leaveStuckOpen {
+		openBudget, retain = p.heldBudget, p.retainDevice
+	}
 	openCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openBudget)
 	defer cancel()
 	select {
@@ -188,8 +272,8 @@ func (p *AttachedDisk) waitForNBDClose(ctx context.Context, a *NBDAttachment) er
 		select {
 		case <-a.ready.Done:
 		default:
-			p.quarantineNBD()
-			p.logger.Warn(ctx, "NBD open did not stop; retaining device and backing disk")
+			retain()
+			p.logger.Warn(ctx, "NBD open did not stop; retaining device and backing disk", zap.Int64("retained_devices", RetainedDevices()))
 
 			return errNBDOpenTimeout
 		}
@@ -201,7 +285,40 @@ func (p *AttachedDisk) waitForNBDClose(ctx context.Context, a *NBDAttachment) er
 		p.quarantineNBD()
 
 		return errHandlerJoinTimeout
+	case <-p.deviceHeld:
 	}
+	budget := time.NewTimer(p.heldBudget)
+	defer budget.Stop()
+	select {
+	case <-p.deviceFreed:
+	case <-budget.C:
+		// Past this the device stays with its holder, and the cleanup goes on.
+		select {
+		case <-p.deviceFreed:
+		default:
+			p.retainDevice()
+			p.logger.Warn(ctx, "a grow or a tool on the NBD device did not end; retaining device and backing disk", zap.Int64("retained_devices", RetainedDevices()))
+
+			return errDeviceHeld
+		}
+	}
+	select {
+	case <-p.closed:
+		return p.closeErr
+	case <-a.HandlerJoinTimedOut():
+		p.quarantineNBD()
+
+		return errHandlerJoinTimeout
+	}
+}
+
+// lockCapture is for the flush of a capture and what it does to the disk next.
+func (p *AttachedDisk) lockCapture() (unlock func(), err error) {
+	if !p.captureMu.TryRLock() {
+		return nil, errDeviceHeld
+	}
+
+	return p.captureMu.RUnlock, nil
 }
 
 func (p *AttachedDisk) stopForExport(ctx context.Context, closeSandbox func(context.Context) error) error {
@@ -341,6 +458,11 @@ func (p *AttachedDisk) ExportDiffInPlace(ctx context.Context, out *os.File) (*he
 		if !ok {
 			return nil, errors.New("direct provider does not support in-place export")
 		}
+		unlock, err := p.lockCapture()
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
 		if err := p.attachment.Sync(ctx); err != nil {
 			return nil, fmt.Errorf("flushing COW device failed: %w", err)
 		}
@@ -357,6 +479,11 @@ func (p *AttachedDisk) SwapForBackgroundSeal(ctx context.Context) (*block.Cache,
 		if !ok {
 			return nil, ErrDeferredExportNotSupported
 		}
+		unlock, err := p.lockCapture()
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
 		if err := p.attachment.Sync(ctx); err != nil {
 			return nil, fmt.Errorf("flushing COW device failed: %w", err)
 		}

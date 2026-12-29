@@ -298,6 +298,22 @@ func (o *Overlay) Size(_ context.Context) (int64, error) {
 	return o.cache.Load().Size()
 }
 
+// Grow extends the writable cache, and with it the overlay, to size bytes. The
+// base device and a sealing cache keep theirs: the tail is present in the
+// writable cache from the start, so no read of it reaches either.
+func (o *Overlay) Grow(ctx context.Context, size int64) error {
+	if o.cacheEjected.Load() {
+		return errors.New("cache ejected")
+	}
+
+	return o.cache.Load().Grow(ctx, size)
+}
+
+// UndoGrow reverts a Grow whose tail nobody could write to (Cache.UndoGrow).
+func (o *Overlay) UndoGrow(size int64) error {
+	return o.cache.Load().UndoGrow(size)
+}
+
 func (o *Overlay) BlockSize() int64 {
 	return o.blockSize
 }

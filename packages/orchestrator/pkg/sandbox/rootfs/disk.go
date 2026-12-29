@@ -43,6 +43,15 @@ func NewOverlayDisk(ctx context.Context, base block.ReadonlyDevice, cachePath st
 	return &OverlayDisk{Overlay: block.NewOverlay(base, cache), cachePath: cachePath, blockSize: base.BlockSize()}, nil
 }
 
+// growableDisk is a Disk whose writable layer can get a longer, zeroed tail.
+type growableDisk interface {
+	Size(ctx context.Context) (int64, error)
+	Grow(ctx context.Context, size int64) error
+	UndoGrow(size int64) error
+}
+
+var _ growableDisk = (*OverlayDisk)(nil)
+
 func (o *OverlayDisk) ExportDiff(ctx context.Context, out *os.File) (*header.DiffMetadata, error) {
 	return o.Overlay.ExportDiffInPlace(ctx, out)
 }

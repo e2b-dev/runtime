@@ -101,7 +101,7 @@ func (c *Cache) openFrozenDiff() (*FrozenRanges, *header.DiffMetadata, error) {
 		return nil, nil, NewErrCacheClosed(c.filePath)
 	}
 	meta := c.diffMetadataLocked()
-	runs, err := frozenIndex(meta, c.size)
+	runs, err := frozenIndex(meta, c.size.Load())
 	if err != nil || len(runs) == 0 {
 		return nil, meta, err
 	}

@@ -239,6 +239,10 @@ func (m *heldRootfsMount) Writeback(context.Context) error {
 	return m.flushErr
 }
 
+func (m *heldRootfsMount) Resize(context.Context, int64) error { return nil }
+
+func (m *heldRootfsMount) DeviceSize() (int64, error) { return header.RootfsBlockSize, nil }
+
 func (m *heldRootfsMount) Close(context.Context) error {
 	m.calls.Add(1)
 	m.closing.Store(true)

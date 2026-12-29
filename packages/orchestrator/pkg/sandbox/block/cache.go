@@ -53,12 +53,15 @@ func NewErrCacheClosed(filePath string) *CacheClosedError {
 	}
 }
 
+// ErrCacheLeased refuses a Grow while a reader holds the cache's mapping.
+var ErrCacheLeased = errors.New("block cache is leased to a reader")
+
 type Cache struct {
 	// A borrower can wait for a fetch that needs mu.RLock. Close must
 	// wait for borrowers before asking for mu, or it can block that fetch.
 	lifetime  sync.RWMutex
 	filePath  string
-	size      int64
+	size      atomic.Int64
 	blockSize int64
 	mmap      *mmap.MMap
 	mu        sync.RWMutex
@@ -94,7 +97,6 @@ func NewCache(size, blockSize int64, filePath string, dirtyFile bool) (_ *Cache,
 	if size == 0 {
 		return &Cache{
 			filePath:  filePath,
-			size:      size,
 			blockSize: blockSize,
 			dirtyFile: dirtyFile,
 			tracker:   NewTracker(),
@@ -130,15 +132,151 @@ func NewCache(size, blockSize int64, filePath string, dirtyFile bool) (_ *Cache,
 		return nil, err
 	}
 
-	return &Cache{
+	c := &Cache{
 		mmap:      &mm,
 		filePath:  filePath,
-		size:      size,
 		blockSize: blockSize,
 		dirtyFile: dirtyFile,
 		tracker:   NewTracker(),
 		presence:  presence,
-	}, nil
+	}
+	c.size.Store(size)
+
+	return c, nil
+}
+
+// truncateCacheFile is replaced in tests.
+var truncateCacheFile = (*os.File).Truncate
+
+// Grow extends a live writable cache to newSize bytes. The new tail reads as
+// zeroes: ftruncate exposes only a hole, and the tail is marked Zero before the
+// new size is visible, so no read falls through to a base device that does not
+// have it. A cache already that large is left alone, so a retry never clears
+// what was written since. A failure leaves the cache at its old size, with at
+// most a longer sparse file behind it.
+//
+// Requests wait on mu while the file is mapped again. Outside mu only a
+// MappingLease may hold a slice of the old mapping, so Grow refuses rather
+// than waits while one is held. The wait for mu ends with ctx. The file system
+// calls after it cannot be interrupted, but once ctx ended none of them starts,
+// and a tail that is not mapped yet stays unused.
+func (c *Cache) Grow(ctx context.Context, newSize int64) error {
+	if newSize <= 0 || newSize%c.blockSize != 0 {
+		return fmt.Errorf("grow to %d bytes: not a positive multiple of the block size %d", newSize, c.blockSize)
+	}
+	if newSize/c.blockSize > math.MaxUint32 {
+		return fmt.Errorf("grow to %d bytes: more blocks than the tracker can address", newSize)
+	}
+	if !c.lifetime.TryLock() {
+		return ErrCacheLeased
+	}
+	defer c.lifetime.Unlock()
+	if err := lockWithin(ctx, &c.mu); err != nil {
+		return fmt.Errorf("wait for the requests on the cache: %w", err)
+	}
+	defer c.mu.Unlock()
+
+	if c.isClosed() {
+		return NewErrCacheClosed(c.filePath)
+	}
+	oldSize := c.size.Load()
+	if newSize <= oldSize {
+		return nil
+	}
+	if c.mmap == nil || c.dirtyFile {
+		return errors.New("only a mapped writable cache can grow")
+	}
+	if oldSize%c.blockSize != 0 {
+		return fmt.Errorf("cache size %d is not a multiple of the block size %d", oldSize, c.blockSize)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(c.filePath, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("open cache to grow: %w", err)
+	}
+	defer f.Close()
+	// Cutting the file to the current size first drops whatever a grow that was
+	// undone left past it, so the tail is always a new hole.
+	for _, size := range []int64{oldSize, newSize} {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := truncateCacheFile(f, size); err != nil {
+			return fmt.Errorf("extend cache file: %w", err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	mm, err := mmap.MapRegion(f, int(newSize), mmap.RDWR, 0, 0)
+	if err != nil {
+		return fmt.Errorf("map grown cache: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(err, mm.Unmap())
+	}
+
+	old := c.mmap
+	c.mmap = &mm
+	// Past the end of the presence bitmap a reader sees no bit and asks, which
+	// is the bitmap's contract, so it does not grow with the cache.
+	c.tracker.SetRange(uint32(oldSize/c.blockSize), uint32(newSize/c.blockSize), Zero)
+	c.size.Store(newSize)
+
+	// The grow is complete; a mapping that cannot be dropped only costs address space.
+	if err := old.Unmap(); err != nil {
+		logger.L().Warn(ctx, "unmapping the cache mapping a grow replaced", zap.String("cache_path", c.filePath), zap.Error(err))
+	}
+
+	return nil
+}
+
+func lockWithin(ctx context.Context, mu sync.Locker) error {
+	locked := make(chan struct{})
+	abandoned := make(chan struct{})
+	go func() {
+		mu.Lock()
+		select {
+		case locked <- struct{}{}:
+		case <-abandoned:
+			mu.Unlock()
+		}
+	}()
+	select {
+	case <-locked:
+		return nil
+	case <-ctx.Done():
+		close(abandoned)
+
+		return ctx.Err()
+	}
+}
+
+// UndoGrow puts the cache back to size after a Grow whose tail was never
+// exposed to a writer: no byte past size may have been written. The mapping
+// and the file stay long until the next Grow or Close.
+func (c *Cache) UndoGrow(size int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.isClosed() {
+		return NewErrCacheClosed(c.filePath)
+	}
+	grown := c.size.Load()
+	if size <= 0 || size%c.blockSize != 0 || size > grown {
+		return fmt.Errorf("undo grow from %d to %d bytes", grown, size)
+	}
+	start, end := uint32(size/c.blockSize), uint32(grown/c.blockSize)
+	if !c.tracker.HasRange(start, end, Zero) {
+		return fmt.Errorf("undo grow from %d to %d bytes: the tail has been written", grown, size)
+	}
+	c.size.Store(size)
+	c.tracker.SetRange(start, end, NotPresent)
+
+	return nil
 }
 
 // PresenceFile is the path of the bitmap that publishes which blocks are
@@ -235,7 +373,7 @@ func (c *Cache) exportToDiffLocked(ctx context.Context, out *os.File, meta *head
 	// Explicit mmap flush is not necessary, because the kernel will handle that as part of the copy_file_range syscall.
 	// Calling sync_file_range marks the range for writeback and starts it early.
 	// This is just an optimization, so if it fails just log a warning and let copy_file_range do the actual work.
-	err = unix.SyncFileRange(src, 0, c.size, unix.SYNC_FILE_RANGE_WRITE)
+	err = unix.SyncFileRange(src, 0, c.size.Load(), unix.SYNC_FILE_RANGE_WRITE)
 	if err != nil {
 		logger.L().Warn(ctx, "error syncing file", zap.Error(err))
 	}
@@ -301,7 +439,7 @@ func (c *Cache) exportToDiffLocked(ctx context.Context, out *os.File, meta *head
 
 	telemetry.SetAttributes(ctx,
 		attribute.Int64("copy_ms", time.Since(copyStart).Milliseconds()),
-		attribute.Int64("total_size_bytes", c.size),
+		attribute.Int64("total_size_bytes", c.size.Load()),
 		attribute.Int64("dirty_size_bytes", int64(diffMetadata.Dirty.GetCardinality())*c.blockSize),
 		attribute.Int64("empty_size_bytes", int64(diffMetadata.Empty.GetCardinality())*c.blockSize),
 		attribute.Int64("total_ranges", totalRanges),
@@ -643,7 +781,7 @@ func (c *Cache) Size() (int64, error) {
 		return 0, NewErrCacheClosed(c.filePath)
 	}
 
-	return c.size, nil
+	return c.size.Load(), nil
 }
 
 // Slice returns a slice of the mmap.
@@ -662,12 +800,12 @@ func (c *Cache) Slice(off, length int64) ([]byte, error) {
 	// present, so an offset past the end (or a negative one) would slice
 	// the mapping out of bounds. The offset comes from the caller, which
 	// may be an external page server, and is not trusted.
-	if off < 0 || off >= c.size || length <= 0 {
+	if off < 0 || off >= c.size.Load() || length <= 0 {
 		return nil, BytesNotAvailableError{}
 	}
 	// Clamped to the file before anything is added to the offset: a length
 	// near the top of int64 would wrap off+length to a negative end.
-	length = min(length, c.size-off)
+	length = min(length, c.size.Load()-off)
 
 	if c.dirtyFile || c.isCached(off, length) {
 		return (*c.mmap)[off : off+length], nil
@@ -687,11 +825,11 @@ func (c *Cache) sliceDirect(off, length int64) ([]byte, error) {
 		return nil, nil
 	}
 
-	if off < 0 || off >= c.size {
+	if off < 0 || off >= c.size.Load() {
 		return nil, BytesNotAvailableError{}
 	}
 
-	end := min(off+length, c.size)
+	end := min(off+length, c.size.Load())
 
 	return (*c.mmap)[off:end], nil
 }
@@ -713,7 +851,7 @@ func (c *Cache) IsCached(_ context.Context, off, length int64) bool {
 
 func (c *Cache) isCached(off, length int64) bool {
 	start := uint32(header.BlockIdx(off, c.blockSize))
-	end := uint32(header.BlockCeilIdx(min(off+length, c.size), c.blockSize))
+	end := uint32(header.BlockCeilIdx(min(off+length, c.size.Load()), c.blockSize))
 
 	return c.tracker.Present(start, end)
 }
@@ -878,7 +1016,7 @@ func (c *Cache) writeAt(b []byte, off int64, zeroRunSource punchSource) (int, er
 		return 0, fmt.Errorf("misaligned write: len=%d off=%d block=%d", len(b), off, c.blockSize)
 	}
 
-	end := min(off+int64(len(b)), c.size)
+	end := min(off+int64(len(b)), c.size.Load())
 	if end <= off {
 		return 0, nil
 	}
@@ -940,7 +1078,7 @@ func (c *Cache) writeZeroesAt(off, length int64, source punchSource) (int, error
 		return 0, NewErrCacheClosed(c.filePath)
 	}
 
-	end := min(off+length, c.size)
+	end := min(off+length, c.size.Load())
 	if end <= off {
 		return 0, nil
 	}
@@ -1117,7 +1255,7 @@ func (c *Cache) address(off int64) (*byte, error) {
 		return nil, nil
 	}
 
-	if off >= c.size {
+	if off >= c.size.Load() {
 		return nil, fmt.Errorf("offset %d is out of bounds", off)
 	}
 
@@ -1140,7 +1278,7 @@ func (c *Cache) addressBytes(off, length int64) ([]byte, func(), error) {
 		return nil, func() {}, NewErrCacheClosed(c.filePath)
 	}
 
-	if off >= c.size {
+	if off >= c.size.Load() {
 		c.mu.RUnlock()
 
 		return nil, func() {}, fmt.Errorf("offset %d is out of bounds", off)
@@ -1150,7 +1288,7 @@ func (c *Cache) addressBytes(off, length int64) ([]byte, func(), error) {
 		c.mu.RUnlock()
 	}
 
-	end := min(off+length, c.size)
+	end := min(off+length, c.size.Load())
 
 	return (*c.mmap)[off:end], releaseCacheCloseLock, nil
 }

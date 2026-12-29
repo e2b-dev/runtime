@@ -24,6 +24,8 @@ type nbdMount interface {
 	Flush(ctx context.Context) error
 	Writeback(ctx context.Context) error
 	WriteRefusals() uint64
+	Resize(ctx context.Context, size int64) error
+	DeviceSize() (int64, error)
 	HandlerJoinTimedOut() <-chan struct{}
 	CloseStage() nbd.CloseStage
 	Close(ctx context.Context) error
@@ -73,6 +75,10 @@ func (a *NBDAttachment) Start(ctx context.Context) error {
 
 func (a *NBDAttachment) Path() (string, error) { return a.ready.Wait() }
 
+func (a *NBDAttachment) PathWithContext(ctx context.Context) (string, error) {
+	return a.ready.WaitWithContext(ctx)
+}
+
 func (a *NBDAttachment) Sync(ctx context.Context) error {
 	return telemetry.Observe0(ctx, tracer, "sync", func(ctx context.Context) error {
 		if _, err := a.ready.WaitWithContext(ctx); err != nil {
@@ -97,6 +103,17 @@ func (a *NBDAttachment) Writeback(ctx context.Context) error {
 }
 
 func (a *NBDAttachment) WriteRefusals() uint64 { return a.mnt.WriteRefusals() }
+
+// Resize grows the attached device (nbd.DirectPathMount.Resize).
+func (a *NBDAttachment) Resize(ctx context.Context, size int64) error {
+	if _, err := a.ready.WaitWithContext(ctx); err != nil {
+		return fmt.Errorf("failed to get cow path: %w", err)
+	}
+
+	return a.mnt.Resize(ctx, size)
+}
+
+func (a *NBDAttachment) DeviceSize() (int64, error) { return a.mnt.DeviceSize() }
 
 func (a *NBDAttachment) Close(ctx context.Context) error {
 	a.closeOnce.Do(func() {
@@ -162,6 +179,11 @@ func (o *NBDProvider) CanOpenFrozenDiff() bool {
 
 // OpenFrozenDiff flushes pending NBD writes before capturing the overlay's dirty map.
 func (o *NBDProvider) OpenFrozenDiff(ctx context.Context) (*block.FrozenRanges, *header.DiffMetadata, error) {
+	unlock, err := o.lockCapture()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer unlock()
 	if err := o.attachment.Sync(ctx); err != nil {
 		return nil, nil, fmt.Errorf("flushing paused disk: %w", err)
 	}
