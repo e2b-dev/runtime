@@ -867,8 +867,9 @@ const (
 	ApiSandboxPausedExpiryRunDuration HistogramType = "api.sandbox.paused_expiry.run.duration"
 	// ApiSandboxDataDeletionPassDuration is how long one job of the sandbox
 	// data deletion pass took, by result: reached_end | stopped (cancelled by
-	// shutdown) | stale (the job was past its period's work window and did
-	// nothing). Every attempt that ends records a sample.
+	// shutdown) | stale (the period's work window was over when the job began,
+	// or closed while it worked). A read that failed is not a result: the
+	// pass's summary line counts it. Every attempt that ends records a sample.
 	ApiSandboxDataDeletionPassDuration HistogramType = "api.sandbox.data_deletion.pass.duration"
 	// ApiRedisStorageListGets is the commands one bulk record read issued, by
 	// the sandbox list, the evictor or the node reconcile: one GET per record

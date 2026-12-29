@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -191,6 +192,69 @@ func TestParse(t *testing.T) {
 		config, err = Parse()
 		require.NoError(t, err)
 		assert.Equal(t, []uuid.UUID{uuid.Nil, cluster}, config.SandboxDataDeletionClusters)
+
+		t.Setenv("SANDBOX_DATA_DELETION_CLUSTERS", cluster.String()+","+uuid.Nil.String()+","+cluster.String())
+
+		_, err = Parse()
+		assert.ErrorContains(t, err, "twice")
+	})
+
+	// Not parallel: the subtests set the environment with t.Setenv.
+	t.Run("sandbox data deletion cluster values are one entry per listed cluster and empty when unset", func(t *testing.T) {
+		config, err := Parse()
+		require.NoError(t, err)
+		assert.Empty(t, config.SandboxDataDeletionClusterValues)
+
+		t.Run("an empty list is no values", func(t *testing.T) {
+			t.Setenv("SANDBOX_DATA_DELETION_CLUSTER_VALUES", "[]")
+
+			config, err := Parse()
+			require.NoError(t, err)
+			assert.Empty(t, config.SandboxDataDeletionClusterValues)
+		})
+
+		t.Run("the API does not start on values while no cluster is listed", func(t *testing.T) {
+			t.Setenv("SANDBOX_DATA_DELETION_CLUSTER_VALUES", fmt.Sprintf(`[{"cluster_id":%q}]`, uuid.Nil))
+
+			_, err := Parse()
+			assert.ErrorContains(t, err, "does not list")
+		})
+
+		cluster := uuid.New()
+		t.Setenv("SANDBOX_DATA_DELETION_CLUSTERS", uuid.Nil.String()+","+cluster.String())
+		entry := func(clusterID uuid.UUID, markSince string) string {
+			return fmt.Sprintf(`{"cluster_id":%q,"mark_since":%q,"a_later_value":1}`, clusterID, markSince)
+		}
+		const markSince = "2026-01-02T15:04:05+01:00"
+
+		t.Run("an entry is read, a key the API does not know is ignored, and mark_since can be left out", func(t *testing.T) {
+			t.Setenv("SANDBOX_DATA_DELETION_CLUSTER_VALUES", fmt.Sprintf(`[%s,{"cluster_id":%q}]`, entry(cluster, markSince), uuid.Nil))
+
+			config, err := Parse()
+			require.NoError(t, err)
+			require.Len(t, config.SandboxDataDeletionClusterValues, 2)
+			want, err := time.Parse(time.RFC3339, markSince)
+			require.NoError(t, err)
+			assert.True(t, want.Equal(config.SandboxDataDeletionClusterValues[cluster].MarkSince), config.SandboxDataDeletionClusterValues[cluster].MarkSince)
+			assert.True(t, config.SandboxDataDeletionClusterValues[uuid.Nil].MarkSince.IsZero())
+		})
+
+		for _, tt := range []struct{ name, values, wantErr string }{
+			{name: "text that is not a list", values: entry(cluster, markSince), wantErr: "SandboxDataDeletionClusterValues"},
+			{name: "the text null", values: "null", wantErr: "not a list"},
+			{name: "a repeated ID", values: "[" + entry(cluster, markSince) + "," + entry(cluster, markSince) + "]", wantErr: "twice"},
+			{name: "an ID that is not on the cluster list", values: "[" + entry(uuid.New(), markSince) + "]", wantErr: "does not list"},
+			{name: "a time without an offset", values: "[" + entry(cluster, "2026-01-02T15:04:05") + "]", wantErr: "parsing time"},
+			// The all-zero ID is listed: an entry without an ID must not read as it.
+			{name: "an entry without an ID", values: fmt.Sprintf(`[{"mark_since":%q}]`, markSince), wantErr: "cluster_id"},
+		} {
+			t.Run("the API does not start on "+tt.name, func(t *testing.T) {
+				t.Setenv("SANDBOX_DATA_DELETION_CLUSTER_VALUES", tt.values)
+
+				_, err := Parse()
+				assert.ErrorContains(t, err, tt.wantErr)
+			})
+		}
 	})
 }
 

@@ -19,6 +19,7 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivertype"
 
+	"github.com/e2b-dev/infra/packages/api/internal/cfg"
 	dbmodule "github.com/e2b-dev/infra/packages/api/internal/db"
 	authdb "github.com/e2b-dev/infra/packages/api/internal/db/pkg/auth"
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/outbox"
@@ -58,10 +59,11 @@ type Config struct {
 	PausedExpiryInterval    time.Duration
 	PausedExpiryBatchSize   int32
 	PausedExpiryConcurrency int
-	// SandboxDataDeletionClusters is cfg.Config.SandboxDataDeletionClusters. A
-	// replica with a list schedules the sandbox data deletion pass and works
-	// its queue.
-	SandboxDataDeletionClusters []uuid.UUID
+	// SandboxDataDeletionClusters and SandboxDataDeletionClusterValues are the
+	// cfg.Config fields of the same names. A replica with a list schedules the
+	// sandbox data deletion pass and works its queue.
+	SandboxDataDeletionClusters      []uuid.UUID
+	SandboxDataDeletionClusterValues cfg.SandboxDataDeletionClusterValues
 	// SoftStopTimeout is how long Stop lets running jobs finish before it
 	// cancels them; zero means softStopTimeout.
 	SoftStopTimeout time.Duration
@@ -77,6 +79,8 @@ type Dependencies struct {
 	TeamCache        teamCache
 	ProjectAuthCache ProjectAuthCache
 	Teams            *authdb.Client
+
+	SandboxDataDeletion sandboxDataDeletionStore
 	// PausedExpiry, when set, schedules the expiry sweep, which FeatureFlags
 	// gate per team.
 	PausedExpiry pausedSandboxExpirer
@@ -176,7 +180,14 @@ func New(deps Dependencies) (*River, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create sandbox data deletion pass duration: %w", err)
 	}
-	river.AddWorker(workers, &sandboxDataDeletionWorker{passDuration: passDuration})
+	river.AddWorker(workers, &sandboxDataDeletionWorker{
+		store:        deps.SandboxDataDeletion,
+		flags:        deps.FeatureFlags,
+		clusters:     deps.Config.SandboxDataDeletionClusters,
+		values:       deps.Config.SandboxDataDeletionClusterValues,
+		passDuration: passDuration,
+		log:          deps.Logger,
+	})
 	if len(deps.Config.SandboxDataDeletionClusters) > 0 {
 		kinds = append(kinds, sandboxDataDeletionKind)
 		queues[sandboxDataDeletionQueue] = river.QueueConfig{MaxWorkers: 1}

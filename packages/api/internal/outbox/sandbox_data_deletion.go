@@ -5,10 +5,15 @@ import (
 	"errors"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/api/internal/cfg"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sharedriver"
 )
 
@@ -54,10 +59,23 @@ func newSweepDeletedSandboxData() (river.JobArgs, *river.InsertOpts) {
 	return sweepDeletedSandboxDataArgs{Period: time.Now().UTC().Truncate(sandboxDataDeletionPeriod)}, nil
 }
 
+// sandboxDataDeletionStore is the API side of the pass: the handlers' store.
+type sandboxDataDeletionStore interface {
+	// SandboxDataDeletionTeams returns the next live teams of a cluster after
+	// the given team, by ID, and none after the last. The all-zero cluster ID
+	// is the API's own cluster, whose teams store no cluster.
+	SandboxDataDeletionTeams(ctx context.Context, clusterID, after uuid.UUID) ([]uuid.UUID, error)
+}
+
 type sandboxDataDeletionWorker struct {
 	river.WorkerDefaults[sweepDeletedSandboxDataArgs]
 
+	store        sandboxDataDeletionStore
+	flags        *featureflags.Client
+	clusters     []uuid.UUID
+	values       cfg.SandboxDataDeletionClusterValues
 	passDuration metric.Int64Histogram
+	log          logger.Logger
 }
 
 // Pass results, the result attribute of the pass duration.
@@ -84,8 +102,82 @@ func (w *sandboxDataDeletionWorker) Work(ctx context.Context, job *river.Job[swe
 	return nil
 }
 
-// pass has nothing to read or decide: it reports only how its context stands.
-func (*sandboxDataDeletionWorker) pass(ctx context.Context) string {
+// pass takes the listed clusters in the list's order and writes one summary
+// line for each. A team's mode is only counted: nothing acts on it.
+func (w *sandboxDataDeletionWorker) pass(ctx context.Context) string {
+	for _, clusterID := range w.clusters {
+		var counts teamCounts
+		markSince := zap.String("mark_since", "unset")
+		// Without a mark_since the pass cannot tell which sandboxes of the
+		// cluster had a fork or a snapshot, so it reads nothing there.
+		if since := w.values[clusterID].MarkSince; !since.IsZero() {
+			markSince = logger.Time("mark_since", since)
+			counts = w.countTeams(ctx, clusterID)
+		}
+		result := passResult(ctx)
+		// Failed is a result of the cluster's line only: the pass goes on.
+		if counts.failedReads > 0 {
+			result = "failed"
+		}
+		w.log.Info(ctx, "sandbox data deletion: pass", logger.WithClusterID(clusterID), markSince,
+			zap.Int("teams_read", counts.read), zap.Int("teams_dry_run", counts.dryRun), zap.Int("teams_on", counts.on),
+			zap.Int("teams_unreadable", counts.unreadable), zap.Int("failed_reads", counts.failedReads),
+			zap.String("result", result))
+	}
+
+	return passResult(ctx)
+}
+
+// teamCounts is what a pass read of one cluster's teams: how many, how many of
+// them in dry run and on, and how many whose flag was not served. A failed
+// read ends the walk, so the other counts are then short.
+type teamCounts struct {
+	read, dryRun, on, unreadable, failedReads int
+}
+
+// countTeams walks the cluster's live teams and reads each team's mode. A read
+// that fails ends the walk of this cluster only.
+func (w *sandboxDataDeletionWorker) countTeams(ctx context.Context, clusterID uuid.UUID) teamCounts {
+	var counts teamCounts
+	after := uuid.Nil
+	for ctx.Err() == nil {
+		teams, err := w.store.SandboxDataDeletionTeams(ctx, clusterID, after)
+		if err != nil {
+			// A read that a stop or the end of the window cut short has not failed.
+			if ctx.Err() == nil {
+				counts.failedReads++
+				w.log.Error(ctx, "sandbox data deletion: failed to read a cluster's teams", logger.WithClusterID(clusterID), zap.Error(err))
+			}
+
+			break
+		}
+		if len(teams) == 0 {
+			break
+		}
+		for _, teamID := range teams {
+			// A flag read does not end with its context.
+			if ctx.Err() != nil {
+				break
+			}
+			counts.read++
+			mode, served := w.flags.StringFlagOverride(ctx, featureflags.SandboxDataDeletionMode,
+				featureflags.TeamContext(teamID.String()), featureflags.ClusterContext(clusterID))
+			switch {
+			case !served:
+				counts.unreadable++
+			case mode == featureflags.SandboxDataDeletionDryRun:
+				counts.dryRun++
+			case mode == featureflags.SandboxDataDeletionEnabled:
+				counts.on++
+			}
+		}
+		after = teams[len(teams)-1]
+	}
+
+	return counts
+}
+
+func passResult(ctx context.Context) string {
 	switch {
 	case errors.Is(ctx.Err(), context.Canceled):
 		return passStopped

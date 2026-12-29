@@ -140,6 +140,18 @@ var PausedSandboxExpiryMode = NewStringFlag("paused-sandbox-expiry-mode", env.Ge
 // schedules when the API starts.
 var PausedSandboxExpiryTuning = NewJSONFlag("paused-sandbox-expiry-tuning", ldvalue.Null())
 
+const (
+	SandboxDataDeletionDisabled = "disabled"
+	SandboxDataDeletionDryRun   = "dry_run"
+	SandboxDataDeletionEnabled  = "enabled"
+)
+
+// SandboxDataDeletionMode is a team's mode for the API's sandbox data deletion
+// pass on a cluster listed in SANDBOX_DATA_DELETION_CLUSTERS. Evaluated per
+// team, with the cluster. Any other value reads as disabled. A value that was
+// not served decides nothing.
+var SandboxDataDeletionMode = NewStringFlag("sandbox-data-deletion-mode", SandboxDataDeletionDisabled)
+
 // SandboxPauseRateLimitFlag caps explicit pause requests per sandbox:
 //
 //	{"limit": 5, "period_s": 60}

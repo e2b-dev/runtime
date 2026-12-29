@@ -493,6 +493,8 @@ func (a *APIStore) NewOutbox(l logger.Logger, configure func(*river.Workers, map
 		FeatureFlags:     a.featureFlags,
 		Logger:           l,
 		Telemetry:        a.Telemetry,
+
+		SandboxDataDeletion: a,
 		Config: outbox.Config{
 			MaxWorkers:              a.config.OutboxMaxWorkers,
 			BacklogInterval:         a.config.OutboxBacklogInterval,
@@ -500,7 +502,8 @@ func (a *APIStore) NewOutbox(l logger.Logger, configure func(*river.Workers, map
 			PausedExpiryBatchSize:   a.config.PausedExpiryBatchSize,
 			PausedExpiryConcurrency: a.config.PausedExpiryConcurrency,
 
-			SandboxDataDeletionClusters: a.config.SandboxDataDeletionClusters,
+			SandboxDataDeletionClusters:      a.config.SandboxDataDeletionClusters,
+			SandboxDataDeletionClusterValues: a.config.SandboxDataDeletionClusterValues,
 		},
 	})
 	if err != nil {

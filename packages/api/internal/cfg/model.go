@@ -2,6 +2,7 @@ package cfg
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -215,8 +216,19 @@ type Config struct {
 	// or its project is deleted, and on which a snapshot cannot take a name.
 	// A replica with a list also schedules the outbox's sandbox data deletion
 	// pass and works its queue. The all-zero ID is this API's own cluster.
-	// Empty enrols no cluster.
+	// Empty enrols no cluster. The API does not start on a repeated ID: the
+	// pass would read that cluster twice.
 	SandboxDataDeletionClusters []uuid.UUID `env:"SANDBOX_DATA_DELETION_CLUSTERS"`
+
+	// SandboxDataDeletionClusterValues is a JSON list with one entry for each
+	// cluster of SandboxDataDeletionClusters that has a value:
+	//
+	//	[{"cluster_id":"<id>","mark_since":"2026-01-02T15:04:05Z"}]
+	//
+	// The API does not start on a repeated ID, an ID that is not listed, an
+	// entry without an ID or a time without an offset. It ignores a key it does
+	// not know, so a replica still starts when a later release adds a value.
+	SandboxDataDeletionClusterValues SandboxDataDeletionClusterValues `env:"SANDBOX_DATA_DELETION_CLUSTER_VALUES"`
 
 	// OutboxMaxWorkers limits concurrent jobs on the default queue per replica.
 	OutboxMaxWorkers int `env:"OUTBOX_MAX_WORKERS" envDefault:"10"`
@@ -233,6 +245,46 @@ type Config struct {
 
 	// TLS is the mutual TLS settings of the api's ports and client hops.
 	TLS TLSConfig
+}
+
+// SandboxDataDeletionClusterValues is what a person records for the clusters
+// listed in SandboxDataDeletionClusters, by cluster ID.
+type SandboxDataDeletionClusterValues map[uuid.UUID]SandboxDataDeletionCluster
+
+type SandboxDataDeletionCluster struct {
+	// MarkSince is the time from which every fork and every snapshot of a
+	// sandbox on the cluster left a row that names the sandbox. Zero is not
+	// set: no deleted sandbox there is then known to have had neither.
+	MarkSince time.Time `json:"mark_since"`
+}
+
+func parseSandboxDataDeletionClusterValues(v string) (any, error) {
+	var entries []struct {
+		SandboxDataDeletionCluster
+
+		// A pointer: an entry without an ID must not read as the all-zero ID,
+		// which is this API's own cluster.
+		ClusterID *uuid.UUID `json:"cluster_id"`
+	}
+	if err := json.Unmarshal([]byte(v), &entries); err != nil {
+		return nil, err
+	}
+	// The text null decodes without an error and leaves no list.
+	if entries == nil {
+		return nil, errors.New("not a list")
+	}
+	values := make(SandboxDataDeletionClusterValues, len(entries))
+	for _, entry := range entries {
+		if entry.ClusterID == nil {
+			return nil, errors.New("an entry has no cluster_id")
+		}
+		if _, repeated := values[*entry.ClusterID]; repeated {
+			return nil, fmt.Errorf("cluster %s is named twice", *entry.ClusterID)
+		}
+		values[*entry.ClusterID] = entry.SandboxDataDeletionCluster
+	}
+
+	return values, nil
 }
 
 type FailureCondition string
@@ -360,6 +412,7 @@ var (
 
 			return method, nil
 		},
+		reflect.TypeFor[SandboxDataDeletionClusterValues](): parseSandboxDataDeletionClusterValues,
 	}
 )
 
@@ -389,6 +442,17 @@ func Parse() (Config, error) {
 	if config.ProjectHostDomain != "" {
 		if err := id.ValidateProjectHostDomain(config.ProjectHostDomain); err != nil {
 			return config, err
+		}
+	}
+
+	for i, clusterID := range config.SandboxDataDeletionClusters {
+		if slices.Contains(config.SandboxDataDeletionClusters[:i], clusterID) {
+			return config, fmt.Errorf("SANDBOX_DATA_DELETION_CLUSTERS names cluster %s twice", clusterID)
+		}
+	}
+	for clusterID := range config.SandboxDataDeletionClusterValues {
+		if !slices.Contains(config.SandboxDataDeletionClusters, clusterID) {
+			return config, fmt.Errorf("SANDBOX_DATA_DELETION_CLUSTER_VALUES names cluster %s, which SANDBOX_DATA_DELETION_CLUSTERS does not list", clusterID)
 		}
 	}
 

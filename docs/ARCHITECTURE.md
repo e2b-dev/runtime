@@ -488,8 +488,26 @@ image, which E2B Embed runs on port 3001 against the API alone.
   to within a minute. A job that a stop cut short
   completes too, and the next period's job goes on. Every replica has the worker, so any leader can
   rescue a job that a lost replica left running; it then waits for a replica that lists a cluster.
-  The pass reads and deletes nothing: it records `api.sandbox.data_deletion.pass.duration` by
-  result (`reached_end`, `stopped`, `stale`). Steps report
+  A pass takes the replica's listed clusters in the list's order.
+  `SANDBOX_DATA_DELETION_CLUSTER_VALUES` holds what a person records for a listed cluster, as a
+  JSON list with one entry per cluster, such as
+  `[{"cluster_id":"<id>","mark_since":"2026-01-02T15:04:05Z"}]`. The API does not start on text
+  that is not such a list, a repeated ID, an ID that is not listed, an entry without an ID or a time
+  without an offset, and it ignores a key it does not know. `mark_since` is the time from which
+  every fork and every snapshot of a sandbox on the cluster left a row that names the sandbox. On a
+  listed cluster without one the pass reads nothing, and the cluster's summary line says
+  `mark_since` is `unset`. On a cluster with one it reads the cluster's live teams (for the all-zero
+  ID, the live teams that store no cluster), on the read replica where the API has one, and each
+  team's `sandbox-data-deletion-mode` flag, evaluated for the team and the cluster: `disabled` (the
+  fallback, and any other value), `dry_run` or `enabled`. It reads no sandbox record and deletes
+  nothing. For each cluster a pass writes one line, `sandbox data deletion: pass`, with the teams it
+  read (`teams_read`), those in dry run and enabled (`teams_dry_run`, `teams_on`) and those whose
+  flag value was not served (`teams_unreadable`), which do not count as disabled. A read of a
+  cluster's teams that fails is logged, counted on that line (`failed_reads`) and ends the cluster's
+  walk for the pass; the other clusters are still read. A pass that is still reading when its window
+  closes ends there and records `stale`. It records `api.sandbox.data_deletion.pass.duration` by
+  result (`reached_end`, `stopped`, `stale`), and the line carries how the pass stood when it left
+  the cluster (`result`), or `failed` when a read of the cluster's teams failed. Steps report
   `api.outbox.steps.finished` and `api.outbox.step.duration`; finished jobs report
   `outbox.jobs.finished`, and the backlog reports `outbox.jobs` and `outbox.oldest_*_age`.
   `OUTBOX_MAX_WORKERS` (default 10) controls the default queue. Each replica configured for
@@ -1515,7 +1533,8 @@ sequenceDiagram
     Delete's reason instead.
 - **Saves into a deleted record or project**: `SANDBOX_DATA_DELETION_CLUSTERS` lists cluster IDs,
   separated by commas with no spaces; the all-zero ID is the API's own cluster, and the list is
-  empty by default. For a sandbox that runs on a listed cluster, the statement that records a
+  empty by default. The API does not start on a repeated ID. For a sandbox that runs on a listed
+  cluster, the statement that records a
   pause or a snapshot and the statement that records a fork insert nothing when the sandbox's
   record is deleted (the delete time on the record or on its `snapshots` row), or, for a sandbox
   that has not saved yet and for every fork, when its project is. A sandbox's first save and every
