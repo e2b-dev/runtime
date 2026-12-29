@@ -984,9 +984,7 @@ func (c *Cache) writeAtIfAbsent(b []byte, off int64) error {
 // cache, but only where this cache does not already hold that block. After it
 // returns, this cache is a superset of older ∪ itself — i.e. a complete diff
 // again once older held "everything written before the swap" and this cache held
-// "everything written after". Reading a Zero block from older yields zeroes,
-// which writeAtIfAbsent re-detects and punches, so a single pass over the union
-// handles both dirty and zero blocks.
+// "everything written after".
 //
 // older must be frozen (no concurrent writes); this cache may be written
 // concurrently by the guest — writeAtIfAbsent keeps each block's newest writer.
@@ -1000,16 +998,78 @@ func (c *Cache) FillMissingFrom(older *Cache) error {
 		return fmt.Errorf("reading older cache metadata: %w", err)
 	}
 
-	present := meta.Dirty.Clone()
-	present.Or(meta.Empty)
-
-	_, err = c.fillMissing(present, func(p []byte, off int64) error {
+	if err := c.fillMissingZeroes(meta.Empty); err != nil {
+		return err
+	}
+	_, err = c.fillMissing(meta.Dirty, func(p []byte, off int64) error {
 		_, err := older.ReadAt(p, off)
 
 		return err
 	})
 
 	return err
+}
+
+// maxZeroRun is the most bytes fillMissingZeroes zeroes under one hold of the
+// lock. Where a hole cannot be punched they are cleared one by one.
+const maxZeroRun = 64 << 20
+
+// fillMissingZeroes marks each block of empty as zero where the cache does not
+// hold it yet. It works by run: a disk that has grown has a tail of many
+// gibibytes in one, and visiting its blocks would take minutes.
+func (c *Cache) fillMissingZeroes(empty *roaring.Bitmap) error {
+	step := max(uint32(maxZeroRun/c.blockSize), 1)
+	for r := range BitsetRanges(empty, c.blockSize) {
+		start, end := uint32(header.BlockIdx(r.Start, c.blockSize)), uint32(header.BlockIdx(r.End(), c.blockSize))
+		for ; start < end; start += min(step, end-start) {
+			if err := c.zeroIfAbsent(start, start+min(step, end-start)); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+// zeroIfAbsent marks the blocks of [start, end) the cache does not hold as
+// zero. It takes the lock for one run at a time, so that a guest's request
+// waits for no more than that, and halves a run the cache holds a part of.
+func (c *Cache) zeroIfAbsent(start, end uint32) error {
+	done, err := func() (bool, error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+
+		if c.mmap == nil {
+			return true, nil
+		}
+		if c.isClosed() {
+			return true, NewErrCacheClosed(c.filePath)
+		}
+		if c.tracker.Present(start, end) {
+			return true, nil
+		}
+		// A single Installing block is neither present nor absent.
+		if end-start > 1 && !c.tracker.Absent(start, end) {
+			return false, nil
+		}
+		off := int64(start) * c.blockSize
+		// The last block of a cache whose size is not a multiple of the block's is short.
+		c.punchHole(off, min(int64(end-start)*c.blockSize, int64(len(*c.mmap))-off), punchFold)
+		c.tracker.SetRange(start, end, Zero)
+		c.presence.set(start, end)
+
+		return true, nil
+	}()
+	if done || err != nil {
+		return err
+	}
+
+	middle := start + (end-start)/2
+	if err := c.zeroIfAbsent(start, middle); err != nil {
+		return err
+	}
+
+	return c.zeroIfAbsent(middle, end)
 }
 
 // fillMissing copies each block of blocks, read through read, into this cache

@@ -406,6 +406,21 @@ func (t *Tracker) Present(start, end uint32) bool {
 		t.clean.CardinalityInRange(s, e) == e-s
 }
 
+// Absent reports whether no index in [start, end) has any state.
+func (t *Tracker) Absent(start, end uint32) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	s, e := uint64(start), uint64(end)
+	for _, bitmap := range []*roaring.Bitmap{t.dirty, t.zero, t.removed, t.clean, t.installing} {
+		if bitmap.CardinalityInRange(s, e) != 0 {
+			return false
+		}
+	}
+
+	return true
+}
+
 // Export returns clones of the dirty and empty bitmaps. Zero and Removed
 // pages both read back as zeros, so they merge into the empty set. Clean
 // pages appear in neither: their content matches the source, so a snapshot

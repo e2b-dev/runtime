@@ -192,7 +192,6 @@ func TestCacheRecordsPunches(t *testing.T) {
 			},
 			want: map[string]punchTotals{"zero_run/removed": {count: 2, bytes: 5 * page}},
 		},
-		// A fold re-detects the older cache's zero blocks and punches them one block at a time.
 		"fold": {
 			blockSize: page,
 			punch: func(t *testing.T, c *Cache, bs int64) error {
@@ -206,7 +205,7 @@ func TestCacheRecordsPunches(t *testing.T) {
 
 				return c.FillMissingFrom(older)
 			},
-			want: map[string]punchTotals{"zeroes_request/removed": {count: 1, bytes: 3 * page}, "fold/removed": {count: 3, bytes: 3 * page}},
+			want: map[string]punchTotals{"zeroes_request/removed": {count: 1, bytes: 3 * page}, "fold/removed": {count: 1, bytes: 3 * page}},
 		},
 		"memory export": {
 			blockSize: page,
