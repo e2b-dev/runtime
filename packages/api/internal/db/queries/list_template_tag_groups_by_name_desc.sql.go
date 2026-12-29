@@ -20,7 +20,7 @@ WITH tag_window AS (
         MAX(eba.created_at)::timestamptz AS latest_assigned_at
     FROM public.env_build_assignments eba
     JOIN public.env_builds eb ON eb.id = eba.build_id
-    WHERE eba.env_id = $2::text
+    WHERE eba.env_id = $1::text
       AND eb.status_group = 'ready'
       -- tags and search input are lowercased on write, so matching is case-insensitive
       AND (
@@ -34,42 +34,39 @@ WITH tag_window AS (
     GROUP BY eba.tag
     ORDER BY tag DESC
     LIMIT $5::int
-),
-ranked AS (
-    SELECT
-        eba.id                                   AS assignment_id,
-        eba.tag,
-        eba.build_id,
-        eba.created_at                           AS assigned_at,
-        eb.created_at                            AS build_created_at,
-        eb.finished_at                           AS build_finished_at,
-        tw.latest_assigned_at,
-        ROW_NUMBER() OVER (
-            PARTITION BY eba.tag
-            ORDER BY eba.created_at DESC, eba.id DESC
-        ) AS assignment_rank
-    FROM public.env_build_assignments eba
-    JOIN public.env_builds eb ON eb.id = eba.build_id
-    JOIN tag_window tw ON tw.tag = eba.tag
-    WHERE eba.env_id = $2::text
-      AND eb.status_group = 'ready'
 )
 SELECT
-    assignment_id,
-    tag,
-    build_id,
-    assigned_at,
-    build_created_at,
-    build_finished_at,
-    latest_assigned_at
-FROM ranked
-WHERE assignment_rank <= $1::int
-ORDER BY tag DESC, assignment_rank ASC
+    a.assignment_id,
+    tw.tag,
+    a.build_id,
+    a.assigned_at,
+    a.build_created_at,
+    a.build_finished_at,
+    tw.latest_assigned_at
+FROM tag_window tw
+CROSS JOIN LATERAL (
+    SELECT
+        eba.id AS assignment_id,
+        eba.build_id,
+        eba.created_at AS assigned_at,
+        eb.created_at AS build_created_at,
+        eb.finished_at AS build_finished_at
+    FROM public.env_build_assignments eba
+    JOIN public.env_builds eb ON eb.id = eba.build_id
+    WHERE eba.env_id = $1::text
+      AND eba.tag = tw.tag
+      -- Skip newer non-ready builds before the join, but keep undated assignments.
+      AND (eba.created_at <= tw.latest_assigned_at) IS NOT FALSE
+      AND eb.status_group = 'ready'
+    ORDER BY eba.created_at DESC, eba.id DESC
+    LIMIT $2::int
+) a
+ORDER BY tw.tag DESC, a.assigned_at DESC, a.assignment_id DESC
 `
 
 type ListTemplateTagGroupsByNameDescParams struct {
-	AssignmentLimitPlusOne int32
 	TemplateID             string
+	AssignmentLimitPlusOne int32
 	Search                 string
 	CursorTag              *string
 	TagsLimitPlusOne       int32
@@ -87,8 +84,8 @@ type ListTemplateTagGroupsByNameDescRow struct {
 
 func (q *Queries) ListTemplateTagGroupsByNameDesc(ctx context.Context, arg ListTemplateTagGroupsByNameDescParams) ([]ListTemplateTagGroupsByNameDescRow, error) {
 	rows, err := q.db.Query(ctx, listTemplateTagGroupsByNameDesc,
-		arg.AssignmentLimitPlusOne,
 		arg.TemplateID,
+		arg.AssignmentLimitPlusOne,
 		arg.Search,
 		arg.CursorTag,
 		arg.TagsLimitPlusOne,

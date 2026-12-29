@@ -252,6 +252,135 @@ func TestGetTemplatesTemplateIDTagsGroups_SortVariants(t *testing.T) {
 	}
 }
 
+func TestGetTemplatesTemplateIDTagsGroups_LimitsReadyAssignmentsInStableOrder(t *testing.T) {
+	t.Parallel()
+
+	testDB := testutils.SetupDatabase(t)
+	ctx := t.Context()
+	teamID := testutils.CreateTestTeam(t, testDB)
+	templateID := testutils.CreateTestTemplate(t, testDB, teamID)
+	ready := testutils.CreateTestBuild(t, ctx, testDB, templateID, dbtypes.BuildStatusGroupReady)
+	failed := testutils.CreateTestBuild(t, ctx, testDB, templateID, dbtypes.BuildStatusGroupFailed)
+	otherID := testutils.CreateTestTemplate(t, testDB, testutils.CreateTestTeam(t, testDB))
+	otherBuild := testutils.CreateTestBuild(t, ctx, testDB, otherID, dbtypes.BuildStatusGroupReady)
+
+	// Undated rows sort first. The page ends inside a tie on both time and build.
+	require.NoError(t, testDB.SqlcClient.TestsRawSQL(ctx, `
+		INSERT INTO public.env_build_assignments (id, env_id, build_id, tag, created_at) VALUES
+			('00000000-0000-0000-0000-000000000001', $1, $2, 'prod', '2026-05-01'),
+			('00000000-0000-0000-0000-000000000002', $1, $2, 'prod', '2026-05-01'),
+			('00000000-0000-0000-0000-000000000003', $1, $2, 'prod', '2026-05-01'),
+			('00000000-0000-0000-0000-000000000004', $1, $3, 'prod', '2026-05-01'),
+			('00000000-0000-0000-0000-000000000005', $1, $2, 'prod', NULL),
+			('00000000-0000-0000-0000-000000000006', $4, $5, 'prod', NULL)`,
+		templateID, ready, failed, otherID, otherBuild))
+
+	limit := api.TagAssignmentLimit(2)
+	for _, sort := range []api.GetTemplatesTemplateIDTagsGroupsParamsSort{
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortLatestDesc,
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortLatestAsc,
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortNameAsc,
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortNameDesc,
+	} {
+		response := callTagGroupsHandler(t, ctx, testDB, teamID, templateID, api.GetTemplatesTemplateIDTagsGroupsParams{
+			Sort:            &sort,
+			AssignmentLimit: &limit,
+		})
+		require.Len(t, response.Tags, 1, sort)
+		group := response.Tags[0]
+		require.Len(t, group.Assignments, 2, sort)
+		assert.Equal(t, uuid.UUID{15: 5}, group.Assignments[0].AssignmentId, sort)
+		assert.Equal(t, uuid.UUID{15: 3}, group.Assignments[1].AssignmentId, sort)
+		assert.True(t, group.HasMore, sort)
+	}
+}
+
+func TestGetTemplatesTemplateIDTagsGroups_PagesFollowTheOrderOfEverySort(t *testing.T) {
+	t.Parallel()
+
+	testDB := testutils.SetupDatabase(t)
+	ctx := t.Context()
+	teamID := testutils.CreateTestTeam(t, testDB)
+	templateID := testutils.CreateTestTemplate(t, testDB, teamID)
+
+	// Three tags share a latest time, and a page of two tags ends after the first
+	// of them. The first assignments are in the opposite order.
+	baseTime := time.Date(2026, 5, 28, 10, 0, 0, 0, time.UTC)
+	for tag, hour := range map[string]int{"alpha": 2, "charlie": 2, "delta": 2, "bravo": 1, "echo": 3} {
+		buildID := testutils.CreateTestBuild(t, ctx, testDB, templateID, dbtypes.BuildStatusGroupReady)
+		insertTemplateTagAssignment(t, ctx, testDB, templateID, buildID, tag, baseTime.Add(time.Duration(hour)*time.Hour))
+		insertTemplateTagAssignment(t, ctx, testDB, templateID, buildID, tag, baseTime.Add(-time.Duration(hour)*time.Hour))
+	}
+
+	for sort, want := range map[api.GetTemplatesTemplateIDTagsGroupsParamsSort][]string{
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortLatestDesc: {"echo", "alpha", "charlie", "delta", "bravo"},
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortLatestAsc:  {"bravo", "alpha", "charlie", "delta", "echo"},
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortNameAsc:    {"alpha", "bravo", "charlie", "delta", "echo"},
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortNameDesc:   {"echo", "delta", "charlie", "bravo", "alpha"},
+	} {
+		t.Run(string(sort), func(t *testing.T) {
+			t.Parallel()
+
+			unpaged := callTagGroupsHandler(t, ctx, testDB, teamID, templateID, api.GetTemplatesTemplateIDTagsGroupsParams{Sort: &sort})
+			require.Equal(t, want, tagGroupNames(unpaged.Tags))
+			require.Nil(t, unpaged.NextCursor)
+			for _, group := range unpaged.Tags {
+				require.Len(t, group.Assignments, 2, group.Tag)
+			}
+
+			var paged []api.TemplateTagGroup
+			var cursor *api.TagGroupsCursor
+			for _, size := range []int{2, 2, 1} {
+				page := callTagGroupsHandler(t, ctx, testDB, teamID, templateID, api.GetTemplatesTemplateIDTagsGroupsParams{
+					Sort:       &sort,
+					TagsLimit:  new(api.TagGroupsLimit(2)),
+					TagsCursor: cursor,
+				})
+				require.Len(t, page.Tags, size)
+				paged = append(paged, page.Tags...)
+				cursor = page.NextCursor
+			}
+			assert.Nil(t, cursor, "the last page has no next cursor")
+			assert.Equal(t, unpaged.Tags, paged)
+		})
+	}
+}
+
+func TestGetTemplatesTemplateIDTagsGroups_LatestTimeComesFromReadyBuilds(t *testing.T) {
+	t.Parallel()
+
+	testDB := testutils.SetupDatabase(t)
+	ctx := t.Context()
+	teamID := testutils.CreateTestTeam(t, testDB)
+	templateID := testutils.CreateTestTemplate(t, testDB, teamID)
+	ready := testutils.CreateTestBuild(t, ctx, testDB, templateID, dbtypes.BuildStatusGroupReady)
+	failed := testutils.CreateTestBuild(t, ctx, testDB, templateID, dbtypes.BuildStatusGroupFailed)
+
+	baseTime := time.Date(2026, 5, 28, 10, 0, 0, 0, time.UTC)
+	insertTemplateTagAssignment(t, ctx, testDB, templateID, ready, "alpha", baseTime)
+	insertTemplateTagAssignment(t, ctx, testDB, templateID, ready, "bravo", baseTime.Add(time.Hour))
+	insertTemplateTagAssignment(t, ctx, testDB, templateID, failed, "alpha", baseTime.Add(2*time.Hour))
+	insertTemplateTagAssignment(t, ctx, testDB, templateID, failed, "charlie", baseTime.Add(3*time.Hour))
+	insertTemplateTagAssignment(t, ctx, testDB, templateID, failed, "able", baseTime.Add(3*time.Hour))
+	insertTemplateTagAssignment(t, ctx, testDB, templateID, ready, "zulu", baseTime.Add(4*time.Hour))
+
+	for sort, want := range map[api.GetTemplatesTemplateIDTagsGroupsParamsSort][]string{
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortLatestDesc: {"bravo", "alpha"},
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortLatestAsc:  {"alpha", "bravo"},
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortNameAsc:    {"alpha", "bravo"},
+		api.GetTemplatesTemplateIDTagsGroupsParamsSortNameDesc:   {"bravo", "alpha"},
+	} {
+		params := api.GetTemplatesTemplateIDTagsGroupsParams{Sort: &sort, Search: new("a"), TagsLimit: new(api.TagGroupsLimit(1))}
+		first := callTagGroupsHandler(t, ctx, testDB, teamID, templateID, params)
+		require.NotNil(t, first.NextCursor, sort)
+
+		params.TagsCursor = first.NextCursor
+		second := callTagGroupsHandler(t, ctx, testDB, teamID, templateID, params)
+		assert.Nil(t, second.NextCursor, sort)
+		assert.Equal(t, want, tagGroupNames(append(first.Tags, second.Tags...)), sort)
+	}
+}
+
 func TestGetTemplatesTemplateIDTagsGroups_Search(t *testing.T) {
 	t.Parallel()
 
@@ -603,6 +732,15 @@ func callTagGroupsHandler(
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
 
 	return response
+}
+
+func tagGroupNames(groups []api.TemplateTagGroup) []string {
+	names := make([]string, len(groups))
+	for i, group := range groups {
+		names[i] = group.Tag
+	}
+
+	return names
 }
 
 func callTagCountHandler(t *testing.T, ctx context.Context, testDB *testutils.Database, teamID uuid.UUID, templateID string) api.TemplateTagsCountResponse {
