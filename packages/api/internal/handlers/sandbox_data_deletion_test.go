@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/api/internal/db/pkg/testutils"
+	"github.com/e2b-dev/infra/packages/api/internal/db/queries"
 )
 
 func TestSandboxDataDeletionTeams(t *testing.T) {
@@ -62,4 +64,21 @@ func TestSandboxDataDeletionTeams(t *testing.T) {
 			assert.Empty(t, none, "after the last team")
 		})
 	}
+}
+
+func TestSandboxDataDeletionRecords(t *testing.T) {
+	t.Parallel()
+
+	db := testutils.SetupDatabase(t)
+	// The store has the read pool only, so a read on the primary fails the test.
+	store := &APIStore{sqlcReadDB: db.SqlcClient}
+	team := testutils.CreateTestTeam(t, db)
+	testutils.UpsertTestSnapshot(t, t.Context(), db, "record", "sandbox", team, testutils.CreateTestTemplate(t, db, team))
+
+	records, err := store.SandboxDataDeletionRecords(t.Context(), queries.ListSandboxRecordsPageParams{
+		TeamID: team, AfterCreatedAt: time.Now().Add(time.Hour), BatchSize: 10,
+	})
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.Equal(t, "record", records[0].ID)
 }

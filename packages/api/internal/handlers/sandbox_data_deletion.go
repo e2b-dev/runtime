@@ -29,3 +29,9 @@ func (a *APIStore) SandboxDataDeletionTeams(ctx context.Context, clusterID, afte
 	// by their bytes.
 	return slices.DeleteFunc(teams, func(id uuid.UUID) bool { return bytes.Compare(id[:], after[:]) <= 0 }), nil
 }
+
+// SandboxDataDeletionRecords reads on the read replica too: lag there only
+// delays the pass's first sight of a deleted record.
+func (a *APIStore) SandboxDataDeletionRecords(ctx context.Context, page queries.ListSandboxRecordsPageParams) ([]queries.ListSandboxRecordsPageRow, error) {
+	return a.sqlcReadDB.ListSandboxRecordsPage(ctx, page)
+}
