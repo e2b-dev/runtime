@@ -167,6 +167,11 @@ func (a *APIStore) createBackwardCompatibleAlias(
 		TemplateID: templateID,
 		Namespace:  nil,
 	})
+	if dberrors.IsNotFoundError(err) {
+		// A concurrent claim committed after this statement's snapshot. Claim
+		// again: a new statement sees that row.
+		upsertedTemplateID, err = a.sqlcDB.UpsertTemplateAliasIfNotExists(ctx, queries.UpsertTemplateAliasIfNotExistsParams{Alias: alias, TemplateID: templateID})
+	}
 	if err != nil {
 		return &api.APIError{
 			Code:      http.StatusInternalServerError,
