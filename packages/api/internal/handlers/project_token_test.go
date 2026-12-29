@@ -96,7 +96,7 @@ func TestProjectBearer(t *testing.T) {
 	_, err = newProjectTokenVerifier(t.Context(), sts.URL, "", domain)
 	require.ErrorContains(t, err, "PROJECT_TOKEN_AUDIENCE")
 	_, err = newProjectTokenVerifier(t.Context(), sts.URL, audience, "")
-	require.ErrorContains(t, err, "PROJECT_HOST_DOMAIN")
+	require.ErrorContains(t, err, "PROJECT_CONTROL_PLANE_HOST_DOMAIN")
 	store.projectTokens, err = newProjectTokenVerifier(t.Context(), sts.URL, audience, domain)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return store.projectTokens.keys.HasJWTAuthority(public.KeyID) }, 5*time.Second, 10*time.Millisecond)

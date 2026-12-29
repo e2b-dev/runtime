@@ -291,7 +291,7 @@ func NewGinServer(ctx context.Context, config cfg.Config, tel *telemetry.Client,
 			}),
 	)
 
-	r.Use(customMiddleware.AltUsedMiddleware(config.ProjectHostDomain, config.ProjectDataPlaneHostDomain))
+	r.Use(customMiddleware.AltUsedMiddleware(config.ProjectControlPlaneHostDomain, config.ProjectDataPlaneHostDomain))
 
 	r.Use(customMiddleware.InitLaunchDarklyContext)
 

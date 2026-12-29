@@ -89,7 +89,7 @@ func TestProjectHostEnforcement(t *testing.T) {
 				t.Parallel()
 
 				store := &APIStore{
-					config:        cfg.Config{ProjectHostDomain: domain, EnforceProjectHost: true},
+					config:        cfg.Config{ProjectControlPlaneHostDomain: domain, EnforceProjectHost: true},
 					authService:   &identityLookups{team: &types.Team{Team: &teamdata.Team{ID: teamID}}, userID: userID},
 					projectTokens: projectTokens,
 				}
@@ -133,7 +133,7 @@ func TestProjectHostEnforcement(t *testing.T) {
 		t.Parallel()
 
 		store := &APIStore{
-			config:        cfg.Config{ProjectHostDomain: domain, EnforceProjectHost: false},
+			config:        cfg.Config{ProjectControlPlaneHostDomain: domain, EnforceProjectHost: false},
 			authService:   &identityLookups{team: &types.Team{Team: &teamdata.Team{ID: teamID}}, userID: userID},
 			projectTokens: projectTokens,
 		}

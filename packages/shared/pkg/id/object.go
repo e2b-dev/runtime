@@ -124,7 +124,7 @@ func ValidateProjectHostDomain(domain string) error {
 	host := ProjectID{}.Host(domain)
 	canonical, err := idna.Registration.ToASCII(host)
 	if err != nil || canonical != host || strings.HasSuffix(host, ".") {
-		return errors.New("PROJECT_HOST_DOMAIN must be a lowercase DNS name without a trailing dot")
+		return errors.New("PROJECT_CONTROL_PLANE_HOST_DOMAIN must be a lowercase DNS name without a trailing dot")
 	}
 
 	return nil

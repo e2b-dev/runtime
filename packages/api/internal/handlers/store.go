@@ -354,7 +354,7 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 	if err != nil {
 		logger.L().Fatal(ctx, "Initializing auth service", zap.Error(err))
 	}
-	projectTokens, err := newProjectTokenVerifier(ctx, config.ProjectTokenBundleURL, config.ProjectTokenAudience, config.ProjectHostDomain)
+	projectTokens, err := newProjectTokenVerifier(ctx, config.ProjectTokenBundleURL, config.ProjectTokenAudience, config.ProjectControlPlaneHostDomain)
 	if err != nil {
 		logger.L().Fatal(ctx, "Initializing project token verifier", zap.Error(err))
 	}
@@ -691,7 +691,7 @@ func (a *APIStore) checkProjectHost(ctx context.Context, ginCtx *gin.Context, te
 	if ginCtx == nil || ginCtx.Request == nil {
 		return nil
 	}
-	if err := id.CheckProjectHost(ginCtx.Request.Host, a.config.ProjectHostDomain, teamID); err != nil {
+	if err := id.CheckProjectHost(ginCtx.Request.Host, a.config.ProjectControlPlaneHostDomain, teamID); err != nil {
 		logger.L().Warn(ctx, "project host mismatch",
 			logger.WithTeamID(teamID.String()),
 			zap.Bool("enforced", a.config.EnforceProjectHost),

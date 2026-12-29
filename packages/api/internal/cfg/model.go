@@ -179,16 +179,16 @@ type Config struct {
 	AdminAuthProvider sharedauth.ProviderConfig `env:"ADMIN_AUTH_PROVIDER_CONFIG"`
 	TelemetryReaderID string                    `env:"TELEMETRY_READER_ID"`
 
-	ProjectTokenBundleURL string `env:"PROJECT_TOKEN_BUNDLE_URL"`
-	ProjectTokenAudience  string `env:"PROJECT_TOKEN_AUDIENCE"`
-	ProjectHostDomain     string `env:"PROJECT_HOST_DOMAIN"`
+	ProjectTokenBundleURL         string `env:"PROJECT_TOKEN_BUNDLE_URL"`
+	ProjectTokenAudience          string `env:"PROJECT_TOKEN_AUDIENCE"`
+	ProjectControlPlaneHostDomain string `env:"PROJECT_CONTROL_PLANE_HOST_DOMAIN"`
 	// EnforceProjectHost rejects credentials that do not match the project host
-	// when ProjectHostDomain is set. Set to false during rollout to log
-	// mismatches without refusing requests.
+	// when ProjectControlPlaneHostDomain is set. Set to false during rollout to
+	// log mismatches without refusing requests.
 	EnforceProjectHost bool `env:"ENFORCE_PROJECT_HOST" envDefault:"true"`
 	// ProjectDataPlaneHostDomain is the domain of the project hosts that serve
-	// sandbox traffic. When it and ProjectHostDomain are set, responses name the
-	// project's hosts under both in X-E2B-Alt-Used.
+	// sandbox traffic. When it and ProjectControlPlaneHostDomain are set,
+	// responses name the project's hosts under both in X-E2B-Alt-Used.
 	ProjectDataPlaneHostDomain string `env:"PROJECT_DATA_PLANE_HOST_DOMAIN"`
 
 	DefaultPersistentVolumeType     string `env:"DEFAULT_PERSISTENT_VOLUME_TYPE"`
@@ -443,8 +443,8 @@ func Parse() (Config, error) {
 		return config, err
 	}
 
-	if config.ProjectHostDomain != "" {
-		if err := id.ValidateProjectHostDomain(config.ProjectHostDomain); err != nil {
+	if config.ProjectControlPlaneHostDomain != "" {
+		if err := id.ValidateProjectHostDomain(config.ProjectControlPlaneHostDomain); err != nil {
 			return config, err
 		}
 	}

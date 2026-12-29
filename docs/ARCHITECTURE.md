@@ -118,13 +118,13 @@ image, which E2B Embed runs on port 3001 against the API alone.
   Self-hosted issuers can set `internalURL` to fetch discovery and signing keys over the
   installation network. Tokens still have to match the configured issuer URL and audience.
   Routes accepting API keys also accept STS project bearer tokens when `PROJECT_TOKEN_BUNDLE_URL`
-  is configured. This requires `PROJECT_TOKEN_AUDIENCE` and `PROJECT_HOST_DOMAIN`.
+  is configured. This requires `PROJECT_TOKEN_AUDIENCE` and `PROJECT_CONTROL_PLANE_HOST_DOMAIN`.
   The API verifies the JWT-SVID against that bundle, audience and project domain
   and resolves the project from the verified `/wif/{binding}` identity, without `X-Team-ID`.
   The SPIFFE watcher loads the bundle in the background and follows its refresh hint.
   Until the first bundle arrives, project tokens cannot authenticate.
-  When `PROJECT_HOST_DOMAIN` is set, requests arriving on hosts under that domain must also
-  authenticate as the project named by the host (`403 Forbidden` on mismatch; set
+  When `PROJECT_CONTROL_PLANE_HOST_DOMAIN` is set, requests arriving on hosts under that domain must
+  also authenticate as the project named by the host (`403 Forbidden` on mismatch; set
   `ENFORCE_PROJECT_HOST=false` during rollout to log mismatches without refusing requests).
   When `PROJECT_DATA_PLANE_HOST_DOMAIN` is also set, responses to project requests that pass
   authentication and validation name the project's hosts under both domains in `X-E2B-Alt-Used`
