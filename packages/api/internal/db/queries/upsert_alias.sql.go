@@ -20,7 +20,7 @@ SELECT env_id FROM inserted
 UNION ALL
 SELECT env_id FROM "public"."env_aliases" 
 WHERE alias = $1 
-  AND namespace IS NOT DISTINCT FROM $3
+  AND (namespace = $3 OR (namespace IS NULL AND $3 IS NULL))
   AND NOT EXISTS (SELECT 1 FROM inserted)
 LIMIT 1
 `

@@ -426,7 +426,7 @@ func registerBuild(
 			}
 		}
 
-		aliasDB, err := client.CheckAliasExistsInNamespace(ctx, queries.CheckAliasExistsInNamespaceParams{
+		aliasTemplateID, err := client.CheckAliasExistsInNamespace(ctx, queries.CheckAliasExistsInNamespaceParams{
 			Alias:     alias,
 			Namespace: &data.Team.Slug,
 		})
@@ -491,7 +491,7 @@ func registerBuild(
 			if changed != 1 {
 				return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: "The template alias changed; retry the template build request", Err: errors.New("template alias changed during registration"), Retryable: apierrors.CanRetry}
 			}
-		case aliasDB.EnvID != data.TemplateID:
+		case aliasTemplateID != data.TemplateID:
 			err := fmt.Errorf("alias '%s' already used", alias)
 
 			return nil, &api.APIError{

@@ -1,8 +1,11 @@
 package aliases
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -37,6 +40,10 @@ func TestGetTemplateByAlias_MatchesNullNamespace(t *testing.T) {
 	teamID := testutils.CreateTestTeam(t, db)
 	templateID := testutils.CreateTestTemplate(t, db, teamID)
 
+	otherTeamID := testutils.CreateTestTeam(t, db)
+	otherSlug := testutils.GetTeamSlug(t, ctx, db, otherTeamID)
+	otherTemplateID := testutils.CreateTestTemplate(t, db, otherTeamID)
+	testutils.CreateTestTemplateAliasWithName(t, db, otherTemplateID, "base-template", &otherSlug)
 	testutils.CreateTestTemplateAliasWithName(t, db, templateID, "base-template", nil)
 
 	result, err := db.SqlcClient.GetTemplateByAlias(ctx, queries.GetTemplateByAliasParams{
@@ -45,6 +52,10 @@ func TestGetTemplateByAlias_MatchesNullNamespace(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, templateID, result.ID)
+	assert.Equal(t, teamID, result.TeamID)
+
+	_, err = db.SqlcClient.GetTemplateByAlias(ctx, queries.GetTemplateByAliasParams{Alias: "unrelated"})
+	require.ErrorIs(t, err, pgx.ErrNoRows)
 }
 
 func TestGetTemplateByAlias_NotFound(t *testing.T) {
@@ -140,8 +151,7 @@ func TestCheckAliasExistsInNamespace_FindsInSameNamespace(t *testing.T) {
 		Namespace: &teamSlug,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, templateID, result.EnvID)
-	assert.Equal(t, &teamSlug, result.Namespace)
+	assert.Equal(t, templateID, result)
 }
 
 func TestCheckAliasExistsInNamespace_NotFoundInDifferentNamespace(t *testing.T) {
@@ -161,7 +171,7 @@ func TestCheckAliasExistsInNamespace_NotFoundInDifferentNamespace(t *testing.T) 
 		Alias:     "team-only-alias",
 		Namespace: &otherNamespace,
 	})
-	require.Error(t, err)
+	require.ErrorIs(t, err, pgx.ErrNoRows)
 }
 
 func TestCheckAliasExistsInNamespace_NullNamespaceForPromotedTemplates(t *testing.T) {
@@ -181,6 +191,117 @@ func TestCheckAliasExistsInNamespace_NullNamespaceForPromotedTemplates(t *testin
 		Namespace: nil,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, templateID, result.EnvID)
-	assert.Nil(t, result.Namespace)
+	assert.Equal(t, templateID, result)
+}
+
+func TestUpsertTemplateAliasIfNotExists_KeepsOwnersByNamespace(t *testing.T) {
+	t.Parallel()
+	db := testutils.SetupDatabase(t)
+	ctx := t.Context()
+
+	teamID := testutils.CreateTestTeam(t, db)
+	slug := testutils.GetTeamSlug(t, ctx, db, teamID)
+	localID := testutils.CreateTestTemplate(t, db, teamID)
+	promotedID := testutils.CreateTestTemplate(t, db, testutils.CreateTestTeam(t, db))
+
+	for _, claim := range []struct {
+		namespace  *string
+		templateID string
+		owner      string
+	}{
+		{namespace: &slug, templateID: localID, owner: localID},
+		{namespace: nil, templateID: promotedID, owner: promotedID},
+		{namespace: nil, templateID: localID, owner: promotedID},
+		{namespace: &slug, templateID: promotedID, owner: localID},
+	} {
+		owner, err := db.SqlcClient.UpsertTemplateAliasIfNotExists(ctx, queries.UpsertTemplateAliasIfNotExistsParams{
+			Alias:      "base",
+			TemplateID: claim.templateID,
+			Namespace:  claim.namespace,
+		})
+		require.NoError(t, err)
+		require.Equal(t, claim.owner, owner)
+	}
+}
+
+// A lookup of a name that many namespaces share must find its row through both
+// columns of the unique (alias, namespace) index, with and without a namespace.
+func TestTemplateAliasLookups_UseNamespaceInIndex(t *testing.T) {
+	t.Parallel()
+	db := testutils.SetupDatabase(t)
+	ctx := t.Context()
+
+	teamID := testutils.CreateTestTeam(t, db)
+	namespacedID := testutils.CreateTestTemplate(t, db, teamID)
+	promotedID := testutils.CreateTestTemplate(t, db, teamID)
+	require.NoError(t, db.SqlcClient.TestsRawSQL(ctx, `
+		INSERT INTO public.env_aliases (alias, env_id, is_renamable, namespace)
+		SELECT CASE WHEN i <= 2000 THEN 'base' ELSE 'name-' || i END, $1::text, true, 'ns-' || i
+		FROM generate_series(1, 20000) AS i`, namespacedID))
+	testutils.CreateTestTemplateAliasWithName(t, db, promotedID, "base", nil)
+	require.NoError(t, db.SqlcClient.TestsRawSQL(ctx, `ANALYZE public.envs, public.env_aliases`))
+
+	for _, tc := range []struct {
+		name       string
+		namespace  *string
+		templateID string
+	}{
+		{name: "namespace", namespace: new("ns-7"), templateID: namespacedID},
+		{name: "no namespace", templateID: promotedID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			q := queries.New(&namespaceIndexPlan{DBTX: db.SqlcClient.Pool(), t: t})
+
+			template, err := q.GetTemplateByAlias(ctx, queries.GetTemplateByAliasParams{Alias: "base", Namespace: tc.namespace})
+			require.NoError(t, err)
+			assert.Equal(t, tc.templateID, template.ID)
+
+			templateID, err := q.CheckAliasExistsInNamespace(ctx, queries.CheckAliasExistsInNamespaceParams{Alias: "base", Namespace: tc.namespace})
+			require.NoError(t, err)
+			assert.Equal(t, tc.templateID, templateID)
+
+			templateID, err = q.UpsertTemplateAliasIfNotExists(ctx, queries.UpsertTemplateAliasIfNotExistsParams{Alias: "base", TemplateID: tc.templateID, Namespace: tc.namespace})
+			require.NoError(t, err)
+			assert.Equal(t, tc.templateID, templateID)
+		})
+	}
+}
+
+// namespaceIndexPlan requires every statement to read env_aliases with the
+// namespace in the condition of the unique (alias, namespace) index.
+type namespaceIndexPlan struct {
+	queries.DBTX
+
+	t *testing.T
+}
+
+func (p *namespaceIndexPlan) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	p.t.Helper()
+
+	var raw []byte
+	require.NoError(p.t, p.DBTX.QueryRow(ctx, "EXPLAIN (FORMAT JSON) "+sql, args...).Scan(&raw))
+	var plans []struct {
+		Plan planNode `json:"Plan"`
+	}
+	require.NoError(p.t, json.Unmarshal(raw, &plans))
+	require.Len(p.t, plans, 1)
+
+	var conditions []string
+	var walk func(node planNode)
+	walk = func(node planNode) {
+		if node.IndexName == "idx_env_aliases_alias_namespace_unique" {
+			conditions = append(conditions, node.IndexCond)
+		}
+		for _, child := range node.Plans {
+			walk(child)
+		}
+	}
+	walk(plans[0].Plan)
+
+	require.Len(p.t, conditions, 1, "plan:\n%s", raw)
+	assert.Contains(p.t, conditions[0], "namespace", "plan:\n%s", raw)
+
+	return p.DBTX.QueryRow(ctx, sql, args...)
 }

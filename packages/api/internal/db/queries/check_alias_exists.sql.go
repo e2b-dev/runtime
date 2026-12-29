@@ -27,10 +27,10 @@ func (q *Queries) CheckAliasConflictsWithTemplateID(ctx context.Context, alias s
 }
 
 const checkAliasExistsInNamespace = `-- name: CheckAliasExistsInNamespace :one
-SELECT alias, is_renamable, env_id, namespace, id
+SELECT env_id
 FROM "public"."env_aliases"
 WHERE alias = $1
-  AND namespace IS NOT DISTINCT FROM $2::text
+  AND (namespace = $2 OR (namespace IS NULL AND $2 IS NULL))
 `
 
 type CheckAliasExistsInNamespaceParams struct {
@@ -39,16 +39,13 @@ type CheckAliasExistsInNamespaceParams struct {
 }
 
 // Check if alias exists within a specific namespace.
-// Used for namespace-aware lookups. Returns the alias if found.
-func (q *Queries) CheckAliasExistsInNamespace(ctx context.Context, arg CheckAliasExistsInNamespaceParams) (EnvAlias, error) {
+// Used for namespace-aware lookups. Returns the ID of the template it names.
+// When the statement is planned with its parameter values, the two namespace
+// comparisons let the planner use both columns of the unique index on (alias,
+// namespace), for a NULL namespace too.
+func (q *Queries) CheckAliasExistsInNamespace(ctx context.Context, arg CheckAliasExistsInNamespaceParams) (string, error) {
 	row := q.db.QueryRow(ctx, checkAliasExistsInNamespace, arg.Alias, arg.Namespace)
-	var i EnvAlias
-	err := row.Scan(
-		&i.Alias,
-		&i.IsRenamable,
-		&i.EnvID,
-		&i.Namespace,
-		&i.ID,
-	)
-	return i, err
+	var env_id string
+	err := row.Scan(&env_id)
+	return env_id, err
 }

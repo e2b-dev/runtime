@@ -9,8 +9,11 @@ SELECT EXISTS(
 
 -- name: CheckAliasExistsInNamespace :one
 -- Check if alias exists within a specific namespace.
--- Used for namespace-aware lookups. Returns the alias if found.
-SELECT *
+-- Used for namespace-aware lookups. Returns the ID of the template it names.
+-- When the statement is planned with its parameter values, the two namespace
+-- comparisons let the planner use both columns of the unique index on (alias,
+-- namespace), for a NULL namespace too.
+SELECT env_id
 FROM "public"."env_aliases"
 WHERE alias = @alias
-  AND namespace IS NOT DISTINCT FROM sqlc.narg(namespace)::text;
+  AND (namespace = sqlc.narg(namespace) OR (namespace IS NULL AND sqlc.narg(namespace) IS NULL));

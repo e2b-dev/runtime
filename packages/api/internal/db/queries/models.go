@@ -26,14 +26,6 @@ type ActiveEnv struct {
 	Source        string
 }
 
-type EnvAlias struct {
-	Alias       string
-	IsRenamable bool
-	EnvID       string
-	Namespace   *string
-	ID          uuid.UUID
-}
-
 type EnvBuild struct {
 	ID                 uuid.UUID
 	CreatedAt          time.Time

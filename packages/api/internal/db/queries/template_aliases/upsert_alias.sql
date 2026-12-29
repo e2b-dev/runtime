@@ -12,6 +12,6 @@ SELECT env_id FROM inserted
 UNION ALL
 SELECT env_id FROM "public"."env_aliases" 
 WHERE alias = @alias 
-  AND namespace IS NOT DISTINCT FROM sqlc.narg(namespace)
+  AND (namespace = sqlc.narg(namespace) OR (namespace IS NULL AND sqlc.narg(namespace) IS NULL))
   AND NOT EXISTS (SELECT 1 FROM inserted)
 LIMIT 1;
