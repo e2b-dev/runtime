@@ -307,9 +307,11 @@ func (r *diskResize) apply(ctx context.Context, sbx sandbox.Sandbox, lockedAfter
 }
 
 // ReportDiskResizeError reports a resize that failed or was refused. A node without
-// the feature or without room is an expected state, whatever its HTTP status.
+// the feature or without room, or a disk that needs a restart to grow, is an expected
+// state, whatever its HTTP status.
 func ReportDiskResizeError(ctx context.Context, message string, apiErr *api.APIError) {
-	if apiErr.ErrorCode == errCodeFeatureUnsupported || apiErr.ErrorCode == errCodeCapacityUnavailable {
+	_, needsRestart := errors.AsType[*DiskResizeRestartRequiredError](apiErr.Err)
+	if needsRestart || apiErr.ErrorCode == errCodeFeatureUnsupported || apiErr.ErrorCode == errCodeCapacityUnavailable {
 		telemetry.ReportError(ctx, message, apiErr.Err)
 
 		return

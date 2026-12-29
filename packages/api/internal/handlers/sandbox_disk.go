@@ -1,0 +1,105 @@
+package handlers
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
+
+	"github.com/e2b-dev/infra/packages/api/internal/api"
+	snapshotcache "github.com/e2b-dev/infra/packages/api/internal/cache/snapshots"
+	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
+	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	"github.com/e2b-dev/infra/packages/api/internal/utils"
+	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
+	authtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
+	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/ginutils"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+)
+
+func (a *APIStore) PutSandboxesSandboxIDDisk(c *gin.Context, sandboxID api.SandboxID) {
+	ctx := c.Request.Context()
+
+	team := auth.MustGetTeamInfo(c)
+	if !a.featureFlags.BoolFlag(ctx, featureflags.SandboxDiskResizeFlag, featureflags.TeamContext(team.ID.String())) {
+		a.sendAPIStoreError(c, http.StatusNotFound, "validation error: no matching operation was found")
+
+		return
+	}
+
+	sandboxID, err := utils.ShortID(sandboxID)
+	if err != nil {
+		a.sendAPIStoreError(c, http.StatusBadRequest, "Invalid sandbox ID")
+
+		return
+	}
+	telemetry.SetAttributes(ctx, telemetry.WithSandboxID(sandboxID))
+
+	body, err := ginutils.ParseBody[api.SandboxDiskResizeRequest](ctx, c)
+	if err != nil {
+		a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("Error when parsing request: %s", err))
+		telemetry.ReportCriticalError(ctx, "error when parsing request", err)
+
+		return
+	}
+
+	result, apiErr := a.resizeSandboxDisk(ctx, team, sandboxID, body)
+	if apiErr != nil {
+		orchestrator.ReportDiskResizeError(ctx, "error resizing sandbox disk", apiErr)
+		apierrors.SendAPIError(c, apiErr)
+
+		return
+	}
+
+	c.JSON(http.StatusOK, result)
+}
+
+func (a *APIStore) resizeSandboxDisk(ctx context.Context, team *authtypes.Team, sandboxID string, body api.SandboxDiskResizeRequest) (api.SandboxDiskResize, *api.APIError) {
+	sizeMB, apiErr := a.orchestrator.ResizeSandboxDisk(ctx, team.ID, team.Limits, sandboxID, body.DiskSizeMB)
+	if apiErr != nil && apiErr.ErrorCode == orchestrator.ErrCodeDiskResizeRestartRequired && body.AllowRestart != nil && *body.AllowRestart {
+		apiErr = &api.APIError{
+			Code:      http.StatusServiceUnavailable,
+			ErrorCode: "disk_resize_restart_failed",
+			ClientMsg: fmt.Sprintf("The disk of sandbox '%s' did not grow: growing it with a restart is not available yet", sandboxID),
+			Err:       apiErr.Err,
+			Retryable: apierrors.NoRetry,
+		}
+	}
+	if apiErr != nil && errors.Is(apiErr.Err, sandbox.ErrNotFound) {
+		apiErr = a.diskResizeOfPaused(ctx, team, sandboxID, apiErr)
+	}
+	if apiErr != nil {
+		return api.SandboxDiskResize{}, apiErr
+	}
+
+	return api.SandboxDiskResize{DiskSizeMB: sizeMB}, nil
+}
+
+// diskResizeOfPaused answers for a sandbox with no running record: a paused one
+// of the team is a conflict, any other keeps notFound.
+func (a *APIStore) diskResizeOfPaused(ctx context.Context, team *authtypes.Team, sandboxID string, notFound *api.APIError) *api.APIError {
+	snap, err := a.snapshotCache.Get(ctx, sandboxID)
+	switch {
+	case errors.Is(err, snapshotcache.ErrSnapshotNotFound):
+		return notFound
+	case err != nil:
+		logger.L().Error(ctx, "Error getting snapshot", zap.Error(err), logger.WithSandboxID(sandboxID))
+
+		return &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error resizing sandbox disk", Err: err}
+	case snap.Snapshot.TeamID != team.ID:
+		return notFound
+	}
+
+	return &api.APIError{
+		Code:      http.StatusConflict,
+		ErrorCode: orchestrator.ErrCodeSandboxNotRunning,
+		ClientMsg: fmt.Sprintf("Sandbox '%s' is paused; resume it to resize its disk", sandboxID),
+		Err:       notFound.Err,
+	}
+}

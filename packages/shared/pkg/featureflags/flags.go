@@ -719,6 +719,10 @@ var (
 	// size it names, with nothing to give back. Off, such a request is refused as before.
 	MemoryShrinkAtResumeFlag = NewBoolFlag("memory-shrink-at-resume", env.IsDevelopment())
 
+	// SandboxDiskResizeFlag lets a team grow the disk of a running sandbox with
+	// PUT /sandboxes/{sandboxID}/disk. Off, the route answers 404.
+	SandboxDiskResizeFlag = NewBoolFlag("sandbox-disk-resize", false)
+
 	// ResizableTemplateDefaultMaxCpuFlag is the max CPU count applied to a
 	// team's builds that omit maxCpuCount while ResizableTemplatesFlag is on;
 	// 0 applies no default.

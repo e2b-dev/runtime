@@ -12,6 +12,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -302,6 +305,33 @@ func TestResizeSandboxDisk_AppliedButNotStoredAsksForARetry(t *testing.T) {
 	assert.Len(t, f.client.requests, 2)
 	assert.Equal(t, resizeNewMB, f.storage.sbx.TotalDiskSizeMB)
 	assert.Empty(t, f.storage.sbx.DiskResizes)
+}
+
+// The request that allowed a restart gets a 503 when it cannot have one. The disk
+// that needs it is no fault of the API.
+func TestReportDiskResizeError_OfARestartThatIsRequired(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		err  error
+		want otelcodes.Code
+	}{
+		"a disk that needs a restart": {err: &DiskResizeRestartRequiredError{err: errors.New("mounted")}, want: otelcodes.Unset},
+		"a fault":                     {err: errors.New("no"), want: otelcodes.Error},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			recorder := tracetest.NewSpanRecorder()
+			ctx, span := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)).Tracer("github.com/e2b-dev/infra/packages/api/internal/orchestrator").Start(t.Context(), "request")
+			ReportDiskResizeError(ctx, "error resizing sandbox disk", &api.APIError{Code: http.StatusServiceUnavailable, Err: tt.err})
+			span.End()
+
+			require.Len(t, recorder.Ended(), 1)
+			assert.Equal(t, tt.want, recorder.Ended()[0].Status().Code)
+			assert.NotEmpty(t, recorder.Ended()[0].Events(), "it is reported all the same")
+		})
+	}
 }
 
 // A lock handed over late may expire before the node answers.

@@ -1719,6 +1719,42 @@ components:
           format: int32
           minimum: 0
 
+    SandboxDiskResizeRequest:
+      type: object
+      required:
+        - diskSizeMB
+      properties:
+        diskSizeMB:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 2147483647
+          description: >-
+            New total size of the sandbox's root disk in MiB. A disk only grows.
+            A size above 16777215, the largest disk a sandbox can have, is
+            refused with 400 and error_code disk_size_above_limit, as is one
+            above what the team is allowed.
+        allowRestart:
+          type: boolean
+          default: false
+          description: >-
+            Permit a grow that restarts the sandbox when its disk cannot grow
+            while it runs. Such a restart is not available yet.
+
+    SandboxDiskResize:
+      type: object
+      required:
+        - diskSizeMB
+        - restarted
+      properties:
+        diskSizeMB:
+          type: integer
+          format: int64
+          description: Total size of the sandbox's root disk in MiB after the call
+        restarted:
+          type: boolean
+          description: Whether the sandbox was restarted to grow the disk
+
     SandboxRefreshRequest:
       type: object
       properties:
@@ -4285,7 +4321,12 @@ components:
             idempotency_outcome_unknown,
             sandbox_snapshot_guest_agent_unresponsive (a plain resume of a
             snapshot taken while the sandbox guest agent was not responding;
-            resume it with memory: false).
+            resume it with memory: false),
+            disk_size_not_larger, disk_size_above_limit,
+            disk_resize_restart_required (repeat the resize with
+            allowRestart: true), disk_resize_restart_failed (a restart is not
+            available yet and the sandbox runs on unchanged),
+            sandbox_not_running.
         message:
           type: string
           description: Error
@@ -6485,6 +6526,57 @@ paths:
           $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
+
+  /sandboxes/{sandboxID}/disk:
+    put:
+      summary: Resize sandbox disk
+      description: >-
+        Grow the root disk of a running sandbox to a new total size. The call
+        returns once the sandbox can use the larger disk. Repeating it with the
+        size the disk already has changes nothing. A disk that cannot grow while
+        the sandbox runs is refused with 409 and error_code
+        disk_resize_restart_required. With allowRestart it is refused with 503 and
+        error_code disk_resize_restart_failed, because a restart is not available
+        yet. The sandbox runs on unchanged.
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+        - AdminJWTAuth: []
+          AdminTeamAuth: []
+        - ProjectTokenAuth: []
+      tags: [sandboxes]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SandboxDiskResizeRequest"
+      parameters:
+        - $ref: "#/components/parameters/sandboxID"
+      responses:
+        "200":
+          description: The disk has the requested size
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxDiskResize"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "409":
+          $ref: "#/components/responses/409"
+        "429":
+          $ref: "#/components/responses/429"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
 
   /sandboxes/{sandboxID}/refreshes:
     post:

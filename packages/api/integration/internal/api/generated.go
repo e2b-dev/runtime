@@ -1401,7 +1401,7 @@ type Error struct {
 	// Code Error code
 	Code int32 `json:"code"`
 
-	// ErrorCode Machine-readable semantic error code. Not a closed set; initial values: sandbox_capacity_unavailable, sandbox_placement_timeout, sandbox_no_compatible_node, sandbox_create_failed (a node could not create the sandbox this time; retry), sandbox_create_refused (a node refused the sandbox for a reason no retry changes, such as a vcpu count out of bounds in the stored build; a server error, since no request field reaches that check), internal_server_error, secret_limit_reached, idempotency_request_mismatch, idempotency_in_progress, idempotency_outcome_unknown, sandbox_snapshot_guest_agent_unresponsive (a plain resume of a snapshot taken while the sandbox guest agent was not responding; resume it with memory: false).
+	// ErrorCode Machine-readable semantic error code. Not a closed set; initial values: sandbox_capacity_unavailable, sandbox_placement_timeout, sandbox_no_compatible_node, sandbox_create_failed (a node could not create the sandbox this time; retry), sandbox_create_refused (a node refused the sandbox for a reason no retry changes, such as a vcpu count out of bounds in the stored build; a server error, since no request field reaches that check), internal_server_error, secret_limit_reached, idempotency_request_mismatch, idempotency_in_progress, idempotency_outcome_unknown, sandbox_snapshot_guest_agent_unresponsive (a plain resume of a snapshot taken while the sandbox guest agent was not responding; resume it with memory: false), disk_size_not_larger, disk_size_above_limit, disk_resize_restart_required (repeat the resize with allowRestart: true), disk_resize_restart_failed (a restart is not available yet and the sandbox runs on unchanged), sandbox_not_running.
 	ErrorCode *string `json:"error_code,omitempty"`
 
 	// Message Error
@@ -2269,6 +2269,24 @@ type SandboxDetail struct {
 	// TemplateID Identifier of the template from which is the sandbox created
 	TemplateID   string                `json:"templateID"`
 	VolumeMounts *[]SandboxVolumeMount `json:"volumeMounts,omitempty"`
+}
+
+// SandboxDiskResize defines model for SandboxDiskResize.
+type SandboxDiskResize struct {
+	// DiskSizeMB Total size of the sandbox's root disk in MiB after the call
+	DiskSizeMB int64 `json:"diskSizeMB"`
+
+	// Restarted Whether the sandbox was restarted to grow the disk
+	Restarted bool `json:"restarted"`
+}
+
+// SandboxDiskResizeRequest defines model for SandboxDiskResizeRequest.
+type SandboxDiskResizeRequest struct {
+	// AllowRestart Permit a grow that restarts the sandbox when its disk cannot grow while it runs. Such a restart is not available yet.
+	AllowRestart *bool `json:"allowRestart,omitempty"`
+
+	// DiskSizeMB New total size of the sandbox's root disk in MiB. A disk only grows. A size above 16777215, the largest disk a sandbox can have, is refused with 400 and error_code disk_size_above_limit, as is one above what the team is allowed.
+	DiskSizeMB int64 `json:"diskSizeMB"`
 }
 
 // SandboxEgressProxyConfig SOCKS5 proxy for sandbox egress. Outbound TCP is tunneled through the proxy after allow/deny filtering; the sandbox is unaware. Domain-matched flows use remote DNS (ATYP=domain).
@@ -4217,6 +4235,9 @@ type PostSandboxesJSONRequestBody = NewSandbox
 // Deprecated: this type has been marked as deprecated upstream, but no `x-deprecated-reason` was set
 type PostSandboxesSandboxIDConnectJSONRequestBody = ConnectSandbox
 
+// PutSandboxesSandboxIDDiskJSONRequestBody defines body for PutSandboxesSandboxIDDisk for application/json ContentType.
+type PutSandboxesSandboxIDDiskJSONRequestBody = SandboxDiskResizeRequest
+
 // PostSandboxesSandboxIDForkJSONRequestBody defines body for PostSandboxesSandboxIDFork for application/json ContentType.
 type PostSandboxesSandboxIDForkJSONRequestBody = SandboxForkRequest
 
@@ -5295,6 +5316,24 @@ type ClientInterface interface {
 	//
 	// Deprecated: this operation has been marked as deprecated upstream, but no `x-deprecated-reason` was set
 	PostSandboxesSandboxIDConnect(ctx context.Context, sandboxID SandboxID, body PostSandboxesSandboxIDConnectJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// PutSandboxesSandboxIDDiskWithBody Resize sandbox disk
+	//
+	// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with PUT /sandboxes/{sandboxID}/disk (the `PutSandboxesSandboxIDDisk` operationId).
+	PutSandboxesSandboxIDDiskWithBody(ctx context.Context, sandboxID SandboxID, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// PutSandboxesSandboxIDDisk Resize sandbox disk
+	//
+	// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with PUT /sandboxes/{sandboxID}/disk (the `PutSandboxesSandboxIDDisk` operationId).
+	PutSandboxesSandboxIDDisk(ctx context.Context, sandboxID SandboxID, body PutSandboxesSandboxIDDiskJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// PostSandboxesSandboxIDForkWithBody Fork sandbox
 	//
@@ -7209,6 +7248,44 @@ func (c *Client) PostSandboxesSandboxIDConnectWithBody(ctx context.Context, sand
 // Deprecated: this operation has been marked as deprecated upstream, but no `x-deprecated-reason` was set
 func (c *Client) PostSandboxesSandboxIDConnect(ctx context.Context, sandboxID SandboxID, body PostSandboxesSandboxIDConnectJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewPostSandboxesSandboxIDConnectRequest(c.Server, sandboxID, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// PutSandboxesSandboxIDDiskWithBody Resize sandbox disk
+//
+// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with PUT /sandboxes/{sandboxID}/disk (the `PutSandboxesSandboxIDDisk` operationId).
+func (c *Client) PutSandboxesSandboxIDDiskWithBody(ctx context.Context, sandboxID SandboxID, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewPutSandboxesSandboxIDDiskRequestWithBody(c.Server, sandboxID, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// PutSandboxesSandboxIDDisk Resize sandbox disk
+//
+// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with PUT /sandboxes/{sandboxID}/disk (the `PutSandboxesSandboxIDDisk` operationId).
+func (c *Client) PutSandboxesSandboxIDDisk(ctx context.Context, sandboxID SandboxID, body PutSandboxesSandboxIDDiskJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewPutSandboxesSandboxIDDiskRequest(c.Server, sandboxID, body)
 	if err != nil {
 		return nil, err
 	}
@@ -11434,6 +11511,53 @@ func NewPostSandboxesSandboxIDConnectRequestWithBody(server string, sandboxID Sa
 	}
 
 	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewPutSandboxesSandboxIDDiskRequest calls the generic PutSandboxesSandboxIDDisk builder with application/json body
+func NewPutSandboxesSandboxIDDiskRequest(server string, sandboxID SandboxID, body PutSandboxesSandboxIDDiskJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewPutSandboxesSandboxIDDiskRequestWithBody(server, sandboxID, "application/json", bodyReader)
+}
+
+// NewPutSandboxesSandboxIDDiskRequestWithBody constructs an http.Request for the PutSandboxesSandboxIDDisk method, with any body, and a specified content type
+func NewPutSandboxesSandboxIDDiskRequestWithBody(server string, sandboxID SandboxID, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "sandboxID", sandboxID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/sandboxes/" + pathParam0 + "/disk"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPut, queryURL.String(), body)
 	if err != nil {
 		return nil, err
 	}
@@ -16726,6 +16850,24 @@ type ClientWithResponsesInterface interface {
 	// Deprecated: this operation has been marked as deprecated upstream, but no `x-deprecated-reason` was set
 	PostSandboxesSandboxIDConnectWithResponse(ctx context.Context, sandboxID SandboxID, body PostSandboxesSandboxIDConnectJSONRequestBody, reqEditors ...RequestEditorFn) (*PostSandboxesSandboxIDConnectResponse, error)
 
+	// PutSandboxesSandboxIDDiskWithBodyWithResponse Resize sandbox disk
+	//
+	// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /sandboxes/{sandboxID}/disk (the `PutSandboxesSandboxIDDisk` operationId).
+	PutSandboxesSandboxIDDiskWithBodyWithResponse(ctx context.Context, sandboxID SandboxID, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*PutSandboxesSandboxIDDiskResponse, error)
+
+	// PutSandboxesSandboxIDDiskWithResponse Resize sandbox disk
+	//
+	// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /sandboxes/{sandboxID}/disk (the `PutSandboxesSandboxIDDisk` operationId).
+	PutSandboxesSandboxIDDiskWithResponse(ctx context.Context, sandboxID SandboxID, body PutSandboxesSandboxIDDiskJSONRequestBody, reqEditors ...RequestEditorFn) (*PutSandboxesSandboxIDDiskResponse, error)
+
 	// PostSandboxesSandboxIDForkWithBodyWithResponse Fork sandbox
 	//
 	// Fork the sandbox: checkpoint the running sandbox in place (it is briefly paused, snapshotted with its full memory state, and resumed on its node, keeping its ID and expiration untouched) and create count new sandboxes from that snapshot. Returns one result per requested fork, each carrying either the created sandbox or the error that prevented it from starting. A non-201 status means the request failed before any fork was attempted.
@@ -20899,6 +21041,103 @@ func (r PostSandboxesSandboxIDConnectResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r PostSandboxesSandboxIDConnectResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// PutSandboxesSandboxIDDiskResponse429Headers the declared response headers of an HTTP 429 response for PutSandboxesSandboxIDDisk
+type PutSandboxesSandboxIDDiskResponse429Headers struct {
+	RetryAfter *int
+}
+
+type PutSandboxesSandboxIDDiskResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *SandboxDiskResize
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *N400
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *N401
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *N404
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *N409
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *N429
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *N500
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *N503
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *PutSandboxesSandboxIDDiskResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r PutSandboxesSandboxIDDiskResponse) GetJSON200() *SandboxDiskResize {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r PutSandboxesSandboxIDDiskResponse) GetJSON400() *N400 {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r PutSandboxesSandboxIDDiskResponse) GetJSON401() *N401 {
+	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r PutSandboxesSandboxIDDiskResponse) GetJSON404() *N404 {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r PutSandboxesSandboxIDDiskResponse) GetJSON409() *N409 {
+	return r.JSON409
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r PutSandboxesSandboxIDDiskResponse) GetJSON429() *N429 {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r PutSandboxesSandboxIDDiskResponse) GetJSON500() *N500 {
+	return r.JSON500
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r PutSandboxesSandboxIDDiskResponse) GetJSON503() *N503 {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r PutSandboxesSandboxIDDiskResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r PutSandboxesSandboxIDDiskResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r PutSandboxesSandboxIDDiskResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r PutSandboxesSandboxIDDiskResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -29560,6 +29799,36 @@ func (c *ClientWithResponses) PostSandboxesSandboxIDConnectWithResponse(ctx cont
 	return ParsePostSandboxesSandboxIDConnectResponse(rsp)
 }
 
+// PutSandboxesSandboxIDDiskWithBodyWithResponse Resize sandbox disk
+//
+// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /sandboxes/{sandboxID}/disk (the `PutSandboxesSandboxIDDisk` operationId).
+func (c *ClientWithResponses) PutSandboxesSandboxIDDiskWithBodyWithResponse(ctx context.Context, sandboxID SandboxID, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*PutSandboxesSandboxIDDiskResponse, error) {
+	rsp, err := c.PutSandboxesSandboxIDDiskWithBody(ctx, sandboxID, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePutSandboxesSandboxIDDiskResponse(rsp)
+}
+
+// PutSandboxesSandboxIDDiskWithResponse Resize sandbox disk
+//
+// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /sandboxes/{sandboxID}/disk (the `PutSandboxesSandboxIDDisk` operationId).
+func (c *ClientWithResponses) PutSandboxesSandboxIDDiskWithResponse(ctx context.Context, sandboxID SandboxID, body PutSandboxesSandboxIDDiskJSONRequestBody, reqEditors ...RequestEditorFn) (*PutSandboxesSandboxIDDiskResponse, error) {
+	rsp, err := c.PutSandboxesSandboxIDDisk(ctx, sandboxID, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePutSandboxesSandboxIDDiskResponse(rsp)
+}
+
 // PostSandboxesSandboxIDForkWithBodyWithResponse Fork sandbox
 //
 // Fork the sandbox: checkpoint the running sandbox in place (it is briefly paused, snapshotted with its full memory state, and resumed on its node, keeping its ID and expiration untouched) and create count new sandboxes from that snapshot. Returns one result per requested fork, each carrying either the created sandbox or the error that prevented it from starting. A non-201 status means the request failed before any fork was attempted.
@@ -34101,6 +34370,94 @@ func ParsePostSandboxesSandboxIDConnectResponse(rsp *http.Response) (*PostSandbo
 	switch {
 	case rsp.StatusCode == 429:
 		var headers PostSandboxesSandboxIDConnectResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParsePutSandboxesSandboxIDDiskResponse parses an HTTP response from a PutSandboxesSandboxIDDiskWithResponse call
+func ParsePutSandboxesSandboxIDDiskResponse(rsp *http.Response) (*PutSandboxesSandboxIDDiskResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &PutSandboxesSandboxIDDiskResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest SandboxDiskResize
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest N400
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest N401
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest N404
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest N409
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest N429
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest N500
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest N503
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers PutSandboxesSandboxIDDiskResponse429Headers
 		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
 			var value int
 			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {

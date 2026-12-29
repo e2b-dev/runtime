@@ -734,13 +734,16 @@ under `pkg/`, almost all Linux-only.
 
 gRPC services on :5008 (`pkg/server/`, `pkg/service/`, `pkg/template/server/`, `pkg/volumes/`):
 
-- **SandboxService** — `Create`, `Update`, `List`, `Delete`, `Pause`, `Checkpoint`.
+- **SandboxService** — `Create`, `Update`, `ResizeDisk`, `DiskSize`, `List`, `Delete`, `Pause`, `Checkpoint`.
   `Update` callbacks are serialized per sandbox. A successful transition out of the live
   map closes update admission and joins any admitted callback before stop/checkpoint
   work or stopping notifications begin; `Close` repeats that check for crash cleanup.
   An update using an inactive sandbox returns gRPC `NotFound`, which the API maps to
   HTTP 404 for timeout and network updates. Teardown waits for admitted callbacks;
   it cannot preempt one that does not return.
+  `ResizeDisk` grows a running sandbox's root disk through the node's `DiskGrower`. A node
+  without one answers `Unimplemented`. `DiskSize` answers for one execution, also shortly after it
+  ended. See [Disk resize](#disk-resize).
 - **TemplateService** — `TemplateCreate`, `TemplateBuildStatus`, `TemplateBuildDelete` (template-manager role only).
 - **InfoService** — node identity, roles, capacity, health status (used by API node discovery).
 - **SandboxStorageService** (`e2b.sandbox.storage.v1`) — `ListSnapshotWrites` and
@@ -1423,22 +1426,8 @@ sequenceDiagram
 
 ### Disk resize
 
-A running record can hold resizes of the disk whose outcome is not known (`diskResizes`) and what the
-disk held at the start besides free space (`diskContentMB`). The build of a snapshot and of a fork's
-checkpoint keeps both, in `env_builds.disk_resizes_mb` and as its free size, so a resume, a template
-and a fork get them back. Nothing resizes a disk yet.
-
-While a record holds such a resize, the API asks the node for the size with `DiskSize`: at a node
-sync, and before a pause, snapshot, fork or kill uses the size.
-
-- **What the API believes.** A size counts only from the node and cluster on record, for the same
-  execution, between the size already on record and 2147483647 MiB. Anything else is logged and
-  changes nothing. The replies of `Pause` and `Checkpoint` carry the size of the captured disk, which
-  goes to the build row. When the sandbox runs on, its record gets the size from a later node sync: a
-  pause, snapshot or fork stores no size there, so that nothing comes before putting it back to running.
-- **Final size.** The stopped event carries the last size on record. `disk_size_confirmed` is false
-  when a resize was still open and the node could not settle it, and
-  `api.sandbox.disk_size_unconfirmed` counts those.
+`PUT /sandboxes/{sandboxID}/disk` grows the root disk of a running sandbox. It is off unless
+`sandbox-disk-resize` is on for the team, and needs a node whose orchestrator has a `DiskGrower`.
 
 - **Rollout order.** The migration that adds `env_builds.disk_resizes_mb` runs before the API that
   uses it: the new queries name the column, and an older API ignores it. The other order does not
@@ -1451,6 +1440,43 @@ sync, and before a pause, snapshot, fork or kill uses the size.
   keep the fields. Such artifacts can last indefinitely, so this is a permanent floor in practice. A
   snapshot without the fields loses a resize the guest never finished, and the API would then answer
   that the disk has a size the guest cannot use. Do not drop the column to roll back.
+- **Nodes.** Nodes and API must agree on `ResizeDisk` naming the execution before the flag is on.
+- **The node holds the size, the running record a copy.** The API adds the resize to the record
+  (`diskResizes`) before it calls the node. A second update stores the size and removes the entry.
+  The node call runs under the record's lock, which expires after 60 seconds: the lock may be 10
+  seconds old when the call is sent, the call takes at most 45. The request names the execution, and
+  the node refuses it for any other, so one that arrives late cannot grow a later run's disk.
+- **Lost answers.** A timeout, a lost connection, an impossible size, a failed store write or an API
+  crash leaves the entry. Only a definite answer to that resize, or a disk that turns out smaller
+  than it asked for, removes it; the fate of a later resize does not. The API then asks the node with
+  `DiskSize`: right after the failure, at a node sync, and before a pause, snapshot, fork or kill
+  uses the size. The node leaves the size out while a resize of that disk is running. `List` carries the
+  size for the sync, which looks again at a record whose size did not change every 10 minutes.
+- **What the API believes.** A size counts only from the node and cluster on record, for the same
+  execution, between the size already on record and 2147483647 MiB. Anything else is logged and
+  changes nothing. The replies of `Pause` and `Checkpoint` carry the size of the captured disk, which
+  goes to the build row. When the sandbox runs on, its record gets the size from a later node sync: a
+  pause, snapshot or fork stores no size there, so that nothing comes before putting it back to running.
+- **Final size.** The stopped event carries the last size on record. `disk_size_confirmed` is false
+  when a resize was still open and the node could not settle it, and
+  `api.sandbox.disk_size_unconfirmed` counts those.
+- **Repeats.** If the disk reached the size but the resize did not finish, the entry stays, so
+  sending the same request again reaches the node and finishes the guest's part. The open entries
+  are stored with the build (`env_builds.disk_resizes_mb`), so a resume, a template and a fork of the
+  sandbox start with them.
+- **Restart.** Some nodes or templates cannot grow a disk while the guest runs. The node says so and
+  changes nothing. The API cannot restart a sandbox for this yet, and the sandbox runs on as it was:
+  without `allowRestart`, or with false, the answer is 409 `disk_resize_restart_required`; with true
+  it is 503 `disk_resize_restart_failed`, saying that a restart is not available yet. A node that
+  cannot grow disks at all gets the caller 503 `sandbox_feature_unsupported`. Pausing and resuming the
+  sandbox by hand does not grow its disk.
+- **Ceiling.** A disk may grow to the content of the template it was started from plus the team's
+  maximum free disk size, and never above 16777215 MiB, the most a node can address (2^32-1 blocks of
+  4 KiB). The API refuses a larger request with 400 `disk_size_above_limit` and calls no node. The
+  request schema's maximum, 2147483647, is only what the API can report. The content is the build's total size less its free
+  size, fixed in the record as `diskContentMB` when the sandbox starts. A snapshot's build row
+  stores its free size as its total less that content, so pauses and forks keep the ceiling.
+- **Shutdown.** A resize is tracked work: the API's drain waits for it and refuses new ones.
 
 ### Pause and resume
 
