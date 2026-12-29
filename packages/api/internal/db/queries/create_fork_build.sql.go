@@ -157,17 +157,30 @@ func (q *Queries) CreateForkBuild(ctx context.Context, arg CreateForkBuildParams
 
 const finishForkBuild = `-- name: FinishForkBuild :exec
 UPDATE public.env_builds
-SET status_group = 'ready', updated_at = now(), finished_at = now()
-WHERE id = $1 AND env_id = $2::text AND status_group = 'in_progress'
+SET status_group = 'ready', updated_at = now(), finished_at = now(),
+    total_disk_size_mb = COALESCE($1::bigint, total_disk_size_mb),
+    free_disk_size_mb = COALESCE($2::bigint, free_disk_size_mb),
+    -- As in FinishSnapshotBuild: what is still open is only known again with the size.
+    disk_resizes_mb = CASE WHEN $1::bigint IS NULL THEN disk_resizes_mb ELSE $3::bigint[] END
+WHERE id = $4 AND env_id = $5::text AND status_group = 'in_progress'
 `
 
 type FinishForkBuildParams struct {
-	BuildID   uuid.UUID
-	ForkEnvID string
+	TotalDiskSizeMb *int64
+	FreeDiskSizeMb  *int64
+	DiskResizesMb   []int64
+	BuildID         uuid.UUID
+	ForkEnvID       string
 }
 
 // Retrying publication must never turn a failed checkpoint into a ready build.
 func (q *Queries) FinishForkBuild(ctx context.Context, arg FinishForkBuildParams) error {
-	_, err := q.db.Exec(ctx, finishForkBuild, arg.BuildID, arg.ForkEnvID)
+	_, err := q.db.Exec(ctx, finishForkBuild,
+		arg.TotalDiskSizeMb,
+		arg.FreeDiskSizeMb,
+		arg.DiskResizesMb,
+		arg.BuildID,
+		arg.ForkEnvID,
+	)
 	return err
 }

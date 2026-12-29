@@ -96,14 +96,14 @@ func TestFailedPauseKeepsReadySnapshot(t *testing.T) {
 	sbx.VolumeMounts = []*types.SandboxVolumeMountConfig{{ID: "vol-1", Path: "/data"}}
 	sbx.PausedTTL = new(time.Hour)
 	opts := sandbox.RemoveOpts{Action: sandbox.StateActionPause}
-	require.Error(t, o.pauseSandbox(ctx, node, sbx, opts))
+	require.Error(t, o.pauseSandbox(ctx, node, &sbx, opts))
 	failed, err := db.SqlcClient.GetLastSnapshot(ctx, sbx.SandboxID)
 	require.NoError(t, err)
 	assert.Equal(t, first.EnvBuild.ID, failed.EnvBuild.ID)
 	assert.Equal(t, first.Snapshot, failed.Snapshot)
 
 	node.SetSandboxClient(&pauseSucceedingSandboxClient{})
-	require.NoError(t, o.pauseSandbox(ctx, node, sbx, opts))
+	require.NoError(t, o.pauseSandbox(ctx, node, &sbx, opts))
 	next, err := db.SqlcClient.GetLastSnapshot(ctx, sbx.SandboxID)
 	require.NoError(t, err)
 	assert.NotEqual(t, first.EnvBuild.ID, next.EnvBuild.ID)
@@ -120,7 +120,7 @@ func TestFailedPauseKeepsReadySnapshot(t *testing.T) {
 
 	// A legacy record may omit the internet setting on the next pause.
 	sbx.AllowInternetAccess = nil
-	require.NoError(t, o.pauseSandbox(ctx, node, sbx, opts))
+	require.NoError(t, o.pauseSandbox(ctx, node, &sbx, opts))
 	legacy, err := db.SqlcClient.GetLastSnapshot(ctx, sbx.SandboxID)
 	require.NoError(t, err)
 	assert.Equal(t, next.Snapshot.AllowInternetAccess, legacy.Snapshot.AllowInternetAccess)

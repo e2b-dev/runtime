@@ -92,6 +92,7 @@ func (n *Node) GetOrphanCandidates(ctx context.Context) ([]sandbox.NodeSandbox, 
 			Ended:      sbx.GetEnded(),
 			GuestEvent: guestEventName(sbx.GetGuestEvent()),
 			DiskKept:   sbx.GetDiskKept(),
+			DiskSizeMB: sbx.GetDiskSizeMb(),
 		})
 	}
 

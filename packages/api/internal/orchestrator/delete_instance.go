@@ -318,7 +318,7 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 		o.sandboxStore.Remove(context.WithoutCancel(ctx), teamID, sandboxID, sbx.ExecutionID)
 		o.reportSandboxRemoved(context.WithoutCancel(ctx), sbx, opts.Action)
 	}()
-	ran, err := o.removeSandboxFromNode(ctx, sbx, opts)
+	ran, err := o.removeSandboxFromNode(ctx, &sbx, opts)
 	refusal := pauseRefusalOf(err)
 	// A node lists a sandbox that ended by itself for minutes only, so that
 	// answers for the run up to now as well.
@@ -696,8 +696,9 @@ func (o *Orchestrator) restoreRunningWithRetries(ctx context.Context, transition
 }
 
 // removeSandboxFromNode also reports whether the node ended the sandbox itself,
-// so that it ran until now.
-func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx sandbox.Sandbox, opts sandbox.RemoveOpts) (ran bool, err error) {
+// so that it ran until now. It leaves the disk's final size in sbx when a resize
+// had put the record's in doubt.
+func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx *sandbox.Sandbox, opts sandbox.RemoveOpts) (ran bool, err error) {
 	ctx, span := tracer.Start(ctx, "remove-sandbox-from-node")
 	defer span.End()
 
@@ -717,7 +718,9 @@ func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx sandbox.Sa
 		return false, fmt.Errorf("node '%s' not found", sbx.NodeID)
 	}
 
-	sbxlogger.I(sbx).Debug(ctx, "Removing sandbox",
+	o.confirmDiskSize(ctx, node, sbx)
+
+	sbxlogger.I(*sbx).Debug(ctx, "Removing sandbox",
 		zap.Bool("auto_pause", sbx.AutoPause),
 		zap.String("state_action", stateAction.Name),
 	)

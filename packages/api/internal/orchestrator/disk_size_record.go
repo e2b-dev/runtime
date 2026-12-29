@@ -47,3 +47,14 @@ func snapshotFreeDiskSizeMB(sbx sandbox.Sandbox) int64 {
 
 	return max(sbx.TotalDiskSizeMB-sbx.DiskContentMB, 0)
 }
+
+// publishedDiskSizeMB is what a build begun with totalMB and freeMB gets when it
+// is published with a captured disk of sizeMB: nil when the node did not say. The
+// template's content does not change, so the free part moves with the total.
+func publishedDiskSizeMB(sizeMB, totalMB, freeMB int64) (total, free *int64) {
+	if sizeMB <= 0 {
+		return nil, nil
+	}
+
+	return &sizeMB, new(max(freeMB+sizeMB-totalMB, 0))
+}

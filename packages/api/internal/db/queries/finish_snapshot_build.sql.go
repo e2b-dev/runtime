@@ -21,8 +21,12 @@ WITH ready AS (
         reason = $8,
         version = NULL,
         filesystem_only = $9,
-        envd_unresponsive = NULLIF($10::boolean, FALSE)
-    WHERE eb.id = $11
+        total_disk_size_mb = COALESCE($10::bigint, eb.total_disk_size_mb),
+        free_disk_size_mb = COALESCE($11::bigint, eb.free_disk_size_mb),
+        -- What is still open is only known again with the size.
+        disk_resizes_mb = CASE WHEN $10::bigint IS NULL THEN eb.disk_resizes_mb ELSE $12::bigint[] END,
+        envd_unresponsive = NULLIF($13::boolean, FALSE)
+    WHERE eb.id = $14
     RETURNING eb.id, eb.env_id
 )
 UPDATE public.snapshots s
@@ -57,6 +61,9 @@ type FinishSnapshotBuildParams struct {
 	SandboxID           string
 	Reason              types.BuildReason
 	FilesystemOnly      bool
+	TotalDiskSizeMb     *int64
+	FreeDiskSizeMb      *int64
+	DiskResizesMb       []int64
 	EnvdUnresponsive    bool
 	BuildID             uuid.UUID
 }
@@ -75,6 +82,9 @@ func (q *Queries) FinishSnapshotBuild(ctx context.Context, arg FinishSnapshotBui
 		arg.SandboxID,
 		arg.Reason,
 		arg.FilesystemOnly,
+		arg.TotalDiskSizeMb,
+		arg.FreeDiskSizeMb,
+		arg.DiskResizesMb,
 		arg.EnvdUnresponsive,
 		arg.BuildID,
 	)

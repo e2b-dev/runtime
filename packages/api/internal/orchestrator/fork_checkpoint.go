@@ -119,12 +119,14 @@ func (o *Orchestrator) CreateForkCheckpoint(ctx context.Context, teamID uuid.UUI
 		if err := o.captureCheckpoint(ctx, cp, checkpointBuild{
 			id:    key.BuildID,
 			envID: key.ForkEnvID,
-			publish: func() error {
+			publish: func(disk capturedDisk) error {
 				writeCtx, cancel := detachedBuildStatusCtx(ctx)
 				defer cancel()
+				totalDiskSizeMB, freeDiskSizeMB := publishedDiskSizeMB(disk.sizeMB, sbx.TotalDiskSizeMB, snapshotFreeDiskSizeMB(sbx))
 
 				return o.sqlcDB.FinishForkBuild(writeCtx, queries.FinishForkBuildParams{
 					ForkEnvID: key.ForkEnvID, BuildID: key.BuildID,
+					TotalDiskSizeMb: totalDiskSizeMB, FreeDiskSizeMb: freeDiskSizeMB, DiskResizesMb: disk.resizesMB,
 				})
 			},
 		}); err != nil {

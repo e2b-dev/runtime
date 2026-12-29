@@ -816,7 +816,7 @@ func (o *Orchestrator) CreateSandbox(
 		// would race it with the sandbox ID still live on the node.
 		_, killErr := o.removeSandboxFromNode(
 			context.WithoutCancel(ctx),
-			sbx,
+			&sbx,
 			sandbox.RemoveOpts{Action: sandbox.StateActionKill, Reason: sandbox.KillReasonUnknown},
 		)
 		if killErr != nil {
@@ -843,7 +843,7 @@ func (o *Orchestrator) CreateSandbox(
 			// kill would race it with the sandbox ID still live on the node.
 			_, killErr := o.removeSandboxFromNode(
 				context.WithoutCancel(ctx),
-				sbx,
+				&sbx,
 				sandbox.RemoveOpts{Action: sandbox.StateActionKill, Reason: sandbox.KillReasonUnknown},
 			)
 			if killErr != nil {
@@ -883,7 +883,7 @@ func (o *Orchestrator) CreateSandbox(
 		go func() {
 			_, killErr := o.removeSandboxFromNode(
 				context.WithoutCancel(ctx),
-				sbxToRemove,
+				&sbxToRemove,
 				sandbox.RemoveOpts{Action: sandbox.StateActionKill, Reason: sandbox.KillReasonUnknown},
 			)
 			if killErr != nil {

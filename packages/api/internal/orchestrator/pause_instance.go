@@ -107,14 +107,15 @@ func waitedForSandboxDeleted(err error) bool {
 }
 
 // pauseSandbox takes the snapshot opts asks for: its kind, and whether the
-// node must refuse it when the guest agent does not answer.
-func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node, sbx sandbox.Sandbox, opts sandbox.RemoveOpts) error {
+// node must refuse it when the guest agent does not answer. It leaves the
+// size of the captured disk in sbx.
+func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node, sbx *sandbox.Sandbox, opts sandbox.RemoveOpts) error {
 	ctx, span := tracer.Start(ctx, "pause-sandbox")
 	defer span.End()
 
 	filesystemOnly := opts.FilesystemOnly
 
-	result, err := o.beginSnapshotBuild(ctx, sbx, node, filesystemOnly)
+	result, err := o.beginSnapshotBuild(ctx, *sbx, node, filesystemOnly)
 	if err != nil {
 		if !errors.Is(err, ErrSandboxDeleted) {
 			telemetry.ReportCriticalError(ctx, "error inserting snapshot for env", err)
@@ -140,7 +141,7 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node,
 
 	// The node is strict unless told it may proceed, so an API that cannot
 	// persist its answer never gets an unmarked snapshot of a hung guest.
-	captured, envdUnresponsive, err := snapshotInstance(ctx, node, sbx, result.TemplateID, result.BuildID.String(), filesystemOnly, !opts.RequireEnvdHealthy && !filesystemOnly)
+	captured, envdUnresponsive, capturedDiskSizeMB, err := snapshotInstance(ctx, node, *sbx, result.TemplateID, result.BuildID.String(), filesystemOnly, !opts.RequireEnvdHealthy && !filesystemOnly)
 	if err != nil {
 		// The build is already committed, and nothing reaps one left non-terminal.
 		o.failSnapshotBuild(ctx, result.BuildID, err)
@@ -154,6 +155,10 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node,
 		telemetry.ReportCriticalError(ctx, "error pausing sandbox", err)
 
 		return fmt.Errorf("error pausing sandbox: %w", err)
+	}
+
+	if takeReportedDiskSize(ctx, sbx, capturedDiskSizeMB) {
+		result.diskSizeMB, result.diskResizesMB = sbx.TotalDiskSizeMB, diskResizeSizesMB(*sbx)
 	}
 
 	// A disk-only capture has no memory for the mark to describe, whatever
@@ -182,8 +187,9 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node,
 // snapshotInstance pauses the sandbox on its node and reports whether the
 // snapshot it took is disk-only, and whether the node took it while the
 // guest agent did not answer its health probe, which allowEnvdUnresponsive
-// lets it do.
-func snapshotInstance(ctx context.Context, node *nodemanager.Node, sbx sandbox.Sandbox, templateID, buildID string, filesystemOnly, allowEnvdUnresponsive bool) (captured, envdUnresponsive bool, err error) {
+// lets it do. diskSizeMB is the size of the captured disk, nil when the node does
+// not say.
+func snapshotInstance(ctx context.Context, node *nodemanager.Node, sbx sandbox.Sandbox, templateID, buildID string, filesystemOnly, allowEnvdUnresponsive bool) (captured, envdUnresponsive bool, diskSizeMB *int64, err error) {
 	childCtx, childSpan := tracer.Start(ctx, "snapshot-instance")
 	defer childSpan.End()
 
@@ -202,16 +208,16 @@ func snapshotInstance(ctx context.Context, node *nodemanager.Node, sbx sandbox.S
 		telemetry.ReportEvent(ctx, "Paused sandbox")
 
 		// A node without the field answers false: it took what was asked.
-		return filesystemOnly || resp.GetFilesystemOnly(), resp.GetEnvdUnresponsive(), nil
+		return filesystemOnly || resp.GetFilesystemOnly(), resp.GetEnvdUnresponsive(), resp.DiskSizeMb, nil //nolint:protogetter // nil tells an unknown size from an impossible one.
 	}
 
 	if refusal := pauseRefusal(err); refusal != nil {
 		logger.L().Warn(ctx, "Pause refused by the node", logger.WithSandboxID(sbx.SandboxID), zap.String("refusal", refusal.Error()), zap.String("node_message", status.Convert(err).Message()))
 
-		return false, false, refusal
+		return false, false, nil, refusal
 	}
 
-	return false, false, fmt.Errorf("failed to pause sandbox '%s': %w", sbx.SandboxID, err)
+	return false, false, nil, fmt.Errorf("failed to pause sandbox '%s': %w", sbx.SandboxID, err)
 }
 
 func (o *Orchestrator) WaitForStateChange(ctx context.Context, teamID uuid.UUID, sandboxID string) error {
@@ -295,6 +301,11 @@ type pendingSnapshot struct {
 	queries.UpsertSnapshotRow
 
 	params queries.UpsertSnapshotParams
+	// diskSizeMB is the captured disk's size as the node reported it, 0 when it
+	// did not. The build's row may have been begun with an older one.
+	diskSizeMB int64
+	// diskResizesMB are the resizes still open at that size.
+	diskResizesMB []int64
 }
 
 func (o *Orchestrator) beginSnapshotBuild(ctx context.Context, sbx sandbox.Sandbox, node *nodemanager.Node, filesystemOnly bool) (pendingSnapshot, error) {

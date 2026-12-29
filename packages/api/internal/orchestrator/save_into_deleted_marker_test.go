@@ -204,8 +204,9 @@ func TestRefusedPause_JoinedPauseGetsTheRefusalWhileACacheWriterStalls(t *testin
 	budget, endBudget := context.WithCancel(ctx)
 	defer endBudget()
 	refused := make(chan error, 1)
+	sbx := transition.Sandbox
 	go func() {
-		_, err := f.o.removeSandboxFromNode(budget, transition.Sandbox, pause)
+		_, err := f.o.removeSandboxFromNode(budget, &sbx, pause)
 		if errors.Is(err, ErrSandboxDeleted) {
 			f.o.clearRefusedPause(budget, transition)
 		}

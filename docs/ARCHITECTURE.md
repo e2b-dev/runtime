@@ -1428,6 +1428,18 @@ disk held at the start besides free space (`diskContentMB`). The build of a snap
 checkpoint keeps both, in `env_builds.disk_resizes_mb` and as its free size, so a resume, a template
 and a fork get them back. Nothing resizes a disk yet.
 
+While a record holds such a resize, the API asks the node for the size with `DiskSize`: at a node
+sync, and before a pause, snapshot, fork or kill uses the size.
+
+- **What the API believes.** A size counts only from the node and cluster on record, for the same
+  execution, between the size already on record and 2147483647 MiB. Anything else is logged and
+  changes nothing. The replies of `Pause` and `Checkpoint` carry the size of the captured disk, which
+  goes to the build row. When the sandbox runs on, its record gets the size from a later node sync: a
+  pause, snapshot or fork stores no size there, so that nothing comes before putting it back to running.
+- **Final size.** The stopped event carries the last size on record. `disk_size_confirmed` is false
+  when a resize was still open and the node could not settle it, and
+  `api.sandbox.disk_size_unconfirmed` counts those.
+
 - **Rollout order.** The migration that adds `env_builds.disk_resizes_mb` runs before the API that
   uses it: the new queries name the column, and an older API ignores it. The other order does not
   work. Then every process that writes a running record or a snapshot must know the fields before

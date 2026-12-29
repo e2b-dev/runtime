@@ -62,7 +62,7 @@ func TestPauseSandbox_RefusedPauseKeepsSnapshotKind(t *testing.T) {
 	o, _, node, sbx := newPauseFixture(t, errors.New("node exploded"))
 	seedFilesystemOnlyBuild(t, o, node, sbx)
 
-	require.Error(t, o.pauseSandbox(t.Context(), node, sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
+	require.Error(t, o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
 
 	kind, err := o.sqlcDB.GetSnapshotFilesystemOnly(t.Context(), sbx.SandboxID)
 	require.NoError(t, err)
@@ -79,7 +79,7 @@ func TestPauseSandbox_SuccessRecordsRequestedKind(t *testing.T) {
 	o.snapshotCache = noopSnapshotCache{}
 	seedFilesystemOnlyBuild(t, o, node, sbx)
 
-	require.NoError(t, o.pauseSandbox(t.Context(), node, sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
+	require.NoError(t, o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
 	kind, err := o.sqlcDB.GetSnapshotFilesystemOnly(t.Context(), sbx.SandboxID)
 	require.NoError(t, err)
 	assert.False(t, kind, "a memory pause records a memory build")
@@ -87,7 +87,7 @@ func TestPauseSandbox_SuccessRecordsRequestedKind(t *testing.T) {
 	buildStatus, _ := snapshotBuildStatus(t, db, sbx.SandboxID)
 	assert.Equal(t, types.BuildStatusGroupReady, buildStatus)
 
-	require.NoError(t, o.pauseSandbox(t.Context(), node, sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause, FilesystemOnly: true}))
+	require.NoError(t, o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause, FilesystemOnly: true}))
 	kind, err = o.sqlcDB.GetSnapshotFilesystemOnly(t.Context(), sbx.SandboxID)
 	require.NoError(t, err)
 	assert.True(t, kind, "a filesystem-only pause records a filesystem-only build")
@@ -113,7 +113,7 @@ func TestPauseSandbox_SuccessRecordsCapturedKind(t *testing.T) {
 	node.SetSandboxClient(&pauseCapturingDiskOnlyClient{})
 	o.snapshotCache = noopSnapshotCache{}
 
-	require.NoError(t, o.pauseSandbox(t.Context(), node, sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
+	require.NoError(t, o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
 	kind, err := o.sqlcDB.GetSnapshotFilesystemOnly(t.Context(), sbx.SandboxID)
 	require.NoError(t, err)
 	assert.True(t, kind, "the snapshot row carries the captured kind")
@@ -146,7 +146,7 @@ func TestPauseSandbox_CapturedKindSurvivesAnExhaustedBudget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
 
-	require.NoError(t, o.pauseSandbox(ctx, node, sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
+	require.NoError(t, o.pauseSandbox(ctx, node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
 	assert.True(t, lastSnapshotBuildKind(t, o, sbx.SandboxID), "the build carries the captured kind")
 	buildStatus, _ := snapshotBuildStatus(t, db, sbx.SandboxID)
 	assert.Equal(t, types.BuildStatusGroupReady, buildStatus)
@@ -176,7 +176,7 @@ func TestPauseSandbox_CapturedKindRetriesATransientWrite(t *testing.T) {
 	`)
 	require.NoError(t, err)
 
-	require.NoError(t, o.pauseSandbox(t.Context(), node, sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
+	require.NoError(t, o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
 	var attempts int64
 	require.NoError(t, db.SqlcClient.Pool().QueryRow(t.Context(), "SELECT last_value FROM kind_write_attempt").Scan(&attempts))
 	assert.GreaterOrEqual(t, attempts, int64(2), "the refused write was retried")
@@ -208,6 +208,6 @@ func TestPauseSandbox_CapturedKindSharesTheFinalizationBudget(t *testing.T) {
 	`, half.Seconds()))
 	require.NoError(t, err)
 
-	err = o.pauseSandbox(t.Context(), node, sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
+	err = o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
 	require.Error(t, err, "two trigger delays of 0.6 of the budget each exceed one shared budget")
 }

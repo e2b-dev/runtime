@@ -63,6 +63,7 @@ func (n *Node) Sync(ctx context.Context, store *sandbox.Store) error {
 		}
 
 		store.Reconcile(ctx, orphanCandidates, n.ID)
+		n.repairDiskSizes(ctx, store, orphanCandidates)
 
 		syncRetrySuccess = true
 

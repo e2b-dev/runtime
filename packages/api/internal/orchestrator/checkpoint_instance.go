@@ -67,6 +67,8 @@ func (o *Orchestrator) withCheckpoint(ctx context.Context, teamID uuid.UUID, san
 		return fmt.Errorf("node '%s' not found", sbx.NodeID)
 	}
 
+	o.confirmDiskSize(ctx, node, &transition.Sandbox)
+
 	err = run(checkpointSession{transition: transition, node: node, finish: finish})
 	// The save was refused before the node was asked, so the sandbox still
 	// runs: end it as a failed checkpoint is ended.
@@ -102,7 +104,16 @@ type checkpointBuild struct {
 	id             uuid.UUID
 	envID          string
 	filesystemOnly bool
-	publish        func() error
+	publish        func(disk capturedDisk) error
+}
+
+// capturedDisk is the disk as the node captured it. The build's row may have been
+// begun with an older size.
+type capturedDisk struct {
+	// sizeMB is 0 when the node did not say.
+	sizeMB int64
+	// resizesMB are the resizes still open at that size.
+	resizesMB []int64
 }
 
 func (o *Orchestrator) captureCheckpoint(ctx context.Context, cp checkpointSession, build checkpointBuild) error {
@@ -187,7 +198,11 @@ func (o *Orchestrator) captureCheckpoint(ctx context.Context, cp checkpointSessi
 		return fmt.Errorf("checkpoint failed: %w", err)
 	}
 
-	if err := build.publish(); err != nil {
+	var disk capturedDisk
+	if takeReportedDiskSize(ctx, &sbx, checkpointed.DiskSizeMb) { //nolint:protogetter // nil tells an unknown size from an impossible one.
+		disk = capturedDisk{sizeMB: sbx.TotalDiskSizeMB, resizesMB: diskResizeSizesMB(sbx)}
+	}
+	if err := build.publish(disk); err != nil {
 		return errors.Join(fmt.Errorf("error updating build status: %w", err), o.restoreCheckpointed(ctx, cp.transition, checkpointed.GetNetwork(), cp.finish))
 	}
 

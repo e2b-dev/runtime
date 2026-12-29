@@ -75,7 +75,9 @@ func (o *Orchestrator) CreateSnapshotTemplate(ctx context.Context, teamID uuid.U
 			id:             build.BuildID,
 			envID:          templateID,
 			filesystemOnly: opts.FilesystemOnly,
-			publish: func() error {
+			publish: func(disk capturedDisk) error {
+				build.diskSizeMB, build.diskResizesMB = disk.sizeMB, disk.resizesMB
+
 				return o.finishSnapshotBuild(ctx, build, opts.FilesystemOnly, false)
 			},
 		}); err != nil {
@@ -113,6 +115,8 @@ func (o *Orchestrator) finishSnapshotBuild(ctx context.Context, build pendingSna
 	config := *params.Config
 	config.FilesystemOnly = filesystemOnly
 
+	totalDiskSizeMB, freeDiskSizeMB := publishedDiskSizeMB(build.diskSizeMB, *params.TotalDiskSizeMb, params.FreeDiskSizeMb)
+
 	return o.sqlcDB.PublishSnapshotBuild(writeCtx, queries.FinishSnapshotBuildParams{
 		BuildID:             build.BuildID,
 		SandboxID:           params.SandboxID,
@@ -124,6 +128,9 @@ func (o *Orchestrator) finishSnapshotBuild(ctx context.Context, build pendingSna
 		Config:              &config,
 		FilesystemOnly:      filesystemOnly,
 		EnvdUnresponsive:    envdUnresponsive,
+		TotalDiskSizeMb:     totalDiskSizeMB,
+		FreeDiskSizeMb:      freeDiskSizeMB,
+		DiskResizesMb:       build.diskResizesMB,
 	})
 }
 

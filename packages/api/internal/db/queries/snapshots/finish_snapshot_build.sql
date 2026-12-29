@@ -9,6 +9,10 @@ WITH ready AS (
         reason = @reason,
         version = NULL,
         filesystem_only = @filesystem_only,
+        total_disk_size_mb = COALESCE(sqlc.narg(total_disk_size_mb)::bigint, eb.total_disk_size_mb),
+        free_disk_size_mb = COALESCE(sqlc.narg(free_disk_size_mb)::bigint, eb.free_disk_size_mb),
+        -- What is still open is only known again with the size.
+        disk_resizes_mb = CASE WHEN sqlc.narg(total_disk_size_mb)::bigint IS NULL THEN eb.disk_resizes_mb ELSE sqlc.narg(disk_resizes_mb)::bigint[] END,
         envd_unresponsive = NULLIF(@envd_unresponsive::boolean, FALSE)
     WHERE eb.id = @build_id
     RETURNING eb.id, eb.env_id

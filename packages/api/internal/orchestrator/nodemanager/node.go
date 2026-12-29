@@ -80,6 +80,11 @@ type Node struct {
 
 	PlacementMetrics PlacementMetrics
 
+	// comparedDiskSizes holds, by execution ID, the reported disk sizes the
+	// store's records were last compared with.
+	comparedDiskSizes   map[string]comparedDiskSize
+	comparedDiskSizesMu sync.Mutex
+
 	mutex sync.RWMutex
 }
 

@@ -90,5 +90,9 @@ WHERE f.env_id = @fork_env_id AND f.build_id = @build_id
 -- name: FinishForkBuild :exec
 -- Retrying publication must never turn a failed checkpoint into a ready build.
 UPDATE public.env_builds
-SET status_group = 'ready', updated_at = now(), finished_at = now()
+SET status_group = 'ready', updated_at = now(), finished_at = now(),
+    total_disk_size_mb = COALESCE(sqlc.narg(total_disk_size_mb)::bigint, total_disk_size_mb),
+    free_disk_size_mb = COALESCE(sqlc.narg(free_disk_size_mb)::bigint, free_disk_size_mb),
+    -- As in FinishSnapshotBuild: what is still open is only known again with the size.
+    disk_resizes_mb = CASE WHEN sqlc.narg(total_disk_size_mb)::bigint IS NULL THEN disk_resizes_mb ELSE sqlc.narg(disk_resizes_mb)::bigint[] END
 WHERE id = @build_id AND env_id = @fork_env_id::text AND status_group = 'in_progress';
