@@ -328,8 +328,10 @@ ur_band() {
 # The cloud is E2B_USAGE_CLOUD when that is `aws`, `gcp` or `azure`, and no
 # other value of it is ever sent. Otherwise it comes from the machine's
 # firmware strings in the DMI directory, as read on real instances: a
-# sys_vendor of `Amazon EC2` is `aws`, on metal and on virtual instances, and
-# a product_name of `Google Compute Engine` is `gcp`. A string must match
+# sys_vendor of `Amazon EC2` is `aws`, on metal and on virtual instances; a
+# product_name of `Google Compute Engine` is `gcp`; and a chassis_asset_tag
+# of `7783-7084-3265-9085-8269-3286-77` is `azure`, the tag because the
+# vendor and the product name there do not name the cloud. A string must match
 # whole. Any other machine is `other`, and `unknown` when the vendor string
 # cannot be read. The strings themselves are never sent.
 ur_machine() {
@@ -360,6 +362,8 @@ ur_machine() {
         UR_CLOUD=aws
       elif [ "$(cat "$UR_DMI/product_name" 2>/dev/null)" = 'Google Compute Engine' ]; then
         UR_CLOUD=gcp
+      elif [ "$(cat "$UR_DMI/chassis_asset_tag" 2>/dev/null)" = '7783-7084-3265-9085-8269-3286-77' ]; then
+        UR_CLOUD=azure
       else
         UR_CLOUD=other
       fi

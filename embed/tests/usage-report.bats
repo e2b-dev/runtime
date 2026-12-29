@@ -334,6 +334,11 @@ recorded() {   # recorded <suffix> <document>
   echo 'Google Compute Engine, almost' > "$UR_DMI/product_name"; ur_machine; [ "$UR_CLOUD" = other ]
   rm "$UR_DMI/product_name"; ur_machine; [ "$UR_CLOUD" = other ]
   echo ' Amazon EC2' > "$UR_DMI/sys_vendor"; ur_machine; [ "$UR_CLOUD" = other ]
+  echo 'Microsoft Corporation' > "$UR_DMI/sys_vendor"; echo 'Virtual Machine' > "$UR_DMI/product_name"; echo 1234-5678-9012-3456-7890-1234-56 > "$UR_DMI/chassis_asset_tag"; ur_machine; [ "$UR_CLOUD" = other ]     # the tag decides: Azure's vendor and product name with another tag are not Azure
+  tag=7783-7084-3265-9085-8269-3286-77; echo "$tag" > "$UR_DMI/chassis_asset_tag"; ur_machine; [ "$UR_CLOUD" = azure ]
+  E2B_USAGE_CLOUD=gcp ur_machine; [ "$UR_CLOUD" = gcp ]
+  echo "$tag, almost" > "$UR_DMI/chassis_asset_tag"; ur_machine; [ "$UR_CLOUD" = other ]
+  echo " $tag" > "$UR_DMI/chassis_asset_tag"; ur_machine; [ "$UR_CLOUD" = other ]
 }
 @test "a firmware entry that is no readable file gives unknown or other, and prints nothing" {
   mkdir -p "$UR_DMI/sys_vendor"
@@ -342,6 +347,8 @@ recorded() {   # recorded <suffix> <document>
   rmdir "$UR_DMI/sys_vendor"; echo 'Some Vendor Inc.' > "$UR_DMI/sys_vendor"; mkdir "$UR_DMI/product_name"
   run ur_machine; [ "$status" -eq 0 ]; [ -z "$output" ]
   ur_machine; [ "$UR_CLOUD" = other ]
+  mkdir "$UR_DMI/chassis_asset_tag"
+  run ur_machine; [ "$status" -eq 0 ]; [ -z "$output" ]
 }
 first_report() { ur_init >/dev/null; ur_due || true; UP=$((UP + 3600)); }
 @test "one POST, with exactly these flags" {
