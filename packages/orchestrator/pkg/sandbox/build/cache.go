@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jellydator/ttlcache/v3"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -692,6 +693,12 @@ func (s *DiffStore) scheduleDelete(ctx context.Context, key DiffStoreKey, dSize 
 
 				return
 			}
+			// An entry that has left the cache has no eviction left to clear
+			// the record. Has is also false for an entry that expired and is
+			// not swept yet: the delete below is what closes that one.
+			if !s.cache.Has(key) {
+				s.resetDelete(key)
+			}
 			s.cache.Delete(key)
 		}
 	})()
@@ -714,4 +721,30 @@ func diskUsage(path string) (uint64, uint64, error) {
 
 func (s *DiffStore) RemoveCache() {
 	s.cache.DeleteAll()
+}
+
+// Forget removes the build's data files from the store and reports whether
+// it did: it removes none if one of them is pinned when it looks. The
+// eviction callback closes them straight away, without the delay
+// scheduleDelete gives an entry that disk pressure picked, so a reader that
+// has not pinned yet loses them.
+func (s *DiffStore) Forget(buildID uuid.UUID) bool {
+	keys := []DiffStoreKey{
+		GetDiffStoreKey(buildID.String(), Memfile),
+		GetDiffStoreKey(buildID.String(), Rootfs),
+	}
+	// One hold for both files: between two, a pin can move from one to the
+	// other.
+	s.pinsMu.Lock()
+	pinned := slices.ContainsFunc(keys, func(key DiffStoreKey) bool { return s.pins[key] != nil })
+	s.pinsMu.Unlock()
+	if pinned {
+		return false
+	}
+
+	for _, key := range keys {
+		s.cache.Delete(key)
+	}
+
+	return true
 }

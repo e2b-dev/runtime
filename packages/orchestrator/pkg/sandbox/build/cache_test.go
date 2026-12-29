@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"sync"
@@ -674,6 +675,126 @@ func TestDiffStorePinnedSurvivesScheduledDelete(t *testing.T) {
 		_, found = store.Lookup(diff.CacheKey())
 		require.False(t, found)
 	})
+}
+
+// The pressure scan picks an entry and records its delayed delete a moment
+// later. An entry that left the cache in between has no eviction to clear the
+// record, so the delayed delete clears it: the store would otherwise count
+// that size as about to be freed for good.
+func TestDiffStoreScheduledDeleteOfAGoneEntryClearsItsRecord(t *testing.T) {
+	t.Parallel()
+	cachePath := t.TempDir()
+
+	c := mustParseCfg(t)
+	flags := flagsWithMaxBuildCachePercentage(t, 100)
+
+	synctest.Test(t, func(t *testing.T) {
+		delay := 150 * time.Millisecond
+		store, err := NewDiffStore(c, flags, cachePath, time.Hour, delay)
+		require.NoError(t, err)
+
+		buildID := uuid.New()
+		diff := newRootFSDiff(t, cachePath, buildID.String())
+		store.Add(diff)
+
+		require.True(t, store.Forget(buildID))
+		synctest.Wait()
+		store.scheduleDelete(t.Context(), diff.CacheKey(), 1024)
+
+		time.Sleep(delay + time.Millisecond)
+		synctest.Wait()
+		assert.False(t, store.isBeingDeleted(diff.CacheKey()), "a delete of an entry that is gone must not stay pending")
+	})
+}
+
+// An expired entry stays in the cache until a sweep, and reads as gone
+// meanwhile. Nothing sweeps a store that is not started.
+func TestDiffStoreScheduledDeleteClosesAnExpiredEntry(t *testing.T) {
+	t.Parallel()
+	cachePath := t.TempDir()
+
+	c := mustParseCfg(t)
+	flags := flagsWithMaxBuildCachePercentage(t, 100)
+
+	synctest.Test(t, func(t *testing.T) {
+		ttl, delay := 100*time.Millisecond, 150*time.Millisecond
+		store, err := NewDiffStore(c, flags, cachePath, ttl, delay)
+		require.NoError(t, err)
+
+		diff := newRootFSDiff(t, cachePath, uuid.NewString())
+		store.Add(diff)
+		path, err := diff.CachePath(t.Context())
+		require.NoError(t, err)
+		store.scheduleDelete(t.Context(), diff.CacheKey(), 1024)
+
+		time.Sleep(delay + time.Millisecond)
+		synctest.Wait()
+		assert.NoFileExists(t, path, "a scheduled delete must close an entry that expired and is not swept yet")
+		assert.False(t, store.isBeingDeleted(diff.CacheKey()))
+	})
+}
+
+// A build that nothing pins loses both of its data files at once, with none
+// of the delay that disk pressure gives an entry, and no other build loses
+// one. A pin on either file, taken for a holder or not, keeps both.
+func TestDiffStoreForget(t *testing.T) {
+	t.Parallel()
+
+	c := mustParseCfg(t)
+	flags := flagsWithMaxBuildCachePercentage(t, 100)
+
+	for _, tc := range []struct {
+		name      string
+		pin       DiffType
+		holder    PinHolder
+		forgotten bool
+	}{
+		{name: "nothing pinned", forgotten: true},
+		{name: "memfile pinned", pin: Memfile},
+		{name: "rootfs pinned for a holder", pin: Rootfs, holder: &keepHolder{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cachePath := t.TempDir()
+
+			synctest.Test(t, func(t *testing.T) {
+				store, err := NewDiffStore(c, flags, cachePath, time.Hour, time.Minute)
+				require.NoError(t, err)
+
+				add := func(buildID uuid.UUID, diffType DiffType) Diff {
+					diff, err := newDiffWithAsserts(t, cachePath, buildID.String(), diffType, blockSize)
+					require.NoError(t, err)
+					store.Add(diff)
+
+					return diff
+				}
+				onDisk := func(diff Diff) bool {
+					path, err := diff.CachePath(t.Context())
+					require.NoError(t, err)
+					_, err = os.Stat(path)
+
+					return err == nil
+				}
+
+				buildID := uuid.New()
+				files := []Diff{add(buildID, Memfile), add(buildID, Rootfs)}
+				other := add(uuid.New(), Rootfs)
+				if tc.pin != "" {
+					store.Pin(GetDiffStoreKey(buildID.String(), tc.pin), tc.holder)
+				}
+
+				assert.Equal(t, tc.forgotten, store.Forget(buildID))
+				synctest.Wait()
+
+				for _, diff := range files {
+					assert.Equal(t, !tc.forgotten, store.Has(diff), "%s is cached", diff.CacheKey())
+					assert.Equal(t, !tc.forgotten, onDisk(diff), "%s is on disk", diff.CacheKey())
+				}
+				assert.True(t, store.Has(other), "another build's data file must stay cached")
+				assert.True(t, onDisk(other), "another build's data file must stay on disk")
+			})
+		})
+	}
 }
 
 func TestDiffStoreOldestFromCache(t *testing.T) {
