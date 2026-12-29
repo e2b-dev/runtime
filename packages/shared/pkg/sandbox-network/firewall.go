@@ -19,6 +19,25 @@ const (
 	DefaultNameserver = "8.8.8.8"
 )
 
+// OperatorOpenableCIDR is the one denied range outside the private ranges that an operator
+// may open again, as it may open a private one.
+const OperatorOpenableCIDR = "34.118.224.0/20"
+
+var operatorOpenableNet = func() *net.IPNet {
+	_, ipNet, err := net.ParseCIDR(OperatorOpenableCIDR)
+	if err != nil {
+		panic(err)
+	}
+
+	return ipNet
+}()
+
+// IsOperatorOpenableIP reports whether an exemption of the operator may open ip: a private
+// address, or one in OperatorOpenableCIDR. Loopback, link-local and metadata addresses are neither.
+func IsOperatorOpenableIP(ip net.IP) bool {
+	return ip.IsPrivate() || operatorOpenableNet.Contains(ip)
+}
+
 var DeniedSandboxCIDRs = []string{
 	// IPv4 private/local ranges
 	"10.0.0.0/8",     // RFC 1918 private.
@@ -28,7 +47,8 @@ var DeniedSandboxCIDRs = []string{
 	"172.16.0.0/12",  // RFC 1918 private.
 	"192.168.0.0/16", // RFC 1918 private.
 
-	"168.63.129.16/32", // Azure host endpoint: VM agent (WireServer, host plugin), platform DNS, health probes.
+	"168.63.129.16/32",   // Azure host endpoint: VM agent (WireServer, host plugin), platform DNS, health probes.
+	OperatorOpenableCIDR, // Default ClusterIP range of GKE clusters, outside RFC 1918.
 
 	// IPv6 local ranges
 	"::1/128",   // RFC 4291 loopback.

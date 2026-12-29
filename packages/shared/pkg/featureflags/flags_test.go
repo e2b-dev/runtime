@@ -340,6 +340,8 @@ func TestAllowSandboxInternalCIDRs(t *testing.T) {
 		{"a prefix wider than a private range adds nothing", ldvalue.FromJSONMarshal([]string{"10.0.0.0/7"}), env},
 		{"link-local adds nothing", ldvalue.FromJSONMarshal([]string{"169.254.169.254/32"}), env},
 		{"shared address space adds nothing", ldvalue.FromJSONMarshal([]string{"100.64.0.0/10"}), env},
+		{"a Service address in the operator-openable range follows env", ldvalue.FromJSONMarshal([]string{"34.118.230.5/32"}), []string{"10.1.0.0/16", "34.118.230.5/32"}},
+		{"a prefix wider than the operator-openable range adds nothing", ldvalue.FromJSONMarshal([]string{"34.118.0.0/16"}), env},
 		{"loopback adds nothing", ldvalue.FromJSONMarshal([]string{"127.0.0.1/32"}), env},
 		{"an address without a prefix adds nothing", ldvalue.FromJSONMarshal([]string{"10.20.0.5"}), env},
 		{"a non-array value adds nothing", ldvalue.String("10.20.0.0/24"), env},

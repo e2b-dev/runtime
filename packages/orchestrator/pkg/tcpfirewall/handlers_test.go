@@ -424,6 +424,8 @@ func TestAlwaysDeniedCIDRs(t *testing.T) {
 		{"169.254.1.1 is denied (link-local)", "169.254.1.1", true},
 		{"127.0.0.1 is denied (loopback)", "127.0.0.1", true},
 		{"168.63.129.16 is denied (Azure host endpoint)", "168.63.129.16", true},
+		{"34.118.224.1 is denied (start of 34.118.224.0/20)", "34.118.224.1", true},
+		{"34.118.239.255 is denied (end of 34.118.224.0/20)", "34.118.239.255", true},
 
 		// IPs NOT in denied CIDRs (public IPs)
 		{"8.8.8.8 is allowed (Google DNS)", "8.8.8.8", false},
@@ -443,6 +445,8 @@ func TestAlwaysDeniedCIDRs(t *testing.T) {
 		{"172.32.0.0 is allowed (just after 172.16.0.0/12)", "172.32.0.0", false},
 		{"168.63.129.15 is allowed (just before 168.63.129.16/32)", "168.63.129.15", false},
 		{"168.63.129.17 is allowed (just after 168.63.129.16/32)", "168.63.129.17", false},
+		{"34.118.223.255 is allowed (just before 34.118.224.0/20)", "34.118.223.255", false},
+		{"34.118.240.0 is allowed (just after 34.118.224.0/20)", "34.118.240.0", false},
 	}
 
 	for _, tt := range tests {

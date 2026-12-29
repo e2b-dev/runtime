@@ -2293,7 +2293,7 @@ func GetExtraCompatibleNodeModels(ctx context.Context, ff *Client, contexts ...l
 
 // AllowSandboxInternalCIDRsListFlag adds CIDRs to the ALLOW_SANDBOX_INTERNAL_CIDRS
 // list, as a JSON array such as ["10.0.0.0/24"]. Every entry must lie inside a
-// private range: RFC 1918 or IPv6 unique-local. A value with any other entry
+// range of flagPrivateRanges. A value with any other entry
 // adds nothing. Sandbox targeting uses its key and template-id, and team
 // targeting uses its key. Process contexts, including deployment environment,
 // also apply. Other tenant attributes are unavailable on the Router.
@@ -2307,6 +2307,7 @@ var flagPrivateRanges = []netip.Prefix{
 	netip.MustParsePrefix("172.16.0.0/12"),
 	netip.MustParsePrefix("192.168.0.0/16"),
 	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("34.118.224.0/20"), // sandbox_network.OperatorOpenableCIDR
 }
 
 // malformedInternalCIDRs records the malformed values already logged.

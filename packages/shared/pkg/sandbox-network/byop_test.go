@@ -401,6 +401,7 @@ func TestIsIPInDeniedSandboxCIDRs_Exported(t *testing.T) {
 		{"127.0.0.1", true},
 		{"169.254.169.254", true},
 		{"168.63.129.16", true},
+		{"34.118.233.4", true},
 		{"::1", true},
 		{"fe80::1", true},
 		{"fc00::1", true},
