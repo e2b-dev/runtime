@@ -298,9 +298,17 @@ func (c *apiClient) setBootSource(ctx context.Context, kernelArgs string, kernel
 // blkSize is the logical block size the guest sees; 0 leaves it to
 // Firecracker, which reports the backing block device's own logical block
 // size (the NBD device's, 4096) or 512 for a regular file.
-func (c *apiClient) setRootfsDrive(ctx context.Context, rootfsPath string, ioEngine *string, rateLimiter *models.RateLimiter, isRootDevice bool, blkSize int64) error {
+//
+// writeback offers the guest a flush, which Firecracker answers with an fsync
+// of the drive; without it Firecracker offers none, and a guest's fsync ends
+// at the host's page cache.
+func (c *apiClient) setRootfsDrive(ctx context.Context, rootfsPath string, ioEngine *string, writeback bool, rateLimiter *models.RateLimiter, isRootDevice bool, blkSize int64) error {
 	return telemetry.Observe0(ctx, tracer, "set-rootfs-drive-fc", func(ctx context.Context) error {
 		driveID := rootfsDriveID
+		var cacheType *string
+		if writeback {
+			cacheType = new(models.DriveCacheTypeWriteback)
+		}
 
 		driversConfig := operations.PutGuestDriveByIDParams{
 			DriveID: driveID,
@@ -310,6 +318,7 @@ func (c *apiClient) setRootfsDrive(ctx context.Context, rootfsPath string, ioEng
 				IsRootDevice: &isRootDevice,
 				IsReadOnly:   false,
 				IoEngine:     ioEngine,
+				CacheType:    cacheType,
 				RateLimiter:  rateLimiter,
 				BlkSize:      blkSize,
 			},
@@ -838,6 +847,21 @@ func (c *apiClient) balloonFreePageReporting(ctx context.Context) (bool, error) 
 	}
 
 	return cfg.FreePageReporting, nil
+}
+
+// rootfsDriveWriteback reads from the running VM whether its one drive offers
+// the guest a flush.
+func (c *apiClient) rootfsDriveWriteback(ctx context.Context) (bool, error) {
+	res, err := c.client.Operations.GetExportVMConfigContext(ctx, &operations.GetExportVMConfigParams{})
+	if err != nil {
+		return false, fmt.Errorf("error reading the VM config: %w", err)
+	}
+	if n := len(res.Payload.Drives); n != 1 {
+		return false, fmt.Errorf("the VM has %d drives, expected 1", n)
+	}
+	mode := res.Payload.Drives[0].CacheType
+
+	return mode != nil && *mode == models.DriveCacheTypeWriteback, nil
 }
 
 // describeBalloonConfig returns the balloon device config, or nil when no

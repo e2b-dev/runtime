@@ -291,6 +291,8 @@ func (b *Builder) BuildFrom(ctx context.Context, paths storage.Paths, cfg config
 		CacheScope:     cacheScope,
 		Version:        cfg.Version,
 		Rootfs:         resolveRootfsOptions(ctx, b.featureFlags, cfg),
+		DiskWriteback: b.featureFlags.BoolFlag(ctx, featureflags.GuestDiskFlushFlag,
+			featureflags.TemplateContext(cfg.TemplateID), featureflags.TeamContext(cfg.TeamID)),
 	}
 
 	return runBuild(ctx, l, buildContext, b)

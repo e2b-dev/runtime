@@ -595,6 +595,43 @@ func TestPathDirect_CleanDeadDeviceSyncs(t *testing.T) {
 	require.NoError(t, device.Sync())
 }
 
+// The kernel reports a failed writeback to a descriptor once. The flush asks
+// the backend's record, so a guest's fsync fails for as long as a write is lost.
+func TestPathDirect_FlushFailsUntilTheLostWriteIsStored(t *testing.T) {
+	t.Parallel()
+
+	backend := &refusingOnce{Device: setupOverlay(t, 10<<20)}
+	_, devicePath := setupNBDMount(t, connectionFlags(t, 1), backend, WithGuestFlush(true))
+	device, err := os.OpenFile(devicePath, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer device.Close()
+	pattern := newPattern(header.RootfsBlockSize)
+	_, err = device.WriteAt(pattern, 0)
+	require.NoError(t, err)
+
+	for range 3 {
+		require.ErrorIs(t, device.Sync(), unix.EIO)
+	}
+	_, err = device.WriteAt(pattern, 0)
+	require.NoError(t, err)
+	require.NoError(t, device.Sync())
+}
+
+// refusingOnce refuses the first write.
+type refusingOnce struct {
+	block.Device
+
+	refused atomic.Bool
+}
+
+func (r *refusingOnce) WriteAt(b []byte, off int64) (int, error) {
+	if r.refused.CompareAndSwap(false, true) {
+		return 0, errBackendWrite
+	}
+
+	return r.Device.WriteAt(b, off)
+}
+
 // mixedWrites refuses the first write of block 0 and holds those of block 8.
 type mixedWrites struct {
 	heldWrite

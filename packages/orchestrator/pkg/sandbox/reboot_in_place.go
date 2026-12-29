@@ -374,6 +374,9 @@ func (f *Factory) startInPlace(ctx context.Context, from *Sandbox, endAt time.Ti
 		return nil, err
 	}
 
+	// The device under the overlay stays open, with the flush mode it was opened with.
+	boot.processOptions.DiskWriteback = from.deviceDiskWriteback
+
 	timeout := time.Until(endAt)
 	if timeout <= 0 {
 		return nil, fmt.Errorf("sandbox end time %s is in the past", endAt)

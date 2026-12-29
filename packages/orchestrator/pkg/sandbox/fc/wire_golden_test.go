@@ -214,6 +214,45 @@ func TestLinuxCreateWireBodies(t *testing.T) {
 	assert.JSONEq(t, `{"rate_limiter":{"bandwidth":{"one_time_burst":0,"refill_time":100,"size":1024}}}`, rec.body(t, "PUT /entropy"))
 }
 
+func TestDiskWritebackDriveBody(t *testing.T) {
+	t.Parallel()
+
+	p, rec, _ := goldenProcess(t, Config{KernelVersion: "vmlinux-6.1", FirecrackerVersion: "v1.14.1_431f1fc"}, 33)
+	options := ProcessOptions{InitScriptPath: "/sbin/init", DiskWriteback: true}
+	require.NoError(t, p.configureGuestDevices(t.Context(), 2, 512, false, true, false, options, noRateLimit, noRateLimit))
+	assert.JSONEq(t, `{"drive_id":"rootfs","path_on_host":"/fc-vm/sbx-golden/rootfs.ext4","is_root_device":true,"cache_type":"Writeback"}`, rec.body(t, "PUT /drives/rootfs"))
+}
+
+// A cold boot knows its drive's mode from what Firecracker accepted. A restore
+// has to ask, and a read that failed answers nothing and is not kept.
+func TestDiskWritebackIsNeverGuessed(t *testing.T) {
+	t.Parallel()
+
+	const read = "GET /vm/config"
+	versions := Config{KernelVersion: "vmlinux-6.1", FirecrackerVersion: "v1.14.1_431f1fc"}
+	unreadable := stubAnswer{status: http.StatusInternalServerError, body: `{"fault_message":"busy"}`}
+	for i, writeback := range []bool{true, false} {
+		booted, rec, _ := goldenProcess(t, versions, 34+i)
+		rec.answers[read] = unreadable
+		options := ProcessOptions{InitScriptPath: "/sbin/init", DiskWriteback: writeback}
+		require.NoError(t, booted.configureGuestDevices(t.Context(), 2, 512, false, true, false, options, noRateLimit, noRateLimit))
+		got, err := booted.DiskWriteback(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, writeback, got)
+	}
+
+	restored, rec, _ := goldenProcess(t, versions, 36)
+	rec.answers[read] = unreadable
+	_, err := restored.DiskWriteback(t.Context())
+	require.Error(t, err)
+	rec.mu.Lock()
+	rec.answers[read] = stubAnswer{status: http.StatusOK, body: `{"drives":[{"drive_id":"rootfs","is_root_device":true,"cache_type":"Writeback"}]}`}
+	rec.mu.Unlock()
+	got, err := restored.DiskWriteback(t.Context())
+	require.NoError(t, err)
+	assert.True(t, got)
+}
+
 // What a firmware-booted profile's Create sends instead: its extra field on
 // the machine, an empty command line for the firmware, a 512-byte-sector disk
 // that is not the root device, and no entropy device, balloon or CPU

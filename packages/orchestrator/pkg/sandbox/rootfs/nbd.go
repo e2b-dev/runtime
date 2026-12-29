@@ -40,8 +40,8 @@ type NBDAttachment struct {
 	closeErr   error
 }
 
-func NewNBDAttachment(disk block.Device, pool *nbd.DevicePool, flags *featureflags.Client, lg logger.Logger) *NBDAttachment {
-	return &NBDAttachment{mnt: nbd.NewDirectPathMount(disk, pool, flags, lg), ready: utils.NewSetOnce[string]()}
+func NewNBDAttachment(disk block.Device, pool *nbd.DevicePool, flags *featureflags.Client, lg logger.Logger, opts ...nbd.MountOption) *NBDAttachment {
+	return &NBDAttachment{mnt: nbd.NewDirectPathMount(disk, pool, flags, lg, opts...), ready: utils.NewSetOnce[string]()}
 }
 
 func (a *NBDAttachment) HandlerJoinTimedOut() <-chan struct{} { return a.mnt.HandlerJoinTimedOut() }
@@ -125,14 +125,14 @@ type NBDProvider struct {
 	overlay *block.Overlay
 }
 
-func NewNBDProvider(ctx context.Context, base block.ReadonlyDevice, cachePath string, pool *nbd.DevicePool, flags *featureflags.Client, lg logger.Logger) (*NBDProvider, error) {
+func NewNBDProvider(ctx context.Context, base block.ReadonlyDevice, cachePath string, pool *nbd.DevicePool, flags *featureflags.Client, lg logger.Logger, opts ...nbd.MountOption) (*NBDProvider, error) {
 	disk, err := NewOverlayDisk(ctx, base, cachePath)
 	if err != nil {
 		return nil, err
 	}
 
 	return &NBDProvider{
-		AttachedDisk: NewProvider(disk, NewNBDAttachment(disk, pool, flags, lg), lg),
+		AttachedDisk: NewProvider(disk, NewNBDAttachment(disk, pool, flags, lg, opts...), lg),
 		overlay:      disk.Overlay,
 	}, nil
 }

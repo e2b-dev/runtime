@@ -41,6 +41,11 @@ type BuildContext struct {
 	CacheScope     string
 	Version        string
 	Rootfs         RootfsOptions
+
+	// DiskWriteback boots the build's guests with a disk that takes flushes.
+	// Set once like Rootfs, so every boot of the build and the base-layer
+	// cache key agree.
+	DiskWriteback bool
 }
 
 // RootfsOptions are the per-build inputs to the rootfs, its filesystem and

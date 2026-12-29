@@ -102,6 +102,12 @@ type ProcessOptions struct {
 	// IoEngine is the io engine to use for the rootfs drive.
 	IoEngine *string
 
+	// DiskWriteback declares the rootfs drive's write cache to the guest, so
+	// the guest's flushes reach the host and report writes it could not store.
+	// The guest negotiates it at boot and a snapshot keeps it, so only a cold
+	// boot changes it.
+	DiskWriteback bool
+
 	// InitScriptPath is the path to the init script that will be executed inside the VM on kernel start.
 	InitScriptPath string
 
@@ -248,6 +254,8 @@ type Process struct {
 	hintGuestSeen atomic.Int64
 	hintSeenInit  atomic.Bool
 	balloonCaps   atomic.Pointer[BalloonCaps]
+	// diskWriteback is the drive mode once known: set at a cold boot, read after a restore.
+	diskWriteback atomic.Pointer[bool]
 
 	// balloonAccum is the cumulative virtio-balloon snapshot summed by the
 	// metrics-reader goroutine (FC's SharedIncMetric resets per flush);
@@ -636,12 +644,13 @@ func (p *Process) configureGuestDevices(
 	}
 	telemetry.ReportEvent(ctx, "symlinked rootfs")
 
-	err = p.client.setRootfsDrive(ctx, p.rootfsPath, options.IoEngine, buildRateLimiter(driveRateLimit), !boot.NoRootDevice, boot.BlockSectorSize)
+	err = p.client.setRootfsDrive(ctx, p.rootfsPath, options.IoEngine, options.DiskWriteback, buildRateLimiter(driveRateLimit), !boot.NoRootDevice, boot.BlockSectorSize)
 	if err != nil {
 		fcStopErr := p.Stop(ctx)
 
 		return errors.Join(fmt.Errorf("error setting fc drivers config: %w", err), fcStopErr)
 	}
+	p.diskWriteback.Store(&options.DiskWriteback)
 	telemetry.ReportEvent(ctx, "set fc drivers config")
 
 	err = p.client.setNetworkInterface(ctx, p.slot.VpeerName(), p.slot.TapName(), p.slot.TapMAC(), buildRateLimiter(txRateLimit))
@@ -1520,6 +1529,22 @@ const (
 type BalloonCaps struct {
 	Reporting bool
 	Hinting   bool
+}
+
+// DiskWriteback is whether the rootfs drive offers the guest a flush: the mode
+// Firecracker accepted at a cold boot, or its answer after a restore. The drive
+// keeps its mode for its lifetime, snapshots included, so it is read once.
+func (p *Process) DiskWriteback(ctx context.Context) (bool, error) {
+	if writeback := p.diskWriteback.Load(); writeback != nil {
+		return *writeback, nil
+	}
+	writeback, err := p.client.rootfsDriveWriteback(ctx)
+	if err != nil {
+		return false, err
+	}
+	p.diskWriteback.Store(&writeback)
+
+	return writeback, nil
 }
 
 // BalloonCaps reads the balloon config once for both free-page mechanisms.

@@ -440,7 +440,8 @@ func (f *Factory) prepareColdBoot(
 		// different guest than the one this lineage was created as.
 		CmdlineArgs: meta.CmdlineArgs,
 		// Same as CmdlineArgs: the stored template, not the build flag (see the override above).
-		CPUTemplate: meta.CPUTemplate,
+		CPUTemplate:   meta.CPUTemplate,
+		DiskWriteback: f.featureFlags.BoolFlag(ctx, featureflags.GuestDiskFlushFlag, sandboxLDContext(runtime, config)),
 	}
 
 	// Recorded so a dropped variant is detectable after the fact: a cold boot carrying

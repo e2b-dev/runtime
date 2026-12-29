@@ -1029,6 +1029,17 @@ var (
 	// Disabled by default.
 	NBDAttachViaIoctlFlag = NewBoolFlag("nbd-attach-via-ioctl", false)
 
+	// GuestDiskFlushFlag offers the guest a flush on its root disk (Firecracker's
+	// Writeback cache type), so a guest's fsync waits until the host's disk cache
+	// holds the data and fails when it could not be stored, as on a full cache
+	// volume. Off, the guest's fsync ends at the host's page cache, and data the
+	// host could not store fails only when it is read or the sandbox is paused.
+	// Read at every cold boot but a guest's own reset, once per template build, and
+	// kept by the snapshots of that boot: only a guest cold booted with it on has
+	// it, and its snapshots record so (metadata disk_writeback). Disabled by
+	// default: each flush the guest issues then costs a round trip to the disk cache.
+	GuestDiskFlushFlag = NewBoolFlag("guest-disk-flush", false)
+
 	// NBDAsyncWriteZeroesFlag, when enabled, handles NBD WRITE_ZEROES/TRIM
 	// commands in a goroutine instead of inline on the dispatch read loop.
 	// Inline handling can stall the read loop via head-of-line blocking on the

@@ -585,6 +585,9 @@ type Sandbox struct {
 	// resume's target or what its snapshot had asked for, or a cold boot's request. Pause
 	// records it.
 	memoryHotplugRequestedMB atomic.Int64
+	// deviceDiskWriteback is the disk flush mode the rootfs device was opened with: a cold
+	// boot's, or the one the snapshot of a restored VM recorded. The device keeps it.
+	deviceDiskWriteback bool
 	// diskErrorPending is set once the disk refused a write, until Firecracker's
 	// descriptor of it is replaced.
 	diskErrorPending atomic.Bool
@@ -1564,7 +1567,7 @@ func (f *Factory) CreateSandbox(
 		// release joined the cleanup chain above.
 		rootfsProvider = h.rootfs
 	} else {
-		rootfsProvider, rootfsRelease, planeRelease, err = f.startRootfs(ctx, execCtx, template, rootfsCachePath, sandboxFiles, cleanup, runtime, config, sbxLogger)
+		rootfsProvider, rootfsRelease, planeRelease, err = f.startRootfs(ctx, execCtx, template, rootfsCachePath, processOptions.DiskWriteback, sandboxFiles, cleanup, runtime, config, sbxLogger)
 		if err != nil {
 			return nil, err
 		}
@@ -1696,6 +1699,8 @@ func (f *Factory) CreateSandbox(
 		rootfsRelease:  rootfsRelease,
 		planeRelease:   planeRelease,
 		executionSpan:  trace.SpanContextFromContext(execCtx),
+
+		deviceDiskWriteback: processOptions.DiskWriteback,
 	}
 	// A cold boot starts with nothing plugged; the request is sent once the guest is up.
 	sbx.memoryHotplugRequestedMB.Store(memoryRequestMB)
@@ -1812,6 +1817,7 @@ func (f *Factory) startRootfs(
 	ctx, execCtx context.Context,
 	template template.Template,
 	rootfsCachePath string,
+	diskWriteback bool,
 	sandboxFiles *storage.SandboxFiles,
 	cleanup *Cleanup,
 	runtime sandboxtypes.RuntimeMetadata,
@@ -1864,6 +1870,7 @@ func (f *Factory) startRootfs(
 			f.devicePool,
 			f.featureFlags,
 			sbxLogger,
+			nbd.WithGuestFlush(diskWriteback),
 		)
 	} else {
 		rootfsProvider, err = rootfs.NewDirectProvider(
@@ -2483,6 +2490,7 @@ func (f *Factory) ResumeSandbox(
 			f.devicePool,
 			f.featureFlags,
 			sbxLogger,
+			nbd.WithGuestFlush(meta.DiskWriteback),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create rootfs overlay: %w", err)
@@ -2715,6 +2723,8 @@ func (f *Factory) ResumeSandbox(
 
 		skipThaw:             ropts.skipThaw,
 		inheritedEnvdVersion: resumeGateEnvdVersion(ropts.inheritedEnvdVersion, meta.RunningEnvdVersion),
+
+		deviceDiskWriteback: meta.DiskWriteback,
 	}
 	if postCopy {
 		sbx.stopPostCopyPrefetch = stopPrefetch
@@ -3387,6 +3397,25 @@ func (s *Sandbox) CheckDiskStored(ctx context.Context) error {
 	return err
 }
 
+// DiskWriteback is whether Firecracker offers this guest a disk flush, which is
+// what makes a guest's fsync fail for a write its disk could not store. A drive
+// that cannot be read has the mode its snapshot recorded, as a restore keeps it;
+// a cold boot's drive needs no read.
+func (s *Sandbox) DiskWriteback(ctx context.Context) bool {
+	if s.process == nil {
+		return false
+	}
+	writeback, err := s.process.DiskWriteback(ctx)
+	if err != nil {
+		s.log().Warn(ctx, "disk flush mode unread; using the one its snapshot recorded",
+			zap.Bool("disk_writeback", s.deviceDiskWriteback), zap.Error(err))
+
+		return s.deviceDiskWriteback
+	}
+
+	return writeback
+}
+
 // diskReadyForSnapshot checks the disk of a paused guest. A disk that is whole
 // again after it refused writes is reopened, whether or not a check saw the
 // refusal: Firecracker's descriptor may still hold the error of a write that
@@ -3728,6 +3757,7 @@ func (s *Sandbox) Pause(
 	// The device names the memory image bakes are the ones this VM was loaded with;
 	// a snapshot this runtime made has none and stays as it was.
 	m = m.WithDeviceNames(s.Config.FirecrackerConfig.RootfsDriveID, s.Config.FirecrackerConfig.NetIfaceID, s.Config.FirecrackerConfig.RootfsFile)
+	m = m.WithDiskWriteback(s.DiskWriteback(ctx))
 	// Without an MMDS store the envd keeps its token, so the snapshot records which one.
 	m = m.WithEnvdToken(envdTokenAtPause(!pauseOpts.filesystemSnapshot && s.process.MmdsStoreMissing(), !s.Config.SkipEnvdWait, s.Config.Envd.AccessToken, m.EnvdAccessTokenHash))
 

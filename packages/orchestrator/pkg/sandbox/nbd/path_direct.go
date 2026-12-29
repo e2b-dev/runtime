@@ -112,6 +112,7 @@ type DirectPathMount struct {
 	ioTimeout         time.Duration
 	deadconnTimeout   time.Duration
 	disconnectTimeout time.Duration
+	guestFlush        bool
 
 	// deviceFile is held open for the whole life of the mount so Flush can see
 	// every writeback error, not just the ones its own sync produces. The kernel
@@ -149,6 +150,13 @@ func WithIOTimeout(d time.Duration) MountOption {
 // WithDeadconnTimeout overrides the kernel NBD reconnect wait (default 0).
 func WithDeadconnTimeout(d time.Duration) MountOption {
 	return func(m *DirectPathMount) { m.deadconnTimeout = d }
+}
+
+// WithGuestFlush says whether the guest on the device is given a disk flush. The
+// device then takes flushes, so each fsync of the guest asks the backend whether
+// it holds every write. Without it an fsync only writes the kernel's pages back.
+func WithGuestFlush(given bool) MountOption {
+	return func(m *DirectPathMount) { m.guestFlush = given }
 }
 
 func NewDirectPathMount(b block.Device, devicePool *DevicePool, featureFlags *featureflags.Client, lg logger.Logger, opts ...MountOption) *DirectPathMount {
@@ -228,8 +236,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 		connections := d.featureFlags.IntFlag(ctx, featureflags.NBDConnectionsPerDevice)
 		asyncWriteZeroes := d.featureFlags.BoolFlag(ctx, featureflags.NBDAsyncWriteZeroesFlag)
 
-		// live counts this attempt's handlers; connected is set once the
-		// kernel serves the device through them.
+		// A failed attempt ends its handlers too, which is no lost connection.
 		live, connected := new(atomic.Int64), new(atomic.Bool)
 		live.Store(int64(connections))
 
@@ -291,6 +298,9 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 		const flagSendWriteZeroes nbdnl.ServerFlags = 1 << 6 // NBD_FLAG_SEND_WRITE_ZEROES, not in nbdnl
 		serverFlags := nbdnl.FlagHasFlags | nbdnl.FlagCanMulticonn |
 			nbdnl.FlagSendTrim | flagSendWriteZeroes
+		if d.guestFlush {
+			serverFlags |= nbdnl.FlagSendFlush
+		}
 
 		var idx uint32
 		var connectErr error

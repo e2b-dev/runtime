@@ -259,6 +259,11 @@ type Template struct {
 	// lineage plugs back to it. A template build plugs nothing.
 	MemoryHotplugRequestedMB int64 `json:"memory_hotplug_requested_mb,omitempty"`
 
+	// DiskWriteback is whether the VM in this snapshot offers its guest a disk flush, so that the
+	// guest's fsync fails for a write the host could not store. Firecracker fixes it at boot and a
+	// memory snapshot carries it. A snapshot without the field makes no such promise.
+	DiskWriteback bool `json:"disk_writeback,omitempty"`
+
 	// FilesystemOnly marks a snapshot that persists only the filesystem (no
 	// memory snapshot); resuming it must cold-boot (reboot) from the rootfs. The
 	// zero value (false) is a full memory snapshot, so pre-existing snapshots
@@ -509,6 +514,7 @@ func (t Template) NewVersionTemplate(metadata TemplateMetadata) Template {
 		VcpuCount:                t.VcpuCount,
 		MemoryHotplugMB:          t.MemoryHotplugMB,
 		MemoryHotplugRequestedMB: t.MemoryHotplugRequestedMB,
+		DiskWriteback:            t.DiskWriteback,
 		GuestOS:                  t.GuestOS,
 		RootfsDriveID:            t.RootfsDriveID,
 		NetIfaceID:               t.NetIfaceID,
@@ -534,6 +540,7 @@ func (t Template) SameVersionTemplate(metadata TemplateMetadata) Template {
 		VcpuCount:                t.VcpuCount,
 		MemoryHotplugMB:          t.MemoryHotplugMB,
 		MemoryHotplugRequestedMB: t.MemoryHotplugRequestedMB,
+		DiskWriteback:            t.DiskWriteback,
 		GuestOS:                  t.GuestOS,
 		RootfsDriveID:            t.RootfsDriveID,
 		NetIfaceID:               t.NetIfaceID,
@@ -578,6 +585,13 @@ func (t Template) WithMemoryHotplugRequestedMB(mb int64) Template {
 	return t
 }
 
+// WithDiskWriteback returns a copy of the template stamped with whether the VM's disk takes flushes.
+func (t Template) WithDiskWriteback(writeback bool) Template {
+	t.DiskWriteback = writeback
+
+	return t
+}
+
 // WithPrefetch returns a copy of the template with the given prefetch mapping.
 func (t Template) WithPrefetch(prefetch *Prefetch) Template {
 	return Template{
@@ -595,6 +609,7 @@ func (t Template) WithPrefetch(prefetch *Prefetch) Template {
 		VcpuCount:                t.VcpuCount,
 		MemoryHotplugMB:          t.MemoryHotplugMB,
 		MemoryHotplugRequestedMB: t.MemoryHotplugRequestedMB,
+		DiskWriteback:            t.DiskWriteback,
 		EnvdUnresponsive:         t.EnvdUnresponsive,
 		RunningEnvdVersion:       t.RunningEnvdVersion,
 		GuestOS:                  t.GuestOS,

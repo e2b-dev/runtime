@@ -51,9 +51,9 @@ type cacheEnv struct {
 	image func() string
 }
 
-// newCacheEnv sets up the infrastructure with the sandbox caches on a small
-// volume of their own.
-func newCacheEnv(t *testing.T, fcVersions ...string) (*cacheEnv, context.Context) {
+// newCacheEnv sets up the infrastructure with the sandbox caches on a volume of
+// their own of size bytes; 0 leaves them on the data directory's filesystem.
+func newCacheEnv(t *testing.T, size int64, fcVersions ...string) (*cacheEnv, context.Context) {
 	t.Helper()
 	dataDir := os.Getenv(fullCacheEnv)
 	if dataDir == "" {
@@ -70,8 +70,10 @@ func newCacheEnv(t *testing.T, fcVersions ...string) (*cacheEnv, context.Context
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Minute)
 	t.Cleanup(cancel)
 	e := &cacheEnv{dataDir: dataDir, source: ldtestdata.DataSource()}
-	e.small = mountVolume(t, smallCacheSize)
-	t.Setenv("SANDBOX_CACHE_DIR", e.small)
+	if size > 0 {
+		e.small = mountVolume(t, size)
+		t.Setenv("SANDBOX_CACHE_DIR", e.small)
+	}
 	flags, err := featureflags.NewClientWithDatasource(e.source)
 	require.NoError(t, err)
 	e.infra = newTestInfraWithFlags(t, ctx, flags)
@@ -110,10 +112,10 @@ func (e *cacheEnv) freeMiB(t *testing.T) int64 {
 	return int64(st.Bavail) * st.Bsize / mib
 }
 
-// template returns the build with fcVersion, made on first use.
-func (e *cacheEnv) template(t *testing.T, ctx context.Context, fcVersion string) string {
+// template returns the named build with fcVersion, made on first use.
+func (e *cacheEnv) template(t *testing.T, ctx context.Context, name, fcVersion string) string {
 	t.Helper()
-	idFile := filepath.Join(e.dataDir, "full-cache-"+fcVersion+".build")
+	idFile := filepath.Join(e.dataDir, name+"-"+fcVersion+".build")
 	if id, err := os.ReadFile(idFile); err == nil {
 		return string(id)
 	}
@@ -121,7 +123,7 @@ func (e *cacheEnv) template(t *testing.T, ctx context.Context, fcVersion string)
 	buildCtx, cancel := context.WithTimeout(ctx, smokeBuildTimeout)
 	defer cancel()
 	_, err := e.infra.builder.Build(buildCtx, storage.Paths{BuildID: buildID}, config.TemplateConfig{
-		Version: templates.TemplateV2LatestVersion, TemplateID: "full-cache", Force: &force,
+		Version: templates.TemplateV2LatestVersion, TemplateID: name, Force: &force,
 		VCpuCount: 2, MemoryMB: 512, DiskSizeMB: 4096, FreeDiskSizeMB: 4096, HugePages: true,
 		KernelVersion: featureflags.DefaultKernelVersion, FirecrackerVersion: fcVersion, FromImage: e.image(),
 	}, zaptest.NewLogger(t).Core())
@@ -239,8 +241,8 @@ func (g *cacheGuest) pause(ctx context.Context, opts ...sandbox.PauseOption) (st
 // whose sealed disk cache is folded back in the background: the fold needs a
 // second copy of it. The sandbox keeps its data and the process lives.
 func TestFullCacheVolumeDuringFold(t *testing.T) { //nolint:paralleltest // fills a volume
-	e, ctx := newCacheEnv(t)
-	build := e.template(t, ctx, featureflags.DefaultFirecrackerVersion)
+	e, ctx := newCacheEnv(t, smallCacheSize)
+	build := e.template(t, ctx, "full-cache", featureflags.DefaultFirecrackerVersion)
 	g := e.start(t, ctx, build)
 	sum := g.sh(t, ctx, "head -c 96M /dev/urandom > /mine && sync && sha256sum /mine")
 	paused, err := g.pause(ctx, sandbox.WithMaintainSandbox())

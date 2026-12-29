@@ -87,8 +87,8 @@ func (g *cacheGuest) writeCache(t *testing.T, ctx context.Context) string {
 // caches from inside a guest whose disk takes no flushes. Its fsync cannot fail, but what the host lost fails to read instead of reading as
 // older content, and the disk is never captured without it.
 func TestFullCacheVolumeWithoutGuestFlush(t *testing.T) { //nolint:paralleltest // fills a volume and drops the host's caches
-	e, ctx := newCacheEnv(t)
-	build := e.template(t, ctx, featureflags.DefaultFirecrackerVersion)
+	e, ctx := newCacheEnv(t, smallCacheSize)
+	build := e.template(t, ctx, "full-cache", featureflags.DefaultFirecrackerVersion)
 	g := e.start(t, ctx, build)
 	require.Equal(t, "write through", g.writeCache(t, ctx))
 
@@ -127,11 +127,11 @@ func TestLateLossKeepsTheSandbox(t *testing.T) { //nolint:paralleltest // fills 
 	}
 	for name, v := range variants { //nolint:paralleltest // see above
 		t.Run(name, func(t *testing.T) {
-			e, ctx := newCacheEnv(t, v.version)
+			e, ctx := newCacheEnv(t, smallCacheSize, v.version)
 			// The guest syncs inside the capture, which moves the loss there.
 			e.source.Update(e.source.Flag(featureflags.ReclaimConfigFlag.Key()).ValueForAll(
 				ldvalue.ObjectBuild().Set("sync", ldvalue.Int(20000)).Build()))
-			g := e.start(t, ctx, e.template(t, ctx, v.version))
+			g := e.start(t, ctx, e.template(t, ctx, "full-cache", v.version))
 			// The guest's kernel zeroes inode tables in the background and never
 			// writes a lost one again, so that has to stop first.
 			g.sh(t, ctx, "mount -o remount,noinit_itable / && sync; echo 400000000 > /proc/sys/vm/dirty_background_bytes; echo 400000000 > /proc/sys/vm/dirty_bytes; echo 60000 > /proc/sys/vm/dirty_expire_centisecs")
@@ -189,8 +189,8 @@ func (e *cacheEnv) fillCache(t *testing.T, free int64) (empty func()) {
 // them again before anything asks whether it holds them all. Firecracker's
 // descriptor still carries the error, and its snapshot must not trip over it.
 func TestLossRepairedBeforeTheFirstCheck(t *testing.T) { //nolint:paralleltest // fills a volume and drops the host's caches
-	e, ctx := newCacheEnv(t)
-	first := e.start(t, ctx, e.template(t, ctx, featureflags.DefaultFirecrackerVersion))
+	e, ctx := newCacheEnv(t, smallCacheSize)
+	first := e.start(t, ctx, e.template(t, ctx, "full-cache", featureflags.DefaultFirecrackerVersion))
 	first.sh(t, ctx, "head -c 32M /dev/urandom > /late && head -c 32M /dev/urandom > /dev/shm/x && sync")
 	build, err := first.pause(ctx)
 	require.NoError(t, err)
@@ -242,11 +242,11 @@ func TestHeldWritesStayWithThePausedGuest(t *testing.T) { //nolint:paralleltest 
 	require.NoError(t, err)
 	for line, version := range versions { //nolint:paralleltest // see above
 		t.Run(line, func(t *testing.T) {
-			e, ctx := newCacheEnv(t, version)
+			e, ctx := newCacheEnv(t, smallCacheSize, version)
 			// Replaces, at the resume, the limit the snapshot carries.
 			e.source.Update(e.source.Flag(featureflags.BlockDriveThrottleConfig.Key()).ValueForAll(ldvalue.Parse([]byte(
 				`{"ops":{"bucketSize":1000000,"oneTimeBurst":0,"refillTimeMs":1000},"bandwidth":{"bucketSize":-1,"oneTimeBurst":0,"refillTimeMs":1000}}`))))
-			g := e.start(t, ctx, e.template(t, ctx, version))
+			g := e.start(t, ctx, e.template(t, ctx, "full-cache", version))
 			g.sh(t, ctx, "mount -o remount,noinit_itable / && fallocate -l 16M /late && head -c 16M /dev/urandom > /dev/shm/x && cp /bin/dd /bin/sleep /dev/shm/ && cat $(grep -o '/[^ ]*$' /proc/$$/maps | sort -u) > /dev/null && sync")
 			require.NoError(t, g.CheckDiskStored(ctx))
 			empty := e.fillCache(t, 0)

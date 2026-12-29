@@ -236,6 +236,8 @@ func (ppb *PostProcessingBuilder) Build(
 		return phases.LayerResult{}, finalizeError(ppb.Metadata(), err)
 	}
 
+	ppb.warnInheritedDisk(ctx, finalLayer)
+
 	return phases.LayerResult{
 		Metadata: finalLayer,
 		Cached:   false,
@@ -291,7 +293,20 @@ func finalizeError(meta phases.PhaseMeta, err error) error {
 	return fmt.Errorf("error running start and ready commands in sandbox: %w", err)
 }
 
-// recordMachineSize records the size of the VM that booted, its vCPUs and its hotplug region,
+// warnInheritedDisk reports a guest whose disk is not in the mode the build asked for: one that
+// was resumed from its parent's memory keeps the mode it was booted with.
+func (ppb *PostProcessingBuilder) warnInheritedDisk(ctx context.Context, final metadata.Template) {
+	if final.DiskWriteback == ppb.DiskWriteback {
+		return
+	}
+	ppb.logger.Warn(ctx, "the template's disk flush mode is not the one the build asked for",
+		zap.Bool("requested_disk_writeback", ppb.DiskWriteback),
+		zap.Bool("disk_writeback", final.DiskWriteback),
+		logger.WithTemplateID(ppb.Config.TemplateID),
+		logger.WithBuildID(ppb.Template.BuildID))
+}
+
+// recordMachineSize records the VM that booted: its vCPUs, its hotplug region and its disk's mode,
 // as the source layer may be a cached one of another size; optimize re-uploads this metadata.
 func recordMachineSize(fn layer.FunctionActionFn) layer.FunctionActionFn {
 	return func(ctx context.Context, sbx *sandbox.Sandbox, meta metadata.Template) (metadata.Template, error) {
@@ -300,7 +315,8 @@ func recordMachineSize(fn layer.FunctionActionFn) layer.FunctionActionFn {
 			return meta, err
 		}
 
-		return meta.WithVcpuCount(sbx.MachineVcpus()).WithMemoryHotplugMB(sbx.MemoryHotplugMB()), nil
+		return meta.WithVcpuCount(sbx.MachineVcpus()).WithMemoryHotplugMB(sbx.MemoryHotplugMB()).
+			WithDiskWriteback(sbx.DiskWriteback(ctx)), nil
 	}
 }
 

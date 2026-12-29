@@ -115,6 +115,10 @@ const noInlineDataKey = "ext4:^inline_data"
 // on the same terms.
 const onlineResizeKey = "ext4:^sparse_super2"
 
+// diskWritebackKey is the base-layer key's contribution when the build's
+// guests boot with a disk that takes flushes.
+const diskWritebackKey = "disk:writeback"
+
 // baseLayerKey assembles the base layer's cache key from inputs that are
 // already resolved. It is pure so that the properties the key must have — the
 // same digest as before for a build that opts into nothing, a distinct one for
@@ -172,6 +176,12 @@ func baseLayerKey(indexVersion, provisionVersion, baseSource string, buildContex
 	}
 	if rendersRootfsFiles(buildContext) && buildContext.Rootfs.OnlineResize {
 		keys = append(keys, onlineResizeKey)
+	}
+
+	// A step's sync fails for lost writes only with it, and a layer that is
+	// resumed keeps the mode it was booted with. Only when on, like the above.
+	if buildContext.DiskWriteback {
+		keys = append(keys, diskWritebackKey)
 	}
 
 	return cache.HashKeys(indexVersion, keys...)
