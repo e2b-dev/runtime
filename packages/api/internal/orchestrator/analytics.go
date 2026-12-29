@@ -35,6 +35,11 @@ const (
 	maxRunAnalyticsStringBytes = 512
 )
 
+// diskSizeUnconfirmedCounter counts the sandboxes whose stopped event carries
+// the last recorded disk size because a resize's outcome was never learned.
+var diskSizeUnconfirmedCounter, _ = memoryMeter.Int64Counter("api.sandbox.disk_size_unconfirmed",
+	metric.WithDescription("Number of stopped sandboxes whose final disk size could not be confirmed after a resize"))
+
 // sbxStopTime returns the effective stop time, prevents stale record evicted late reporting incorrect data.
 // A run past its end time counts only for as long as a node answered for it (see Sandbox.RanUntil).
 func sbxStopTime(sbx sandbox.Sandbox, now time.Time) time.Time {
@@ -114,16 +119,22 @@ func (o *Orchestrator) reportInstanceStopped(ctx context.Context, sbx sandbox.Sa
 	ctx, cancel := context.WithTimeout(ctx, reportTimeout)
 	defer cancel()
 
+	diskSizeConfirmed := !sbx.DiskSizeInDoubt()
+	if !diskSizeConfirmed {
+		diskSizeUnconfirmedCounter.Add(ctx, 1)
+	}
+
 	_, err := o.analytics.InstanceStopped(ctx, &analyticscollector.InstanceStoppedEvent{
-		TeamId:        sbx.TeamID.String(),
-		EnvironmentId: sbx.TemplateID,
-		InstanceId:    sbx.SandboxID,
-		ExecutionId:   sbx.ExecutionID,
-		Timestamp:     timestamppb.New(stopTime),
-		Duration:      float32(duration),
-		CpuCount:      sbx.VCpu,
-		RamMb:         sbx.TotalMemoryMB(),
-		DiskSizeMb:    sbx.TotalDiskSizeMB,
+		TeamId:            sbx.TeamID.String(),
+		EnvironmentId:     sbx.TemplateID,
+		InstanceId:        sbx.SandboxID,
+		ExecutionId:       sbx.ExecutionID,
+		Timestamp:         timestamppb.New(stopTime),
+		Duration:          float32(duration),
+		CpuCount:          sbx.VCpu,
+		RamMb:             sbx.TotalMemoryMB(),
+		DiskSizeMb:        sbx.TotalDiskSizeMB,
+		DiskSizeConfirmed: &diskSizeConfirmed,
 	})
 	if err != nil {
 		logger.L().Error(ctx, "error sending Analytics event", zap.Error(err))
