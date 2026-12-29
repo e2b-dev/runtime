@@ -452,6 +452,13 @@ func (o *Orchestrator) CreateSandbox(
 		}
 	}()
 
+	// Only the owner starts a new execution. Joins return above.
+	if o.admission != nil {
+		if refusal := o.checkStartLimit(ctx); refusal != nil {
+			return sandbox.Sandbox{}, refusal
+		}
+	}
+
 	sbxData, fetchErr := getSandboxData(ctx)
 	if fetchErr != nil {
 		return sandbox.Sandbox{}, fetchErr

@@ -72,6 +72,7 @@ type Orchestrator struct {
 	nodesSynced                   atomic.Bool
 	placementAlgorithm            *placement.BestOfK
 	featureFlagsClient            *featureflags.Client
+	admission                     *StartLimit
 	enrichEgress                  EgressEnricher
 	analytics                     *analyticscollector.Analytics
 	posthogClient                 *analyticscollector.PosthogClient
@@ -181,6 +182,7 @@ func New(
 	// A concrete type: a nil *grpc.ClientConn in an interface would not be nil.
 	schedulingConn *grpc.ClientConn,
 	enrichEgress EgressEnricher,
+	admission *StartLimit,
 ) (*Orchestrator, error) {
 	// A restarted API must know whether to tag its very first reservation.
 	ownershipEnabled, err := reservationOwnershipEnabled(ctx, redisClient)
@@ -249,6 +251,7 @@ func New(
 		scoreHugepages:       config.BestOfKHugepageMemory,
 		featureFlagsClient:   featureFlags,
 		enrichEgress:         enrichEgress,
+		admission:            admission,
 		accessTokenGenerator: accessTokenGenerator,
 		sqlcDB:               sqlcDB,
 		snapshotCache:        snapshotCache,

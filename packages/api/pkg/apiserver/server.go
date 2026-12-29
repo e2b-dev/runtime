@@ -108,6 +108,8 @@ const (
 
 // Options are what a binary built on the api passes to Run.
 type Options struct {
+	// StartLimit applies an additional limit to new executions across projects.
+	StartLimit *orchestrator.StartLimit
 	// APIKeyEventProducer optionally writes transactional key change notifications.
 	APIKeyEventProducer apikeys.EventProducer
 	// ConfigureOutbox registers additional workers and queues before startup.
@@ -131,6 +133,9 @@ type Options struct {
 	InternalUnaryGuard  grpc.UnaryServerInterceptor
 	InternalStreamGuard grpc.StreamServerInterceptor
 }
+
+// StartLimit configures a soft limit on running executions across projects.
+type StartLimit = orchestrator.StartLimit
 
 type SandboxEgress = orchestrator.SandboxEgress
 
@@ -565,7 +570,7 @@ func run(opts Options) int {
 	// Create an instance of our handler which satisfies the generated interface
 	//  (use the outer context rather than the signal handling
 	//   context so it doesn't exit first.)
-	apiStore := handlers.NewAPIStore(ctx, tel, redisClient, featureFlags, config, tlsConfig.hops, opts.EnrichSandboxEgress)
+	apiStore := handlers.NewAPIStore(ctx, tel, redisClient, featureFlags, config, tlsConfig.hops, opts.EnrichSandboxEgress, opts.StartLimit)
 	apiStore.ManagedImageSources = opts.ManagedImageSources
 	cleanupFns = append(cleanupFns, apiStore.Close)
 
