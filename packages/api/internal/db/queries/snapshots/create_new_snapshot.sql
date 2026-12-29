@@ -124,6 +124,7 @@ new_build as (
         max_vcpu,
         max_ram_mb,
         start_memory_mb,
+        disk_resizes_mb,
         filesystem_only,
         parent_build_id
     )
@@ -158,6 +159,7 @@ new_build as (
               LIMIT 1)
         ),
         sqlc.narg(start_memory_mb),
+        sqlc.narg(disk_resizes_mb)::bigint[],
         @build_filesystem_only,
         -- The source build is the one this run of the sandbox started from,
         -- also after a snapshot has moved the sandbox onto its own new

@@ -42,7 +42,7 @@ func TestToNodeSandbox_CopiesEveryField(t *testing.T) {
 	assert.Equal(t, sbx.RamMB, got.RamMB)
 
 	// Reported by the node only; a stored sandbox has no counterpart.
-	nodeOnly := map[string]bool{"Ended": true, "GuestEvent": true, "DiskKept": true}
+	nodeOnly := map[string]bool{"Ended": true, "GuestEvent": true, "DiskKept": true, "DiskSizeMB": true}
 
 	value := reflect.ValueOf(got)
 	for i := range value.NumField() {

@@ -218,7 +218,8 @@ CREATE TABLE public.env_builds (
     -- Missing on a build written before the column existed or by an API
     -- release without it, and on builds after a resume, which start from the
     -- sandbox's own build.
-    parent_build_id uuid
+    parent_build_id uuid,
+    disk_resizes_mb bigint[]
 ) WITH (autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.01);
 
 ALTER TABLE public.env_builds ALTER COLUMN status SET STATISTICS 2000;

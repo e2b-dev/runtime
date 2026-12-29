@@ -41,16 +41,17 @@ WITH live_project AS (
         vcpu, ram_mb, free_disk_size_mb, total_disk_size_mb,
         kernel_version, firecracker_version, envd_version,
         cpu_architecture, cpu_family, cpu_model, cpu_model_name, cpu_flags,
-        max_vcpu, max_ram_mb, start_memory_mb, parent_build_id
+        max_vcpu, max_ram_mb, start_memory_mb, disk_resizes_mb, parent_build_id
     )
     SELECT
         @build_id, e.id, e.team_id, 'in_progress', now(), @origin_node_id,
-        @vcpu, @ram_mb, 0, @total_disk_size_mb,
+        @vcpu, @ram_mb, @free_disk_size_mb, @total_disk_size_mb,
         @kernel_version, @firecracker_version, @envd_version,
         b.cpu_architecture, b.cpu_family, b.cpu_model, b.cpu_model_name, b.cpu_flags,
         COALESCE(b.max_vcpu, NULLIF(@max_vcpu::bigint, 0)),
         COALESCE(b.max_ram_mb, NULLIF(@max_ram_mb::bigint, 0)),
         @start_memory_mb,
+        sqlc.narg(disk_resizes_mb)::bigint[],
         -- The checkpoint reads the files this run of the sandbox was started
         -- from. That build is recorded when it is another sandbox's save or
         -- another fork's checkpoint: a sandbox that never saved has no other

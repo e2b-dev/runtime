@@ -13,6 +13,7 @@ import "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 type (
 	Sandbox     = sandboxtypes.Sandbox
 	NodeSandbox = sandboxtypes.NodeSandbox
+	DiskResize  = sandboxtypes.DiskResize
 	State       = sandboxtypes.State
 	StateAction = sandboxtypes.StateAction
 	KillReason  = sandboxtypes.KillReason
@@ -68,6 +69,7 @@ const (
 // Errors and pre-defined state actions / transition tables.
 var (
 	ErrAlreadyExists      = sandboxtypes.ErrAlreadyExists
+	ErrDiskSizeRefused    = sandboxtypes.ErrDiskSizeRefused
 	ErrNotFound           = sandboxtypes.ErrNotFound
 	ErrEvictionInProgress = sandboxtypes.ErrEvictionInProgress
 	ErrEvictionNotNeeded  = sandboxtypes.ErrEvictionNotNeeded

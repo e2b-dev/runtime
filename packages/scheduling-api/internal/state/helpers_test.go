@@ -140,6 +140,8 @@ func fullRecord(teamID uuid.UUID, sandboxID string) sandboxtypes.Sandbox {
 		EndTime:                    time.Now().UTC().Add(time.Hour).Truncate(time.Second).Add(987654321),
 		VCpu:                       2,
 		TotalDiskSizeMB:            1024,
+		DiskContentMB:              512,
+		DiskResizes:                []sandboxtypes.DiskResize{{ID: "resize", SizeMB: 2048}},
 		RamMB:                      512,
 		MemoryMB:                   1024,
 		MaxVCpu:                    8,

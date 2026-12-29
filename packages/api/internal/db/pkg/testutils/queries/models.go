@@ -118,6 +118,7 @@ type EnvBuild struct {
 	MaxRamMb           pgtype.Int8
 	StartMemoryMb      pgtype.Int8
 	ParentBuildID      *uuid.UUID
+	DiskResizesMb      []int64
 }
 
 type EnvBuildAssignment struct {

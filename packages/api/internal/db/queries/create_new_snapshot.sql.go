@@ -132,6 +132,7 @@ new_build as (
         max_vcpu,
         max_ram_mb,
         start_memory_mb,
+        disk_resizes_mb,
         filesystem_only,
         parent_build_id
     )
@@ -166,7 +167,8 @@ new_build as (
               LIMIT 1)
         ),
         $23,
-        $24,
+        $24::bigint[],
+        $25,
         -- The source build is the one this run of the sandbox started from,
         -- also after a snapshot has moved the sandbox onto its own new
         -- build. It is recorded only when it is another sandbox's save or a
@@ -220,6 +222,7 @@ type UpsertSnapshotParams struct {
 	StatusGroup         types.BuildStatusGroup
 	TotalDiskSizeMb     *int64
 	StartMemoryMb       *int64
+	DiskResizesMb       []int64
 	BuildFilesystemOnly bool
 }
 
@@ -264,6 +267,7 @@ func (q *Queries) UpsertSnapshot(ctx context.Context, arg UpsertSnapshotParams) 
 		arg.StatusGroup,
 		arg.TotalDiskSizeMb,
 		arg.StartMemoryMb,
+		arg.DiskResizesMb,
 		arg.BuildFilesystemOnly,
 	)
 	var i UpsertSnapshotRow

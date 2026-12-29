@@ -1,6 +1,10 @@
 package sandboxtypes
 
 import (
+	"errors"
+	"fmt"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -98,6 +102,13 @@ type Sandbox struct {
 	TotalDiskSizeMB   int64             `json:"totalDiskSizeMB"`
 	RamMB             int64             `json:"ramMB"`
 	MemoryMB          int64             `json:"memoryMB,omitempty"`
+	// DiskContentMB is the part of the disk its template's own content takes,
+	// which the team's free disk allowance comes on top of. It never changes
+	// while the sandbox runs; 0 in a record that predates it.
+	DiskContentMB int64 `json:"diskContentMB,omitempty"`
+	// DiskResizes are the resizes whose outcome is not known, each on record from
+	// before the node is asked for it.
+	DiskResizes []DiskResize `json:"diskResizes,omitempty"`
 	// MaxVCpu and MaxMemoryMB are the build's resize limits; 0 for a fixed size.
 	MaxVCpu     int64 `json:"maxVCpu,omitempty"`
 	MaxMemoryMB int64 `json:"maxMemoryMB,omitempty"`
@@ -270,6 +281,62 @@ type NodeSandbox struct {
 	// DiskKept is set with Ended when the guest powered itself off and the
 	// node keeps the sandbox for its timeout action.
 	DiskKept bool
+	// DiskSizeMB is the total size of the root disk; 0 when the node cannot say.
+	DiskSizeMB int64
+}
+
+// MaxDiskSizeMB is the largest disk the sandbox detail and list can report,
+// which carry the size as an int32.
+const MaxDiskSizeMB = math.MaxInt32
+
+// ErrDiskSizeRefused is a reported disk size that cannot be the disk's.
+var ErrDiskSizeRefused = errors.New("reported disk size refused")
+
+// DiskResize is a request to grow the disk to SizeMB in total.
+type DiskResize struct {
+	// ID names the request whose answer can still settle the resize. Empty once
+	// that answer is lost: another request's refusal says nothing about it.
+	ID     string `json:"id,omitempty"`
+	SizeMB int64  `json:"sizeMB"`
+}
+
+// WithDiskSize returns the record with the total size its node reports for the
+// disk while no resize of it runs. A resize to more than that did not happen and
+// leaves the record. Of the others the largest stays: the guest may still have
+// to grow its filesystem, which only a repeat of the resize settles. A disk only
+// grows, so a size below the recorded one is refused, as an impossible one is.
+func (s Sandbox) WithDiskSize(sizeMB int64) (Sandbox, error) {
+	if sizeMB <= 0 || sizeMB > MaxDiskSizeMB || sizeMB < s.TotalDiskSizeMB {
+		return s, fmt.Errorf("%w: %d MiB, with %d MiB on record", ErrDiskSizeRefused, sizeMB, s.TotalDiskSizeMB)
+	}
+
+	var unfinished []DiskResize
+	for _, resize := range s.DiskResizes {
+		if resize.SizeMB <= sizeMB && (unfinished == nil || resize.SizeMB > unfinished[0].SizeMB) {
+			unfinished = []DiskResize{{SizeMB: resize.SizeMB}}
+		}
+	}
+	s.TotalDiskSizeMB, s.DiskResizes = sizeMB, unfinished
+
+	return s, nil
+}
+
+// WithoutDiskResizes returns the record without the resizes settled reports.
+func (s Sandbox) WithoutDiskResizes(settled func(DiskResize) bool) Sandbox {
+	var kept []DiskResize
+	for _, resize := range s.DiskResizes {
+		if !settled(resize) {
+			kept = append(kept, resize)
+		}
+	}
+	s.DiskResizes = kept
+
+	return s
+}
+
+// DiskSizeInDoubt reports whether the disk may be larger than TotalDiskSizeMB.
+func (s Sandbox) DiskSizeInDoubt() bool {
+	return slices.ContainsFunc(s.DiskResizes, func(resize DiskResize) bool { return resize.SizeMB > s.TotalDiskSizeMB })
 }
 
 // EndedOnNode reports whether the node lists the sandbox as ended with

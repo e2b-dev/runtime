@@ -717,7 +717,10 @@ func TestReconcile(t *testing.T) {
 			},
 			{SandboxID: "a{b", TeamID: uuid.New()},
 		}
-		requireNoZeroField(t, reported[0])
+		// The disk's size stays with the caller, which repairs records from it itself.
+		full := reported[0]
+		full.DiskSizeMB = 1024
+		requireNoZeroField(t, full)
 
 		wire := make([]*statepb.NodeSandbox, 0, len(reported))
 		for _, sbx := range reported {

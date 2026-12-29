@@ -783,6 +783,8 @@ func (o *Orchestrator) CreateSandbox(
 	sbx.NetworkPlacement = placed.Response.GetNetworkPlacement()
 	sbx.PausedTTL = sbxData.PausedTTL
 	sbx.PausedTTLStored = sbxData.PausedTTLStored
+	sbx.DiskContentMB = diskContentMB(*sbxData.Build.TotalDiskSizeMb, sbxData.Build.FreeDiskSizeMb)
+	sbx.DiskResizes = openDiskResizes(sbxData.Build.DiskResizesMb)
 	sbx.MaxVCpu = ut.FromPtr(sbxData.Build.MaxVcpu)
 	sbx.MaxMemoryMB = ut.FromPtr(sbxData.Build.MaxRamMb)
 	if sbxData.Build.MaxRamMb != nil && memoryKnown {

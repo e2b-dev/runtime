@@ -241,8 +241,9 @@ func buildUpsertSnapshotParams(sbx sandbox.Sandbox, node *nodemanager.Node, file
 		StartedAt:      pgtype.Timestamptz{Time: sbx.StartTime, Valid: true},
 		Vcpu:           sbx.VCpu,
 		RamMb:          sbx.RamMB,
-		// We don't know this information
-		FreeDiskSizeMb:      0,
+		// What the allowance of free disk has been used for, so a start from
+		// this build derives the content it was made from. 0 when unknown.
+		FreeDiskSizeMb:      snapshotFreeDiskSizeMB(sbx),
 		TotalDiskSizeMb:     &sbx.TotalDiskSizeMB,
 		Metadata:            metadata,
 		KernelVersion:       sbx.KernelVersion,
@@ -271,6 +272,7 @@ func buildUpsertSnapshotParams(sbx sandbox.Sandbox, node *nodemanager.Node, file
 		SourceBuildID:       sbx.BuildID,
 		BuildFilesystemOnly: filesystemOnly,
 		StartMemoryMb:       snapshotStartMemoryMB(sbx),
+		DiskResizesMb:       diskResizeSizesMB(sbx),
 	}
 }
 

@@ -66,6 +66,7 @@ type EnvBuild struct {
 	MaxRamMb           *int64
 	StartMemoryMb      *int64
 	ParentBuildID      *uuid.UUID
+	DiskResizesMb      []int64
 }
 
 type EnvDefault struct {

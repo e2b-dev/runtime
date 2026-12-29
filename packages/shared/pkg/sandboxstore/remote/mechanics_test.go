@@ -557,7 +557,7 @@ func TestReconcile(t *testing.T) {
 	start := time.Date(2026, 11, 13, 10, 11, 12, 0, time.UTC)
 	first := sandboxtypes.NodeSandbox{
 		SandboxID: "sbx-1", ExecutionID: uuid.NewString(), TeamID: teamID, NodeID: "node", ClusterID: uuid.New(), StartTime: start,
-		VCpu: 2, RamMB: 512, HugePages: true, Ended: true, GuestEvent: "poweroff", DiskKept: true,
+		VCpu: 2, RamMB: 512, HugePages: true, Ended: true, GuestEvent: "poweroff", DiskKept: true, DiskSizeMB: 1024,
 	}
 	requireNoZeroField(t, first)
 	second := first
@@ -581,6 +581,7 @@ func TestReconcile(t *testing.T) {
 	orphans := s.Reconcile(callContext(t), []sandboxtypes.NodeSandbox{first, second}, "node-1")
 	assert.Equal(t, []sandboxtypes.NodeSandbox{second}, orphans, "the caller's own value for each reference it sent")
 
+	// The disk's size stays with the caller, which repairs records from it itself.
 	var wire []*statepb.NodeSandbox
 	for _, sbx := range []sandboxtypes.NodeSandbox{first, second} {
 		wire = append(wire, statepb.NodeSandbox_builder{

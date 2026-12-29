@@ -29,11 +29,11 @@ const (
 
 	templateCacheKeyPrefix = "template:info"
 
-	// templateInfoFormat marks an entry written with the build's max_ram_mb and
-	// start_memory_mb. The key stays shared with older replicas so their
-	// invalidations, privacy changes included, still reach it; an entry
-	// without the mark is refetched.
-	templateInfoFormat = 1
+	// templateInfoFormat marks an entry written with the build's max_ram_mb,
+	// start_memory_mb and disk_resizes_mb. The key stays shared with older
+	// replicas so their invalidations, privacy changes included, still reach
+	// it; an entry below the mark is refetched.
+	templateInfoFormat = 2
 )
 
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/api/internal/cache/templates")

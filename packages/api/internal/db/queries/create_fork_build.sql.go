@@ -47,16 +47,17 @@ WITH live_project AS (
         vcpu, ram_mb, free_disk_size_mb, total_disk_size_mb,
         kernel_version, firecracker_version, envd_version,
         cpu_architecture, cpu_family, cpu_model, cpu_model_name, cpu_flags,
-        max_vcpu, max_ram_mb, start_memory_mb, parent_build_id
+        max_vcpu, max_ram_mb, start_memory_mb, disk_resizes_mb, parent_build_id
     )
     SELECT
         $6, e.id, e.team_id, 'in_progress', now(), $7,
-        $8, $9, 0, $10,
-        $11, $12, $13,
+        $8, $9, $10, $11,
+        $12, $13, $14,
         b.cpu_architecture, b.cpu_family, b.cpu_model, b.cpu_model_name, b.cpu_flags,
-        COALESCE(b.max_vcpu, NULLIF($14::bigint, 0)),
-        COALESCE(b.max_ram_mb, NULLIF($15::bigint, 0)),
-        $16,
+        COALESCE(b.max_vcpu, NULLIF($15::bigint, 0)),
+        COALESCE(b.max_ram_mb, NULLIF($16::bigint, 0)),
+        $17,
+        $18::bigint[],
         -- The checkpoint reads the files this run of the sandbox was started
         -- from. That build is recorded when it is another sandbox's save or
         -- another fork's checkpoint: a sandbox that never saved has no other
@@ -72,7 +73,7 @@ WITH live_project AS (
             THEN b.id
         END
     FROM fork_env e
-    LEFT JOIN public.env_builds b ON b.id = $17
+    LEFT JOIN public.env_builds b ON b.id = $19
     LEFT JOIN public.envs source_env ON source_env.id = b.env_id
     RETURNING id, env_id, max_ram_mb
 ), fork AS (
@@ -103,6 +104,7 @@ type CreateForkBuildParams struct {
 	OriginNodeID       *string
 	Vcpu               int64
 	RamMb              int64
+	FreeDiskSizeMb     int64
 	TotalDiskSizeMb    *int64
 	KernelVersion      string
 	FirecrackerVersion string
@@ -110,6 +112,7 @@ type CreateForkBuildParams struct {
 	MaxVcpu            int64
 	MaxRamMb           int64
 	StartMemoryMb      *int64
+	DiskResizesMb      []int64
 	SourceBuildID      uuid.UUID
 }
 
@@ -136,6 +139,7 @@ func (q *Queries) CreateForkBuild(ctx context.Context, arg CreateForkBuildParams
 		arg.OriginNodeID,
 		arg.Vcpu,
 		arg.RamMb,
+		arg.FreeDiskSizeMb,
 		arg.TotalDiskSizeMb,
 		arg.KernelVersion,
 		arg.FirecrackerVersion,
@@ -143,6 +147,7 @@ func (q *Queries) CreateForkBuild(ctx context.Context, arg CreateForkBuildParams
 		arg.MaxVcpu,
 		arg.MaxRamMb,
 		arg.StartMemoryMb,
+		arg.DiskResizesMb,
 		arg.SourceBuildID,
 	)
 	var i CreateForkBuildRow

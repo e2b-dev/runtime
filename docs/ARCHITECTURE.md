@@ -1421,6 +1421,25 @@ sequenceDiagram
   token on every content request. Its `aud` claim is `https://api.<domain>`, so a token minted for
   one cluster's origin is not accepted by another.
 
+### Disk resize
+
+A running record can hold resizes of the disk whose outcome is not known (`diskResizes`) and what the
+disk held at the start besides free space (`diskContentMB`). The build of a snapshot and of a fork's
+checkpoint keeps both, in `env_builds.disk_resizes_mb` and as its free size, so a resume, a template
+and a fork get them back. Nothing resizes a disk yet.
+
+- **Rollout order.** The migration that adds `env_builds.disk_resizes_mb` runs before the API that
+  uses it: the new queries name the column, and an older API ignores it. The other order does not
+  work. Then every process that writes a running record or a snapshot must know the fields before
+  the first disk is resized, because an older one drops them: the API, which pauses and resumes
+  sandboxes, for `diskResizes`, `diskContentMB` and the column, and the scheduling API, where the
+  store runs behind it, for the two record fields.
+- **Rollback.** Turning disk resizing off stops new resizes only. While a resized sandbox runs, or a
+  snapshot, template or fork of one exists, neither process may go back to a version that does not
+  keep the fields. Such artifacts can last indefinitely, so this is a permanent floor in practice. A
+  snapshot without the fields loses a resize the guest never finished, and the API would then answer
+  that the disk has a size the guest cannot use. Do not drop the column to roll back.
+
 ### Pause and resume
 
 - **Pause**: API records a snapshot row in Postgres, then gRPC `Pause` to the node. The

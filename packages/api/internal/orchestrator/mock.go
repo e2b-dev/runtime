@@ -1,8 +1,11 @@
 package orchestrator
 
 import (
+	"context"
+
 	"go.opentelemetry.io/otel/metric/noop"
 
+	analyticscollector "github.com/e2b-dev/infra/packages/api/internal/analytics_collector"
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	sqlcdb "github.com/e2b-dev/infra/packages/api/internal/db/client"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator/nodemanager"
@@ -11,6 +14,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
+	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 // NewTestOrchestrator holds only the given nodes, for handler tests that need
@@ -73,4 +77,22 @@ func NewTestOrchestratorWithNode(store *sandbox.Store, flags *featureflags.Clien
 	o.registerNode(node)
 
 	return o
+}
+
+// NewTestOrchestratorForPauseAndResume is NewTestOrchestratorWithDB that also
+// pauses and starts sandboxes on nodes, for handler tests that do both.
+func NewTestOrchestratorForPauseAndResume(store *sandbox.Store, db *sqlcdb.Client, snapshots SnapshotCacheInvalidator, flags *featureflags.Client, collector *analyticscollector.Analytics, nodes ...*nodemanager.Node) (*Orchestrator, error) {
+	o := NewTestOrchestratorWithStore(store, nodes...)
+	o.sqlcDB, o.snapshotCache, o.featureFlagsClient, o.analytics = db, snapshots, flags, collector
+	o.createdSandboxesCounter, o.noCeilingPlacementsCounter, o.featureUnsupportedCounter = noop.Int64Counter{}, noop.Int64Counter{}, noop.Int64Counter{}
+	o.pauseRefusalRestoreCounter = noop.Int64Counter{}
+	o.placementAlgorithm, _ = placement.NewBestOfK(placement.DefaultBestOfKConfig()).(*placement.BestOfK)
+
+	var err error
+	if o.snapshotUpsertSem, err = utils.NewAdjustableSemaphore(1); err != nil {
+		return nil, err
+	}
+	o.posthogClient, err = analyticscollector.NewPosthogClient(context.Background(), "")
+
+	return o, err
 }
