@@ -6,14 +6,18 @@ import (
 	"context"
 	"net"
 	"testing"
+	"testing/synctest"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	storagepb "github.com/e2b-dev/infra/packages/shared/pkg/grpc/contracts/sandbox/storage"
+	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 // Asked over a connection, as a caller asks. The answer names the process
@@ -69,4 +73,47 @@ func TestListSnapshotWrites(t *testing.T) {
 	endRefused()
 	endEmpty()
 	require.Empty(t, list())
+}
+
+// A pause can still seal the sandbox's overlay once the sandbox has closed and
+// left the sandbox map: removed then, the overlay is lost under its reader. So
+// the set counts the sandbox, and never lists it as a snapshot, until the last
+// of the pause's holders has ended: what writes the snapshot in the background
+// among them, for as long as either diff is written.
+func TestSnapshotWritesBySandbox(t *testing.T) {
+	t.Parallel()
+
+	const id = "sandbox-1"
+
+	for name, memoryFirst := range map[string]bool{"the memory diff fails first": true, "the rootfs diff fails first": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				var w snapshotWrites
+				endCall := w.holdSandbox(id)
+				memory, rootfs := utils.NewSetOnce[build.Diff](), utils.NewSetOnce[build.Diff]()
+				w.holdSandboxWhileWritten(t.Context(), id, build.NewDeferredDiff("memfile", 4096, memory), build.NewDeferredDiff("rootfs", 4096, rootfs))
+				endCall()
+				endCall()
+				// Asked at once: the writers count the sandbox before their call returns.
+				assert.True(t, w.countsSandbox(id), "the writers still hold the sandbox their call has left, also when the call ends twice")
+				assert.False(t, w.countsSandbox("sandbox-10"), "an ID that begins with the counted one is another sandbox")
+				assert.False(t, w.countsSandbox("sandbox"), "an ID that the counted one begins with is another sandbox")
+				assert.Empty(t, w.list(), "a sandbox is not listed as a snapshot")
+
+				first, second := rootfs, memory
+				if memoryFirst {
+					first, second = memory, rootfs
+				}
+				require.NoError(t, first.SetError(build.ErrDeferredSealFailed))
+				synctest.Wait()
+				assert.True(t, w.countsSandbox(id), "the other diff is still written")
+
+				require.NoError(t, second.SetValue(&build.NoDiff{}))
+				synctest.Wait()
+				assert.False(t, w.countsSandbox(id), "both diffs are written or have failed")
+			})
+		})
+	}
 }

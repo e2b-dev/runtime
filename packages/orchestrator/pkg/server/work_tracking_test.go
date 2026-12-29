@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
@@ -143,12 +144,14 @@ func TestUploadSnapshotAsyncTracksWorkThroughCompletion(t *testing.T) {
 				s.uploadSnapshotAsync(ctx, testHarvestSandbox(), res)
 				require.Equal(t, int64(2), s.info.OutstandingWork(), "child must overlap parent before launch returns")
 				require.Equal(t, []string{buildID.String()}, s.snapshotWrites.list(), "the upload must hold the snapshot before its call returns")
+				assert.True(t, s.snapshotWrites.countsSandbox("sandbox-1"), "the upload must count its sandbox before its call returns")
 				releaseParent()
 				attemptCtx := <-attemptStarted
 				synctest.Wait()
 				require.Equal(t, int64(1), s.info.OutstandingWork())
 				require.Equal(t, int64(1), s.uploadsInFlight.Load())
 				require.Equal(t, []string{buildID.String()}, s.snapshotWrites.list(), "the snapshot stays listed while the upload writes")
+				assert.True(t, s.snapshotWrites.countsSandbox("sandbox-1"), "its sandbox stays counted while the upload writes")
 
 				cancel()
 				require.NoError(t, attemptCtx.Err(), "request cancellation must not cancel detached upload")
@@ -157,6 +160,7 @@ func TestUploadSnapshotAsyncTracksWorkThroughCompletion(t *testing.T) {
 					synctest.Wait()
 					require.Equal(t, int64(1), s.info.OutstandingWork(), "retry backoff still owns work")
 					require.Equal(t, []string{buildID.String()}, s.snapshotWrites.list(), "the snapshot stays listed between attempts")
+					assert.True(t, s.snapshotWrites.countsSandbox("sandbox-1"), "and its sandbox counted")
 					<-attemptStarted
 					require.Equal(t, int64(2), attempts.Load())
 					finishAttempt <- struct{}{}
@@ -171,6 +175,7 @@ func TestUploadSnapshotAsyncTracksWorkThroughCompletion(t *testing.T) {
 				}
 				require.Equal(t, int64(1), s.info.OutstandingWork(), "finished upload must retain work through completion cleanup")
 				require.Equal(t, int64(1), s.uploadsInFlight.Load())
+				assert.True(t, s.snapshotWrites.countsSandbox("sandbox-1"), "its sandbox stays counted through the completion cleanup")
 
 				waitReturned := false
 				go func() {
@@ -186,6 +191,7 @@ func TestUploadSnapshotAsyncTracksWorkThroughCompletion(t *testing.T) {
 				require.Zero(t, s.info.OutstandingWork())
 				require.Zero(t, s.uploadsInFlight.Load())
 				require.Empty(t, s.snapshotWrites.list(), "the snapshot leaves the list once its upload has ended")
+				assert.False(t, s.snapshotWrites.countsSandbox("sandbox-1"), "its sandbox is counted no longer once its upload has ended")
 			})
 		})
 	}
@@ -306,6 +312,7 @@ func TestHarvestResumePrefetchAsyncTracksWorkThroughSealWait(t *testing.T) {
 				} else {
 					require.Empty(t, s.snapshotWrites.list(), "a harvest that only measures rewrites nothing, so it holds no snapshot")
 				}
+				assert.True(t, s.snapshotWrites.countsSandbox("sandbox-1"), "either kind of harvest must count its sandbox before its call returns")
 				releaseParent()
 				cancel()
 				synctest.Wait()
@@ -314,6 +321,7 @@ func TestHarvestResumePrefetchAsyncTracksWorkThroughSealWait(t *testing.T) {
 					require.NoError(t, seal.SetValue(&build.NoDiff{}))
 					synctest.Wait()
 					require.Equal(t, []string{harvestBuildID}, s.snapshotWrites.list(), "the snapshot stays listed past the seal, for as long as the harvest runs")
+					assert.True(t, s.snapshotWrites.countsSandbox("sandbox-1"), "its sandbox stays counted past the seal, when the throwaway runs")
 				}
 				if tc.timeout {
 					<-time.After(time.Second)
@@ -323,6 +331,7 @@ func TestHarvestResumePrefetchAsyncTracksWorkThroughSealWait(t *testing.T) {
 				synctest.Wait()
 				require.Zero(t, s.info.OutstandingWork())
 				require.Empty(t, s.snapshotWrites.list(), "the snapshot leaves the list once the harvest has ended")
+				assert.False(t, s.snapshotWrites.countsSandbox("sandbox-1"), "its sandbox is counted no longer once the harvest has ended")
 			})
 		})
 	}

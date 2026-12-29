@@ -117,7 +117,7 @@ var ErrCaptureGuestRunning = errors.New("the capture failed and the guest runs")
 // (sandbox.ErrSandboxLost). It runs under Map.BeginMigration and refuses a
 // sandbox not being migrated.
 func (s *Server) CaptureRetained(ctx context.Context, sbx *sandbox.Sandbox, buildID string) (*RetainedCheckpoint, error) {
-	ctx, endSnapshot := s.beginSnapshot(ctx, buildID)
+	ctx, endSnapshot := s.beginSnapshot(ctx, buildID, sbx.Runtime.SandboxID)
 	defer endSnapshot()
 	if !sbx.MigrationInFlight() {
 		return nil, errCaptureNotMigrating

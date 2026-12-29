@@ -1824,7 +1824,7 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 
 // pauseWith is Pause with the VM steps given.
 func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseRequest, steps pauseSteps) (resp *orchestrator.SandboxPauseResponse, err error) {
-	ctx, endSnapshot := s.beginSnapshot(ctx, in.GetBuildId())
+	ctx, endSnapshot := s.beginSnapshot(ctx, in.GetBuildId(), in.GetSandboxId())
 	defer endSnapshot()
 
 	releaseWork := s.info.TrackWork()
@@ -2347,7 +2347,7 @@ func (s *Server) checkpointRoute(ctx context.Context, sbx *sandbox.Sandbox) (str
 }
 
 func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpointRequest) (*orchestrator.SandboxCheckpointResponse, error) {
-	ctx, endSnapshot := s.beginSnapshot(ctx, in.GetBuildId())
+	ctx, endSnapshot := s.beginSnapshot(ctx, in.GetBuildId(), in.GetSandboxId())
 	defer endSnapshot()
 
 	releaseWork := s.info.TrackWork()
@@ -3228,6 +3228,9 @@ func (s *Server) snapshotAndCacheSandbox(
 	if err != nil {
 		return nil, fmt.Errorf("error snapshotting sandbox: %w", err)
 	}
+	// Counted from here, whatever becomes of the snapshot below: Pause has
+	// started what writes the diffs in the background.
+	s.snapshotWrites.holdSandboxWhileWritten(context.WithoutCancel(ctx), sbx.Runtime.SandboxID, snapshot.MemorySnapshot.Diff, snapshot.RootfsDiff)
 	// The prefetch writers rewrite the metafile from res.meta, so it must carry
 	// what Pause stamped (vCPU count, balloon mode), not the pre-pause copy.
 	meta = snapshot.Metadata
@@ -3369,12 +3372,15 @@ func (s *Server) uploadSnapshotAsync(ctx context.Context, sbx *sandbox.Sandbox, 
 
 	releaseWork := s.info.TrackWork()
 	// Held before the call that took the snapshot returns and gives up its own
-	// hold, so the snapshot stays listed for as long as this upload can write.
+	// hold, so the snapshot stays listed, and its sandbox counted, for as long
+	// as this upload can write.
 	releaseSnapshotWrites := s.snapshotWrites.hold(res.meta.Template.BuildID)
+	releaseSandbox := s.snapshotWrites.holdSandbox(sbx.Runtime.SandboxID)
 	s.uploadsInFlight.Add(1)
 	s.uploadsWG.Go(func() {
 		defer releaseWork()
 		defer releaseSnapshotWrites()
+		defer releaseSandbox()
 		defer s.uploadsInFlight.Add(-1)
 
 		spanCtx, span := tracer.Start(uploadCtx, "upload snapshot")

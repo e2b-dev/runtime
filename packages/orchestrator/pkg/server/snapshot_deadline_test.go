@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
@@ -29,7 +30,8 @@ import (
 // its receipt, also when a pause or a checkpoint first waits for a reboot.
 // The deadline is read where the call folds a node-local parent, the first
 // step of each that a test can watch. From its receipt the snapshot is also
-// listed as one the process may still write, until the refused call returns.
+// listed as one the process may still write, and its sandbox counted, until
+// the refused call returns.
 func TestSnapshotCallsCountTheWriteWindowFromTheirReceipt(t *testing.T) {
 	t.Parallel()
 
@@ -75,11 +77,13 @@ func TestSnapshotCallsCountTheWriteWindowFromTheirReceipt(t *testing.T) {
 				// call is refused before it takes anything.
 				var deadline time.Time
 				var listedAtFold, listedWhileWaiting []string
+				var countedAtFold, countedWhileWaiting bool
 				parent := templatemocks.NewMockTemplate(t)
 				parent.EXPECT().Rootfs(mock.Anything).
 					Run(func(ctx context.Context) {
 						deadline, _ = ctx.Value(snapshotDeadlineKey{}).(time.Time)
 						listedAtFold = s.snapshotWrites.list()
+						countedAtFold = s.snapshotWrites.countsSandbox(id)
 					}).
 					Return(nil, errors.New("read chunk: service unavailable"))
 				sbx.Template = parent
@@ -93,6 +97,7 @@ func TestSnapshotCallsCountTheWriteWindowFromTheirReceipt(t *testing.T) {
 					go func() {
 						time.Sleep(tc.reboot)
 						listedWhileWaiting = s.snapshotWrites.list()
+						countedWhileWaiting = s.snapshotWrites.countsSandbox(id)
 						_, _ = end(sbx)
 					}()
 				} else {
@@ -108,9 +113,12 @@ func TestSnapshotCallsCountTheWriteWindowFromTheirReceipt(t *testing.T) {
 				require.Equal(t, snapshotWriteWindow, deadline.Sub(received), "the window is counted from the receipt of the call")
 				if tc.reboot > 0 {
 					require.Equal(t, []string{buildID}, listedWhileWaiting, "the snapshot is listed while its call waits for a reboot")
+					assert.True(t, countedWhileWaiting, "its sandbox is counted while its call waits for a reboot")
 				}
 				require.Equal(t, []string{buildID}, listedAtFold, "the snapshot is listed before the call takes anything")
+				assert.True(t, countedAtFold, "its sandbox is counted before the call takes anything")
 				require.Empty(t, s.snapshotWrites.list(), "a call refused before any write leaves the list when it returns")
+				assert.False(t, s.snapshotWrites.countsSandbox(id), "and its sandbox is counted no longer")
 			})
 		})
 	}

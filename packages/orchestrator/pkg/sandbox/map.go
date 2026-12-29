@@ -154,6 +154,39 @@ func (m *Map) Get(sandboxID string) (*Sandbox, bool) {
 	return m.live.Get(sandboxID)
 }
 
+// Holds reports whether the map knows a user of sandboxID's files on this
+// node: the sandbox is live, reserved or rebooting in place, or a lifecycle
+// of it has cleanup outstanding. Two reads cover the four states: a live
+// lifecycle stays tracked until its cleanup has run, and a reboot in place
+// holds a reservation until it has ended. Both are made under the locks that
+// every change to them takes, so a sandbox that passes from one holder to
+// the next is never read as held by neither.
+//
+// It does not see a pause's background export, which reads the overlay after
+// the sandbox has closed, nor a prefetch harvest's throwaway, which the map
+// never tracks: whatever starts those counts them itself. Nor does it see
+// what a cleanup that has returned left running: the teardown of a root disk
+// whose close timed out, which can still hold the overlay, and a device that
+// a failed start was still building, which is closed once it is built, when
+// the start's reservation can be gone.
+func (m *Map) Holds(sandboxID string) bool {
+	m.registryMu.Lock()
+	defer m.registryMu.Unlock()
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
+	if _, reserved := m.reservations[sandboxID]; reserved {
+		return true
+	}
+	for _, sbx := range m.lifecycles.Items() {
+		if sbx.Runtime.SandboxID == sandboxID {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (m *Map) LifecycleItems() []*Sandbox {
 	items := m.lifecycles.Items()
 	sandboxes := make([]*Sandbox, 0, len(items))

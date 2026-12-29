@@ -37,6 +37,10 @@ const minHarvestTimeoutMs = 1000
 // hold the start slot (released only after the reap) indefinitely.
 const harvestReapTimeout = 60 * time.Second
 
+// harvestSandboxIDPrefix precedes the harvested sandbox's ID in the ID of the
+// throwaway, and so in the names of the throwaway's files.
+const harvestSandboxIDPrefix = "prefetch-harvest-"
+
 // clampHarvestTimeoutMs floors the configured harvest timeout to minHarvestTimeoutMs.
 func clampHarvestTimeoutMs(ms int) int {
 	return max(ms, minHarvestTimeoutMs)
@@ -279,9 +283,12 @@ func (s *Server) harvestResumePrefetchAsync(
 	if consume {
 		releaseSnapshotWrites = s.snapshotWrites.hold(buildID)
 	}
+	// Either kind runs its throwaway on files named after the sandbox.
+	releaseSandbox := s.snapshotWrites.holdSandbox(sbx.Runtime.SandboxID)
 	go func() {
 		defer releaseWork()
 		defer releaseSnapshotWrites()
+		defer releaseSandbox()
 
 		// Detach from the request (Pause has returned) but keep the LD context
 		// values; bound the whole harvest so a stuck resume can't pin the slot.
@@ -525,7 +532,7 @@ func (h *prefetchHarvester) resumeMapping(
 	// so it is not externally addressable.
 	runtime := sandboxtypes.RuntimeMetadata{
 		TemplateID:  sbx.Runtime.TemplateID,
-		SandboxID:   "prefetch-harvest-" + sbx.Runtime.SandboxID,
+		SandboxID:   harvestSandboxIDPrefix + sbx.Runtime.SandboxID,
 		ExecutionID: uuid.NewString(),
 		TeamID:      sbx.Runtime.TeamID,
 		// The throwaway resumes the just-written pause snapshot (buildID), not the
