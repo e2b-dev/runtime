@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -44,13 +45,14 @@ func (f diskRunFixture) change(t *testing.T, change func(*sandbox.Sandbox)) {
 	require.NoError(t, err)
 }
 
-// loseAnswer leaves the disk at resizeNewMB on the node and a resize to it, whose
-// outcome is unknown, on record.
+// loseAnswer has the node grow the disk to resizeNewMB without anyone learning
+// of it.
 func (f diskRunFixture) loseAnswer(t *testing.T) {
 	t.Helper()
 
-	f.client.set(func(n *growingNode) { n.diskMB, n.silent = resizeNewMB, true })
-	f.change(t, func(sbx *sandbox.Sandbox) { sbx.DiskResizes = []sandbox.DiskResize{{SizeMB: resizeNewMB}} })
+	f.client.set(func(n *growingNode) { n.answer, n.silent = status.Error(codes.Unavailable, "connection reset"), true })
+	require.NotNil(t, f.resize(t.Context(), resizeNewMB))
+	f.client.set(func(n *growingNode) { n.answer = nil })
 	require.True(t, f.record(t).DiskSizeInDoubt())
 }
 
@@ -120,16 +122,108 @@ func TestRepairDiskSize_BelievesOnlyTheNodeOnRecord(t *testing.T) {
 	}
 }
 
-func TestPause_SnapshotKeepsAnUnfinishedResize(t *testing.T) {
+// The first grow reached the host's disk but not the guest's filesystem. What
+// becomes of a later, larger one says nothing about that.
+func TestResizeSandboxDisk_LargerResizeKeepsAnUnfinishedOne(t *testing.T) {
+	t.Parallel()
+
+	for name, answer := range map[string]error{
+		"refused for space":               status.Error(codes.ResourceExhausted, "full"),
+		"refused while running":           userError(t, codes.FailedPrecondition, orchestratorgrpc.UserErrorCode_DISK_RESIZE_RESTART_REQUIRED),
+		"refused during a snapshot":       userError(t, codes.ResourceExhausted, orchestratorgrpc.UserErrorCode_CHECKPOINT_IN_PROGRESS),
+		"refused by a downgraded node":    status.Error(codes.Unimplemented, "unknown method"),
+		"lost before it reached the node": status.Error(codes.Unavailable, "connection refused"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newDiskRunFixture(t)
+			f.client.answer = status.Error(codes.Internal, "the guest's filesystem did not grow")
+			require.NotNil(t, f.resize(t.Context(), resizeNewMB))
+			require.Equal(t, resizeNewMB, f.record(t).TotalDiskSizeMB)
+
+			f.client.set(func(n *growingNode) { n.answer, n.refusal = nil, answer })
+			require.NotNil(t, f.resize(t.Context(), resizeNewMB+1))
+			assert.Equal(t, []sandbox.DiskResize{{SizeMB: resizeNewMB}}, f.record(t).DiskResizes)
+
+			f.client.set(func(n *growingNode) { n.refusal = nil })
+			sent := len(f.client.callsMade())
+			require.Nil(t, f.resize(t.Context(), resizeNewMB))
+			assert.Equal(t, []string{"resize"}, f.client.callsMade()[sent:], "the repeat reaches the node")
+			assert.Empty(t, f.record(t).DiskResizes)
+		})
+	}
+}
+
+// The node calls a disk that is already larger a success. Only its guest's part
+// of the smaller size is finished then.
+func TestResizeSandboxDisk_SmallerResizeKeepsAnUnfinishedLargerOne(t *testing.T) {
 	t.Parallel()
 
 	f := newDiskRunFixture(t)
 	f.loseAnswer(t)
+	f.client.set(func(n *growingNode) { n.silent, n.claimMB = false, new(resizeNewMB) })
+	sizeMB, apiErr := f.o.ResizeSandboxDisk(t.Context(), f.sbx.TeamID, f.limits, f.sbx.SandboxID, resizeNewMB-1)
+	require.Nil(t, apiErr)
+	assert.Equal(t, resizeNewMB, sizeMB, "the answer has the disk's size, not the one asked for")
+	record := f.record(t)
+	assert.Equal(t, resizeNewMB, record.TotalDiskSizeMB)
+	assert.Equal(t, []sandbox.DiskResize{{SizeMB: resizeNewMB}}, record.DiskResizes)
+}
+
+func TestPause_SnapshotKeepsAnUnfinishedResize(t *testing.T) {
+	t.Parallel()
+
+	f := newDiskRunFixture(t)
+	f.client.answer = status.Error(codes.Internal, "the guest's filesystem did not grow")
+	require.NotNil(t, f.resize(t.Context(), resizeNewMB))
 	require.NoError(t, f.removePause(t))
 
 	snapshot, err := f.o.sqlcDB.GetLastSnapshot(t.Context(), f.sbx.SandboxID)
 	require.NoError(t, err)
 	assert.Equal(t, []int64{resizeNewMB}, snapshot.EnvBuild.DiskResizesMb)
+}
+
+func TestResizeSandboxDisk_LostOutcomesDoNotPileUp(t *testing.T) {
+	t.Parallel()
+
+	f := newDiskRunFixture(t)
+	f.client.answer, f.client.silent = status.Error(codes.Unavailable, "connection reset"), true
+	for range maxUnsettledDiskResizes + 2 {
+		apiErr := f.resize(t.Context(), resizeNewMB)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
+	}
+	assert.Equal(t, []sandbox.DiskResize{{SizeMB: resizeNewMB}}, f.record(t).DiskResizes)
+
+	f.change(t, func(sbx *sandbox.Sandbox) {
+		for i := range int64(maxUnsettledDiskResizes) {
+			sbx.DiskResizes = append(sbx.DiskResizes, sandbox.DiskResize{SizeMB: resizeNewMB + i + 1})
+		}
+	})
+	apiErr := f.resize(t.Context(), resizeNewMB)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusServiceUnavailable, apiErr.Code)
+}
+
+// Retries of a resize that end before the node is asked each leave an entry. With the
+// size already on record nothing is in doubt, so no sync asks the node either.
+func TestResizeSandboxDisk_FullRecordIsSettledByTheNode(t *testing.T) {
+	t.Parallel()
+
+	f := newDiskRunFixture(t)
+	f.client.set(func(n *growingNode) { n.diskMB = resizeNewMB })
+	f.change(t, func(sbx *sandbox.Sandbox) {
+		sbx.TotalDiskSizeMB = resizeNewMB
+		for range maxUnsettledDiskResizes {
+			sbx.DiskResizes = append(sbx.DiskResizes, sandbox.DiskResize{ID: uuid.NewString(), SizeMB: resizeNewMB})
+		}
+	})
+	require.False(t, f.record(t).DiskSizeInDoubt())
+	require.Nil(t, f.resize(t.Context(), resizeNewMB))
+	after := f.record(t)
+	assert.Empty(t, after.DiskResizes)
+	assert.Equal(t, resizeNewMB, after.TotalDiskSizeMB)
 }
 
 // A fork's children start from its checkpoint's build, so that build says how
@@ -504,6 +598,24 @@ func TestDiskSizeReports_ImpossibleOnesAreRefused(t *testing.T) {
 				return f
 			}
 
+			t.Run("resize reply, then the size asked for at the kill", func(t *testing.T) {
+				t.Parallel()
+
+				f := claiming(t)
+				apiErr := f.resize(t.Context(), resizeNewMB)
+				require.NotNil(t, apiErr)
+				assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
+				record := f.record(t)
+				assert.Equal(t, resizeOldMB, record.TotalDiskSizeMB)
+				assert.Equal(t, []sandbox.DiskResize{{SizeMB: resizeNewMB}}, record.DiskResizes)
+
+				require.NoError(t, f.node.Sync(t.Context(), f.o.sandboxStore))
+				assert.Equal(t, record.DiskResizes, f.record(t).DiskResizes, "the list is no better")
+
+				require.NoError(t, f.kill(t))
+				f.requireStopped(t, resizeOldMB, false)
+			})
+
 			t.Run("list", func(t *testing.T) {
 				t.Parallel()
 
@@ -531,6 +643,31 @@ func TestDiskSizeReports_ImpossibleOnesAreRefused(t *testing.T) {
 			})
 		})
 	}
+
+	t.Run("resize reply below the size asked for", func(t *testing.T) {
+		t.Parallel()
+
+		f := newResizeDiskFixture(&resizingClient{grownMB: new(resizeNewMB - 1)})
+		require.NotNil(t, f.resize(t.Context(), resizeNewMB))
+		assert.Equal(t, resizeOldMB, f.storage.sbx.TotalDiskSizeMB)
+		assert.Len(t, f.storage.sbx.DiskResizes, 1)
+	})
+}
+
+// The API died between putting the resize on record and asking the node, so the
+// node reports the size the record has.
+func TestNodeSync_SettlesAResizeThatNeverReachedTheNode(t *testing.T) {
+	t.Parallel()
+
+	f := newDiskRunFixture(t)
+	r := &diskResize{o: f.o, id: "dead-api", limits: f.limits, sizeMB: resizeNewMB}
+	_, err := f.o.sandboxStore.Update(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, r.record)
+	require.NoError(t, err)
+
+	require.NoError(t, f.node.Sync(t.Context(), f.restartedAPI(t).sandboxStore))
+	record := f.record(t)
+	assert.Empty(t, record.DiskResizes)
+	assert.Equal(t, resizeOldMB, record.TotalDiskSizeMB)
 }
 
 func TestStoppedEvent_SaysWhetherTheDiskSizeIsConfirmed(t *testing.T) {
