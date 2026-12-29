@@ -442,6 +442,8 @@ func (s *Sandbox) takeForBoot(ctx context.Context) (*handedOver, error) {
 // plane serving it from the cleanup chain. Taking one without the others
 // returns it to its owner.
 func (s *Sandbox) takeForReboot(ctx context.Context) (*handedOver, error) {
+	// The slot is the next lifecycle's from here on.
+	s.updateAdmission.guestOps.stopAndJoin()
 	releaseSlot, ok := s.slotRelease.take()
 	if !ok {
 		return nil, errors.New("the network slot was already released")

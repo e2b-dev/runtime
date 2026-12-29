@@ -378,6 +378,11 @@ type updateAdmission struct {
 	activeDone    chan struct{}
 	// ended keeps the admission of a sandbox being torn down closed.
 	ended bool
+
+	// guestOps end and reopen with the admission, but are not waited for with
+	// it: they may take as long as a guest likes, so nothing waits for more
+	// than their cancellation.
+	guestOps guestOps
 }
 
 func (a *updateAdmission) initialize() {
@@ -442,6 +447,8 @@ func (a *updateAdmission) closeAndSnapshotActive() <-chan struct{} {
 		close(closed)
 	}
 	activeDone := a.activeDone
+	// Under stateMu: no reopen comes between the two.
+	a.guestOps.stop()
 	a.stateMu.Unlock()
 
 	return activeDone
@@ -468,6 +475,7 @@ func (a *updateAdmission) reopen() {
 	select {
 	case <-a.closedSignalLocked():
 		a.updatesClosed = make(chan struct{})
+		a.guestOps.reopen()
 	default:
 	}
 }
@@ -3150,6 +3158,9 @@ func (s *Sandbox) Close(ctx context.Context) error {
 	if activeDone := s.updateAdmission.end(); activeDone != nil {
 		<-activeDone
 	}
+	// Canceled above. The cleanup returns the network slot, after which their
+	// address is another sandbox's.
+	s.updateAdmission.guestOps.stopAndJoin()
 
 	// The live-map entry is reclaimed inside the chain, by the callback
 	// Map.reclaimLiveEntryOnCleanup registers. Close must not reclaim it here:

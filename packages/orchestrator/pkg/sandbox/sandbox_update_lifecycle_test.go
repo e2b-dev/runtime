@@ -154,3 +154,36 @@ func TestSandboxUpdateAdmissionReopens(t *testing.T) {
 	sbx.updateAdmission.reopen()
 	require.ErrorIs(t, sbx.RunUpdate(func() error { return nil }), ErrSandboxUpdateClosed)
 }
+
+// Guest operations follow the updates: a sandbox that is put back takes them
+// again, and a closed one never does.
+func TestGuestOpsReopenWithTheUpdates(t *testing.T) {
+	t.Parallel()
+
+	sbx := testMapSandbox(t, "lifecycle-1")
+	sbx.cleanup = NewCleanup()
+	sbx.updateAdmission.initialize()
+	sandboxes := NewSandboxesMap()
+	require.NoError(t, sandboxes.MarkRunning(t.Context(), sbx))
+	calls := 0
+	call := func() error {
+		return sbx.updateAdmission.guestOps.run(t.Context(), func(context.Context) error {
+			calls++
+
+			return nil
+		})
+	}
+	require.NoError(t, call())
+	reservation, err := sandboxes.MarkStoppingReserved(t.Context(), sbx.Runtime.SandboxID, sbx.LifecycleID)
+	require.NoError(t, err)
+	defer reservation.Release()
+	require.ErrorIs(t, call(), ErrSandboxUpdateClosed)
+	require.NoError(t, reservation.MarkRunning(t.Context(), sbx))
+	require.NoError(t, call(), "a sandbox put back takes guest operations")
+	require.Equal(t, 2, calls)
+
+	require.NoError(t, sbx.Close(t.Context()))
+	sbx.updateAdmission.reopen()
+	require.ErrorIs(t, call(), ErrSandboxUpdateClosed)
+	require.Equal(t, 2, calls)
+}
