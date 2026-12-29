@@ -104,7 +104,9 @@ func UpdateRecord(ctx context.Context, s RecordUpdates, teamID uuid.UUID, sandbo
 		if committing {
 			return
 		}
-		if abortErr := s.AbortUpdate(context.WithoutCancel(ctx), teamID, sandboxID, token); abortErr != nil {
+		abortCtx, cancel := Detach(ctx)
+		defer cancel()
+		if abortErr := s.AbortUpdate(abortCtx, teamID, sandboxID, token); abortErr != nil {
 			logger.L().Error(ctx, "Failed to release lock", zap.Error(abortErr))
 		}
 	}()

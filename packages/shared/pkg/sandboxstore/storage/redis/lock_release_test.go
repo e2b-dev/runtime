@@ -51,12 +51,15 @@ func TestLockReleaseContext(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		left, want time.Duration
+		left, completion, want time.Duration
 	}{
-		"time left":                {left: time.Minute, want: time.Minute},
-		"almost none left":         {left: time.Millisecond, want: lockReleaseMinTime},
-		"over":                     {left: -time.Minute, want: lockReleaseMinTime},
-		"a caller without a limit": {},
+		"time left":                           {left: time.Minute, want: time.Minute},
+		"almost none left":                    {left: time.Millisecond, want: lockReleaseMinTime},
+		"over":                                {left: -time.Minute, want: lockReleaseMinTime},
+		"a caller without a limit":            {},
+		"time left, but a completion timeout": {left: time.Minute, completion: 3 * time.Second, want: 3 * time.Second},
+		"over, with a completion timeout":     {left: -time.Minute, completion: 3 * time.Second, want: 3 * time.Second},
+		"only a completion timeout":           {completion: 3 * time.Second, want: 3 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -66,6 +69,9 @@ func TestLockReleaseContext(t *testing.T) {
 				ctx, cancel = context.WithTimeout(t.Context(), tc.left)
 			}
 			cancel()
+			if tc.completion != 0 {
+				ctx = sandboxtypes.WithCompletionTimeout(ctx, tc.completion)
+			}
 			releaseCtx, done := lockReleaseContext(ctx)
 			defer done()
 			require.NoError(t, releaseCtx.Err(), "a caller that went away does not leave the lock behind")

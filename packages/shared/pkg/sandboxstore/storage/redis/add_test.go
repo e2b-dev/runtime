@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -338,4 +340,39 @@ func TestAddCleanupFailureIsCounted(t *testing.T) {
 
 	require.Equal(t, int64(1), writeAnomalies(t, reader, writeAnomalyAddWriteUnconfirmed))
 	requireRecord(t, client, recordKey(sbx.SandboxID), mustJSON(t, sbx))
+}
+
+// Redis stops answering once the record is written. A caller with a completion
+// timeout waits no longer for the index and for the lock than that, each.
+func TestAdd_EndsWithItsCompletionTimeout(t *testing.T) {
+	t.Parallel()
+
+	const timeout = 200 * time.Millisecond
+	var stuck atomic.Bool
+	storage, _ := setupTestStorage(t, cmdHook{
+		process: func(ctx context.Context, cmd redis.Cmder, next redis.ProcessHook) error {
+			if !stuck.Load() && cmd.Name() != "sadd" {
+				return next(ctx, cmd)
+			}
+			stuck.Store(true)
+			<-ctx.Done()
+			cmd.SetErr(ctx.Err())
+
+			return ctx.Err()
+		},
+		pipeline: func(ctx context.Context, cmds []redis.Cmder, next redis.ProcessPipelineHook) error {
+			if !stuck.Load() {
+				return next(ctx, cmds)
+			}
+			<-ctx.Done()
+
+			return ctx.Err()
+		},
+	})
+	ctx, cancel := context.WithTimeout(sandboxtypes.WithCompletionTimeout(t.Context(), timeout), 30*time.Second)
+	defer cancel()
+	begun := time.Now()
+	require.NoError(t, storage.Add(ctx, createTestSandbox("stuck")), "the record is written")
+	require.True(t, stuck.Load())
+	require.Less(t, time.Since(begun), 2*timeout+2*time.Second)
 }

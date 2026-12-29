@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bsm/redislock"
@@ -63,6 +64,7 @@ type RedisCache[V any] struct {
 	fetchGroup   singleflight.Group
 	redisRefresh singleflight.Group
 	locker       redis_utils.Locker
+	unlocked     oneAtATime
 }
 
 // NewRedisCache creates a new RedisCache with the given configuration.
@@ -139,6 +141,11 @@ func (rc *RedisCache[V]) decodeValue(data []byte) (V, error) {
 // GetOrSet retrieves a value from Redis, falling back to dataCallback on miss.
 // On callback hit, the value is backfilled into Redis.
 // Singleflight deduplicates concurrent misses for the same key.
+//
+// A caller shares a read that began before it asked only if that read holds the
+// entry's lock, which an invalidation waits for. Any other read is shared by those
+// who asked before it began: nothing makes an invalidation wait for it, whether
+// Redis is back by then or not.
 func (rc *RedisCache[V]) GetOrSet(ctx context.Context, key string, dataCallback DataCallback[V]) (V, error) {
 	// Fast path: try Redis outside singleflight
 	value, remainingTTL, err := rc.getFromRedis(ctx, key)
@@ -161,6 +168,17 @@ func (rc *RedisCache[V]) GetOrSet(ctx context.Context, key string, dataCallback 
 		// Acquire distributed lock if enabled
 		lock, lockErr := rc.acquireLock(ctx, key, redislock.LinearBackoff(rc.config.LockRetryInterval), acquireLockTimeout)
 		defer rc.releaseLock(ctx, lock, key)
+		switch {
+		case lockErr == nil:
+			defer rc.fetchGroup.Forget(key)
+		case errors.Is(lockErr, redislock.ErrNotObtained):
+			rc.fetchGroup.Forget(key)
+		default:
+			// Nobody can take the lock without Redis, so the reads take turns here.
+			// Those who ask while one waits for its turn share it.
+			defer rc.unlocked.begin(key)()
+			rc.fetchGroup.Forget(key)
+		}
 		// We want to get the results even without the lock to prevent failing all the waiting requests
 
 		// Double-check Redis (another goroutine may have populated it)
@@ -273,6 +291,46 @@ func (rc *RedisCache[V]) TryDelete(ctx context.Context, key string) error {
 	}
 
 	return nil
+}
+
+// Held is an entry whose lock the caller holds.
+type Held[V any] struct {
+	rc   *RedisCache[V]
+	key  string
+	lock redis_utils.Lock
+}
+
+// Hold waits until ctx ends for the writer of key, if there is one, and then keeps
+// every other writer out until Release, or for ttl. A miss meanwhile waits
+// acquireLockTimeout for the lock, and is then answered by the callback and not
+// stored. Delete waits for the release, for up to LockTTL plus acquireLockTimeout.
+func (rc *RedisCache[V]) Hold(ctx context.Context, key string, ttl time.Duration) (*Held[V], error) {
+	lock, err := rc.locker.Obtain(ctx, redis_utils.GetLockKey(rc.RedisKey(key)), ttl, &redislock.Options{
+		RetryStrategy: redislock.LinearBackoff(rc.config.LockRetryInterval),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("hold %s: %w", rc.RedisKey(key), err)
+	}
+
+	return &Held[V]{rc: rc, key: key, lock: lock}, nil
+}
+
+// Drop removes the entry. Until Release a reader gets what the callback returns,
+// read after that reader asked.
+func (h *Held[V]) Drop(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, h.rc.config.RedisTimeout)
+	defer cancel()
+
+	if err := h.rc.config.RedisClient.Del(ctx, h.rc.RedisKey(h.key)).Err(); err != nil {
+		return fmt.Errorf("drop %s: %w", h.rc.RedisKey(h.key), err)
+	}
+
+	return nil
+}
+
+// Release lets other writers in again, whatever became of ctx.
+func (h *Held[V]) Release(ctx context.Context) {
+	h.rc.releaseLock(context.WithoutCancel(ctx), h.lock, h.key)
 }
 
 func (rc *RedisCache[V]) lockForDelete(ctx context.Context, key string) redis_utils.Lock {
@@ -470,14 +528,66 @@ func (rc *RedisCache[V]) acquireLock(ctx context.Context, key string, retry redi
 
 	lockKey := redis_utils.GetLockKey(rc.RedisKey(key))
 
+	noted := &heldNoted{RetryStrategy: retry}
 	lock, err := rc.locker.Obtain(ctx, lockKey, rc.config.LockTTL, &redislock.Options{
-		RetryStrategy: retry,
+		RetryStrategy: noted,
 	})
 	if err != nil {
+		// The end of the wait can cut an attempt off. Its error does not say that the
+		// attempts before it found the lock held.
+		if noted.held && !errors.Is(err, redislock.ErrNotObtained) {
+			err = errors.Join(redislock.ErrNotObtained, err)
+		}
+
 		return redis_utils.NoopLock{}, err
 	}
 
 	return lock, nil
+}
+
+// oneAtATime lets one holder per key go on at a time.
+type oneAtATime struct {
+	mu      sync.Mutex
+	running map[string]chan struct{}
+}
+
+// begin waits for the key's holder and returns what ends the new one.
+func (o *oneAtATime) begin(key string) (end func()) {
+	done := make(chan struct{})
+	for {
+		o.mu.Lock()
+		before, running := o.running[key]
+		if !running {
+			if o.running == nil {
+				o.running = make(map[string]chan struct{})
+			}
+			o.running[key] = done
+			o.mu.Unlock()
+
+			return func() {
+				o.mu.Lock()
+				delete(o.running, key)
+				o.mu.Unlock()
+				close(done)
+			}
+		}
+		o.mu.Unlock()
+		<-before
+	}
+}
+
+// heldNoted notes that an attempt found the lock with another holder: a strategy is
+// asked for the next attempt only then.
+type heldNoted struct {
+	redislock.RetryStrategy
+
+	held bool
+}
+
+func (n *heldNoted) NextBackoff() time.Duration {
+	n.held = true
+
+	return n.RetryStrategy.NextBackoff()
 }
 
 func (rc *RedisCache[V]) setInRedis(ctx context.Context, key string, value V, onlyIfExists bool) {

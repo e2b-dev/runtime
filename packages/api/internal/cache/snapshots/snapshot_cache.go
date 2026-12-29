@@ -88,6 +88,20 @@ func (c *SnapshotCache) Get(ctx context.Context, sandboxID string) (*SnapshotInf
 	return info, nil
 }
 
+// GetUncached is Get from the database, for a caller that must not wait for the
+// cache. It takes no longer than ctx.
+func (c *SnapshotCache) GetUncached(ctx context.Context, sandboxID string) (*SnapshotInfo, error) {
+	info, err := c.fetchFromDB(ctx, sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	if info.NotFound {
+		return nil, ErrSnapshotNotFound
+	}
+
+	return info, nil
+}
+
 func (c *SnapshotCache) fetchFromDB(ctx context.Context, sandboxID string) (*SnapshotInfo, error) {
 	ctx, span := tracer.Start(ctx, "fetch last snapshot from DB")
 	defer span.End()
@@ -126,6 +140,31 @@ func (c *SnapshotCache) Drop(ctx context.Context, sandboxID string) {
 	if err := c.cache.RedisClient().Del(ctx, c.cache.RedisKey(sandboxID)).Err(); err != nil {
 		logger.L().Warn(ctx, "Failed to drop the cached snapshot", zap.Error(err), logger.WithSandboxID(sandboxID))
 	}
+}
+
+type Held struct {
+	entry *cache.Held[*SnapshotInfo]
+}
+
+// Hold waits until ctx ends for another writer of the sandbox's cached snapshot
+// and keeps later ones out until Release, or for ttl.
+func (c *SnapshotCache) Hold(ctx context.Context, sandboxID string, ttl time.Duration) (*Held, error) {
+	entry, err := c.cache.Hold(ctx, sandboxID, ttl)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Held{entry: entry}, nil
+}
+
+// Drop is Invalidate for the holder, who waits for nobody. An error means the
+// snapshot may still be cached.
+func (h *Held) Drop(ctx context.Context) error {
+	return h.entry.Drop(ctx)
+}
+
+func (h *Held) Release(ctx context.Context) {
+	h.entry.Release(ctx)
 }
 
 func (c *SnapshotCache) Close(ctx context.Context) error {

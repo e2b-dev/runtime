@@ -491,7 +491,8 @@ func (s *Store) Reserve(ctx context.Context, teamID uuid.UUID, sandboxID, execut
 // Capture the ID at Reserve: a failed start has no Sandbox to read it from.
 func (b backends) finishStart(ctx context.Context, teamID uuid.UUID, sandboxID, executionID string) func(Sandbox, error) {
 	return func(sbx Sandbox, startErr error) {
-		bgCtx := context.WithoutCancel(ctx)
+		bgCtx, cancel := sandboxtypes.Detach(ctx)
+		defer cancel()
 
 		resultData, encodeErr := encodeResult(sbx, startErr)
 		if encodeErr != nil {

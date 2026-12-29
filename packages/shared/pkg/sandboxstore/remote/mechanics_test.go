@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -625,4 +626,42 @@ func TestUpdateRecord_ReleaseIsBoundedWhenTheStoreHangs(t *testing.T) {
 	require.ErrorIs(t, err, refused)
 	assert.LessOrEqual(t, <-released, sandboxtypes.AbortUpdateTimeout)
 	assert.Less(t, time.Since(start), time.Second+sandboxtypes.AbortUpdateTimeout+2*time.Second)
+}
+
+// The end of a start runs on past its caller. A store that does not answer must
+// not hold a caller with a completion timeout for a call's own deadline.
+func TestFinishStart_IsBoundedWhenTheStoreHangs(t *testing.T) {
+	t.Parallel()
+
+	const timeout = 200 * time.Millisecond
+	left := make(chan time.Duration, 1)
+	conn := dial(t, func(ctx context.Context, _ string, _ proto.Message, _ func(proto.Message) error) (proto.Message, error) {
+		deadline, _ := ctx.Deadline()
+		left <- time.Until(deadline)
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	})
+	// Connected first, so that the timeout is spent on the call alone.
+	conn.Connect()
+	connecting, cancelConnecting := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelConnecting()
+	for state := conn.GetState(); state != connectivity.Ready; state = conn.GetState() {
+		require.True(t, conn.WaitForStateChange(connecting, state), "the store cannot be reached")
+	}
+	reservations := remote.NewReservationStorage(conn)
+
+	caller, cancel := context.WithCancel(sandboxtypes.WithCompletionTimeout(t.Context(), timeout))
+	cancel()
+	ctx, done := sandboxtypes.Detach(caller)
+	defer done()
+	begun := time.Now()
+	require.ErrorIs(t, reservations.FinishStart(ctx, teamID, sandboxID, "execution", nil), context.DeadlineExceeded)
+	assert.Less(t, time.Since(begun), timeout+2*time.Second)
+	select {
+	case got := <-left:
+		assert.LessOrEqual(t, got, timeout)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the store was not asked")
+	}
 }

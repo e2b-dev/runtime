@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -99,6 +100,12 @@ func TestUpdateRecord(t *testing.T) {
 		require.Error(t, err)
 		require.NoError(t, f.abortErr)
 		assert.False(t, f.abortBounded)
+
+		_, err = UpdateRecord(WithCompletionTimeout(t.Context(), time.Hour), f, teamID, "sbx", func(Sandbox) (Sandbox, error) {
+			return Sandbox{}, errors.New("refused")
+		})
+		require.Error(t, err)
+		assert.True(t, f.abortBounded, "unless the caller limits what runs on")
 	})
 
 	t.Run("a failed begin skips the function", func(t *testing.T) {

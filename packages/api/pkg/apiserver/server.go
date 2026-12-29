@@ -514,7 +514,7 @@ func run(opts Options) int {
 	})
 	defer cleanup()
 
-	redisClient, err := factories.NewRedisClient(ctx, factories.RedisConfig{
+	redisClient, closeClients, err := factories.NewRedisClientWithDeadlines(ctx, factories.RedisConfig{
 		RedisURL:         config.RedisURL,
 		RedisClusterURL:  config.RedisClusterURL,
 		RedisTLSCABase64: config.RedisTLSCABase64,
@@ -525,7 +525,7 @@ func run(opts Options) int {
 	if err != nil {
 		logger.L().Fatal(ctx, "Initializing Redis client", zap.Error(err))
 	}
-	closeRedis = redisClient.Close
+	closeRedis = closeClients
 
 	featureFlags, err := featureflags.NewClient(config.DeploymentEnvironment, serviceName, serviceVersion, featureflags.WithStartOnInitTimeout())
 	if err != nil {

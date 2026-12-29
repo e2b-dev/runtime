@@ -149,12 +149,27 @@ func refusePlaintextPassword(password string, tlsConfig *tls.Config) error {
 	return nil
 }
 
+// refuseCredentialsInAddress accepts an address that is dialed as it is written: a host
+// and a port. The client's metrics and dial errors repeat such an address, so one that
+// can carry credentials is refused, with an error that leaves it out.
+func refuseCredentialsInAddress(name, addr string) error {
+	if strings.Contains(addr, "://") || strings.Contains(addr, "@") {
+		return fmt.Errorf("the Redis %s must be a host and a port without credentials: set the password and TLS in their own settings", name)
+	}
+
+	return nil
+}
+
 // parseRedisURL reads REDIS_URL, which is either a redis:// / rediss:// URL carrying
 // credentials and a database number, or the bare host:port that predates it.
 // A scheme means the value is meant as a URL, so failing to parse one is a
 // misconfiguration; only a schemeless value falls through to host:port.
 func parseRedisURL(redisURL string) (*redis.Options, error) {
 	if !strings.Contains(redisURL, "://") {
+		if err := refuseCredentialsInAddress("REDIS_URL", redisURL); err != nil {
+			return nil, err
+		}
+
 		return &redis.Options{Addr: redisURL}, nil
 	}
 
@@ -217,12 +232,22 @@ func newRedisOptions(ctx context.Context, config RedisConfig, poolSize, minIdleC
 }
 
 func NewRedisClient(ctx context.Context, config RedisConfig) (redis.UniversalClient, error) {
+	return newRedisClient(ctx, config, nil)
+}
+
+// newRedisClient adds the hooks before its own, so a command that one of them handles
+// is not traced or measured by this client.
+func newRedisClient(ctx context.Context, config RedisConfig, metrics []redisotel.MetricsOption, hooks ...redis.Hook) (redis.UniversalClient, error) {
 	var redisClient redis.UniversalClient
 
 	poolSize, minIdleConns := resolvePoolSize(config)
 
 	switch {
 	case config.RedisClusterURL != "":
+		if err := refuseCredentialsInAddress("cluster URL", config.RedisClusterURL); err != nil {
+			return nil, err
+		}
+
 		// For managed Redis Cluster in GCP we should use Cluster Client, because
 		// > Redis node endpoints can change and can be recycled as nodes are added and removed over time.
 		// https://cloud.google.com/memorystore/docs/cluster/cluster-node-specification#cluster_endpoints
@@ -263,6 +288,10 @@ func NewRedisClient(ctx context.Context, config RedisConfig) (redis.UniversalCli
 		return nil, ErrRedisDisabled
 	}
 
+	for _, hook := range hooks {
+		redisClient.AddHook(hook)
+	}
+
 	// Enable tracing.
 	if err := redisotel.InstrumentTracing(
 		redisClient,
@@ -275,7 +304,7 @@ func NewRedisClient(ctx context.Context, config RedisConfig) (redis.UniversalCli
 	}
 
 	// Enable metrics (pool stats, command latency histograms)
-	if err := redisotel.InstrumentMetrics(redisClient); err != nil {
+	if err := redisotel.InstrumentMetrics(redisClient, metrics...); err != nil {
 		closeErr := redisClient.Close()
 
 		return nil, errors.Join(fmt.Errorf("failed to enable redis metrics: %w", err), closeErr)

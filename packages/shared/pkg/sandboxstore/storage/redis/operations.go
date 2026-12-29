@@ -50,12 +50,13 @@ func releaseLock(ctx context.Context, release func(context.Context) error, err *
 const lockReleaseMinTime = time.Second
 
 // lockReleaseContext outlives the cancellation of ctx but not its deadline: the
-// caller has to answer by then.
+// caller has to answer by then. A caller with a completion timeout has set aside
+// that time for the release, so it gets that instead.
 func lockReleaseContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	releaseCtx := context.WithoutCancel(ctx)
+	releaseCtx, cancel := sandboxtypes.Detach(ctx)
 	deadline, ok := ctx.Deadline()
-	if !ok {
-		return releaseCtx, func() {}
+	if _, limited := releaseCtx.Deadline(); limited || !ok {
+		return releaseCtx, cancel
 	}
 	if earliest := time.Now().Add(lockReleaseMinTime); deadline.Before(earliest) {
 		deadline = earliest
@@ -132,7 +133,9 @@ func (s *Storage) Add(ctx context.Context, sbx sandboxtypes.Sandbox) (err error)
 	if err != nil {
 		// The caller may be gone by now; the cleanup runs regardless, as
 		// the lock release does.
-		if cleanupErr := s.cleanupAdd(context.WithoutCancel(ctx), sbx); cleanupErr != nil {
+		cleanupCtx, cancel := sandboxtypes.Detach(ctx)
+		defer cancel()
+		if cleanupErr := s.cleanupAdd(cleanupCtx, sbx); cleanupErr != nil {
 			logger.L().Error(ctx, "Failed to clean up an unconfirmed sandbox record write", zap.Error(cleanupErr), logger.WithSandboxID(sbx.SandboxID))
 			s.countWriteAnomaly(ctx, writeAnomalyAddWriteUnconfirmed)
 		}
@@ -154,7 +157,8 @@ func (s *Storage) Add(ctx context.Context, sbx sandboxtypes.Sandbox) (err error)
 
 	// The record is committed: the steps that index it and list its team run
 	// even when the caller is gone, as the cleanup and the lock release do.
-	ctx = context.WithoutCancel(ctx)
+	ctx, cancel := sandboxtypes.Detach(ctx)
+	defer cancel()
 
 	if written == 1 {
 		err = s.indexSandbox(ctx, teamKey, sbx.SandboxID)
@@ -572,7 +576,9 @@ func (s *Storage) CommitUpdate(ctx context.Context, _ uuid.UUID, sandboxID strin
 	key := recordKey(sandboxID)
 	lockKey := redis_utils.GetLockKey(key)
 	defer func() {
-		if releaseErr := s.releaseLockValue(context.WithoutCancel(ctx), lockKey, t.LockValue); releaseErr != nil {
+		releaseCtx, cancel := sandboxtypes.Detach(ctx)
+		defer cancel()
+		if releaseErr := s.releaseLockValue(releaseCtx, lockKey, t.LockValue); releaseErr != nil {
 			logger.L().Error(ctx, "Failed to release lock", zap.Error(releaseErr))
 		}
 	}()

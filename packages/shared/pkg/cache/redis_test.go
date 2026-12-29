@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -643,6 +645,155 @@ func TestRedisCache_Lock_GracefulDegradation(t *testing.T) {
 	assert.Equal(t, expected, result)
 }
 
+// Without Redis nobody can hold the entry, so one read of a key runs at a time. Those
+// who ask while it runs share the next one, which begins after they asked.
+func TestRedisCache_ConcurrentMissesShareOneFetchWithoutRedis(t *testing.T) {
+	t.Parallel()
+
+	badClient := redis.NewClient(&redis.Options{Addr: "localhost:1", DialTimeout: 100 * time.Millisecond})
+	defer badClient.Close()
+	rc := NewRedisCache(RedisConfig[testValue]{
+		TTL:          30 * time.Second,
+		RedisClient:  badClient,
+		RedisPrefix:  t.Name(),
+		RedisTimeout: 200 * time.Millisecond,
+	})
+	defer rc.Close(t.Context())
+
+	const callers = 5
+	var fetches, running, most atomic.Int32
+	fetching, proceed := make(chan struct{}, callers), make(chan struct{})
+	fetch := func(ctx context.Context, _ string) (testValue, error) {
+		most.Store(max(most.Load(), running.Add(1)))
+		defer running.Add(-1)
+		id := fetches.Add(1)
+		fetching <- struct{}{}
+		<-proceed
+
+		return testValue{ID: strconv.Itoa(int(id))}, ctx.Err()
+	}
+	var eg errgroup.Group
+	get := func(want string) func() error {
+		return func() error {
+			got, err := rc.GetOrSet(t.Context(), "key1", fetch)
+			if err == nil && got.ID != want {
+				return fmt.Errorf("got read %s, want %s", got.ID, want)
+			}
+
+			return err
+		}
+	}
+	eg.Go(get("1"))
+	<-fetching
+	for range callers - 1 {
+		eg.Go(get("2"))
+	}
+	select {
+	case <-fetching:
+		assert.Fail(t, "a second read began while the first one ran")
+	case <-time.After(2 * time.Second):
+	}
+	close(proceed)
+	require.NoError(t, eg.Wait())
+	assert.Equal(t, int32(2), fetches.Load())
+	assert.Equal(t, int32(1), most.Load())
+}
+
+// A read that began while Redis was down holds no lock, so an invalidation by another
+// replica does not wait for it. Whoever asks after the invalidation must not get it.
+func TestRedisCache_ReadFromAnOutageIsNotJoinedAfterIt(t *testing.T) {
+	t.Parallel()
+
+	for name, stillDown := range map[string]bool{
+		"once Redis is back":                         false,
+		"while Redis is still down for this replica": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			const key = "key1"
+			older, newer := testValue{ID: "1", Name: "older"}, testValue{ID: "2", Name: "newer"}
+			outage := &outage{}
+			outage.down.Store(true)
+			client := redis_utils.SetupInstance(t)
+			client.AddHook(outage)
+			rc := newTestRedisCache(t, client)
+			otherReplica := context.WithValue(t.Context(), otherReplicaKey{}, true)
+
+			var current atomic.Pointer[testValue]
+			current.Store(&older)
+			reading, proceed := make(chan struct{}), make(chan struct{})
+			var eg errgroup.Group
+			eg.Go(func() error {
+				got, err := rc.GetOrSet(t.Context(), key, func(context.Context, string) (testValue, error) {
+					read := *current.Load()
+					close(reading)
+					<-proceed
+
+					return read, nil
+				})
+				assert.Equal(t, older, got)
+
+				return err
+			})
+			<-reading
+			outage.down.Store(stillDown)
+			current.Store(&newer)
+			require.NoError(t, rc.TryDelete(otherReplica, key))
+
+			time.AfterFunc(500*time.Millisecond, func() { close(proceed) })
+			got, err := rc.GetOrSet(t.Context(), key, func(context.Context, string) (testValue, error) { return *current.Load(), nil })
+			require.NoError(t, err)
+			assert.Equal(t, newer, got)
+			require.NoError(t, eg.Wait())
+			if !stillDown {
+				stored, _, err := rc.getFromRedis(otherReplica, key)
+				require.NoError(t, err)
+				assert.Equal(t, newer, stored)
+			}
+		})
+	}
+}
+
+// outage fails every command while down is set, except those of another replica.
+type outage struct{ down atomic.Bool }
+
+type otherReplicaKey struct{}
+
+func (o *outage) hits(ctx context.Context) bool {
+	return o.down.Load() && ctx.Value(otherReplicaKey{}) == nil
+}
+
+var errOutage = errors.New("connection refused")
+
+func (o *outage) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (o *outage) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if o.hits(ctx) {
+			cmd.SetErr(errOutage)
+
+			return errOutage
+		}
+
+		return next(ctx, cmd)
+	}
+}
+
+func (o *outage) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		if o.hits(ctx) {
+			for _, cmd := range cmds {
+				cmd.SetErr(errOutage)
+			}
+
+			return errOutage
+		}
+
+		return next(ctx, cmds)
+	}
+}
+
 func TestRedisCache_Lock_Disabled(t *testing.T) {
 	t.Parallel()
 	redisClient := redis_utils.SetupInstance(t)
@@ -863,5 +1014,212 @@ func TestRedisCache_DirectOperationsUseRedisTimeout(t *testing.T) {
 				require.Equal(t, timeout, time.Since(started))
 			})
 		})
+	}
+}
+
+func TestRedisCache_Hold(t *testing.T) {
+	t.Parallel()
+
+	const key = "key1"
+	older, newer := testValue{ID: "1", Name: "older"}, testValue{ID: "2", Name: "newer"}
+	answer := func(v testValue) DataCallback[testValue] {
+		return func(context.Context, string) (testValue, error) { return v, nil }
+	}
+	stored := func(t *testing.T, rc *RedisCache[testValue]) testValue {
+		t.Helper()
+
+		v, _, err := rc.getFromRedis(t.Context(), key)
+		require.NoError(t, err)
+
+		return v
+	}
+
+	t.Run("begins after the write in flight", func(t *testing.T) {
+		t.Parallel()
+
+		rc := newTestRedisCache(t, redis_utils.SetupInstance(t))
+		filling, proceed := make(chan struct{}), make(chan struct{})
+		var eg errgroup.Group
+		eg.Go(func() error {
+			_, err := rc.GetOrSet(t.Context(), key, func(context.Context, string) (testValue, error) {
+				close(filling)
+				<-proceed
+
+				return older, nil
+			})
+
+			return err
+		})
+		<-filling
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		_, err := rc.Hold(ctx, key, time.Minute)
+		require.Error(t, err, "the writer is still there")
+
+		close(proceed)
+		held, err := rc.Hold(t.Context(), key, time.Minute)
+		require.NoError(t, err)
+		require.NoError(t, eg.Wait())
+		assert.Equal(t, older, stored(t, rc))
+		require.NoError(t, held.Drop(t.Context()))
+		_, _, err = rc.getFromRedis(t.Context(), key)
+		require.ErrorIs(t, err, redis.Nil)
+	})
+
+	t.Run("keeps a fill out until its release", func(t *testing.T) {
+		t.Parallel()
+
+		rc := newTestRedisCache(t, redis_utils.SetupInstance(t))
+		held, err := rc.Hold(t.Context(), key, time.Minute)
+		require.NoError(t, err)
+		got, err := rc.GetOrSet(t.Context(), key, answer(older))
+		require.NoError(t, err)
+		assert.Equal(t, older, got, "a reader is answered")
+		_, _, err = rc.getFromRedis(t.Context(), key)
+		require.ErrorIs(t, err, redis.Nil, "and stores nothing")
+
+		held.Release(t.Context())
+		_, err = rc.GetOrSet(t.Context(), key, answer(newer))
+		require.NoError(t, err)
+		assert.Equal(t, newer, stored(t, rc))
+	})
+
+	t.Run("a reader does not get what another read before it", func(t *testing.T) {
+		t.Parallel()
+
+		rc := newTestRedisCache(t, redis_utils.SetupInstance(t))
+		held, err := rc.Hold(t.Context(), key, time.Minute)
+		require.NoError(t, err)
+		reading, proceed := make(chan struct{}), make(chan struct{})
+		var eg errgroup.Group
+		eg.Go(func() error {
+			_, err := rc.GetOrSet(t.Context(), key, func(context.Context, string) (testValue, error) {
+				close(reading)
+				<-proceed
+
+				return older, nil
+			})
+
+			return err
+		})
+		<-reading
+		held.Release(t.Context())
+		time.AfterFunc(500*time.Millisecond, func() { close(proceed) })
+		got, err := rc.GetOrSet(t.Context(), key, answer(newer))
+		require.NoError(t, err)
+		assert.Equal(t, newer, got)
+		require.NoError(t, eg.Wait())
+		assert.Equal(t, newer, stored(t, rc))
+	})
+
+	// The last attempt to take the lock ends with the wait for it, and with an error
+	// that does not say the lock was held.
+	t.Run("a reader whose last attempt is cut off is not joined either", func(t *testing.T) {
+		t.Parallel()
+
+		cut := &cutLock{}
+		client := redis_utils.SetupInstance(t)
+		client.AddHook(cut)
+		rc := newTestRedisCache(t, client)
+		held, err := rc.Hold(t.Context(), key, time.Minute)
+		require.NoError(t, err)
+		cut.after.Store(2)
+		reading, proceed := make(chan struct{}), make(chan struct{})
+		var eg errgroup.Group
+		eg.Go(func() error {
+			_, err := rc.GetOrSet(t.Context(), key, func(context.Context, string) (testValue, error) {
+				close(reading)
+				<-proceed
+
+				return older, nil
+			})
+
+			return err
+		})
+		<-reading
+		cut.after.Store(0)
+		held.Release(t.Context())
+		time.AfterFunc(500*time.Millisecond, func() { close(proceed) })
+		got, err := rc.GetOrSet(t.Context(), key, answer(newer))
+		require.NoError(t, err)
+		assert.Equal(t, newer, got)
+		require.NoError(t, eg.Wait())
+	})
+
+	t.Run("a reader after it does not join the write before it", func(t *testing.T) {
+		t.Parallel()
+
+		slow := &slowRelease{released: make(chan struct{}), proceed: make(chan struct{})}
+		client := redis_utils.SetupInstance(t)
+		client.AddHook(slow)
+		rc := newTestRedisCache(t, client)
+		var eg errgroup.Group
+		eg.Go(func() error {
+			_, err := rc.GetOrSet(t.Context(), key, answer(older))
+
+			return err
+		})
+		<-slow.released
+		held, err := rc.Hold(t.Context(), key, time.Minute)
+		require.NoError(t, err)
+		require.NoError(t, held.Drop(t.Context()))
+		time.AfterFunc(500*time.Millisecond, func() { close(slow.proceed) })
+		got, err := rc.GetOrSet(t.Context(), key, answer(newer))
+		require.NoError(t, err)
+		assert.Equal(t, newer, got)
+		require.NoError(t, eg.Wait())
+	})
+}
+
+// cutLock leaves the scripts unanswered from the one numbered after on, until their
+// context ends. The attempts to take a lock are scripts.
+type cutLock struct {
+	after, seen atomic.Int32
+}
+
+func (h *cutLock) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *cutLock) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *cutLock) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		after := h.after.Load()
+		if after == 0 || !strings.HasPrefix(cmd.Name(), "eval") || h.seen.Add(1) < after {
+			return next(ctx, cmd)
+		}
+		<-ctx.Done()
+		cmd.SetErr(ctx.Err())
+
+		return ctx.Err()
+	}
+}
+
+// slowRelease delays the answer to the first script after a SET: the release of
+// the writer's lock.
+type slowRelease struct {
+	released, proceed chan struct{}
+	stored, seen      atomic.Bool
+}
+
+func (h *slowRelease) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *slowRelease) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *slowRelease) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if cmd.Name() == "set" {
+			h.stored.Store(true)
+		}
+		if err == nil && h.stored.Load() && strings.HasPrefix(cmd.Name(), "eval") && h.seen.CompareAndSwap(false, true) {
+			close(h.released)
+			<-h.proceed
+		}
+
+		return err
 	}
 }
