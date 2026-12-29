@@ -155,6 +155,112 @@ func TestBuilds_ForkCheckpointVisibleOnlyToOwningTeam(t *testing.T) {
 	assert.Empty(t, statuses(other))
 }
 
+func TestListBuilds_PagesTheActiveAssignmentsOfTheFilteredTemplate(t *testing.T) {
+	t.Parallel()
+
+	testDB := testutils.SetupDatabase(t)
+	ctx := t.Context()
+	teamID := testutils.CreateTestTeam(t, testDB)
+	original := testutils.CreateTestTemplate(t, testDB, teamID)
+	shared := testutils.CreateTestTemplate(t, testDB, testutils.CreateTestTeam(t, testDB))
+	deleted := testutils.CreateTestTemplate(t, testDB, teamID)
+	alias := "shared"
+	createTestTemplateAliasWithName(ctx, t, testDB, original, alias, new("first"))
+	createTestTemplateAliasWithName(ctx, t, testDB, shared, alias, new("second"))
+	createTestTemplateAliasWithName(ctx, t, testDB, shared, "alpha", nil)
+	createTestTemplateAliasWithName(ctx, t, testDB, deleted, alias, nil)
+
+	// Two builds share a creation time, so the higher ID comes first.
+	now := time.Now().UTC().Truncate(time.Second)
+	first := insertTestBuild(t, ctx, testDB, original, dbtypes.BuildStatusGroupReady, 2, now)
+	second := insertTestBuild(t, ctx, testDB, original, dbtypes.BuildStatusGroupReady, 2, now)
+	if first.String() < second.String() {
+		first, second = second, first
+	}
+
+	// The newest assignment to an active template names the first build's
+	// template. Those of the second build tie, so the higher assignment ID does.
+	insertTemplateTagAssignment(t, ctx, testDB, original, first, "default", now)
+	insertTemplateTagAssignment(t, ctx, testDB, shared, first, "stable", now.Add(time.Second))
+	insertTemplateTagAssignment(t, ctx, testDB, shared, first, "beta", now.Add(time.Second))
+	insertTemplateTagAssignment(t, ctx, testDB, deleted, first, "latest", now.Add(2*time.Second))
+	softDeleteTestTemplate(t, ctx, testDB, deleted)
+	secondTemplate, secondAlias := shared, "alpha"
+	toShared := insertTemplateTagAssignment(t, ctx, testDB, shared, second, "stable", now)
+	toOriginal := insertTemplateTagAssignment(t, ctx, testDB, original, second, "default", now)
+	if toOriginal.String() > toShared.String() {
+		secondTemplate, secondAlias = original, alias
+	}
+
+	failed := insertTestBuild(t, ctx, testDB, original, dbtypes.BuildStatusGroupFailed, 2, now.Add(time.Minute))
+	insertTemplateTagAssignment(t, ctx, testDB, shared, failed, "stable", now.Add(time.Minute))
+
+	// Another team's build of the same template, and a build of a template the filter
+	// does not name. That template's alias sorts before every other one.
+	insertAssignedTestBuild(t, ctx, testDB, shared, dbtypes.BuildStatusGroupReady, now.Add(2*time.Minute))
+	unrelated := testutils.CreateTestTemplate(t, testDB, teamID)
+	createTestTemplateAliasWithName(ctx, t, testDB, unrelated, "aardvark", nil)
+	insertAssignedTestBuild(t, ctx, testDB, unrelated, dbtypes.BuildStatusGroupReady, now.Add(3*time.Minute))
+
+	type listed struct {
+		id              uuid.UUID
+		template, alias string
+	}
+	for name, tc := range map[string]struct {
+		filter string
+		want   []listed
+	}{
+		"by template ID": {filter: shared, want: []listed{{failed, shared, "alpha"}, {first, shared, "alpha"}, {second, shared, "alpha"}}},
+		"by alias":       {filter: alias, want: []listed{{failed, shared, "alpha"}, {first, shared, "alpha"}, {second, secondTemplate, secondAlias}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			list := func(params api.GetUnstableBuildsParams) ([]listed, string) {
+				t.Helper()
+				params.BuildIdOrTemplate = &tc.filter
+				builds, cursor := listBuilds(t, testDB, teamID, params)
+				var got []listed
+				for _, build := range builds {
+					got = append(got, listed{build.Id, build.TemplateId, build.Template})
+				}
+
+				return got, cursor
+			}
+
+			got, cursor := list(api.GetUnstableBuildsParams{})
+			assert.Equal(t, tc.want, got)
+			assert.Empty(t, cursor)
+
+			params := api.GetUnstableBuildsParams{Limit: new(int32(1)), Statuses: &api.BuildStatuses{api.BuildStatusSuccess}}
+			got, cursor = list(params)
+			require.Equal(t, tc.want[1:2], got)
+			require.NotEmpty(t, cursor)
+
+			params.Cursor = &cursor
+			got, cursor = list(params)
+			assert.Equal(t, tc.want[2:], got)
+			assert.Empty(t, cursor, "the last page has no next cursor")
+		})
+	}
+
+	builds, _ := listBuilds(t, testDB, teamID, api.GetUnstableBuildsParams{BuildIdOrTemplate: &deleted})
+	assert.Empty(t, builds)
+
+	// The handler cuts a page to its limit, so it cannot show that a query read more.
+	statuses := []string{string(dbtypes.BuildStatusGroupReady), string(dbtypes.BuildStatusGroupFailed)}
+	byID, err := testDB.SqlcClient.GetTeamBuildsPageByTemplateID(ctx, queries.GetTeamBuildsPageByTemplateIDParams{
+		TeamID: teamID, TemplateID: shared, Statuses: statuses, CursorCreatedAt: buildsFirstPageTime, CursorID: buildsFirstPageID, LimitPlusOne: 2,
+	})
+	require.NoError(t, err)
+	assert.Len(t, byID, 2)
+	byAlias, err := testDB.SqlcClient.GetTeamBuildsPageByTemplateAlias(ctx, queries.GetTeamBuildsPageByTemplateAliasParams{
+		TeamID: teamID, TemplateAlias: alias, Statuses: statuses, CursorCreatedAt: buildsFirstPageTime, CursorID: buildsFirstPageID, LimitPlusOne: 2,
+	})
+	require.NoError(t, err)
+	assert.Len(t, byAlias, 2)
+}
+
 func TestListBuilds_FiltersByStatus(t *testing.T) {
 	t.Parallel()
 

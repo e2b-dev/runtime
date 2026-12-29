@@ -141,27 +141,26 @@ SELECT
   b.start_memory_mb,
   b.total_disk_size_mb,
   b.envd_version,
-  eba.env_id AS template_id,
-  COALESCE(ea.alias, '') AS template_alias
+  sqlc.arg(template_id)::text AS template_id,
+  COALESCE((
+    SELECT x.alias
+    FROM public.env_aliases x
+    WHERE x.env_id = sqlc.arg(template_id)::text
+    ORDER BY x.alias ASC
+    LIMIT 1
+  ), '')::text AS template_alias
 FROM public.env_builds b
 JOIN LATERAL (
-  SELECT a.env_id
+  -- An aggregate (not EXISTS) stays a lookup per build: it never collects every
+  -- assignment of the template.
+  SELECT bool_or(a.env_id = sqlc.arg(template_id)::text) AS assigned
   FROM public.env_build_assignments a
-  -- active_envs (not envs): the build's env must exist and not be soft-deleted
-  JOIN public.active_envs e ON e.id = a.env_id
   WHERE a.build_id = b.id
-    AND a.env_id = sqlc.arg(template_id)::text
-  ORDER BY a.created_at DESC, a.id DESC
-  LIMIT 1
-) eba ON TRUE
-LEFT JOIN LATERAL (
-  SELECT x.alias
-  FROM public.env_aliases x
-  WHERE x.env_id = eba.env_id
-  ORDER BY x.alias ASC
-  LIMIT 1
-) ea ON TRUE
+) m ON m.assigned
 WHERE b.team_id = sqlc.arg(team_id)::uuid
+  -- active_envs (not envs): the template must exist and not be soft-deleted. One check
+  -- up front: without an active template, none of the team's builds are read.
+  AND EXISTS (SELECT 1 FROM public.active_envs g WHERE g.id = sqlc.arg(template_id)::text)
   AND (b.created_at, b.id) < (
     sqlc.arg(cursor_created_at)::timestamptz,
     sqlc.arg(cursor_id)::uuid
