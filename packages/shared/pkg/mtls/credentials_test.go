@@ -25,6 +25,7 @@ import (
 type serverOutcome struct {
 	info credentials.AuthInfo
 	err  error
+	conn net.Conn
 	// echo holds the first three application bytes of a plaintext connection.
 	echo []byte
 }
@@ -61,6 +62,14 @@ func serveCredentials(t *testing.T, creds *ServerCredentials) (string, <-chan se
 	var lc net.ListenConfig
 	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+
+	return serveCredentialsOn(t, ln, creds)
+}
+
+// serveCredentialsOn is serveCredentials on a listener the test supplies.
+func serveCredentialsOn(t *testing.T, ln net.Listener, creds *ServerCredentials) (string, <-chan serverOutcome) {
+	t.Helper()
+
 	t.Cleanup(func() { _ = ln.Close() })
 
 	accepted := &connSet{}
@@ -75,7 +84,7 @@ func serveCredentials(t *testing.T, creds *ServerCredentials) (string, <-chan se
 			}
 			go func() {
 				conn, info, err := creds.ServerHandshake(raw)
-				outcome := serverOutcome{info: info, err: err}
+				outcome := serverOutcome{info: info, err: err, conn: conn}
 				if err == nil {
 					accepted.add(conn)
 					_, _ = conn.Write([]byte{1})
@@ -455,6 +464,33 @@ func TestServerCredentialsCloseUnverifiedAndCloseByPeer(t *testing.T) {
 	_, err = stranger.Read(make([]byte, 1))
 	assert.True(t, isTimeout(err), "the other name's connection stays open")
 	assert.Equal(t, 0, creds.CloseByPeer(clientID), "nothing left to close")
+}
+
+// A name that leaves the allow-list must lose every connection it has, also
+// one whose address an earlier connection of the same peer still held.
+func TestServerCredentialsCloseByPeerFindsConnectionsThatSharedARemoteAddress(t *testing.T) {
+	t.Parallel()
+
+	fx := newFixture(t, serverDNS)
+	creds := NewServerCredentials(newServerConfig(t, fx, StaticMode(ModeRequired), clientID, strangerID))
+	var lc net.ListenConfig
+	inner, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr, outcomes := serveCredentialsOn(t, oneRemoteListener{inner}, creds)
+	dial := func(id string) serverOutcome {
+		_, err := dialTLS(t, addr, rawClientTLS(fx.peerLeaf(t, id), protoH2))
+		require.NoError(t, err)
+
+		return awaitOutcome(t, outcomes)
+	}
+
+	first := dial(clientID)
+	dial(clientID)
+	require.NoError(t, first.conn.Close())
+	dial(strangerID)
+
+	assert.Equal(t, 1, creds.CloseByPeer(clientID))
+	assert.Equal(t, 1, creds.CloseByPeer(strangerID))
 }
 
 func TestClientCredentialsFollowTheHopMode(t *testing.T) {

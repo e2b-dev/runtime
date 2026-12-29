@@ -25,6 +25,9 @@ type ConnState struct {
 	ChainVerified bool
 	// State is the completed handshake when TLS is true.
 	State tls.ConnectionState
+	// Conflicted reports that the connection shares its remote address with
+	// one of another verdict, so the other fields are zero until it closes.
+	Conflicted bool
 }
 
 // ConnStateLookup answers whether the connection from remoteAddr completed
@@ -146,9 +149,9 @@ func (l *Listener) Addr() net.Addr {
 }
 
 // ConnState reports what the listener established for the open connection
-// from remoteAddr. It is a ConnStateLookup. Remote addresses must be unique
-// among open connections, as on TCP: two connections sharing one are both
-// reported unverified.
+// from remoteAddr. It is a ConnStateLookup. When several open connections share
+// the address, it reports them as verified only if all of them are and they
+// carry the same name. Otherwise they stay unverified until they close.
 func (l *Listener) ConnState(remoteAddr string) (ConnState, bool) {
 	return l.conns.lookup(remoteAddr)
 }
@@ -237,7 +240,8 @@ func (l *Listener) classify(ctx context.Context, raw net.Conn, mode Mode) {
 		return
 	}
 
-	hooked := &hookedConn{Conn: conn, onClose: func() { l.conns.remove(key) }}
+	hooked := &hookedConn{Conn: conn}
+	hooked.onClose = func() { l.conns.remove(key, hooked) }
 	tlsConn := tls.Server(hooked, l.tlsConfig)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = tlsConn.Close()
@@ -250,9 +254,7 @@ func (l *Listener) classify(ctx context.Context, raw net.Conn, mode Mode) {
 
 	// The server behind the listener sets its own deadlines from here on.
 	_ = tlsConn.SetDeadline(time.Time{})
-	if !l.conns.add(key, hooked, ConnState{TLS: true, ChainVerified: hooked.chainVerified, State: tlsConn.ConnectionState()}, false) {
-		warnSharedRemote(ctx, l.cfg, key)
-	}
+	logSharedRemote(ctx, l.cfg, key, l.conns.add(key, hooked, ConnState{TLS: true, ChainVerified: hooked.chainVerified, State: tlsConn.ConnectionState()}, false))
 	metrics.handshake(ctx, l.cfg.Name, OutcomeTLS)
 	l.deliver(tlsConn)
 }
@@ -264,13 +266,12 @@ func (l *Listener) plaintext(ctx context.Context, key string, conn net.Conn, mod
 	metrics := l.cfg.metrics()
 	metrics.handshake(ctx, l.cfg.Name, OutcomePlaintext)
 	metrics.plaintextConn(ctx, l.cfg.Name, 1)
-	plain := &PlaintextConn{hookedConn{Conn: conn, onClose: func() {
-		l.conns.remove(key)
+	plain := &PlaintextConn{hookedConn{Conn: conn}}
+	plain.onClose = func() {
+		l.conns.remove(key, plain)
 		metrics.plaintextConn(ctx, l.cfg.Name, -1)
-	}}}
-	if !l.conns.add(key, plain, ConnState{}, mode == ModeRequired) {
-		warnSharedRemote(ctx, l.cfg, key)
 	}
+	logSharedRemote(ctx, l.cfg, key, l.conns.add(key, plain, ConnState{}, mode == ModeRequired))
 
 	return plain
 }

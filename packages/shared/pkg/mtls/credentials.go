@@ -138,7 +138,8 @@ func (c *ServerCredentials) ServerHandshake(raw net.Conn) (net.Conn, credentials
 		return c.plaintext(ctx, key, conn, mode), plaintextAuthInfo(), nil
 	}
 
-	hooked := &hookedConn{Conn: conn, onClose: func() { c.conns.remove(key) }}
+	hooked := &hookedConn{Conn: conn}
+	hooked.onClose = func() { c.conns.remove(key, hooked) }
 	tlsConn := tls.Server(hooked, c.tlsConfig)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = tlsConn.Close()
@@ -162,9 +163,7 @@ func (c *ServerCredentials) ServerHandshake(raw net.Conn) (net.Conn, credentials
 	// handshake and goes silent is closed; gRPC clears the deadline once the
 	// transport is up.
 	_ = tlsConn.SetDeadline(time.Now().Add(timeout))
-	if !c.conns.add(key, hooked, ConnState{TLS: true, ChainVerified: hooked.chainVerified, State: state}, false) {
-		warnSharedRemote(ctx, c.cfg, key)
-	}
+	logSharedRemote(ctx, c.cfg, key, c.conns.add(key, hooked, ConnState{TLS: true, ChainVerified: hooked.chainVerified, State: state}, false))
 	metrics.handshake(ctx, c.cfg.Name, OutcomeTLS)
 
 	return tlsConn, tlsAuthInfo(state, hooked.chainVerified), nil
@@ -177,13 +176,12 @@ func (c *ServerCredentials) plaintext(ctx context.Context, key string, conn net.
 	metrics := c.cfg.metrics()
 	metrics.handshake(ctx, c.cfg.Name, OutcomePlaintext)
 	metrics.plaintextConn(ctx, c.cfg.Name, 1)
-	plain := &PlaintextConn{hookedConn{Conn: conn, onClose: func() {
-		c.conns.remove(key)
+	plain := &PlaintextConn{hookedConn{Conn: conn}}
+	plain.onClose = func() {
+		c.conns.remove(key, plain)
 		metrics.plaintextConn(ctx, c.cfg.Name, -1)
-	}}}
-	if !c.conns.add(key, plain, ConnState{}, mode == ModeRequired) {
-		warnSharedRemote(ctx, c.cfg, key)
 	}
+	logSharedRemote(ctx, c.cfg, key, c.conns.add(key, plain, ConnState{}, mode == ModeRequired))
 
 	return plain
 }

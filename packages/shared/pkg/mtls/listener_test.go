@@ -397,3 +397,78 @@ func TestListenerConnStateForgetsAClosedConnection(t *testing.T) {
 		return !known
 	}, 5*time.Second, 10*time.Millisecond, "a closed connection leaves the registry")
 }
+
+// oneRemoteListener reports one remote address for every connection, as when a
+// peer reuses its port before the server has closed the earlier connection.
+type oneRemoteListener struct {
+	net.Listener
+}
+
+type oneRemoteConn struct {
+	net.Conn
+}
+
+func (l oneRemoteListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+
+	return oneRemoteConn{conn}, nil
+}
+
+func (oneRemoteConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 40000}
+}
+
+func TestRequiredServerServesOneCallersConnectionsThatShareARemoteAddress(t *testing.T) {
+	t.Parallel()
+
+	fx := newFixture(t, serverDNS)
+	cfg := newServerConfig(t, fx, StaticMode(ModeRequired), clientID, strangerID)
+	var lc net.ListenConfig
+	inner, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &http.Server{Handler: describe(), ReadHeaderTimeout: time.Second}
+	l := WrapHTTPServer(server, oneRemoteListener{inner}, cfg, nil)
+	go func() { _ = server.Serve(l) }()
+	t.Cleanup(func() { _ = server.Close() })
+
+	dial := func(id string) net.Conn {
+		dialer := tls.Dialer{Config: rawClientTLS(fx.peerLeaf(t, id), protoHTTP11)}
+		conn, err := dialer.DialContext(t.Context(), "tcp", inner.Addr().String())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+
+		return conn
+	}
+
+	first := dial(clientID)
+	require.Equal(t, http.StatusOK, rawHTTP(t, first))
+	second := dial(clientID)
+	assert.Equal(t, http.StatusOK, rawHTTP(t, second))
+	assert.Equal(t, http.StatusOK, rawHTTP(t, first))
+
+	// Another caller on the address: a request there has no attributable name.
+	stranger := dial(strangerID)
+	assert.Equal(t, http.StatusForbidden, rawHTTP(t, stranger))
+	assert.Equal(t, http.StatusForbidden, rawHTTP(t, second))
+
+	// The refusals closed those two. The first connection stays refused: a
+	// closed connection can still have a request in flight, which looks up the
+	// verdict by address, so the conflict outlasts it.
+	assert.Equal(t, http.StatusForbidden, rawHTTP(t, first))
+	require.Eventually(t, func() bool {
+		_, known := l.ConnState("192.0.2.10:40000")
+
+		return !known
+	}, 5*time.Second, 10*time.Millisecond, "a refused caller is made to reconnect")
+	assert.Equal(t, http.StatusOK, rawHTTP(t, dial(clientID)))
+
+	shared := fx.logs.FilterMessage("mtls: open connections of one peer share a remote address").All()
+	require.Len(t, shared, 1)
+	assert.Equal(t, []any{clientID}, shared[0].ContextMap()["peers"])
+	conflict := fx.logs.FilterMessage("mtls: open connections share a remote address or have none; none is treated as verified").All()
+	require.Len(t, conflict, 1)
+	assert.Equal(t, []any{clientID, strangerID}, conflict[0].ContextMap()["peers"])
+}

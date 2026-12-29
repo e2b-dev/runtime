@@ -1,7 +1,6 @@
 package mtls
 
 import (
-	"crypto/tls"
 	"net/http"
 	"slices"
 	"strings"
@@ -56,13 +55,18 @@ func NewHTTPGuard(cfg ServerConfig, healthPaths []string, next http.Handler, opt
 // ServeHTTP implements http.Handler.
 func (g *HTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	state, chainVerified, isTLS := g.tlsState(r)
-	d := g.cfg.admit(ctx, KindHTTP, g.isHealth(r), isTLS, chainVerified, state,
+	conn := g.connState(r)
+	d := g.cfg.admit(ctx, KindHTTP, g.isHealth(r), conn.TLS, conn.ChainVerified, conn.State,
 		zap.String("method", r.Method), zap.String("path", r.URL.Path), zap.String("remote", r.RemoteAddr))
 	switch {
 	case d.refused == nil:
 		g.next.ServeHTTP(w, r.WithContext(ContextWithPeer(ctx, d.peer)))
 	case d.unauthenticated():
+		if conn.Conflicted {
+			// The conflict lasts as long as the connection, so the caller
+			// must reconnect to be served.
+			w.Header().Set("Connection", "close")
+		}
 		http.Error(w, "mtls: this listener requires a verified client certificate", http.StatusForbidden)
 	default:
 		http.Error(w, "mtls: caller is not allowed on this listener", http.StatusForbidden)
@@ -82,25 +86,21 @@ func (g *HTTPGuard) isHealth(r *http.Request) bool {
 	return slices.Contains(g.healthPaths, r.URL.EscapedPath())
 }
 
-// tlsState reads the connection's TLS state and chain verdict. The verdict
+// connState reads the connection's TLS state and chain verdict. The verdict
 // comes from the lookup when the guard has one, since this package verifies
 // in VerifyConnection and Go records nothing of that in r.TLS. Without a
 // lookup only Go's own verified chains count, which this package's handshakes
 // leave empty, so a connection the package terminated is unverified until
 // the service wires the listener's lookup.
-func (g *HTTPGuard) tlsState(r *http.Request) (state tls.ConnectionState, chainVerified, isTLS bool) {
+func (g *HTTPGuard) connState(r *http.Request) ConnState {
 	if g.lookup != nil {
 		if known, ok := g.lookup(r.RemoteAddr); ok {
-			if known.TLS {
-				return known.State, known.ChainVerified, true
-			}
-
-			return tls.ConnectionState{}, false, false
+			return known
 		}
 	}
 	if r.TLS != nil {
-		return *r.TLS, len(r.TLS.VerifiedChains) > 0, true
+		return ConnState{TLS: true, ChainVerified: len(r.TLS.VerifiedChains) > 0, State: *r.TLS}
 	}
 
-	return tls.ConnectionState{}, false, false
+	return ConnState{}
 }
