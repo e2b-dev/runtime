@@ -126,6 +126,10 @@ image, which E2B Embed runs on port 3001 against the API alone.
   When `PROJECT_HOST_DOMAIN` is set, requests arriving on hosts under that domain must also
   authenticate as the project named by the host (`403 Forbidden` on mismatch; set
   `ENFORCE_PROJECT_HOST=false` during rollout to log mismatches without refusing requests).
+  When `PROJECT_DATA_PLANE_HOST_DOMAIN` is also set, responses to project requests that pass
+  authentication and validation name the project's hosts under both domains in `X-E2B-Alt-Used`
+  (`packages/shared/pkg/altused`), except for a project on its own cluster, whose sandboxes the
+  data plane host does not reach.
   The admin JWKS issuers and audiences come from the JSON `ADMIN_AUTH_PROVIDER_CONFIG` value — the
   same config shape as `AUTH_PROVIDER_CONFIG` — with accepted signing methods derived from each
   JWK's required `alg` metadata. An issuer normally configures at least one accepted audience,

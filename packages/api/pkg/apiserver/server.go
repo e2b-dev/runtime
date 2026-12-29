@@ -291,6 +291,8 @@ func NewGinServer(ctx context.Context, config cfg.Config, tel *telemetry.Client,
 			}),
 	)
 
+	r.Use(customMiddleware.AltUsedMiddleware(config.ProjectHostDomain, config.ProjectDataPlaneHostDomain))
+
 	r.Use(customMiddleware.InitLaunchDarklyContext)
 
 	limiter := ratelimit.NewLimiter(redisClient)

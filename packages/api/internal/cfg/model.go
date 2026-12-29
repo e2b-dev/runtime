@@ -186,6 +186,10 @@ type Config struct {
 	// when ProjectHostDomain is set. Set to false during rollout to log
 	// mismatches without refusing requests.
 	EnforceProjectHost bool `env:"ENFORCE_PROJECT_HOST" envDefault:"true"`
+	// ProjectDataPlaneHostDomain is the domain of the project hosts that serve
+	// sandbox traffic. When it and ProjectHostDomain are set, responses name the
+	// project's hosts under both in X-E2B-Alt-Used.
+	ProjectDataPlaneHostDomain string `env:"PROJECT_DATA_PLANE_HOST_DOMAIN"`
 
 	DefaultPersistentVolumeType     string `env:"DEFAULT_PERSISTENT_VOLUME_TYPE"`
 	PlaceholderPersistentVolumeType string `env:"PLACEHOLDER_PERSISTENT_VOLUME_TYPE" envDefault:"__DEFAULT_VOLUME_TYPE__"`
@@ -442,6 +446,11 @@ func Parse() (Config, error) {
 	if config.ProjectHostDomain != "" {
 		if err := id.ValidateProjectHostDomain(config.ProjectHostDomain); err != nil {
 			return config, err
+		}
+	}
+	if config.ProjectDataPlaneHostDomain != "" {
+		if err := id.ValidateProjectHostDomain(config.ProjectDataPlaneHostDomain); err != nil {
+			return config, errors.New("PROJECT_DATA_PLANE_HOST_DOMAIN must be a lowercase DNS name without a trailing dot")
 		}
 	}
 

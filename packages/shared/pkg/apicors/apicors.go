@@ -9,6 +9,7 @@ import (
 
 	"github.com/rs/cors"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/altused"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors/httperror"
 )
 
@@ -54,6 +55,8 @@ var exposedResponseHeaders = []string{
 	"RateLimit-Reset",
 	"Retry-After",
 	httperror.ShouldRetryHeader,
+	// Hosts that reach the control plane directly
+	altused.Header,
 }
 
 // maxAge is how long a browser may cache a preflight answer.

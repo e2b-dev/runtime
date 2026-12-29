@@ -140,6 +140,29 @@ func TestParse(t *testing.T) {
 		assert.False(t, result.BestOfKHugepageMemory)
 	})
 
+	t.Run("should read the project data plane host domain without a project host domain", func(t *testing.T) {
+		// Arrange
+		t.Setenv("PROJECT_DATA_PLANE_HOST_DOMAIN", "sandbox.example")
+
+		// Act
+		config, err := Parse()
+
+		// Assert
+		require.NoError(t, err)
+		assert.Equal(t, "sandbox.example", config.ProjectDataPlaneHostDomain)
+	})
+
+	t.Run("should refuse a malformed project data plane host domain", func(t *testing.T) {
+		// Arrange
+		t.Setenv("PROJECT_DATA_PLANE_HOST_DOMAIN", "sandbox.example.")
+
+		// Act
+		_, err := Parse()
+
+		// Assert
+		assert.ErrorContains(t, err, "PROJECT_DATA_PLANE_HOST_DOMAIN")
+	})
+
 	t.Run("invalid service discovery provider exposes failure condition", func(t *testing.T) {
 		t.Setenv("SERVICE_DISCOVERY_PROVIDER", "invalid")
 
