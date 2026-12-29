@@ -9,6 +9,7 @@ var specInternalPaths = []string{
 	"/collapse",
 	"/freeze",
 	"/fsfreeze",
+	"/fsgrow",
 	"/fsthaw",
 	"/init",
 	"/memory/reclaim",

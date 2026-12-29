@@ -338,6 +338,52 @@ paths:
         "503":
           description: Freeze lock is held by another operation
 
+  /fsgrow:
+    post:
+      summary: Grow the mounted guest rootfs to fill its disk, after the host made the disk larger. Idempotent - a filesystem that fills its disk is left as it is, so the call also tells whether this filesystem can grow while it is mounted.
+      x-internal: true
+      parameters:
+        - name: minBytes
+          in: query
+          required: false
+          description: |
+            The size the host gave the disk, in bytes. The guest kernel learns of a
+            new size a moment after the host set it, so envd waits a few seconds
+            for the disk to have at least this many. Omitted or non-positive takes
+            the size the disk has now.
+
+            The end of the request ends the waits, but not a resize the kernel has
+            begun. The same request again waits for that one.
+          schema:
+            type: integer
+            format: int64
+      security:
+        - AccessTokenAuth: []
+        - {}
+      responses:
+        "200":
+          description: The filesystem fills the disk
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FsGrowResult"
+        "409":
+          description: The guest does not see a disk of minBytes yet; the filesystem was not touched
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: The kernel cannot grow this filesystem while it is mounted; it was not touched
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: Another grow is running
+
   /envs:
     get:
       summary: Environment variables
@@ -807,6 +853,35 @@ components:
         reclaimError:
           type: string
           description: Why the reclaim stopped short, empty when it reclaimed what was asked or nothing was asked
+        elapsedMs:
+          type: integer
+          format: int64
+          description: Wall-clock time of the call, in milliseconds
+    FsGrowResult:
+      type: object
+      description: The guest rootfs after a grow. Sizes are in bytes.
+      required: [deviceBytes, filesystemBytes, freeBytes, gainedBytes, reservedBytes]
+      properties:
+        deviceBytes:
+          type: integer
+          format: int64
+          description: The size of the disk the filesystem is on
+        filesystemBytes:
+          type: integer
+          format: int64
+          description: The filesystem's size as statfs reports it, without ext4's own tables
+        freeBytes:
+          type: integer
+          format: int64
+          description: What an unprivileged user can still write
+        gainedBytes:
+          type: integer
+          format: int64
+          description: How much freeBytes rose during the call
+        reservedBytes:
+          type: integer
+          format: int64
+          description: Free space only root can use. The kernel grows it in proportion to the filesystem.
         elapsedMs:
           type: integer
           format: int64

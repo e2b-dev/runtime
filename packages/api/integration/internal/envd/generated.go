@@ -193,6 +193,27 @@ type FreezeResult struct {
 // FreezeResultMode Which sweep actually ran. Echoed back rather than inferred from the flag, so a caller can tell that envd honoured what it asked for
 type FreezeResultMode string
 
+// FsGrowResult The guest rootfs after a grow. Sizes are in bytes.
+type FsGrowResult struct {
+	// DeviceBytes The size of the disk the filesystem is on
+	DeviceBytes int64 `json:"deviceBytes"`
+
+	// ElapsedMs Wall-clock time of the call, in milliseconds
+	ElapsedMs *int64 `json:"elapsedMs,omitempty"`
+
+	// FilesystemBytes The filesystem's size as statfs reports it, without ext4's own tables
+	FilesystemBytes int64 `json:"filesystemBytes"`
+
+	// FreeBytes What an unprivileged user can still write
+	FreeBytes int64 `json:"freeBytes"`
+
+	// GainedBytes How much freeBytes rose during the call
+	GainedBytes int64 `json:"gainedBytes"`
+
+	// ReservedBytes Free space only root can use. The kernel grows it in proportion to the filesystem.
+	ReservedBytes int64 `json:"reservedBytes"`
+}
+
 // MemoryReclaimResult The guest memory envd's limit is computed from and what the user and PTY cgroups hold, after any reclaim
 type MemoryReclaimResult struct {
 	// ElapsedMs Wall-clock time of the call, in milliseconds
@@ -390,6 +411,18 @@ type PostFreezeParams struct {
 
 // PostFreezeParamsMode defines parameters for PostFreeze.
 type PostFreezeParamsMode string
+
+// PostFsgrowParams defines parameters for PostFsgrow.
+type PostFsgrowParams struct {
+	// MinBytes The size the host gave the disk, in bytes. The guest kernel learns of a
+	// new size a moment after the host set it, so envd waits a few seconds
+	// for the disk to have at least this many. Omitted or non-positive takes
+	// the size the disk has now.
+	//
+	// The end of the request ends the waits, but not a resize the kernel has
+	// begun. The same request again waits for that one.
+	MinBytes *int64 `form:"minBytes,omitempty" json:"minBytes,omitempty"`
+}
 
 // PostInitJSONBody defines body for PostInit for application/json ContentType.
 type PostInitJSONBody struct {
@@ -609,6 +642,11 @@ type ClientInterface interface {
 	// Corresponds with POST /fsfreeze (the `PostFsfreeze` operationId).
 	PostFsfreeze(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// PostFsgrow Grow the mounted guest rootfs to fill its disk, after the host made the disk larger. Idempotent - a filesystem that fills its disk is left as it is, so the call also tells whether this filesystem can grow while it is mounted.
+	//
+	// Corresponds with POST /fsgrow (the `PostFsgrow` operationId).
+	PostFsgrow(ctx context.Context, params *PostFsgrowParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// PostFsthaw Thaw the guest rootfs (FITHAW). Intended ONLY for the orchestrator's pause-failure rollback path, so a frozen filesystem cannot leave the live VM deadlocked. Idempotent.
 	//
 	// Corresponds with POST /fsthaw (the `PostFsthaw` operationId).
@@ -804,6 +842,21 @@ func (c *Client) PostFreeze(ctx context.Context, params *PostFreezeParams, reqEd
 // Corresponds with POST /fsfreeze (the `PostFsfreeze` operationId).
 func (c *Client) PostFsfreeze(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewPostFsfreezeRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// PostFsgrow Grow the mounted guest rootfs to fill its disk, after the host made the disk larger. Idempotent - a filesystem that fills its disk is left as it is, so the call also tells whether this filesystem can grow while it is mounted.
+//
+// Corresponds with POST /fsgrow (the `PostFsgrow` operationId).
+func (c *Client) PostFsgrow(ctx context.Context, params *PostFsgrowParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewPostFsgrowRequest(c.Server, params)
 	if err != nil {
 		return nil, err
 	}
@@ -1304,6 +1357,60 @@ func NewPostFsfreezeRequest(server string) (*http.Request, error) {
 	return req, nil
 }
 
+// NewPostFsgrowRequest constructs an http.Request for the PostFsgrow method
+func NewPostFsgrowRequest(server string, params *PostFsgrowParams) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/fsgrow"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		// queryValues collects non-styled parameters (passthrough, JSON)
+		// that are safe to round-trip through url.Values.Encode().
+		queryValues := queryURL.Query()
+		// rawQueryFragments collects pre-encoded query fragments from
+		// styled parameters, preserving literal commas as delimiters
+		// per the OpenAPI spec (e.g. "color=blue,black,brown").
+		var rawQueryFragments []string
+
+		if params.MinBytes != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "minBytes", *params.MinBytes, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "integer", Format: "int64"}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if encoded := queryValues.Encode(); encoded != "" {
+			rawQueryFragments = append(rawQueryFragments, encoded)
+		}
+		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 // NewPostFsthawRequest constructs an http.Request for the PostFsthaw method
 func NewPostFsthawRequest(server string) (*http.Request, error) {
 	var err error
@@ -1644,6 +1751,13 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with POST /fsfreeze (the `PostFsfreeze` operationId).
 	PostFsfreezeWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*PostFsfreezeResponse, error)
+
+	// PostFsgrowWithResponse Grow the mounted guest rootfs to fill its disk, after the host made the disk larger. Idempotent - a filesystem that fills its disk is left as it is, so the call also tells whether this filesystem can grow while it is mounted.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /fsgrow (the `PostFsgrow` operationId).
+	PostFsgrowWithResponse(ctx context.Context, params *PostFsgrowParams, reqEditors ...RequestEditorFn) (*PostFsgrowResponse, error)
 
 	// PostFsthawWithResponse Thaw the guest rootfs (FITHAW). Intended ONLY for the orchestrator's pause-failure rollback path, so a frozen filesystem cannot leave the live VM deadlocked. Idempotent.
 	//
@@ -2087,6 +2201,68 @@ func (r PostFsfreezeResponse) ContentType() string {
 	return ""
 }
 
+type PostFsgrowResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *FsGrowResult
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Error
+	// JSON422 the response for an HTTP 422 `application/json` response
+	JSON422 *Error
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalServerError
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r PostFsgrowResponse) GetJSON200() *FsGrowResult {
+	return r.JSON200
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r PostFsgrowResponse) GetJSON409() *Error {
+	return r.JSON409
+}
+
+// GetJSON422 returns the response for an HTTP 422 `application/json` response
+func (r PostFsgrowResponse) GetJSON422() *Error {
+	return r.JSON422
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r PostFsgrowResponse) GetJSON500() *InternalServerError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r PostFsgrowResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r PostFsgrowResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r PostFsgrowResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r PostFsgrowResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type PostFsthawResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -2479,6 +2655,19 @@ func (c *ClientWithResponses) PostFsfreezeWithResponse(ctx context.Context, reqE
 	return ParsePostFsfreezeResponse(rsp)
 }
 
+// PostFsgrowWithResponse Grow the mounted guest rootfs to fill its disk, after the host made the disk larger. Idempotent - a filesystem that fills its disk is left as it is, so the call also tells whether this filesystem can grow while it is mounted.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /fsgrow (the `PostFsgrow` operationId).
+func (c *ClientWithResponses) PostFsgrowWithResponse(ctx context.Context, params *PostFsgrowParams, reqEditors ...RequestEditorFn) (*PostFsgrowResponse, error) {
+	rsp, err := c.PostFsgrow(ctx, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePostFsgrowResponse(rsp)
+}
+
 // PostFsthawWithResponse Thaw the guest rootfs (FITHAW). Intended ONLY for the orchestrator's pause-failure rollback path, so a frozen filesystem cannot leave the live VM deadlocked. Idempotent.
 //
 // Returns a wrapper object for the known response body format(s).
@@ -2853,6 +3042,56 @@ func ParsePostFsfreezeResponse(rsp *http.Response) (*PostFsfreezeResponse, error
 	switch {
 	case rsp.StatusCode == 204:
 		break // No content-type
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalServerError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	case rsp.StatusCode == 503:
+		break // No content-type
+
+	}
+
+	return response, nil
+}
+
+// ParsePostFsgrowResponse parses an HTTP response from a PostFsgrowWithResponse call
+func ParsePostFsgrowResponse(rsp *http.Response) (*PostFsgrowResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &PostFsgrowResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest FsGrowResult
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Error
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest Error
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON422 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
 		var dest InternalServerError

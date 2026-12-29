@@ -191,6 +191,27 @@ type FreezeResult struct {
 // FreezeResultMode Which sweep actually ran. Echoed back rather than inferred from the flag, so a caller can tell that envd honoured what it asked for
 type FreezeResultMode string
 
+// FsGrowResult The guest rootfs after a grow. Sizes are in bytes.
+type FsGrowResult struct {
+	// DeviceBytes The size of the disk the filesystem is on
+	DeviceBytes int64 `json:"deviceBytes"`
+
+	// ElapsedMs Wall-clock time of the call, in milliseconds
+	ElapsedMs *int64 `json:"elapsedMs,omitempty"`
+
+	// FilesystemBytes The filesystem's size as statfs reports it, without ext4's own tables
+	FilesystemBytes int64 `json:"filesystemBytes"`
+
+	// FreeBytes What an unprivileged user can still write
+	FreeBytes int64 `json:"freeBytes"`
+
+	// GainedBytes How much freeBytes rose during the call
+	GainedBytes int64 `json:"gainedBytes"`
+
+	// ReservedBytes Free space only root can use. The kernel grows it in proportion to the filesystem.
+	ReservedBytes int64 `json:"reservedBytes"`
+}
+
 // MemoryReclaimResult The guest memory envd's limit is computed from and what the user and PTY cgroups hold, after any reclaim
 type MemoryReclaimResult struct {
 	// ElapsedMs Wall-clock time of the call, in milliseconds
@@ -389,6 +410,18 @@ type PostFreezeParams struct {
 // PostFreezeParamsMode defines parameters for PostFreeze.
 type PostFreezeParamsMode string
 
+// PostFsgrowParams defines parameters for PostFsgrow.
+type PostFsgrowParams struct {
+	// MinBytes The size the host gave the disk, in bytes. The guest kernel learns of a
+	// new size a moment after the host set it, so envd waits a few seconds
+	// for the disk to have at least this many. Omitted or non-positive takes
+	// the size the disk has now.
+	//
+	// The end of the request ends the waits, but not a resize the kernel has
+	// begun. The same request again waits for that one.
+	MinBytes *int64 `form:"minBytes,omitempty" json:"minBytes,omitempty"`
+}
+
 // PostInitJSONBody defines body for PostInit for application/json ContentType.
 type PostInitJSONBody struct {
 	// AccessToken Access token for secure access to envd service
@@ -471,6 +504,9 @@ type ServerInterface interface {
 	// PostFsfreeze Freeze the guest rootfs (FIFREEZE) before a filesystem-only pause so it is flushed to a consistent on-disk state, closing the sync->pause race. Idempotent. On a successful filesystem-only pause the VM is rebooted, so no thaw is needed; the orchestrator thaws only on the pause-failure path.
 	// (POST /fsfreeze)
 	PostFsfreeze(w http.ResponseWriter, r *http.Request)
+	// PostFsgrow Grow the mounted guest rootfs to fill its disk, after the host made the disk larger. Idempotent - a filesystem that fills its disk is left as it is, so the call also tells whether this filesystem can grow while it is mounted.
+	// (POST /fsgrow)
+	PostFsgrow(w http.ResponseWriter, r *http.Request, params PostFsgrowParams)
 	// PostFsthaw Thaw the guest rootfs (FITHAW). Intended ONLY for the orchestrator's pause-failure rollback path, so a frozen filesystem cannot leave the live VM deadlocked. Idempotent.
 	// (POST /fsthaw)
 	PostFsthaw(w http.ResponseWriter, r *http.Request)
@@ -533,6 +569,12 @@ func (_ Unimplemented) PostFreeze(w http.ResponseWriter, r *http.Request, params
 // PostFsfreeze Freeze the guest rootfs (FIFREEZE) before a filesystem-only pause so it is flushed to a consistent on-disk state, closing the sync->pause race. Idempotent. On a successful filesystem-only pause the VM is rebooted, so no thaw is needed; the orchestrator thaws only on the pause-failure path.
 // (POST /fsfreeze)
 func (_ Unimplemented) PostFsfreeze(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// PostFsgrow Grow the mounted guest rootfs to fill its disk, after the host made the disk larger. Idempotent - a filesystem that fills its disk is left as it is, so the call also tells whether this filesystem can grow while it is mounted.
+// (POST /fsgrow)
+func (_ Unimplemented) PostFsgrow(w http.ResponseWriter, r *http.Request, params PostFsgrowParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -840,6 +882,39 @@ func (siw *ServerInterfaceWrapper) PostFsfreeze(w http.ResponseWriter, r *http.R
 	handler.ServeHTTP(w, r)
 }
 
+// PostFsgrow operation middleware
+func (siw *ServerInterfaceWrapper) PostFsgrow(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params PostFsgrowParams
+
+	// ------------- Optional query parameter "minBytes" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "minBytes", r.URL.Query(), &params.MinBytes, runtime.BindQueryParameterOptions{Type: "integer", Format: "int64"})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "minBytes"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "minBytes", Err: err})
+		}
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostFsgrow(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // PostFsthaw operation middleware
 func (siw *ServerInterfaceWrapper) PostFsthaw(w http.ResponseWriter, r *http.Request) {
 
@@ -1083,6 +1158,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/fsthaw", wrapper.PostFsthaw)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/fsgrow", wrapper.PostFsgrow)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/envs", wrapper.GetEnvs)

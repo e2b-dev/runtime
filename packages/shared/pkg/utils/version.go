@@ -47,6 +47,10 @@ const MinEnvdVersionForHeldInit = "0.10.0"
 // loopback until its template is rebuilt.
 const MinEnvdVersionForExposeLocalhostPorts = "0.12.0"
 
+// MinEnvdVersionForFsGrow is the first envd that exposes POST /fsgrow, which grows the mounted
+// root filesystem to its disk. A sandbox with an older envd grows its disk with a restart.
+const MinEnvdVersionForFsGrow = "0.15.0"
+
 // MinEnvdVersionForVsock and MinEnvdBuildForVsock are the first envd release and the first
 // timestamped build that serve the API on vsock; compare with IsGTEVersionWithTimestamp and pass
 // on either. The orchestrator stops dialing vsock for a sandbox whose envd reported neither.

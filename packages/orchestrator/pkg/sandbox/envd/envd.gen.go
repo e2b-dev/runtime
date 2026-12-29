@@ -186,6 +186,27 @@ type FreezeResult struct {
 // FreezeResultMode Which sweep actually ran. Echoed back rather than inferred from the flag, so a caller can tell that envd honoured what it asked for
 type FreezeResultMode string
 
+// FsGrowResult The guest rootfs after a grow. Sizes are in bytes.
+type FsGrowResult struct {
+	// DeviceBytes The size of the disk the filesystem is on
+	DeviceBytes int64 `json:"deviceBytes"`
+
+	// ElapsedMs Wall-clock time of the call, in milliseconds
+	ElapsedMs int64 `json:"elapsedMs,omitempty"`
+
+	// FilesystemBytes The filesystem's size as statfs reports it, without ext4's own tables
+	FilesystemBytes int64 `json:"filesystemBytes"`
+
+	// FreeBytes What an unprivileged user can still write
+	FreeBytes int64 `json:"freeBytes"`
+
+	// GainedBytes How much freeBytes rose during the call
+	GainedBytes int64 `json:"gainedBytes"`
+
+	// ReservedBytes Free space only root can use. The kernel grows it in proportion to the filesystem.
+	ReservedBytes int64 `json:"reservedBytes"`
+}
+
 // MemoryReclaimResult The guest memory envd's limit is computed from and what the user and PTY cgroups hold, after any reclaim
 type MemoryReclaimResult struct {
 	// ElapsedMs Wall-clock time of the call, in milliseconds
@@ -383,6 +404,18 @@ type PostFreezeParams struct {
 
 // PostFreezeParamsMode defines parameters for PostFreeze.
 type PostFreezeParamsMode string
+
+// PostFsgrowParams defines parameters for PostFsgrow.
+type PostFsgrowParams struct {
+	// MinBytes The size the host gave the disk, in bytes. The guest kernel learns of a
+	// new size a moment after the host set it, so envd waits a few seconds
+	// for the disk to have at least this many. Omitted or non-positive takes
+	// the size the disk has now.
+	//
+	// The end of the request ends the waits, but not a resize the kernel has
+	// begun. The same request again waits for that one.
+	MinBytes int64 `form:"minBytes,omitempty" json:"minBytes,omitempty"`
+}
 
 // PostInitJSONBody defines body for PostInit for application/json ContentType.
 type PostInitJSONBody struct {

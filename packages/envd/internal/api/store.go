@@ -16,6 +16,7 @@ import (
 	"github.com/e2b-dev/infra/packages/envd/internal/services/cgroups"
 	"github.com/e2b-dev/infra/packages/envd/internal/services/cpus"
 	"github.com/e2b-dev/infra/packages/envd/internal/services/fsfreeze"
+	"github.com/e2b-dev/infra/packages/envd/internal/services/fsgrow"
 	"github.com/e2b-dev/infra/packages/envd/internal/services/memlimit"
 	"github.com/e2b-dev/infra/packages/envd/internal/utils"
 )
@@ -88,6 +89,12 @@ type API struct {
 	// fsFreezeLock serializes /fsfreeze and /fsthaw.
 	fsFreezer    fsfreeze.Freezer
 	fsFreezeLock *semaphore.Weighted
+
+	// fsGrower grows the guest rootfs; fsGrowLock serializes /fsgrow. It is
+	// not fsFreezeLock: a grow of a frozen filesystem waits in the kernel for
+	// the thaw, which needs that one.
+	fsGrower   fsGrower
+	fsGrowLock *semaphore.Weighted
 
 	// cpuManager applies the target online CPU count.
 	cpuManager cpus.Manager
@@ -195,6 +202,8 @@ func New(l *zerolog.Logger, defaults *execcontext.Defaults, mmdsChan chan *host.
 		initLock:           semaphore.NewWeighted(1),
 		fsFreezer:          fsfreeze.New(),
 		fsFreezeLock:       semaphore.NewWeighted(1),
+		fsGrower:           fsgrow.New(),
+		fsGrowLock:         semaphore.NewWeighted(1),
 		cpuManager:         cpuManager,
 		nfs:                execNFSMounter{},
 		nfsMountRetryFor:   nfsMountTimeout,
