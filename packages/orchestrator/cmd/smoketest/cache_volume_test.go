@@ -237,10 +237,9 @@ func (g *cacheGuest) pause(ctx context.Context, opts ...sandbox.PauseOption) (st
 	return buildID, err
 }
 
-// TestFullCacheVolumeDuringFold fills the volume under an in-place checkpoint
-// whose sealed disk cache is folded back in the background: the fold needs a
-// second copy of it. The sandbox keeps its data and the process lives.
-func TestFullCacheVolumeDuringFold(t *testing.T) { //nolint:paralleltest // fills a volume
+// TestFailedFoldKeepsTheSandbox checks that a sandbox keeps its data when the
+// fold after an in-place checkpoint fails.
+func TestFailedFoldKeepsTheSandbox(t *testing.T) { //nolint:paralleltest // fills a volume
 	e, ctx := newCacheEnv(t, smallCacheSize)
 	build := e.template(t, ctx, "full-cache", featureflags.DefaultFirecrackerVersion)
 	g := e.start(t, ctx, build)
@@ -253,7 +252,8 @@ func TestFullCacheVolumeDuringFold(t *testing.T) { //nolint:paralleltest // fill
 	defer ballast.Close()
 	require.NoError(t, unix.Fallocate(int(ballast.Fd()), 0, 0, (e.freeMiB(t)-48)*mib))
 
-	_, err = g.pause(ctx, sandbox.WithMaintainSandbox(), sandbox.WithDeferredRootfsExport())
+	unreserved := func(context.Context, int64) (func(), error) { return func() {}, nil }
+	_, err = g.pause(ctx, sandbox.WithMaintainSandbox(), sandbox.WithDeferredRootfsExport(unreserved))
 	require.NoError(t, err, "the checkpoint is taken before the fold")
 	// The next capture waits for the fold.
 	_, err = g.pause(ctx, sandbox.WithMaintainSandbox())

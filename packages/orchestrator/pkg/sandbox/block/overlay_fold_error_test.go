@@ -14,10 +14,9 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
-// A volume that fills up while a checkpoint folds its sealed cache back faults
-// in the copy. The fold has to report that and keep the sealed blocks readable;
-// if the guard regresses, the fault ends the whole test binary.
-func TestFoldSealingOnAFullVolumeKeepsTheSealedBlocks(t *testing.T) {
+// A fold that cannot store a block returns an error and keeps the sealed blocks
+// readable.
+func TestFailedFoldKeepsTheSealedBlocks(t *testing.T) {
 	t.Parallel()
 
 	const bs = int64(header.PageSize)
@@ -35,7 +34,7 @@ func TestFoldSealingOnAFullVolumeKeepsTheSealedBlocks(t *testing.T) {
 	require.NoError(t, err)
 	_, err = overlay.SwapCache(live)
 	require.NoError(t, err)
-	// A page past the end of the file faults like one the volume cannot back.
+	// A page past the end of the file cannot be stored.
 	require.NoError(t, os.Truncate(filepath.Join(dir, "live"), 0))
 
 	_, err = overlay.FoldSealing(t.Context())

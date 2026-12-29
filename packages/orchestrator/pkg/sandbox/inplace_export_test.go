@@ -3,10 +3,14 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,9 +36,17 @@ type fakeInPlaceRootfs struct {
 	blockSize int64
 	dir       string
 	gen       int
+	swapErr   error
+	foldErr   error
+
+	// folding is closed when a fold begins, which then waits for foldGate.
+	folding, foldGate chan struct{}
 }
 
 func (f *fakeInPlaceRootfs) SwapForBackgroundSeal(context.Context) (*block.Cache, error) {
+	if f.swapErr != nil {
+		return nil, f.swapErr
+	}
 	f.gen++
 	fresh, err := block.NewCache(f.size, f.blockSize, fmt.Sprintf("%s/fresh%d", f.dir, f.gen), false)
 	if err != nil {
@@ -45,7 +57,19 @@ func (f *fakeInPlaceRootfs) SwapForBackgroundSeal(context.Context) (*block.Cache
 }
 
 func (f *fakeInPlaceRootfs) FoldSealed(ctx context.Context) (*block.Cache, error) {
+	if f.folding != nil {
+		close(f.folding)
+		<-f.foldGate
+	}
+	if f.foldErr != nil {
+		return nil, f.foldErr
+	}
+
 	return f.overlay.FoldSealing(ctx)
+}
+
+func (f *fakeInPlaceRootfs) CacheSize(ctx context.Context) (int64, error) {
+	return f.overlay.CacheSize(ctx)
 }
 
 func (f *fakeInPlaceRootfs) ExportDiffInPlace(ctx context.Context, out *os.File) (*header.DiffMetadata, error) {
@@ -387,6 +411,7 @@ func TestWaitForRootfsSeal_SerializesNextSnapshot(t *testing.T) {
 func TestNewPauseOptions(t *testing.T) {
 	t.Parallel()
 
+	deferred := WithDeferredRootfsExport(func(context.Context, int64) (func(), error) { return func() {}, nil })
 	tests := []struct {
 		name            string
 		opts            []PauseOption
@@ -396,17 +421,22 @@ func TestNewPauseOptions(t *testing.T) {
 	}{
 		{
 			name:            "in-place checkpoint keeps deferral",
-			opts:            []PauseOption{WithMaintainSandbox(), WithDeferredRootfsExport()},
+			opts:            []PauseOption{WithMaintainSandbox(), deferred},
 			wantDeferRootfs: true,
 			wantDeferMemory: true,
 		},
 		{
 			name: "retained pause disables deferral",
-			opts: []PauseOption{WithRetainedPause(), WithDeferredRootfsExport()},
+			opts: []PauseOption{WithRetainedPause(), deferred},
 		},
 		{
 			name: "post-copy capture disables deferral",
-			opts: []PauseOption{WithPostCopyCapture(true), WithDeferredRootfsExport()},
+			opts: []PauseOption{WithPostCopyCapture(true), deferred},
+		},
+		{
+			name:    "deferral needs a reservation",
+			opts:    []PauseOption{WithMaintainSandbox(), WithDeferredRootfsExport(nil)},
+			wantErr: true,
 		},
 		{
 			name:    "retained pause rejects a filesystem-only snapshot",
@@ -564,6 +594,174 @@ func TestSetupInPlaceRootfsExport_EmptyDirtySet(t *testing.T) {
 	require.NotNil(t, nextSeal)
 	require.NoError(t, cleanup.Run(t.Context()))
 	require.NoError(t, overlay.Close())
+}
+
+// newReservedCheckpoint is a sandbox whose disk cache holds written at the start of its
+// first two blocks out of eight, and its original header.
+func newReservedCheckpoint(t *testing.T, written []byte) (*Sandbox, *fakeInPlaceRootfs, string, *header.Header) {
+	t.Helper()
+
+	const blockSize = int64(header.PageSize)
+	size := 8 * blockSize
+	path := t.TempDir() + "/cache"
+	cache, err := block.NewCache(size, blockSize, path, false)
+	require.NoError(t, err)
+	fake := &fakeInPlaceRootfs{overlay: block.NewOverlay(&inPlaceRODevice{data: make([]byte, size)}, cache), size: size, blockSize: blockSize, dir: t.TempDir()}
+	t.Cleanup(func() { _ = fake.overlay.Close() })
+	_, err = fake.overlay.WriteAt(written, 0)
+	require.NoError(t, err)
+	original, err := header.NewHeader(header.NewTemplateMetadata(uuid.New(), uint64(blockSize), uint64(size)), nil)
+	require.NoError(t, err)
+
+	return &Sandbox{
+		Metadata:  &Metadata{},
+		Resources: &Resources{rootfs: fake},
+		config:    cfg.BuilderConfig{DefaultCacheDir: t.TempDir()},
+	}, fake, path, original
+}
+
+func requireClosed(t *testing.T, c <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-c:
+	case <-time.After(10 * time.Second):
+		require.Fail(t, msg)
+	}
+}
+
+// An in-place checkpoint defers its rootfs export only with room for the fold: it asks
+// for what the cache occupies and holds that until the fold has ended. Without room the
+// export runs at once and swaps nothing. Either way the guest's disk stays whole.
+func TestInPlaceRootfsExportReservesItsFold(t *testing.T) {
+	t.Parallel()
+
+	const blockSize = int(header.PageSize)
+	for name, tt := range map[string]struct {
+		refusal, setup, fold error
+		abort                bool
+	}{
+		"room":              {},
+		"room, fold fails":  {fold: errors.New("not stored")},
+		"room, aborted":     {abort: true},
+		"room, not swapped": {setup: errors.New("no fresh cache")},
+		"no room":           {refusal: errors.New("short of disk")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			written := bytes.Repeat([]byte{0xAA}, 2*blockSize)
+			s, fake, path, original := newReservedCheckpoint(t, written)
+			fake.swapErr, fake.foldErr = tt.setup, tt.fold
+			fake.folding, fake.foldGate = make(chan struct{}), make(chan struct{})
+
+			var asked, occupied int64
+			released := make(chan struct{})
+			opts, err := newPauseOptions(WithMaintainSandbox(), WithDeferredRootfsExport(func(_ context.Context, bytes int64) (func(), error) {
+				var stat syscall.Stat_t
+				if err := syscall.Stat(path, &stat); err != nil {
+					return nil, err
+				}
+				asked, occupied = bytes, stat.Blocks*512
+				if tt.refusal != nil {
+					return nil, tt.refusal
+				}
+
+				return func() { close(released) }, nil
+			}))
+			require.NoError(t, err)
+			cleanup := NewCleanup()
+			diff, _, startSeal, err := s.processRootfsSnapshot(t.Context(), uuid.New(), original, &opts, cleanup)
+			require.Equal(t, occupied, asked, "the reservation is what the cache occupies")
+			require.Less(t, asked, fake.size, "and not its apparent size")
+			if tt.setup != nil {
+				require.ErrorIs(t, err, tt.setup)
+				requireClosed(t, released, "the reservation outlives the failed setup")
+
+				return
+			}
+			require.NoError(t, err)
+			openGate := sync.OnceFunc(func() { close(fake.foldGate) })
+			t.Cleanup(func() { _ = diff.Close() })
+			// First, or closing a diff whose export never started waits for ever.
+			t.Cleanup(func() {
+				openGate()
+				_ = cleanup.Run(context.WithoutCancel(t.Context()))
+			})
+
+			// The guest writes on while the export and the fold are under way.
+			late := bytes.Repeat([]byte{0xBB}, blockSize)
+			_, err = fake.overlay.WriteAt(late, int64(blockSize))
+			require.NoError(t, err)
+
+			if tt.refusal != nil {
+				require.Nil(t, startSeal)
+				require.Zero(t, fake.gen, "a refusal swaps no cache")
+			} else {
+				require.Equal(t, 1, fake.gen)
+				ended := make(chan struct{})
+				if tt.abort {
+					go func() {
+						defer close(ended)
+						_ = cleanup.Run(t.Context())
+					}()
+				} else {
+					close(ended)
+					startSeal(t.Context())
+				}
+				requireClosed(t, fake.folding, "no fold began")
+				require.Never(t, func() bool {
+					select {
+					case <-released:
+						return true
+					default:
+						return false
+					}
+				}, 50*time.Millisecond, 5*time.Millisecond, "the fold is under way")
+				openGate()
+				requireClosed(t, released, "the reservation outlives the fold")
+				requireClosed(t, ended, "the abort did not end")
+			}
+
+			require.ErrorIs(t, s.waitForRootfsSeal(t.Context()), tt.fold)
+			require.Equal(t, tt.fold == nil, fake.overlay.CanOpenFrozenDiff(), "only a failed fold leaves a cache to fold")
+			live := make([]byte, 3*blockSize)
+			_, err = fake.overlay.ReadAt(t.Context(), live, 0)
+			require.NoError(t, err)
+			require.Equal(t, slices.Concat(written[:blockSize], late, make([]byte, blockSize)), live, "the guest's disk")
+			if tt.abort {
+				return
+			}
+			diffPath, err := diff.CachePath(t.Context())
+			require.NoError(t, err)
+			got, err := os.ReadFile(diffPath)
+			require.NoError(t, err)
+			require.Equal(t, written, got, "the checkpoint's disk")
+		})
+	}
+}
+
+// The next checkpoint can put its seal in place before the wait for this one has
+// run. The reservation still ends with its own fold. Which comes first is up to the
+// scheduler, hence the repeats.
+func TestFoldReservationEndsWithItsOwnFold(t *testing.T) {
+	t.Parallel()
+
+	for range 50 {
+		s, _, _, original := newReservedCheckpoint(t, bytes.Repeat([]byte{0xAA}, int(header.PageSize)))
+		released := make(chan struct{})
+		opts, err := newPauseOptions(WithMaintainSandbox(), WithDeferredRootfsExport(func(context.Context, int64) (func(), error) {
+			return func() { close(released) }, nil
+		}))
+		require.NoError(t, err)
+		diff, _, startSeal, err := s.processRootfsSnapshot(t.Context(), uuid.New(), original, &opts, NewCleanup())
+		s.rootfsSealMu.Lock()
+		s.rootfsSealDone = utils.NewSetOnce[struct{}]()
+		s.rootfsSealMu.Unlock()
+		require.NoError(t, err)
+		startSeal(t.Context())
+		requireClosed(t, released, "the reservation waits for the next checkpoint's fold")
+		require.NoError(t, diff.Close())
+	}
 }
 
 // TestFailSealSetup pins both halves of the setup-failure recovery contract.

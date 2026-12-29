@@ -251,9 +251,8 @@ func (w *CoWWindow) copyPage(ctx context.Context, idx uint32) {
 	w.finishCopy(idx)
 }
 
-// store writes one page to the sink. The export's sink is a mapped sparse file,
-// which refuses a page on a full volume with a memory fault: on the sweep's and
-// the fault workers' goroutines that would end the process.
+// store writes one page to the sink. The export's sink is mapped memory; a fault
+// there is returned as an error.
 func (w *CoWWindow) store(ctx context.Context, page []byte, off int64) error {
 	return block.RunFaultSafe(ctx, func() error {
 		_, err := w.dst.WriteAt(page, off)

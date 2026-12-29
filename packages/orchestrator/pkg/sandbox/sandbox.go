@@ -3277,6 +3277,7 @@ type pauseOptions struct {
 	frozen             *frozenCheckpoint
 	envdUnresponsive   bool
 	memoryRequired     bool
+	reserveFoldDisk    func(ctx context.Context, bytes int64) (release func(), err error)
 }
 
 type PauseOption func(*pauseOptions)
@@ -3297,6 +3298,9 @@ func newPauseOptions(opts ...PauseOption) (pauseOptions, error) {
 	// could still fail after the snapshot is offered to readers.
 	if o.retainPaused {
 		o.deferRootfsExport = false
+	}
+	if o.deferRootfsExport && o.reserveFoldDisk == nil {
+		return pauseOptions{}, errors.New("a deferred rootfs export needs a reservation for its fold")
 	}
 
 	return o, nil
@@ -3372,8 +3376,16 @@ func WithEnvdUnresponsive() PauseOption {
 // pause returns without the host->NVMe writeback stall. Only safe when nothing
 // reads the diff before the background seal completes — i.e. the suspend (pause)
 // path, not a resume-fresh checkpoint.
-func WithDeferredRootfsExport() PauseOption {
-	return func(o *pauseOptions) { o.deferRootfsExport = true }
+//
+// An in-place checkpoint folds the sealed cache back afterwards. It asks reserve for
+// the disk that takes, before it swaps the cache, and holds it until the fold has
+// ended. When reserve refuses, the export runs before the guest resumes instead,
+// which needs no fold.
+func WithDeferredRootfsExport(reserve func(ctx context.Context, bytes int64) (release func(), err error)) PauseOption {
+	return func(o *pauseOptions) {
+		o.deferRootfsExport = true
+		o.reserveFoldDisk = reserve
+	}
 }
 
 // ErrDiskWritesLost refuses a capture of a disk that misses writes its guest
@@ -5315,8 +5327,28 @@ func (s *Sandbox) processRootfsSnapshot(
 	// background (then fold it back); otherwise export in place synchronously.
 	// Both keep the VM alive; the destroy-path branches below never run for it.
 	if pauseOpts.maintainSandbox {
+		var releaseFold func()
+		if pauseOpts.deferRootfsExport {
+			release, err := s.reserveSealFold(ctx, pauseOpts.reserveFoldDisk)
+			if err != nil {
+				s.log().Warn(ctx, "exporting the rootfs before the guest resumes: no disk for the fold of a deferred export", zap.Error(err))
+				pauseOpts.deferRootfsExport = false
+			} else {
+				releaseFold = release
+			}
+		}
 		if pauseOpts.deferRootfsExport {
 			rootfsDiff, rootfsHeader, startSeal, err := s.setupInPlaceRootfsExport(ctx, buildID, originalHeader, cleanup)
+			// Read here: once this seal has ended, the next checkpoint puts its own in
+			// place. After a failed setup it is one that has ended, or none.
+			if seal := s.currentRootfsSeal(); seal != nil {
+				go func() {
+					<-seal.Done
+					releaseFold()
+				}()
+			} else {
+				releaseFold()
+			}
 			switch {
 			case errors.Is(err, rootfs.ErrDeferredExportNotSupported):
 				// Provider can't swap (e.g. DirectProvider); fall through to the
@@ -5862,10 +5894,7 @@ func (s *Sandbox) awaitSnapshotAdmission(ctx context.Context, grace time.Duratio
 // again). Returns immediately if none has run. A failed prior seal surfaces its
 // error so the caller aborts rather than exporting an incomplete writable cache.
 func (s *Sandbox) waitForRootfsSeal(ctx context.Context) error {
-	s.rootfsSealMu.Lock()
-	done := s.rootfsSealDone
-	s.rootfsSealMu.Unlock()
-
+	done := s.currentRootfsSeal()
 	if done == nil {
 		return nil
 	}
@@ -5873,6 +5902,14 @@ func (s *Sandbox) waitForRootfsSeal(ctx context.Context) error {
 	_, err := done.WaitWithContext(ctx)
 
 	return err
+}
+
+// currentRootfsSeal is the completion of the latest in-place seal, nil before the first.
+func (s *Sandbox) currentRootfsSeal() *utils.SetOnce[struct{}] {
+	s.rootfsSealMu.Lock()
+	defer s.rootfsSealMu.Unlock()
+
+	return s.rootfsSealDone
 }
 
 // foldAndCloseSeal folds the just-swapped sealing cache back into the live
@@ -5936,6 +5973,20 @@ func (s *Sandbox) failSealSetup(ctx context.Context, sealCache *block.Cache, cau
 	s.rootfsSealMu.Unlock()
 
 	return errors.Join(cause, foldErr)
+}
+
+// reserveSealFold reserves what the fold of the writable cache copies once a fresh
+// cache has taken its place, so that a fold that was started can end. A size that
+// cannot be read reserves nothing.
+func (s *Sandbox) reserveSealFold(ctx context.Context, reserve func(ctx context.Context, bytes int64) (release func(), err error)) (release func(), err error) {
+	size, err := s.RootfsCacheSize(ctx)
+	if err != nil {
+		s.log().Warn(ctx, "cannot size the fold of a deferred rootfs export, reserving no disk for it", zap.Error(err))
+
+		return func() {}, nil
+	}
+
+	return reserve(ctx, size)
 }
 
 // setupInPlaceRootfsExport swaps a fresh COW cache onto the live overlay and

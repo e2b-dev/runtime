@@ -128,11 +128,10 @@ func TestServeLoopRemoveTripwire(t *testing.T) {
 	assert.Contains(t, sweep.CancelCause, "REMOVE zapped window pages")
 }
 
-// TestServeLoopCoWOnAFullVolume captures into a sparse mapped file on a volume
-// with no room, where storing a page is a memory fault. Both the resolve of a
-// guest write and the sweep fail the export and nothing else: the process
-// lives and the writer goes on.
-func TestServeLoopCoWOnAFullVolume(t *testing.T) {
+// TestServeLoopCoWSinkError checks that a page the sink cannot store fails the
+// export, whether a guest write or the sweep copies it, and that the guest's
+// writer goes on.
+func TestServeLoopCoWSinkError(t *testing.T) {
 	t.Parallel()
 	if os.Geteuid() != 0 {
 		t.Skip("mounting a volume requires root")

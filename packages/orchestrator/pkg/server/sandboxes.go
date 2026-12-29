@@ -3203,7 +3203,7 @@ func (s *Server) snapshotAndCacheSandbox(
 		pauseOpts = append(pauseOpts, sandbox.WithFilesystemSnapshot())
 	}
 	if deferRootfsExport {
-		pauseOpts = append(pauseOpts, sandbox.WithDeferredRootfsExport())
+		pauseOpts = append(pauseOpts, sandbox.WithDeferredRootfsExport(s.reserveFoldDisk))
 	}
 	if envdUnresponsive {
 		pauseOpts = append(pauseOpts, sandbox.WithEnvdUnresponsive())
@@ -4613,8 +4613,9 @@ func (s *Server) foldBeforeSnapshot(ctx context.Context, sbx *sandbox.Sandbox, w
 	}
 }
 
-// reserveFoldDisk holds bytes, the parent blocks a fold still copies into the
-// writable cache, against the filesystem holding that cache, which every
+// reserveFoldDisk holds bytes, the blocks a fold still copies into the
+// writable cache from a node-local parent or from the cache an in-place
+// checkpoint sealed, against the filesystem holding that cache, which every
 // shipped layout keeps on the build directory's. It holds them while the fold
 // runs (reserveBuildDisk); free space counts them once written. A filesystem
 // that cannot take them refuses the fold with a *buildDiskShortError: the

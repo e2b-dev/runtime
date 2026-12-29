@@ -170,8 +170,7 @@ func (o *Overlay) FoldSealing(ctx context.Context) (*Cache, error) {
 	}
 
 	cache := o.cache.Load()
-	// A full volume refuses the copy with a memory fault, which would
-	// otherwise end the process.
+	// The copy writes to mapped memory; a fault there is returned as an error.
 	if err := RunFaultSafe(ctx, func() error { return cache.FillMissingFrom(sealing) }); err != nil {
 		return nil, cache.backingError(err)
 	}

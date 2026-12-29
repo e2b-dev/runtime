@@ -24,6 +24,8 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
@@ -309,6 +311,24 @@ func TestReserveFoldDisk(t *testing.T) {
 	release, err = s.reserveFoldDisk(ctx, 100<<20)
 	require.NoError(t, err)
 	release()
+}
+
+type metadataTemplate struct{ template.Template }
+
+func (metadataTemplate) Metadata() (metadata.Template, error) { return metadata.Template{}, nil }
+
+// A pause refuses a deferred export without a reservation before it looks at the guest,
+// so getting as far as the guest's state shows that the server passes one.
+func TestSnapshotReservesTheFoldOfADeferredExport(t *testing.T) {
+	t.Parallel()
+
+	s := diskAdmissionTestServer(t, -1, 10<<20)
+	sbx := diskAdmissionSandbox(t, "sbx-fold-wired", 36, 1024)
+	sbx.Template = metadataTemplate{}
+	sbx.HoldPoweredOff()
+
+	_, err := s.snapshotAndCacheSandbox(t.Context(), sbx, "build", nil, storage.ObjectOriginSnapshotTemplate, false, true, false, sandboxKeepsRunning)
+	require.ErrorIs(t, err, sandbox.ErrPoweredOffKeepsNothingRunning)
 }
 
 func TestStorageSharesDisk(t *testing.T) {
