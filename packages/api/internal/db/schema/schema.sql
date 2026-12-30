@@ -227,6 +227,7 @@ ALTER TABLE public.env_builds ALTER COLUMN status_group SET STATISTICS 2000;
 
 CREATE INDEX idx_env_builds_env_max_ram_mb ON public.env_builds (env_id, created_at DESC) INCLUDE (max_ram_mb) WHERE max_ram_mb IS NOT NULL;
 CREATE INDEX idx_env_builds_id_covering ON public.env_builds (id) INCLUDE (status_group, created_at, finished_at);
+CREATE INDEX idx_env_builds_parent_build_id ON public.env_builds (parent_build_id) WHERE parent_build_id IS NOT NULL;
 CREATE INDEX idx_env_builds_status_group ON public.env_builds (status_group);
 CREATE INDEX idx_env_builds_team_active ON public.env_builds (team_id) WHERE status_group IN ('pending', 'in_progress');
 CREATE INDEX idx_env_builds_team_created_id ON public.env_builds (team_id, created_at DESC, id DESC);
