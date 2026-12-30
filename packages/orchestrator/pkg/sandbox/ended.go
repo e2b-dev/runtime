@@ -27,15 +27,20 @@ type EndedSandbox struct {
 	StartedAt  time.Time
 	GuestEvent fc.GuestEvent
 
-	expiresAt time.Time
+	lifecycleID string
+	expiresAt   time.Time
 }
 
 // AddEnded records that sbx ended without being asked to, so the API learns
 // of it at its next sync. A later end of the same sandbox ID replaces it.
 func (m *Map) AddEnded(sbx *Sandbox, event fc.GuestEvent, now time.Time) {
-	diskSizeMB, _ := sbx.DiskSizeMB()
 	m.registryMu.Lock()
 	defer m.registryMu.Unlock()
+	// Under the lock, so that a grow which ends now finds the record.
+	diskSizeMB, settled := sbx.DiskSizeMB()
+	if !settled {
+		diskSizeMB = 0
+	}
 
 	m.ended[sbx.Runtime.SandboxID] = EndedSandbox{
 		SandboxID:   sbx.Runtime.SandboxID,
@@ -47,7 +52,24 @@ func (m *Map) AddEnded(sbx *Sandbox, event fc.GuestEvent, now time.Time) {
 		DiskSizeMB:  diskSizeMB,
 		StartedAt:   sbx.GetStartedAt(),
 		GuestEvent:  event,
+		lifecycleID: sbx.LifecycleID,
 		expiresAt:   now.Add(EndedLifetime),
+	}
+}
+
+// settleEndedDisk puts the size of sbx's disk into its record, if it ended
+// while a grow of the disk had not returned. A reboot in place keeps the
+// execution, so only the lifecycle tells whose record it is.
+func (m *Map) settleEndedDisk(sbx *Sandbox) {
+	m.registryMu.Lock()
+	defer m.registryMu.Unlock()
+	e, ok := m.ended[sbx.Runtime.SandboxID]
+	if !ok || e.lifecycleID != sbx.LifecycleID {
+		return
+	}
+	if size, settled := sbx.DiskSizeMB(); settled {
+		e.DiskSizeMB = size
+		m.ended[sbx.Runtime.SandboxID] = e
 	}
 }
 

@@ -18,7 +18,6 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/nbd/testutils"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
-	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
@@ -311,9 +310,7 @@ func TestCleanupGoesOnWithoutAHeldDevice(t *testing.T) {
 			}
 			base, err := testutils.NewZeroDevice(4*growMiB, header.RootfsBlockSize)
 			require.NoError(t, err)
-			flags, err := featureflags.NewClient("", "", "")
-			require.NoError(t, err)
-			disk, err := rootfs.NewNBDProvider(t.Context(), base, t.TempDir()+"/rootfs.cow", pool, flags, logger.NewNopLogger())
+			disk, err := rootfs.NewNBDProvider(t.Context(), base, t.TempDir()+"/rootfs.cow", pool, growFlags(t, true), logger.NewNopLogger())
 			require.NoError(t, err)
 			f := &Factory{diskBudget: budgetWith(1 << 50)}
 			id := uuid.NewString()

@@ -161,3 +161,44 @@ func TestListsAsEnded_OnlyOnceLive(t *testing.T) {
 	require.True(t, sandboxes.MarkStopping(t.Context(), promoted.Runtime.SandboxID, promoted.LifecycleID))
 	assert.True(t, s.listsAsEnded(t.Context(), promoted), "one that went live is")
 }
+
+// growDiskMeanwhile settles one disk size after the other until stop is called,
+// as a grow does that ends after its caller, or even its sandbox, is gone.
+func growDiskMeanwhile(t *testing.T, sbx *sandbox.Sandbox) (stop func()) {
+	t.Helper()
+	done, ended := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(ended)
+		for size := int64(1) << 20; ; size += 1 << 20 {
+			assert.NoError(t, sbx.SettleDiskSizeForTest(t.Context(), size))
+			select {
+			case <-done:
+				return
+			default:
+			}
+		}
+	}()
+
+	return func() {
+		close(done)
+		<-ended
+	}
+}
+
+// The teardown of a sandbox reads its stored configuration while a late grow
+// puts the disk's final size into it.
+func TestTeardownReadsTheConfigOfAGrowingDisk(t *testing.T) {
+	t.Parallel()
+	s := &Server{info: &service.ServiceInfo{}}
+	sbx := endedServerSandbox(&orchestrator.SandboxConfig{BuildId: "build-1", EventsTtlDays: 7, Metadata: map[string]string{"key": "value"}})
+	stop := growDiskMeanwhile(t, sbx)
+	for range 1000 {
+		_, buildID, ttl, data := s.prepareSandboxEventData(t.Context(), sbx)
+		require.Equal(t, "build-1", buildID)
+		require.EqualValues(t, 7, ttl)
+		require.Equal(t, map[string]any{"sandbox_metadata": map[string]string{"key": "value"}}, data)
+		require.True(t, endsUnrequested(sbx))
+	}
+	stop()
+	require.Positive(t, sbx.StoredAPIConfig().GetTotalDiskSizeMb())
+}

@@ -726,3 +726,19 @@ func TestHarvestPersistBudgetOutlastsAnUploadAttempt(t *testing.T) {
 	require.GreaterOrEqual(t, uploadTotalBudget, uploadTimeout,
 		"the persist must outlast a single upload attempt, or slow uploads lose their mapping")
 }
+
+// After a checkpoint in place the source runs on, and its disk can grow while
+// the harvest copies its configuration.
+func TestHarvestCopiesTheConfigOfAGrowingDisk(t *testing.T) {
+	t.Parallel()
+	sbx := testHarvestSandbox()
+	growing := growDiskMeanwhile(t, sbx)
+	for range 200 {
+		p := newHarvestProbe()
+		res, err := p.h.run(t.Context(), sbx, metadata.Template{}, p.upload, "build-1", storage.ObjectMetadata{}, false)
+		require.NoError(t, err)
+		require.Equal(t, harvestSuccess, res.outcome)
+	}
+	growing()
+	require.Positive(t, sbx.Config.TotalDiskSizeMB)
+}

@@ -972,7 +972,7 @@ func (s *Server) List(ctx context.Context, _ *emptypb.Empty) (*orchestrator.Sand
 		// Build sandboxes are not owned by the API and must never show up here,
 		// or the API would treat them as orphans and kill them. They are the only
 		// sandboxes created without an APIStoredConfig.
-		if sbx.APIStoredConfig == nil {
+		if sbx.StoredAPIConfig() == nil {
 			continue
 		}
 
@@ -3068,12 +3068,12 @@ func (s *Server) prepareSandboxEventData(ctx context.Context, sbx *sandbox.Sandb
 	buildId := ""
 	eventsTTLDays := int64(0)
 	eventData := make(map[string]any)
-	if sbx.APIStoredConfig != nil {
-		buildId = sbx.APIStoredConfig.GetBuildId()
-		eventsTTLDays = sbx.APIStoredConfig.GetEventsTtlDays()
-		if sbx.APIStoredConfig.Metadata != nil {
+	if stored := sbx.StoredAPIConfig(); stored != nil {
+		buildId = stored.GetBuildId()
+		eventsTTLDays = stored.GetEventsTtlDays()
+		if stored.Metadata != nil {
 			// Copy the map to avoid race conditions
-			eventData["sandbox_metadata"] = utils.ShallowCopyMap(sbx.APIStoredConfig.GetMetadata())
+			eventData["sandbox_metadata"] = utils.ShallowCopyMap(stored.GetMetadata())
 		}
 	}
 
@@ -3614,7 +3614,7 @@ func guestCrashCode(exit *fc.ExitInfo) uint64 {
 // for it: no kill, pause or checkpoint, no reboot in place, no power-off hold
 // ended by the API. Build sandboxes are not the API's, so never.
 func endsUnrequested(sbx *sandbox.Sandbox) bool {
-	return sbx.GetStopReason() == sandbox.StopReasonCrashed && sbx.APIStoredConfig != nil
+	return sbx.GetStopReason() == sandbox.StopReasonCrashed && sbx.StoredAPIConfig() != nil
 }
 
 // listsAsEnded reports whether the closed lifecycle sbx is listed as ended
@@ -4192,6 +4192,8 @@ func (s *Server) maybeUpgradeEnvd(ctx context.Context, sbx *sandbox.Sandbox) (up
 		sbxlogger.I(sbx).Info(upCtx, "envd auto-upgrade: complete",
 			zap.String("to", toVersion), zap.Int("env_vars_captured", envVarCount))
 	}
+	// The start tried it with the envd it replaced here.
+	sbx.FinishDiskGrowAfterUpgrade(ctx, from)
 
 	return true, nil
 }

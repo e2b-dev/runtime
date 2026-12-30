@@ -296,6 +296,7 @@ func (f *Factory) rebootSandbox(
 		return nil, envdWaitError(err, reset, closeErr)
 	} else {
 		sbx.completeMemoryResize(ctx, StartTypeReboot)
+		sbx.finishDiskGrow(ctx)
 	}
 
 	// deferMarkRunning: the caller promotes the sandbox to live itself after a

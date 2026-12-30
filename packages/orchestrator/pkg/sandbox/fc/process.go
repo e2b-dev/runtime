@@ -1138,6 +1138,18 @@ func (p *Process) RestorePaused(
 	return nil
 }
 
+// RootfsIoEngine returns the io engine of the running rootfs drive. A process
+// resumed from a snapshot keeps the engine the snapshot was taken with, so only
+// Firecracker knows it.
+func (p *Process) RootfsIoEngine(ctx context.Context) (string, error) {
+	return p.client.driveIoEngine(ctx, p.Versions.RootfsDriveIDOrDefault())
+}
+
+// RefreshRootfsDrive shows the running guest the size the rootfs device has now.
+func (p *Process) RefreshRootfsDrive(ctx context.Context) error {
+	return p.client.refreshDrive(ctx, p.Versions.RootfsDriveIDOrDefault(), p.rootfsPath)
+}
+
 // SetMmds writes the sandbox's MMDS metadata into the running process. A
 // failure leaves the process to the caller.
 func (p *Process) SetMmds(ctx context.Context, sbxMetadata sbxlogger.SandboxMetadata, accessToken *string) error {

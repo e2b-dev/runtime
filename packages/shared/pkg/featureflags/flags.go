@@ -1016,6 +1016,11 @@ var (
 	// the base-layer cache key. Disabled by default.
 	BuildExt4OnlineResize = NewBoolFlag("build-ext4-online-resize", false)
 
+	// SandboxDiskGrowthFlag lets the root disk of a sandbox grow, while it runs or
+	// before a boot, and lets a start finish a grow that was cut short. Read at
+	// each of them. Disabled by default.
+	SandboxDiskGrowthFlag = NewBoolFlag("sandbox-disk-growth", false)
+
 	// NBDConnectionsPerDevice the number of NBD socket connections per device
 	NBDConnectionsPerDevice = NewIntFlag("nbd-connections-per-device", 1)
 

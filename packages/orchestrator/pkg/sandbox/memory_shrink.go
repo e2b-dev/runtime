@@ -13,13 +13,13 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/envd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -363,12 +363,10 @@ func (s *Sandbox) shrinkOnColdBoot(ctx context.Context) {
 	}
 	s.Config.MemoryMB = target
 	s.Config.MemoryShrinkToMB = 0
-	if s.APIStoredConfig != nil {
-		stored := proto.CloneOf(s.APIStoredConfig)
+	s.editStoredConfig(func(stored *orchestrator.SandboxConfig) {
 		stored.MemoryMb = target
 		stored.MemoryShrinkToMb = nil
-		s.APIStoredConfig = stored
-	}
+	})
 	CountMemoryShrink(ctx, outcome, MemoryShrinkStartColdBoot)
 }
 
@@ -379,12 +377,10 @@ func (s *Sandbox) settleShrunkConfig() {
 	size := s.MemoryMB()
 	s.Config.MemoryMB = size
 	s.Config.MemoryShrinkToMB = 0
-	if s.APIStoredConfig != nil {
-		stored := proto.CloneOf(s.APIStoredConfig)
+	s.editStoredConfig(func(stored *orchestrator.SandboxConfig) {
 		stored.MemoryMb = size
 		stored.MemoryShrinkToMb = nil
-		s.APIStoredConfig = stored
-	}
+	})
 }
 
 // shrinkMemory asks envd to reclaim the page cache the shrink needs and to report what the

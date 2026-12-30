@@ -19,11 +19,46 @@ var errDiskSizeUnknown = errors.New("the rootfs does not report its size")
 // DiskSizeMB is the size the root disk has on the host, in MiB, whether or not
 // the guest's filesystem fills it. It takes no lock and does no I/O, answers
 // after the sandbox stopped, and shows a grow's size before the grow returns.
-// false means the size is not known.
+//
+// false means that the size is not known, or not final: a grow may still change
+// it, also after the sandbox ended if a system call of the grow is stuck. The
+// value is then the last size known, 0 if there is none.
 func (s *Sandbox) DiskSizeMB() (int64, bool) {
+	// In this order, because a grow stores the size before it clears the mark.
+	changing := s.diskSizeChanging.Load()
 	size := s.diskSize.Load()
 
-	return size >> 20, size > 0
+	return size >> 20, size > 0 && !changing
+}
+
+// AllocatedDiskMB is DiskSizeMB for a sum over sandboxes: the last size known,
+// or the size the sandbox was asked for where its disk never told one.
+func (s *Sandbox) AllocatedDiskMB() int64 {
+	if sizeMB, _ := s.DiskSizeMB(); sizeMB > 0 {
+		return sizeMB
+	}
+
+	return s.Config.totalDiskSizeMB()
+}
+
+// LateGrowForTest is a grow that outlived its caller, for tests in other
+// packages. It ends when end is called with the size of the disk.
+func (s *Sandbox) LateGrowForTest(ctx context.Context) (end func(size int64), err error) {
+	if err := s.diskSizeMu.LockWithContext(ctx); err != nil {
+		return nil, err
+	}
+
+	return func(size int64) {
+		s.diskSize.Store(size)
+		s.settleLateGrow(ctx, nil)
+	}, nil
+}
+
+// SettleDiskSizeForTest ends a grow at size bytes, for tests in other packages.
+func (s *Sandbox) SettleDiskSizeForTest(ctx context.Context, size int64) error {
+	s.diskSize.Store(size)
+
+	return s.settleDiskConfigInTurn(ctx)
 }
 
 // recordInitialDiskSize sets the size a new sandbox starts with: its disk's,

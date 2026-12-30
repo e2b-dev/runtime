@@ -937,6 +937,12 @@ func (s *Sandbox) envdServerURL() string {
 // deadline must live on ctx (callers set it via context.WithTimeout) so it
 // stays in force while the caller reads the body.
 func (s *Sandbox) doEnvdPost(ctx context.Context, path string, query ...string) (*http.Response, error) {
+	return s.doEnvdPostWith(ctx, &sandboxHttpClient, path, query...)
+}
+
+// doEnvdPostWith is doEnvdPost through client, for a call that may take longer
+// than sandboxHttpClient's own Timeout.
+func (s *Sandbox) doEnvdPostWith(ctx context.Context, client *http.Client, path string, query ...string) (*http.Response, error) {
 	address := s.envdServerURL() + "/" + path
 	if len(query) > 0 && query[0] != "" {
 		address += "?" + query[0]
@@ -949,7 +955,7 @@ func (s *Sandbox) doEnvdPost(ctx context.Context, path string, query ...string) 
 		req.Header.Set("X-Access-Token", *s.Config.Envd.AccessToken)
 	}
 
-	resp, err := sandboxHttpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%s request: %w", path, err)
 	}

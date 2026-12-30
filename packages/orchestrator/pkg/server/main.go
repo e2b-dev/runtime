@@ -476,7 +476,7 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 			for _, item := range server.sandboxFactory.Sandboxes.Items() {
 				cpuAllocated += item.Config.Vcpu
 				memoryAllocated += item.MemoryMB() * 1024 * 1024
-				diskAllocated += item.Config.TotalDiskSizeMB * 1024 * 1024
+				diskAllocated += item.AllocatedDiskMB() * 1024 * 1024
 			}
 
 			obs.ObserveInt64(cpuAllocatedGauge, cpuAllocated)

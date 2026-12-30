@@ -260,6 +260,21 @@ func (c *Config) Clone() *Config {
 	return &clone
 }
 
+// setTotalDiskSizeMB is for a sandbox's update; Clone may run at the same time.
+func (c *Config) setTotalDiskSizeMB(sizeMB int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.TotalDiskSizeMB = sizeMB
+}
+
+func (c *Config) totalDiskSizeMB() int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.TotalDiskSizeMB
+}
+
 type VolumeMountConfig struct {
 	ID   uuid.UUID
 	Name string
@@ -492,12 +507,20 @@ type Sandbox struct {
 	*Resources
 	*Metadata
 
-	updateMu        sync.Mutex
+	updateMu        ctxmutex.LazyMutex
 	updateAdmission updateAdmission
+	// growMu runs one GrowDisk at a time. Taken before updateMu.
+	growMu ctxmutex.LazyMutex
 	// diskSizeMu keeps the root disk's size still while a pause captures it.
+	// GrowDisk takes it inside updateMu, for its steps on the host.
 	diskSizeMu ctxmutex.LazyMutex
 	// diskSize is the size of the root disk in bytes, 0 when it is not known.
 	diskSize atomic.Int64
+	// diskSizeChanging is set while a grow is on the device. It can outlast the
+	// caller of the grow and the sandbox.
+	diskSizeChanging atomic.Bool
+	// diskFilled is set once a start saw that the guest's filesystem fills the disk.
+	diskFilled atomic.Bool
 	// diskBudget is the node's; it admits a larger disk.
 	diskBudget *diskBudget
 	// diskID names the root disk in diskBudget. A reboot in place keeps it.
@@ -724,7 +747,11 @@ type Sandbox struct {
 
 	// Deprecated: to be removed in the future
 	// It was used to store the config to allow API restarts
+	//
+	// An update can replace it, so read it with StoredAPIConfig once the sandbox runs.
 	APIStoredConfig *orchestrator.SandboxConfig
+	// apiConfigMu guards the pointer. What it points to is never written.
+	apiConfigMu sync.RWMutex
 
 	// egressProxy chooses the CA bundle each /init sends (newEnvdInitRequest).
 	egressProxy network.EgressProxy
@@ -807,6 +834,28 @@ type Sandbox struct {
 	inheritedEnvdVersion string
 }
 
+// StoredAPIConfig is the configuration the API started the sandbox with, at the
+// sizes it has now; nil for a sandbox that is not the API's. It is not to be
+// written: a change of the sandbox replaces it.
+func (s *Sandbox) StoredAPIConfig() *orchestrator.SandboxConfig {
+	s.apiConfigMu.RLock()
+	defer s.apiConfigMu.RUnlock()
+
+	return s.APIStoredConfig
+}
+
+// editStoredConfig replaces the stored configuration with an edited copy.
+func (s *Sandbox) editStoredConfig(edit func(stored *orchestrator.SandboxConfig)) {
+	s.apiConfigMu.Lock()
+	defer s.apiConfigMu.Unlock()
+	if s.APIStoredConfig == nil {
+		return
+	}
+	stored := proto.CloneOf(s.APIStoredConfig)
+	edit(stored)
+	s.APIStoredConfig = stored
+}
+
 // BeginCheckpoint marks a checkpoint of this sandbox in flight, in place or
 // resume-fresh; false means one is already running and the caller must
 // refuse. Pair with EndCheckpoint.
@@ -847,8 +896,17 @@ func (s *Sandbox) EndMigration() {
 	}
 }
 
+//
+//nolint:contextcheck // waits as long as it takes, as with a sync.Mutex
 func (s *Sandbox) RunUpdate(update func() error) error {
-	s.updateMu.Lock()
+	return s.runUpdate(context.Background(), update)
+}
+
+// runUpdate is RunUpdate, and gives up waiting for its turn when ctx ends.
+func (s *Sandbox) runUpdate(ctx context.Context, update func() error) error {
+	if err := s.updateMu.LockWithContext(ctx); err != nil {
+		return fmt.Errorf("wait for another update: %w", err)
+	}
 	defer s.updateMu.Unlock()
 
 	activeDone, err := s.updateAdmission.admit(&s.migrationInFlight)
@@ -2960,6 +3018,9 @@ func (f *Factory) ResumeSandbox(
 		if err == nil {
 			sbx.completeMemoryResize(ctx, StartTypeResume)
 			sbx.completeMemoryShrink(ctx)
+			if !ropts.skipLiveRegistration {
+				sbx.finishDiskGrow(ctx)
+			}
 		}
 		if err != nil {
 			err = fmt.Errorf("failed to wait for sandbox start: %w", err)
@@ -3063,6 +3124,7 @@ func (f *Factory) ResumeVM(ctx context.Context, sbx *Sandbox) error {
 	}
 	sbx.completeMemoryResize(ctx, StartTypeResume)
 	sbx.completeMemoryShrink(ctx)
+	sbx.finishDiskGrow(ctx)
 
 	return nil
 }

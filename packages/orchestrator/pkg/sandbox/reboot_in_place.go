@@ -345,6 +345,7 @@ func (f *Factory) bootInPlace(ctx context.Context, from *Sandbox, endAt time.Tim
 		return next, resetDuringBoot(ctx, next, err), fmt.Errorf("wait for envd after the guest reset: %w", err)
 	}
 	next.completeMemoryResize(ctx, StartTypeReboot)
+	next.finishDiskGrow(ctx)
 
 	return next, false, nil
 }
@@ -405,7 +406,7 @@ func (f *Factory) startInPlace(ctx context.Context, from *Sandbox, endAt time.Ti
 		timeout,
 		"",
 		boot.processOptions,
-		from.APIStoredConfig,
+		from.StoredAPIConfig(),
 		WithPreBoot(preBoot),
 		WithDeferredMarkRunning(),
 		withNetworkAssignReason(NetworkAssignReasonReboot),
@@ -441,9 +442,25 @@ func (s *Sandbox) takeForBoot(ctx context.Context) (*handedOver, error) {
 // takeForReboot takes the network slot, the rootfs overlay and the data
 // plane serving it from the cleanup chain. Taking one without the others
 // returns it to its owner.
-func (s *Sandbox) takeForReboot(ctx context.Context) (*handedOver, error) {
+func (s *Sandbox) takeForReboot(ctx context.Context) (_ *handedOver, e error) {
 	// The slot is the next lifecycle's from here on.
 	s.updateAdmission.guestOps.stopAndJoin()
+	// No update can start any more, so who has the disk's size is a grow whose
+	// caller gave up. The next guest must not start on a disk whose size may
+	// still change. Nor may the grow's own end come later: it writes the disk's
+	// promise and the configuration, which the next lifecycle shares. Once the
+	// disk has moved this lifecycle keeps the lock, and can change it no more.
+	if err := s.lockSettledDisk(ctx); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if e != nil {
+			s.diskSizeMu.Unlock()
+		}
+	}()
+	if err := s.settleDiskConfigInTurn(ctx); err != nil {
+		return nil, fmt.Errorf("settle the size of the root disk: %w", err)
+	}
 	releaseSlot, ok := s.slotRelease.take()
 	if !ok {
 		return nil, errors.New("the network slot was already released")

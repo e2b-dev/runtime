@@ -68,7 +68,7 @@ func (r serverResumeFreshSteps) resume(ctx context.Context, template sbxtemplate
 		},
 		sbx.GetStartedAt(),
 		sbx.GetEndAt(),
-		sbx.APIStoredConfig,
+		sbx.StoredAPIConfig(),
 		// Defer routing until after the upgrade's post-/init (markSandboxLive).
 		sandbox.WithDeferredLiveRegistration(),
 		sandbox.WithExecutionStartedAt(sbx.GetExecutionStartedAt()),

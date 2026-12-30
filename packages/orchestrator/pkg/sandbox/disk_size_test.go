@@ -154,3 +154,14 @@ func TestHostGeneratedSnapshotKnowsItsDisksSize(t *testing.T) {
 	require.EqualValues(t, 4<<20, snapshot.DiskSizeBytes)
 	require.NoError(t, snapshot.Close(t.Context()))
 }
+
+// A sum over sandboxes counts one whose disk never told its size as well.
+func TestAllocatedDiskFallsBackToTheConfiguration(t *testing.T) {
+	t.Parallel()
+	s := testMapSandbox(t, "allocated")
+	s.Config = NewConfig(Config{TotalDiskSizeMB: 512})
+	require.EqualValues(t, 512, s.AllocatedDiskMB())
+	s.diskSize.Store(1024 << 20)
+	s.diskSizeChanging.Store(true)
+	require.EqualValues(t, 1024, s.AllocatedDiskMB(), "the last size known, while a grow may change it")
+}

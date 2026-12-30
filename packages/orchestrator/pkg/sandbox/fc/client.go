@@ -436,6 +436,38 @@ func (c *apiClient) setDriveRateLimit(ctx context.Context, driveID string, confi
 	})
 }
 
+// refreshDrive makes Firecracker open the drive's backing file again, take its
+// current size and raise the guest's configuration interrupt.
+func (c *apiClient) refreshDrive(ctx context.Context, driveID, path string) error {
+	return telemetry.Observe0(ctx, tracer, "refresh-drive-fc", func(ctx context.Context) error {
+		_, err := c.client.Operations.PatchGuestDriveByIDContext(ctx, &operations.PatchGuestDriveByIDParams{
+			DriveID: driveID,
+			Body:    &models.PartialDrive{DriveID: &driveID, PathOnHost: path},
+		})
+		if err != nil {
+			return fmt.Errorf("error refreshing drive: %w", err)
+		}
+
+		return nil
+	})
+}
+
+func (c *apiClient) driveIoEngine(ctx context.Context, driveID string) (string, error) {
+	return telemetry.Observe1(ctx, tracer, "get-drive-io-engine-fc", func(ctx context.Context) (string, error) {
+		config, err := c.client.Operations.GetExportVMConfigContext(ctx, &operations.GetExportVMConfigParams{})
+		if err != nil {
+			return "", fmt.Errorf("error getting vm config: %w", err)
+		}
+		for _, drive := range config.Payload.Drives {
+			if drive.DriveID != nil && *drive.DriveID == driveID && drive.IoEngine != nil {
+				return *drive.IoEngine, nil
+			}
+		}
+
+		return "", fmt.Errorf("vm config has no io engine for drive %q", driveID)
+	})
+}
+
 func (c *apiClient) setNetworkInterface(ctx context.Context, ifaceID string, tapName string, tapMac string, txRateLimiter *models.RateLimiter) error {
 	return telemetry.Observe0(ctx, tracer, "set-network-interface-fc", func(ctx context.Context) error {
 		networkConfig := operations.PutGuestNetworkInterfaceByIDParams{
