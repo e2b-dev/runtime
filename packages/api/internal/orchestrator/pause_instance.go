@@ -139,6 +139,12 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node,
 		zap.String("source_build_id", sbx.BuildID.String()),
 	)
 
+	if err := checkRestartPauseTime(ctx); err != nil {
+		o.failSnapshotBuild(ctx, result.BuildID, err)
+
+		return uuid.Nil, fmt.Errorf("%w: %w", errPauseNotSent, err)
+	}
+
 	// The node is strict unless told it may proceed, so an API that cannot
 	// persist its answer never gets an unmarked snapshot of a hung guest.
 	captured, envdUnresponsive, capturedDiskSizeMB, err := snapshotInstance(ctx, node, *sbx, result.TemplateID, result.BuildID.String(), filesystemOnly, !opts.RequireEnvdHealthy && !filesystemOnly)

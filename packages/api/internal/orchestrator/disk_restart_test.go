@@ -354,15 +354,23 @@ func (n *hangingDeleteNode) Delete(ctx context.Context, _ *orchestratorgrpc.Sand
 }
 
 func (f diskRunFixture) pauseForRestart(ctx context.Context, left time.Duration) (*DiskRestart, error) {
-	restart := &DiskRestart{ExecutionID: f.sbx.ExecutionID, SizeMB: resizeNewMB, Until: time.Now().Add(left)}
+	restart := f.newRestart(left)
 
-	return restart, f.o.PauseForDiskRestart(WithDiskRestartCompletion(ctx), f.sbx.TeamID, f.sbx.SandboxID, sandbox.RemoveOpts{Action: sandbox.StateActionPause, FilesystemOnly: true}, restart)
+	return restart, f.pauseFor(ctx, restart)
+}
+
+func (f diskRunFixture) newRestart(left time.Duration) *DiskRestart {
+	return &DiskRestart{ExecutionID: f.sbx.ExecutionID, SizeMB: resizeNewMB, Until: time.Now().Add(left)}
+}
+
+func (f diskRunFixture) pauseFor(ctx context.Context, restart *DiskRestart) error {
+	return f.o.PauseForDiskRestart(WithDiskRestartCompletion(ctx), f.sbx.TeamID, f.sbx.SandboxID, sandbox.RemoveOpts{Action: sandbox.StateActionPause, FilesystemOnly: true}, restart)
 }
 
 // removeForRestart is pauseForRestart from where the run begins to pause, for a
 // restart whose time ran out by then.
 func (f diskRunFixture) removeForRestart(ctx context.Context, left time.Duration) (*DiskRestart, error) {
-	restart := &DiskRestart{ExecutionID: f.sbx.ExecutionID, SizeMB: resizeNewMB, Until: time.Now().Add(left)}
+	restart := f.newRestart(left)
 	ctx = context.WithValue(WithDiskRestartCompletion(ctx), diskRestartKey{}, true)
 
 	return restart, f.o.removeSandbox(ctx, f.sbx.TeamID, f.sbx.SandboxID, sandbox.RemoveOpts{Action: sandbox.StateActionPause, FilesystemOnly: true}, restart)
@@ -415,11 +423,10 @@ func TestPause_OnlyARestartsWaitsForTheEndOfTheVM(t *testing.T) {
 		pause func(t *testing.T, f diskRunFixture) error
 		want  time.Duration
 	}{
-		"a request's":                      {pause: ordinary(sandbox.RemoveOpts{Action: sandbox.StateActionPause})},
-		"a request's, of the disk alone":   {pause: ordinary(sandbox.RemoveOpts{Action: sandbox.StateActionPause, FilesystemOnly: true})},
-		"a timeout's":                      {pause: ordinary(sandbox.RemoveOpts{Action: sandbox.StateActionPause, Eviction: true})},
-		"a restart's":                      {pause: restart(DiskRestartStartReserve + 25*time.Second), want: 20 * time.Second},
-		"a restart's with too little time": {pause: restart(DiskRestartStartReserve + 4*time.Second)},
+		"a request's":                    {pause: ordinary(sandbox.RemoveOpts{Action: sandbox.StateActionPause})},
+		"a request's, of the disk alone": {pause: ordinary(sandbox.RemoveOpts{Action: sandbox.StateActionPause, FilesystemOnly: true})},
+		"a timeout's":                    {pause: ordinary(sandbox.RemoveOpts{Action: sandbox.StateActionPause, Eviction: true})},
+		"a restart's":                    {pause: restart(DiskRestartStartReserve + 25*time.Second), want: 20 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -764,6 +771,7 @@ func TestPauseForDiskRestart_WhenTheCacheFails(t *testing.T) {
 type restartStorage struct {
 	sandbox.Storage
 
+	begin   func()
 	restore func(ctx context.Context) error
 	finish  func(ctx context.Context) error
 	// boundRestore keeps the deadline of the restoration itself.
@@ -780,6 +788,14 @@ func (s *restartStorage) BeginUpdate(ctx context.Context, teamID uuid.UUID, sand
 	}
 
 	return s.Storage.BeginUpdate(ctx, teamID, sandboxID)
+}
+
+func (s *restartStorage) BeginRemoving(ctx context.Context, teamID uuid.UUID, sandboxID string, opts sandbox.RemoveOpts) (sandbox.StateTransition, bool, error) {
+	if s.begin != nil {
+		s.begin()
+	}
+
+	return s.Storage.BeginRemoving(ctx, teamID, sandboxID, opts)
 }
 
 func (s *restartStorage) RestoreRunning(ctx context.Context, transition sandbox.StateTransition, opts sandbox.RestoreOpts) (sandbox.Sandbox, error) {
@@ -1028,7 +1044,7 @@ func TestPauseForDiskRestart_EndsInItsTimeWhenItPutsTheRecordBack(t *testing.T) 
 				return nil
 			},
 		})
-		restart, err := f.removeForRestart(t.Context(), DiskRestartStartReserve+5*time.Second)
+		restart, err := f.pauseForRestart(t.Context(), time.Minute)
 		require.Error(t, err)
 		assert.Equal(t, sandbox.StateRunning, f.record(t).State)
 		require.False(t, restored.IsZero())
@@ -1125,6 +1141,61 @@ func TestPauseForDiskRestart_KeepsTheSandboxWhenItsTimeIsOver(t *testing.T) {
 			require.ErrorIs(t, err, ErrDiskRestartNotPaused)
 			f.runsOn(t)
 			assert.NotContains(t, f.client.callsMade(), "pause")
+		})
+	}
+}
+
+// The steps between the first look at the time and the call to the node can use it up.
+// The node would then cut the capture off, which ends the sandbox.
+func TestPauseForDiskRestart_ChecksTheTimeWhenTheNodeIsAsked(t *testing.T) {
+	t.Parallel()
+
+	const tooLittle = diskRestartMinPauseTime - time.Millisecond
+	for name, tt := range map[string]struct {
+		leftAfter time.Duration
+		sizeMB    int64
+		asked     bool
+	}{
+		"after a slow begin":                      {leftAfter: tooLittle},
+		"after a slow restoration of a grown one": {leftAfter: tooLittle, sizeMB: resizeNewMB},
+		"after a slow begin with time to spare":   {leftAfter: 3 * diskRestartMinPauseTime, asked: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newDiskRunFixture(t)
+			restart := f.newRestart(time.Minute)
+			// The step moves the end of the restart. If it took the time instead, a busy
+			// machine could use up what is left before the step.
+			step := func() { restart.Until = time.Now().Add(DiskRestartStartReserve + tt.leftAfter) }
+			storage := &restartStorage{begin: step, restore: func(context.Context) error { return nil }}
+			if tt.sizeMB != 0 {
+				f.change(t, func(sbx *sandbox.Sandbox) { sbx.TotalDiskSizeMB = tt.sizeMB })
+				var restorations atomic.Int32
+				storage.begin = nil
+				storage.restore = func(context.Context) error {
+					if restorations.Add(1) > 1 {
+						return nil
+					}
+					step()
+
+					return errors.New("no answer")
+				}
+			}
+			f.useStorage(t, storage)
+			err := f.pauseFor(t.Context(), restart)
+			if tt.asked {
+				require.NoError(t, err)
+				assert.Contains(t, f.client.callsMade(), "pause")
+
+				return
+			}
+			require.ErrorIs(t, err, ErrDiskRestartTooLate)
+			assert.NotContains(t, f.client.callsMade(), "pause")
+			f.runsOn(t)
+			var failedBuilds int
+			require.NoError(t, f.o.sqlcDB.Pool().QueryRow(t.Context(), "SELECT count(*) FROM public.env_builds WHERE status_group = 'failed' AND finished_at IS NOT NULL").Scan(&failedBuilds))
+			assert.Equal(t, 1, failedBuilds, "the pause's build is not left open")
 		})
 	}
 }
@@ -1261,7 +1332,9 @@ func TestPauseForDiskRestart_RefusedAndNotPutBackAtOnce(t *testing.T) {
 		f := newDiskRunFixture(t)
 		f.client.set(func(n *growingNode) { n.refusal = busy })
 		f.useStorage(t, &restartStorage{restore: func(context.Context) error { return errors.New("no answer") }})
-		_, err := f.removeForRestart(t.Context(), DiskRestartStartReserve+time.Second)
+		restart := f.newRestart(time.Minute)
+		f.node.SetSandboxClient(&pausingNode{growingNode: f.client, pausing: func() { restart.Until = time.Now() }})
+		err := f.pauseFor(t.Context(), restart)
 		require.ErrorIs(t, err, ErrDiskRestartUnconfirmed)
 		assert.Equal(t, sandbox.StatePausing, f.record(t).State, "nothing is removed")
 		assert.NotContains(t, f.client.callsMade(), "delete")

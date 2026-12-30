@@ -69,8 +69,8 @@ const (
 	// that it worked included.
 	diskRestartRestoreTimeout = 10 * time.Second
 
-	// diskRestartMinPauseTime is the least a pause begins with. One that is cut off
-	// loses the sandbox.
+	// diskRestartMinPauseTime is the least the node gets for a pause. One that is cut
+	// off loses the sandbox.
 	diskRestartMinPauseTime = 10 * time.Second
 
 	// diskRestartPauseAnswerReserve is kept of the pause's time for the node's answer.
@@ -499,6 +499,18 @@ func confirmPauseEndWithin(ctx context.Context) time.Duration {
 	}
 
 	return max(0, time.Until(deadline)-diskRestartPauseAnswerReserve)
+}
+
+// checkRestartPauseTime refuses the pause of a restart when its node would get too little
+// time for it. PauseForDiskRestart checks the same before anything is written, but the
+// steps in between can take as long as they like.
+func checkRestartPauseTime(ctx context.Context) error {
+	deadline, ok := ctx.Deadline()
+	if !ok || ctx.Value(diskRestartKey{}) == nil || time.Until(deadline) >= diskRestartMinPauseTime {
+		return nil
+	}
+
+	return ErrDiskRestartTooLate
 }
 
 // answeredByNode reports whether a call that failed with code has ended on the node. The

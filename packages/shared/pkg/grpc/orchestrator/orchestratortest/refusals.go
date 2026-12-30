@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	_ "google.golang.org/genproto/googleapis/rpc/errdetails" // the type of the details in the recorded answers
 	spb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 )

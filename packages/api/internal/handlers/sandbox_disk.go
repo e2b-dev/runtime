@@ -75,7 +75,8 @@ func (a *APIStore) resizeSandboxDisk(ctx context.Context, team *authtypes.Team, 
 			resized, apiErr = a.growDiskWithRestart(ctx, team, sandboxID, required.ExecutionID, body.DiskSizeMB)
 		}
 	}
-	if apiErr != nil && errors.Is(apiErr.Err, sandbox.ErrNotFound) {
+	// ErrSandboxDeleted is an ErrNotFound too, but it is the answer: no snapshot changes it.
+	if apiErr != nil && errors.Is(apiErr.Err, sandbox.ErrNotFound) && !errors.Is(apiErr.Err, orchestrator.ErrSandboxDeleted) {
 		apiErr = a.diskResizeOfPaused(ctx, team, sandboxID, apiErr)
 	}
 	if apiErr != nil {

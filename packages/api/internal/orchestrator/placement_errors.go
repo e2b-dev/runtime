@@ -156,6 +156,23 @@ func pauseRefusedFor(st *status.Status, reason string) bool {
 	return false
 }
 
+// DiskToolsUnavailable reports a start with a larger disk that ended at a node
+// which could not run the tools for it. Nothing is known of the other nodes.
+func DiskToolsUnavailable(err error) bool {
+	createErr, ok := errors.AsType[placement.SandboxCreateError](err)
+	if !ok {
+		return false
+	}
+	for _, d := range status.Convert(createErr.LastErr).Details() {
+		info, ok := d.(*errdetails.ErrorInfo)
+		if ok && info.GetDomain() == sandboxtypes.CreateRefusalDomain && info.GetReason() == sandboxtypes.DiskToolsUnavailableReason {
+			return true
+		}
+	}
+
+	return false
+}
+
 // createRefusedByMessage reports a create a node that predates the typed
 // detail refused for good, by one of its known refusal messages.
 func createRefusedByMessage(st *status.Status) bool {

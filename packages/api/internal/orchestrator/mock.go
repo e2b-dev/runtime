@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/metric/noop"
 
 	analyticscollector "github.com/e2b-dev/infra/packages/api/internal/analytics_collector"
@@ -77,6 +78,12 @@ func NewTestOrchestratorWithNode(store *sandbox.Store, flags *featureflags.Clien
 	o.registerNode(node)
 
 	return o
+}
+
+// RefuseSavesIntoDeletedForTest makes o refuse to save a sandbox of a deleted project on
+// clusters, for handler tests.
+func (o *Orchestrator) RefuseSavesIntoDeletedForTest(clusters ...uuid.UUID) {
+	o.sandboxDataDeletionClusters = clusters
 }
 
 // NewTestOrchestratorForPauseAndResume is NewTestOrchestratorWithDB that also

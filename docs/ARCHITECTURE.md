@@ -1529,8 +1529,8 @@ sequenceDiagram
   The live attempt before it is not part of that, and the request can end earlier. So the route
   moves the server's write deadline to 170 seconds from its beginning, and a proxy in front of the
   API needs as much for the answer to arrive. Up to 10 seconds go to other work on the sandbox and
-  to the cache entry. The pause has until 36 seconds before the end, and does not begin with less
-  than 10 seconds of that left: the sandbox runs on and the caller gets a 503. The start with the
+  to the cache entry. The pause has until 36 seconds before the end, and the node is not asked for
+  it with less than 10 seconds of that left: the sandbox runs on and the caller gets a 503. The start with the
   larger disk gets up to 30 seconds, and is skipped under 5. The plain resume gets up to 30.
   Putting the record back to running before the pause gets up to 10, and after a pause that failed
   as long as is left, less 12. What has to be tried once a step's time is over is inside the 90

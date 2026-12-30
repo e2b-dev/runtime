@@ -169,6 +169,10 @@ func (a *APIStore) startAfterDiskPause(ctx context.Context, team *authtypes.Team
 
 	resumeErr := a.resumeAfterDiskPause(ctx, team, sandboxID, restart)
 	if resumeErr == nil {
+		if orchestrator.DiskToolsUnavailable(growErr.Err) {
+			return 0, diskRestartFailed(fmt.Sprintf("The disk of sandbox '%s' could not be grown during the restart, because the node selected for it could not run the required tools. The sandbox was restarted with the disk size it had", sandboxID), growErr.Err)
+		}
+
 		return 0, diskRestartFailed(fmt.Sprintf("The disk of sandbox '%s' did not grow: it was restarted with the disk size it had", sandboxID), growErr.Err)
 	}
 	if apiErr := diskRestartTakenOver(sandboxID, resumeErr); apiErr != nil {

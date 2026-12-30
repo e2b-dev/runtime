@@ -249,13 +249,13 @@ func startGrowRefusal(t *testing.T, name string) error {
 	return status.ErrorProto(recorded[name])
 }
 
-// A node without room, without the tools or with the growth switched off says
+// A node without room, tools or a turn, or with the growth switched off, says
 // nothing about the others, so placement goes on. It spends an attempt on every
 // such node, and counts the refusal as the node's failure.
 func TestPlaceSandbox_StartWithALargerDiskANodeCannotGrow(t *testing.T) {
 	t.Parallel()
 
-	const full, noTools, switchedOff = "no space", "no tools", "switched off"
+	const full, noTurn, noTools, switchedOff = "no space", "no turn", "no tools", "switched off"
 	for name, tt := range map[string]struct {
 		refusals []string
 		withRoom bool
@@ -264,6 +264,7 @@ func TestPlaceSandbox_StartWithALargerDiskANodeCannotGrow(t *testing.T) {
 		"the second node has room":                      {refusals: []string{full}, withRoom: true},
 		"the only node is full":                         {refusals: []string{full}, attempts: 1},
 		"three full nodes, and the fourth is not asked": {refusals: []string{full, full, full}, withRoom: true, attempts: maxRetries},
+		"the second node has a turn":                    {refusals: []string{noTurn}, withRoom: true},
 		"the second node has the tools":                 {refusals: []string{noTools}, withRoom: true},
 		"growth is switched on for the second node":     {refusals: []string{switchedOff}, withRoom: true},
 		"no node has the tools":                         {refusals: []string{noTools, noTools}, attempts: 2},

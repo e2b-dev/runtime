@@ -138,7 +138,7 @@ func TestStartGrowRefusalsAreThoseThePlacementIsTestedWith(t *testing.T) {
 
 	recorded, err := orchestratortest.StartGrowRefusals()
 	require.NoError(t, err)
-	causes := map[string]error{"no space": sandbox.ErrNoDiskSpace, "no tools": rootfs.ErrToolNotStarted, "switched off": sandbox.ErrDiskGrowthDisabled}
+	causes := map[string]error{"no space": sandbox.ErrNoDiskSpace, "no turn": sandbox.ErrNoGrowTurn, "no tools": rootfs.ErrToolNotStarted, "switched off": sandbox.ErrDiskGrowthDisabled}
 	require.Len(t, recorded, len(causes))
 	for name, cause := range causes {
 		st, ok := status.FromError(startGrowRefusal(t.Context(), fmt.Errorf("create sandbox from rootfs: %w", cause)))

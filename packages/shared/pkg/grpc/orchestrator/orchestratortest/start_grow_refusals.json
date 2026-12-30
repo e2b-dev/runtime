@@ -7,8 +7,19 @@
     "code": 9,
     "message": "this node cannot hold the larger disk of the sandbox"
   },
+  "no turn": {
+    "code": 9,
+    "message": "this node starts no sandbox with a larger disk: tools of earlier starts did not end"
+  },
   "no tools": {
     "code": 9,
-    "message": "this node cannot grow a sandbox's disk when it starts"
+    "message": "this node cannot grow a sandbox's disk when it starts",
+    "details": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "reason": "DISK_TOOLS_UNAVAILABLE",
+        "domain": "orchestrator.e2b.dev"
+      }
+    ]
   }
 }

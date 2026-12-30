@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
@@ -90,7 +92,7 @@ func startGrowRefusal(ctx context.Context, err error) error {
 		// Another node may run another image, so this is no refusal for good.
 		telemetry.ReportError(ctx, "create refused: no tools for the larger disk", err)
 
-		return status.Error(codes.FailedPrecondition, "this node cannot grow a sandbox's disk when it starts")
+		return diskToolsUnavailable().Err()
 	case errors.Is(err, rootfs.ErrShrink), errors.Is(err, rootfs.ErrInvalidSize):
 		return createRefused(ctx, codes.InvalidArgument, "%s", err)
 	case errors.Is(err, sandbox.ErrDiskGrowthDisabled):
@@ -104,6 +106,20 @@ func startGrowRefusal(ctx context.Context, err error) error {
 	}
 
 	return nil
+}
+
+// diskToolsUnavailable carries the reason that the API tells its caller.
+func diskToolsUnavailable() *status.Status {
+	st := status.New(codes.FailedPrecondition, "this node cannot grow a sandbox's disk when it starts")
+	detailed, err := st.WithDetails(&errdetails.ErrorInfo{
+		Reason: sandboxtypes.DiskToolsUnavailableReason,
+		Domain: sandboxtypes.CreateRefusalDomain,
+	})
+	if err != nil {
+		return st
+	}
+
+	return detailed
 }
 
 // knownSizeMB is a disk's size as the replies carry it: nil when unknown.

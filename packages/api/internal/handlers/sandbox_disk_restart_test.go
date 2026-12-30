@@ -40,6 +40,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/factories"
 	orchestratorgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator/orchestratortest"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
@@ -146,6 +147,25 @@ func (n *restartingNode) Create(ctx context.Context, req *orchestratorgrpc.Sandb
 
 func (n *restartingNode) Delete(context.Context, *orchestratorgrpc.SandboxDeleteRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
 	return &emptypb.Empty{}, nil
+}
+
+func (n *restartingNode) failStarts(grow, plain error) {
+	n.starting = func() {
+		n.startErr = plain
+		if len(n.starts) == 1 {
+			n.startErr = grow
+		}
+	}
+}
+
+func startGrowRefusal(t *testing.T, name string) error {
+	t.Helper()
+
+	recorded, err := orchestratortest.StartGrowRefusals()
+	require.NoError(t, err)
+	require.Contains(t, recorded, name)
+
+	return status.ErrorProto(recorded[name])
 }
 
 type diskRestartFixture struct {
@@ -288,6 +308,7 @@ func TestPutSandboxDisk_RestartThatFails(t *testing.T) {
 	require.NoError(t, err)
 	refused, err := status.New(codes.FailedPrecondition, "cannot grow").WithDetails(&orchestratorgrpc.UserError{Code: orchestratorgrpc.UserErrorCode_SANDBOX_CREATE_REFUSED})
 	require.NoError(t, err)
+	noTools, noSpace := startGrowRefusal(t, "no tools"), startGrowRefusal(t, "no space")
 
 	for _, tt := range []struct {
 		name                     string
@@ -304,6 +325,8 @@ func TestPutSandboxDisk_RestartThatFails(t *testing.T) {
 		{name: "the disk lost writes", node: func(n *restartingNode) { n.pauseErr = writesLost.Err() }, wantErrorCode: errCodeDiskResizeRestartFailed, wantMessage: "could not store every write of its disk. The sandbox runs on unchanged\""},
 		{name: "the node is busy", node: func(n *restartingNode) { n.pauseErr = status.Error(codes.ResourceExhausted, "busy") }, wantErrorCode: errCodeDiskResizeRestartFailed, wantMessage: "node is busy. The sandbox runs on unchanged; send the resize again"},
 		{name: "the node refuses the larger disk", node: func(n *restartingNode) { n.growErr = refused.Err() }, wantErrorCode: errCodeDiskResizeRestartFailed, wantMessage: "restarted with the disk size it had", wantStarts: 2, restarted: true},
+		{name: "the node has no tools", node: func(n *restartingNode) { n.growErr = noTools }, wantErrorCode: errCodeDiskResizeRestartFailed, wantMessage: "could not be grown during the restart, because the node selected for it could not run the required tools. The sandbox was restarted with the disk size it had\"", wantStarts: 2, restarted: true},
+		{name: "the node has no space", node: func(n *restartingNode) { n.growErr = noSpace }, wantErrorCode: errCodeDiskResizeRestartFailed, wantMessage: "did not grow: it was restarted with the disk size it had\"", wantStarts: 2, restarted: true},
 		{name: "the node does not know the field", node: func(n *restartingNode) { n.ignoresGrow = true }, wantErrorCode: errCodeDiskResizeRestartFailed, wantMessage: "did not confirm the larger disk", wantStarts: 1, restarted: true},
 		{name: "the pause fails and ends the sandbox", node: func(n *restartingNode) { n.pauseErr, n.gone = endedOnNode(t), true }, wantErrorCode: errCodeDiskResizeRestartFailed, wantMessage: "the sandbox is no longer available", ended: true},
 		{name: "the pause fails and the sandbox runs on", node: func(n *restartingNode) { n.pauseErr = status.Error(codes.FailedPrecondition, "failed") }, wantErrorCode: errCodeDiskResizeRestartFailed, wantMessage: "pausing the sandbox for it failed. The sandbox runs on unchanged; send the resize again"},
@@ -315,6 +338,9 @@ func TestPutSandboxDisk_RestartThatFails(t *testing.T) {
 			n.pauseErr, n.gone = status.Error(codes.Unavailable, "connection reset"), true
 		}, wantErrorCode: errCodeDiskResizeRestartFailed, wantMessage: "whether it still runs could not be confirmed; ask for the sandbox"},
 		{name: "nothing starts", node: func(n *restartingNode) { n.startErr = refused.Err() }, wantErrorCode: errCodeDiskResizeRestartFailed, wantMessage: "it is paused", wantStarts: 2, paused: true},
+		{name: "the node has no tools and the plain resume fails too", node: func(n *restartingNode) {
+			n.failStarts(noTools, refused.Err())
+		}, wantErrorCode: errCodeDiskResizeRestartFailed, wantMessage: "did not grow: it is paused with its files kept", wantStarts: 2, paused: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -334,6 +360,10 @@ func TestPutSandboxDisk_RestartThatFails(t *testing.T) {
 				assert.Equal(t, "false", resp.Header().Get(apierrors.ShouldRetryHeader))
 			}
 			assert.Len(t, f.node.starts, tt.wantStarts)
+
+			if !tt.restarted {
+				assert.NotContains(t, resp.Body.String(), "was restarted")
+			}
 
 			if tt.ended || tt.paused {
 				_, err := f.store.Get(t.Context(), f.teamID, f.sandboxID)
@@ -500,6 +530,52 @@ func TestDiskRestartPauseError_OfADeletedSandbox(t *testing.T) {
 	refusing := &APIStore{pauseBackendOverride: pauseBackendStub{err: orchestrator.ErrSandboxDeleted}}
 	refused := refusing.pauseSandbox(t.Context(), f.teamID, f.sandboxID, pauseOptions{filesystemOnly: true})
 	assert.Equal(t, http.StatusNotFound, f.api.diskRestartPauseError(t.Context(), f.team, f.sandboxID, restart, nil, refused).Code)
+}
+
+type failingDB struct {
+	queries.DBTX
+
+	reads atomic.Int32
+}
+
+func (db *failingDB) QueryRow(context.Context, string, ...any) pgx.Row {
+	db.reads.Add(1)
+
+	return failingRow{}
+}
+
+type failingRow struct{}
+
+func (failingRow) Scan(...any) error { return errors.New("no answer") }
+
+// The refusal says that the sandbox is gone. A look for a snapshot of it could only
+// replace that answer.
+func TestPutSandboxDisk_RestartOfASandboxInADeletedProject(t *testing.T) {
+	t.Parallel()
+
+	f := newDiskRestartFixture(t)
+	f.api.orchestrator.RefuseSavesIntoDeletedForTest(f.before.ClusterID)
+	require.NoError(t, f.db.SqlcClient.MarkProjectDeleted(t.Context(), queries.MarkProjectDeletedParams{ProjectID: f.teamID, BlockedReason: "deleted"}))
+	_, err := f.db.SqlcClient.SoftDeleteProjectEnvironments(t.Context(), f.teamID)
+	require.NoError(t, err)
+	lookups := &failingDB{}
+	f.api.snapshotCache = snapshotcache.NewSnapshotCache(&sqlcdb.Client{Queries: queries.New(lookups)}, f.api.redisClient)
+
+	resp := f.put(t)
+	assert.Equal(t, http.StatusNotFound, resp.Code, resp.Body.String())
+	assert.Zero(t, lookups.reads.Load())
+	assert.Empty(t, f.node.pauses)
+	_, err = f.store.Get(t.Context(), f.teamID, f.sandboxID)
+	require.ErrorIs(t, err, sandbox.ErrNotFound)
+}
+
+func TestPauseLeftItRunning_WhenTheTimeRanOutBeforeTheNodeWasAsked(t *testing.T) {
+	t.Parallel()
+
+	reason, passes, ok := pauseLeftItRunning(fmt.Errorf("%w: %w", orchestrator.ErrDiskRestartNotPaused, orchestrator.ErrDiskRestartTooLate))
+	assert.True(t, ok)
+	assert.True(t, passes)
+	assert.Equal(t, "too little time was left for the restart", reason)
 }
 
 // The host's disk has the size and the guest's filesystem does not. No restart
@@ -1088,20 +1164,28 @@ func TestPutSandboxDisk_RestartDoesNotJoinAnothersStart(t *testing.T) {
 func TestPutSandboxDisk_RestartSaysWhenItCannotTellTheState(t *testing.T) {
 	t.Parallel()
 
-	f := newDiskRestartFixture(t)
-	f.node.startErr = status.Error(codes.Internal, "no answer")
-	unknown := f.before
-	unknown.ExecutionID = uuid.NewString()
-	f.beforeStarts(func(attempt int) {
-		if attempt == 2 {
-			f.api.pauseBackendOverride = runningAgain{pauseOrchestrator: f.api.orchestrator, sbx: unknown}
-		}
-	})
-	resp := f.put(t)
-	assert.Equal(t, http.StatusServiceUnavailable, resp.Code, resp.Body.String())
-	assert.Contains(t, resp.Body.String(), errCodeDiskResizeRestartFailed)
-	assert.Contains(t, resp.Body.String(), "could not be confirmed")
-	assert.NotContains(t, resp.Body.String(), "it is paused")
+	noAnswer := status.Error(codes.Internal, "no answer")
+	for name, growErr := range map[string]error{"no answer": noAnswer, "no tools": startGrowRefusal(t, "no tools")} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newDiskRestartFixture(t)
+			f.node.failStarts(growErr, noAnswer)
+			unknown := f.before
+			unknown.ExecutionID = uuid.NewString()
+			f.beforeStarts(func(attempt int) {
+				if attempt == 2 {
+					f.api.pauseBackendOverride = runningAgain{pauseOrchestrator: f.api.orchestrator, sbx: unknown}
+				}
+			})
+			resp := f.put(t)
+			assert.Equal(t, http.StatusServiceUnavailable, resp.Code, resp.Body.String())
+			assert.Contains(t, resp.Body.String(), errCodeDiskResizeRestartFailed)
+			assert.Contains(t, resp.Body.String(), "could not be confirmed")
+			assert.NotContains(t, resp.Body.String(), "it is paused")
+			assert.NotContains(t, resp.Body.String(), "was restarted")
+		})
+	}
 }
 
 type runningAgain struct {
