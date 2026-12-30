@@ -1166,7 +1166,10 @@ type Factory struct {
 	// in-process handler and NBD unless an edition set another.
 	dataPlane DataPlane
 
-	diskBudget *diskBudget
+	// diskBudget admits larger disks on this node, offlineGrows bounds how many
+	// of them grow before a boot at once.
+	diskBudget   *diskBudget
+	offlineGrows *growTurns
 
 	// swapEnvdBinary is the offline envd upgrade's one call into the host. Nil
 	// means rootfs.SwapEnvdBinary; a test substitutes it to drive the decision
@@ -1248,6 +1251,7 @@ func NewFactory(
 		envdTargets:  &envdTargetVersions{},
 		dataPlane:    NewInProcessDataPlane(),
 		diskBudget:   newDiskBudget(),
+		offlineGrows: newGrowTurns(maxOfflineGrows),
 	}
 
 	// Warm the promoted binary now rather than leaving it to the first resume that
@@ -1455,6 +1459,11 @@ type createOptions struct {
 	endAt      time.Time
 	preBoot    []PreBootFn
 	handedOver *handedOver
+	// rootDiskBytes, when set, is the size the root disk and its filesystem
+	// grow to before the boot. It is an input of this one create, so that no
+	// later boot of the sandbox, on an overlay with writes no snapshot has,
+	// repeats it from a stored configuration.
+	rootDiskBytes int64
 }
 
 // handedOver is the network slot and the started rootfs overlay a reboot in
@@ -1499,6 +1508,13 @@ func withNetworkAssignReason(reason NetworkAssignReason) CreateOption {
 // chain releases them, the error rollback included.
 func withHandedOver(h *handedOver) CreateOption {
 	return func(o *createOptions) { o.handedOver = h }
+}
+
+// withRootDiskBytes grows the root disk before the boot. Only a cold boot on a
+// new overlay over a filesystem-only snapshot may ask for it: a failure throws
+// the overlay away.
+func withRootDiskBytes(size int64) CreateOption {
+	return func(o *createOptions) { o.rootDiskBytes = size }
 }
 
 // withEndAt ends the sandbox at the caller's absolute end time instead of
@@ -1577,6 +1593,16 @@ func (f *Factory) CreateSandbox(
 	for _, opt := range opts {
 		opt(&createOpts)
 	}
+	if createOpts.rootDiskBytes != 0 && (createOpts.handedOver != nil || rootfsCachePath != "") {
+		return nil, errGrowNeedsNewOverlay
+	}
+	// Before this start opens a device, which a stuck node would keep as well.
+	// The grow asks again, together with the space.
+	if createOpts.rootDiskBytes != 0 {
+		if err := f.diskBudget.checkDevices(); err != nil {
+			return nil, err
+		}
+	}
 
 	execCtx, execSpan := startExecutionSpan(ctx, runtime)
 
@@ -1648,6 +1674,9 @@ func (f *Factory) CreateSandbox(
 			return nil, err
 		}
 		f.retireDisk(diskID, rootfsProvider, rootfsRelease, planeRelease)
+		if disk, ok := rootfsProvider.(interface{ LeaveStuckOpen() }); ok && createOpts.rootDiskBytes != 0 {
+			disk.LeaveStuckOpen()
+		}
 	}
 
 	memfile, err := template.Memfile(ctx)
@@ -1664,6 +1693,12 @@ func (f *Factory) CreateSandbox(
 	ips, err := ipsPromise.Wait(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	if createOpts.rootDiskBytes != 0 {
+		if err := f.growOffline(ctx, rootfsProvider, diskID, createOpts.rootDiskBytes); err != nil {
+			return nil, fmt.Errorf("grow the root disk before the boot: %w", err)
+		}
 	}
 
 	// Host-side filesystem changes run before the guest kernel takes charge. A

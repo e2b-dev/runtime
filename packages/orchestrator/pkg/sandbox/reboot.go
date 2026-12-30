@@ -164,7 +164,7 @@ func (f *Factory) RebootSandbox(
 	recordRecovery func(rootfs.RecoverOutcome),
 	procOpts ...func(*fc.ProcessOptions),
 ) (*Sandbox, error) {
-	return f.rebootSandbox(ctx, t, config, runtime, endAt, apiConfigToStore, deferMarkRunning, requestFilesystemBoot, recordRecovery, "", 0, procOpts...)
+	return f.rebootSandbox(ctx, t, config, runtime, endAt, apiConfigToStore, deferMarkRunning, requestFilesystemBoot, recordRecovery, "", 0, 0, procOpts...)
 }
 
 // ErrGuestResetBeforeEnvd marks a cold boot that ended because the guest
@@ -193,13 +193,14 @@ func (f *Factory) RebootSandboxOnDisk(
 		return nil, errors.New("a cold boot on disk needs the disk file")
 	}
 
-	return f.rebootSandbox(ctx, t, config, runtime, endAt, nil, false, true, nil, rootfsPath, envdWait, procOpts...)
+	return f.rebootSandbox(ctx, t, config, runtime, endAt, nil, false, true, nil, rootfsPath, envdWait, 0, procOpts...)
 }
 
 // rebootSandbox is RebootSandbox with the rootfs provider chosen by
 // rootfsCachePath: empty selects the NBD overlay (a served cold boot), a path
 // maps that file as the disk (a base's first boot). envdWait, when non-zero,
-// replaces the cold boot's envd wait.
+// replaces the cold boot's envd wait. rootDiskBytes, when non-zero, grows the
+// overlay's disk before the boot.
 func (f *Factory) rebootSandbox(
 	ctx context.Context,
 	t template.Template,
@@ -212,6 +213,7 @@ func (f *Factory) rebootSandbox(
 	recordRecovery func(rootfs.RecoverOutcome),
 	rootfsCachePath string,
 	envdWait time.Duration,
+	rootDiskBytes int64,
 	procOpts ...func(*fc.ProcessOptions),
 ) (*Sandbox, error) {
 	ctx, span := tracer.Start(ctx, "reboot sandbox")
@@ -278,6 +280,7 @@ func (f *Factory) rebootSandbox(
 		WithDeferredMarkRunning(),
 		withNetworkAssignReason(NetworkAssignReasonReboot),
 		withEndAt(endAt),
+		withRootDiskBytes(rootDiskBytes),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create sandbox from rootfs: %w", err)
@@ -296,7 +299,11 @@ func (f *Factory) rebootSandbox(
 		return nil, envdWaitError(err, reset, closeErr)
 	} else {
 		sbx.completeMemoryResize(ctx, StartTypeReboot)
-		sbx.finishDiskGrow(ctx)
+		if rootDiskBytes == 0 {
+			sbx.finishDiskGrow(ctx)
+		} else {
+			sbx.diskFilled.Store(true) // before the boot
+		}
 	}
 
 	// deferMarkRunning: the caller promotes the sandbox to live itself after a

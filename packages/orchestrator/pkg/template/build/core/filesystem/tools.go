@@ -17,9 +17,14 @@ import (
 // filesystem decides how much there is.
 const maxToolOutput = 16 << 20
 
-// Tool runs one e2fsprogs tool with its standard output and error on out. A
-// non-zero exit is an *exec.ExitError.
+// Tool runs one e2fsprogs tool with its standard output and error on out. An exit
+// status of the tool, and of nothing that was needed to run it, is a ToolExitError.
 type Tool func(ctx context.Context, in io.Reader, out io.Writer, name string, args ...string) error
+
+// ToolExitError is the exit status of a tool that ran and ended with a failure.
+type ToolExitError int
+
+func (e ToolExitError) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
 
 // HostTool runs a tool as this process, for a filesystem that is trusted.
 func HostTool(ctx context.Context, in io.Reader, out io.Writer, name string, args ...string) error {
@@ -28,7 +33,12 @@ func HostTool(ctx context.Context, in io.Reader, out io.Writer, name string, arg
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, out
 
-	return cmd.Run()
+	err := cmd.Run()
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() >= 0 {
+		return ToolExitError(exit.ExitCode())
+	}
+
+	return err
 }
 
 // Offline changes an ext4 filesystem that is not mounted.
@@ -76,7 +86,7 @@ func (o Offline) output(ctx context.Context, name string, args ...string) (strin
 // fsck runs e2fsck on the whole filesystem and accepts the exit bits given.
 func (o Offline) fsck(ctx context.Context, mode string, accepted int) (string, error) {
 	out, err := o.output(ctx, "e2fsck", "-f", mode, o.Path)
-	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() >= 0 && exit.ExitCode()&^accepted == 0 {
+	if exit, ok := errors.AsType[ToolExitError](err); ok && int(exit)&^accepted == 0 {
 		return out, nil
 	}
 
