@@ -1183,6 +1183,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		Uploads:          uploads,
 		HostMetrics:      hostMetrics,
 		CheckpointPeers:  checkpointPeers,
+		DiskGrower:       server.NewDiskGrower(),
 	})
 	if err != nil {
 		logger.L().Fatal(ctx, "failed to create orchestrator server", zap.Error(err))

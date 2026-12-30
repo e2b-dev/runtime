@@ -39,6 +39,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
 	sbxtemplate "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/peerclient"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
@@ -433,8 +434,23 @@ func (e *growEnv) storedRootfsHeader(ctx context.Context, buildID string) (*stor
 	return h, err
 }
 
-// fsck writes the build's disk to a sparse file and checks its filesystem
-// offline. The journal is replayed first, as a mount would.
+// moreThanFits is a size in MiB that the volume of the disks has no room for,
+// whatever the tests beside this one free meanwhile. On a volume that has room
+// for the largest disk there is no such size, and the test is skipped.
+func moreThanFits(t *testing.T, infra *testInfra) int64 {
+	t.Helper()
+	var st unix.Statfs_t
+	require.NoError(t, unix.Statfs(infra.config.StorageConfig.SandboxCacheDir, &st))
+
+	size := int64(st.Blocks)*st.Frsize/mib + 1
+	if err := rootfs.CheckGrowth(0, size*mib); err != nil {
+		t.Skipf("the cache volume has room for the largest disk there is: %v", err)
+	}
+
+	return size
+}
+
+// The journal is replayed first, as a mount would.
 func (e *growEnv) fsck(t *testing.T, ctx context.Context, buildID string) {
 	t.Helper()
 	tmpl, release, err := e.infra.templateCache.GetTemplatePinned(ctx, buildID, false, false)

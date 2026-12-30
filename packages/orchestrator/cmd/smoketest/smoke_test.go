@@ -204,6 +204,11 @@ type testInfra struct {
 	persistence   storage.StorageProvider
 	flags         *featureflags.Client
 
+	config       cfg.Config
+	templateSpec storage.Spec
+	networkPool  *network.Pool
+	devicePool   *nbd.DevicePool
+
 	// resources to close
 	closers []func(context.Context)
 }
@@ -293,6 +298,7 @@ func newTestInfraWithFlags(t *testing.T, ctx context.Context, flags *featureflag
 	ti.closers = append(ti.closers, func(ctx context.Context) { sandboxProxy.Close(ctx) })
 
 	// Factory + Builder
+	ti.config, ti.templateSpec, ti.networkPool, ti.devicePool = orcConfig, templateSpec, networkPool, devicePool
 	factory := sandbox.NewFactory(ctx, orcConfig.BuilderConfig, networkPool, devicePool, flags, hoststats.NewNoopDelivery(), cgroup.NewNoopManager(), network.NewNoopEgressProxy(), sandbox.NoopNetworkAssignHook{}, sandboxes)
 	ti.factory = factory
 

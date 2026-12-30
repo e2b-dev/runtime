@@ -268,8 +268,9 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	if err := fc.ValidateVcpus(vcpu, maxVcpus, "vcpu", "max_vcpus"); err != nil {
 		return nil, createRefused(ctx, codes.InvalidArgument, "%s", err.Error())
 	}
-	if req.GrowDiskToMb != nil {
-		return nil, createRefused(ctx, codes.FailedPrecondition, "this node cannot grow a sandbox's disk when it starts")
+	growDiskTo, err := s.startDiskBytes(ctx, req)
+	if err != nil {
+		return nil, err
 	}
 	// fsOnly reports the ARTIFACT kind (filesystem-only snapshot), mirroring the
 	// fs_only pause label, so the historical fs-only latency cohort stays pure.
@@ -474,7 +475,20 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	rebootOnReset := s.featureFlags.BoolFlag(ctx, featureflags.GuestRebootInPlaceFlag)
 
 	var sbx *sandbox.Sandbox
-	if filesystemBooted {
+	switch {
+	case growDiskTo != 0:
+		sbx, err = s.sandboxFactory.RebootSandboxGrown(
+			ctx,
+			template,
+			config,
+			runtime,
+			req.GetEndTime().AsTime(),
+			apiConfig,
+			true, // not routable until the resume-time envd upgrade is over
+			func(o rootfs.RecoverOutcome) { fsRecovery = o },
+			growDiskTo,
+		)
+	case filesystemBooted:
 		sbx, err = s.sandboxFactory.RebootSandbox(
 			ctx,
 			template,
@@ -489,7 +503,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			req.GetFilesystemBoot(),
 			func(o rootfs.RecoverOutcome) { fsRecovery = o },
 		)
-	} else {
+	default:
 		// Defer routing until after the resume-time envd upgrade's post-/init
 		// (see markSandboxLive below).
 		opts := []sandbox.ResumeOption{sandbox.WithDeferredLiveRegistration(), sandbox.WithGuestMemoryReserved(releaseHugePages)}
@@ -530,6 +544,9 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			return nil, createRefused(ctx, codes.InvalidArgument, "%s", err.Error())
 		}
 		if refusal := s.memoryHotplugRefusal(ctx, err, runtime); refusal != nil {
+			return nil, refusal
+		}
+		if refusal := startGrowRefusal(ctx, err); refusal != nil {
 			return nil, refusal
 		}
 		if guestCannotRun(err) {
@@ -657,6 +674,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 		// uses the worker's own network.
 		NetworkPlacement: sbx.NetworkPlacement,
 		MemoryMb:         keptMemoryMB(shrinkHonoured, sbx),
+		DiskSizeMb:       s.diskSizeMB(sbx),
 	}, nil
 }
 
@@ -1008,7 +1026,7 @@ func (s *Server) List(ctx context.Context, _ *emptypb.Empty) (*orchestrator.Sand
 			MemoryMb:    new(e.MemoryMB),
 			Ended:       true,
 			GuestEvent:  guestEventProto(e.GuestEvent),
-			DiskSizeMb:  s.endedDiskSizes.get(e.ExecutionID, time.Now()),
+			DiskSizeMb:  knownDiskSizeMB(e),
 		})
 	}
 
@@ -3592,7 +3610,6 @@ func (s *Server) setupSandboxLifecycle(ctx context.Context, sbx *sandbox.Sandbox
 		// List reports the end now that Close has released everything the
 		// sandbox held.
 		if s.listsAsEnded(ctx, sbx) {
-			s.keepEndedDiskSize(sbx, time.Now())
 			s.sandboxFactory.Sandboxes.AddEnded(sbx, cause.GuestEvent(), time.Now())
 		}
 

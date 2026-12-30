@@ -61,6 +61,12 @@ func (s *Sandbox) SettleDiskSizeForTest(ctx context.Context, size int64) error {
 	return s.settleDiskConfigInTurn(ctx)
 }
 
+// SetDiskSizeForTest is for tests in other packages.
+func (s *Sandbox) SetDiskSizeForTest(size int64, changing bool) {
+	s.diskSize.Store(size)
+	s.diskSizeChanging.Store(changing)
+}
+
 // recordInitialDiskSize sets the size a new sandbox starts with: its disk's,
 // or its template's where the disk cannot say.
 func (s *Sandbox) recordInitialDiskSize(ctx context.Context) {

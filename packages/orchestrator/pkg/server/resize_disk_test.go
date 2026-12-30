@@ -374,21 +374,43 @@ func TestDiskSize(t *testing.T) {
 		assert.Nil(t, size)
 	})
 
-	t.Run("of a sandbox that ended, in the list too", func(t *testing.T) {
+	t.Run("of a sandbox that is listed as ended, from its record", func(t *testing.T) {
 		t.Parallel()
 
-		f := newResizeFixture(t, &fakeDiskGrower{sizeMB: 4096})
-		executionID, now := f.sbx.Runtime.ExecutionID, time.Now()
-		f.s.keepEndedDiskSize(f.sbx, now)
-		require.True(t, f.s.sandboxFactory.Sandboxes.MarkStopping(t.Context(), f.sbx.Runtime.SandboxID, f.sbx.LifecycleID))
-		f.s.sandboxFactory.Sandboxes.AddEnded(f.sbx, "", now)
+		f := newResizeFixture(t, NewDiskGrower())
+		executionID, sandboxes := f.sbx.Runtime.ExecutionID, f.s.sandboxFactory.Sandboxes
+		f.sbx.SetDiskSizeForTest(1024<<20, false)
+		f.s.keepEndedDiskSize(f.sbx, time.Now())
+		require.True(t, sandboxes.MarkStopping(t.Context(), f.sbx.Runtime.SandboxID, f.sbx.LifecycleID))
 
+		f.sbx.SetDiskSizeForTest(1024<<20, true)
+		sandboxes.AddEnded(f.sbx, "", time.Now())
 		size, err := f.diskSize(t, executionID)
+		require.NoError(t, err)
+		assert.Nil(t, size, "a grow may still change it, so the size kept before does not count")
+		assert.Nil(t, f.listed(t).DiskSizeMb)
+
+		f.sbx.SetDiskSizeForTest(4096<<20, false)
+		sandboxes.AddEnded(f.sbx, "", time.Now())
+		size, err = f.diskSize(t, executionID)
 		require.NoError(t, err)
 		assert.Equal(t, new(int64(4096)), size)
 		listed := f.listed(t)
 		assert.True(t, listed.GetEnded())
 		assert.Equal(t, int64(4096), listed.GetDiskSizeMb())
+	})
+
+	t.Run("of a sandbox that was stopped on request", func(t *testing.T) {
+		t.Parallel()
+
+		f := newResizeFixture(t, NewDiskGrower())
+		executionID, now := f.sbx.Runtime.ExecutionID, time.Now()
+		f.sbx.SetDiskSizeForTest(4096<<20, false)
+		require.True(t, f.s.sandboxFactory.Sandboxes.MarkStopping(t.Context(), f.sbx.Runtime.SandboxID, f.sbx.LifecycleID))
+		f.s.keepEndedDiskSize(f.sbx, now)
+		size, err := f.diskSize(t, executionID)
+		require.NoError(t, err)
+		assert.Equal(t, new(int64(4096)), size)
 
 		f.s.endedDiskSizes.add("a later one", 1, now.Add(endedDiskSizeLifetime+time.Second))
 		_, err = f.diskSize(t, executionID)

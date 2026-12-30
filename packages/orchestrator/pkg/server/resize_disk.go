@@ -145,7 +145,8 @@ func (s *Server) settledDiskSizeMB(sbx *sandbox.Sandbox) *int64 {
 // only once its lifecycle has closed.
 const endedDiskSizeLifetime = 2 * sandbox.EndedLifetime
 
-// endedDiskSizes keeps the size each disk had when its sandbox ended.
+// endedDiskSizes keeps the size each disk had when its sandbox ended, for the
+// sandboxes that are not listed as ended.
 type endedDiskSizes struct {
 	mu    sync.Mutex
 	sizes map[string]endedDiskSize
@@ -207,7 +208,7 @@ func (s *Server) DiskSize(_ context.Context, req *orchestrator.SandboxDiskSizeRe
 	if ok && sbx.Runtime.ExecutionID == req.GetExecutionId() {
 		return &orchestrator.SandboxDiskSizeResponse{DiskSizeMb: s.settledDiskSizeMB(sbx)}, nil
 	}
-	if sizeMB := s.endedDiskSizes.get(req.GetExecutionId(), time.Now()); sizeMB != nil {
+	if sizeMB, found := s.endedDiskSizeMB(req.GetExecutionId()); found {
 		return &orchestrator.SandboxDiskSizeResponse{DiskSizeMb: sizeMB}, nil
 	}
 
