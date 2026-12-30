@@ -17,6 +17,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	orchestratorinfo "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
+	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator/orchestratortest"
 )
 
 // countingCreate is a node that refuses every create with err and counts
@@ -234,4 +235,78 @@ func TestPlaceSandbox_PrivateProxyOnMixedFleet(t *testing.T) {
 	result, err = placeSandbox(t.Context(), failIfCalled(t), nodes, legacy, req, Requirements{}, false, nil, defaultRefusalBackoff, time.Time{})
 	require.NoError(t, err)
 	require.Same(t, legacy, result.Node)
+}
+
+// startGrowRefusal is a node's answer to a start whose disk it cannot grow. The
+// node's own tests hold them to what it answers.
+func startGrowRefusal(t *testing.T, name string) error {
+	t.Helper()
+
+	recorded, err := orchestratortest.StartGrowRefusals()
+	require.NoError(t, err)
+	require.Contains(t, recorded, name)
+
+	return status.ErrorProto(recorded[name])
+}
+
+// A node without room, without the tools or with the growth switched off says
+// nothing about the others, so placement goes on. It spends an attempt on every
+// such node, and counts the refusal as the node's failure.
+func TestPlaceSandbox_StartWithALargerDiskANodeCannotGrow(t *testing.T) {
+	t.Parallel()
+
+	const full, noTools, switchedOff = "no space", "no tools", "switched off"
+	for name, tt := range map[string]struct {
+		refusals []string
+		withRoom bool
+		attempts int
+	}{
+		"the second node has room":                      {refusals: []string{full}, withRoom: true},
+		"the only node is full":                         {refusals: []string{full}, attempts: 1},
+		"three full nodes, and the fourth is not asked": {refusals: []string{full, full, full}, withRoom: true, attempts: maxRetries},
+		"the second node has the tools":                 {refusals: []string{noTools}, withRoom: true},
+		"growth is switched on for the second node":     {refusals: []string{switchedOff}, withRoom: true},
+		"no node has the tools":                         {refusals: []string{noTools, noTools}, attempts: 2},
+		"one without tools, one full, and one that can": {refusals: []string{noTools, full}, withRoom: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var nodes []*nodemanager.Node
+			var calls []*atomic.Int32
+			var last error
+			for i, refusal := range tt.refusals {
+				last = startGrowRefusal(t, refusal)
+				node, asked := countingCreate(t, fmt.Sprintf("refuses-%d", i), last)
+				nodes, calls = append(nodes, node), append(calls, asked)
+			}
+			room, roomAsked := countingCreate(t, "room", nil)
+			if tt.withRoom {
+				nodes = append(nodes, room)
+			}
+			var picks []string
+			req := testSbxRequest("larger-disk")
+			req.GrowDiskToMb = new(int64(8192))
+			result, err := placeSandbox(t.Context(), firstNotExcluded(nodes, &picks), nodes, nil, req,
+				Requirements{}, false, nil, refusalBackoff{}, time.Time{})
+
+			for i, asked := range calls {
+				assert.EqualValues(t, 1, asked.Load(), "a node that refused is not asked again")
+				assert.EqualValues(t, 1, nodes[i].PlacementMetrics.FailsCount())
+				assert.Zero(t, nodes[i].PlacementMetrics.InProgressCount())
+			}
+			if tt.attempts == 0 {
+				require.NoError(t, err)
+				assert.Equal(t, "room", result.Node.ID)
+				assert.EqualValues(t, 1, roomAsked.Load())
+
+				return
+			}
+			var createErr SandboxCreateError
+			require.ErrorAs(t, err, &createErr)
+			assert.Equal(t, tt.attempts, createErr.Attempts)
+			require.ErrorIs(t, createErr.LastErr, last)
+			assert.Zero(t, roomAsked.Load())
+		})
+	}
 }

@@ -1,0 +1,14 @@
+{
+  "switched off": {
+    "code": 9,
+    "message": "growing root disks is switched off on this node"
+  },
+  "no space": {
+    "code": 9,
+    "message": "this node cannot hold the larger disk of the sandbox"
+  },
+  "no tools": {
+    "code": 9,
+    "message": "this node cannot grow a sandbox's disk when it starts"
+  }
+}

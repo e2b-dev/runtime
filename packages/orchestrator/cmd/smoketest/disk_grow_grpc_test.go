@@ -5,6 +5,9 @@ package smoketest
 import (
 	"context"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -760,4 +763,37 @@ func TestDiskGrowNodeCheckpointStartsAgain(t *testing.T) { //nolint:paralleltest
 		s.requireDiskSize(t, ctx, size)
 		require.NotEqual(t, lifecycle, s.LifecycleID, "the checkpoint started it again")
 	}
+}
+
+// The shell in the jail does not find a tool the image lacks. That refuses this
+// start only: the same snapshot starts as it was.
+func TestDiskGrowNodeWithoutTools(t *testing.T) { //nolint:paralleltest // sets PATH
+	n, ctx := newGrowNode(t)
+	s := n.mustCreate(t, ctx, n.template(t, ctx, growable), nil, 0)
+	sum := s.writeData(t, ctx, "before", 2)
+	before := s.sizeMB
+	id, _ := s.pauseOnNode(t, ctx, true)
+	launcher, err := exec.LookPath("systemd-run")
+	require.NoError(t, err)
+	path := os.Getenv("PATH")
+
+	for _, missing := range []string{"e2fsck", "resize2fs"} {
+		dir := t.TempDir()
+		script := "#!/bin/sh\nfor a in \"$@\"; do shift; [ \"$a\" = /usr/sbin/" + missing + " ] && a=/usr/sbin/not-here; set -- \"$@\" \"$a\"; done\nexec " + launcher + " \"$@\"\n"
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "systemd-run"), []byte(script), 0o700))
+		t.Setenv("PATH", dir+":"+path)
+		_, err := n.create(t, ctx, id, s, before+2048)
+		requireRefusal(t, err, codes.FailedPrecondition, 0) // another node may have them
+	}
+
+	plain := n.mustCreate(t, ctx, id, s, 0)
+	require.Equal(t, before, plain.sizeMB)
+	require.Equal(t, before*mib, plain.deviceSize(t, ctx))
+	plain.checkData(t, ctx, "before", sum)
+	again, _ := plain.pauseOnNode(t, ctx, true)
+
+	t.Setenv("PATH", path)
+	grown := n.mustCreate(t, ctx, again, plain, before+2048)
+	grown.requireFilled(t, ctx, (before+2048)*mib)
+	grown.checkData(t, ctx, "before", sum)
 }

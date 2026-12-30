@@ -86,6 +86,11 @@ func startGrowRefusal(ctx context.Context, err error) error {
 		telemetry.ReportError(ctx, "create refused: no space for the larger disk", err)
 
 		return status.Error(codes.FailedPrecondition, "this node cannot hold the larger disk of the sandbox")
+	case errors.Is(err, rootfs.ErrToolNotStarted):
+		// Another node may run another image, so this is no refusal for good.
+		telemetry.ReportError(ctx, "create refused: no tools for the larger disk", err)
+
+		return status.Error(codes.FailedPrecondition, "this node cannot grow a sandbox's disk when it starts")
 	case errors.Is(err, rootfs.ErrShrink), errors.Is(err, rootfs.ErrInvalidSize):
 		return createRefused(ctx, codes.InvalidArgument, "%s", err)
 	case errors.Is(err, sandbox.ErrDiskGrowthDisabled):
