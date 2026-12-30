@@ -62,7 +62,7 @@ func newCacheEnv(t *testing.T, size int64, fcVersions ...string) (*cacheEnv, con
 	checkPrerequisites(t, failWhenMissing)
 	setupLocalDirs(t, dataDir)
 	setupEnvVars(t, dataDir, findOrBuildEnvd(t, failWhenMissing))
-	downloadKernel(t, dataDir)
+	downloadKernel(t, dataDir, featureflags.DefaultKernelVersion)
 	for _, version := range append(fcVersions, featureflags.DefaultFirecrackerVersion) {
 		downloadFC(t, dataDir, version)
 	}

@@ -236,6 +236,22 @@ build-and-upload/template-manager: $(BIN_SOURCE) upload/template-manager
 test:
 	go test -race -v ./...
 
+# Grows the disks of real microVMs. Only for a disposable Linux machine, as root
+# and with KVM, NBD and huge pages: some of the tests kill the hypervisor and
+# drop the host's caches. HOST_ENVD_PATH is a linux envd build whose version has
+# /fsgrow (utils.MinEnvdVersionForFsGrow). The snapshots of a run stay in
+# DISK_GROW_DATA, so start with an empty one: a volume that fills up fails the
+# tests with I/O errors.
+DISK_GROW_DATA ?= /var/tmp/disk-grow
+.PHONY: test-disk-grow
+test-disk-grow:
+	@test -x "$(HOST_ENVD_PATH)" || { echo "HOST_ENVD_PATH has to name an envd build" >&2; exit 1; }
+	mkdir -p $(DISK_GROW_DATA)/guest
+	@test "$$(df --output=avail -BG $(DISK_GROW_DATA) | tail -1 | tr -dc 0-9)" -ge 120 || { echo "$(DISK_GROW_DATA) needs 120 GiB free" >&2; exit 1; }
+	CGO_ENABLED=0 go build -o $(DISK_GROW_DATA)/guest/diskload ./cmd/smoketest/diskload
+	HOST_ENVD_PATH="$(abspath $(HOST_ENVD_PATH))" DISK_GROW_DATA=$(abspath $(DISK_GROW_DATA)) DISK_GROW_GUEST=$(abspath $(DISK_GROW_DATA))/guest \
+		./cmd/smoketest/disk-grow.sh
+
 .PHONY: test-image test-orchestrator-image
 test-image:
 	$(eval COMMIT_SHA := $(shell git rev-parse --short HEAD))

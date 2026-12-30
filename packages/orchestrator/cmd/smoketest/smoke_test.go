@@ -4,9 +4,11 @@ package smoketest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -14,6 +16,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,7 +74,7 @@ func TestSmokeAllFCVersions(t *testing.T) { //nolint:paralleltest // subtests sh
 	setupLocalDirs(t, dataDir)
 	setupEnvVars(t, dataDir, envdPath)
 
-	downloadKernel(t, dataDir)
+	downloadKernel(t, dataDir, featureflags.DefaultKernelVersion)
 	fcVersions, err := featureflags.FirecrackerVersionsFallback(featureflags.FirecrackerVersionMap, os.Getenv(featureflags.FirecrackerVersionsEnv))
 	require.NoError(t, err)
 	for _, fcVersion := range fcVersions {
@@ -198,6 +201,8 @@ type testInfra struct {
 	builder       *build.Builder
 	factory       *sandbox.Factory
 	templateCache *sbxtemplate.Cache
+	persistence   storage.StorageProvider
+	flags         *featureflags.Client
 
 	// resources to close
 	closers []func(context.Context)
@@ -234,13 +239,15 @@ func newTestInfraWithFlags(t *testing.T, ctx context.Context, flags *featureflag
 	orcConfig, err := cfg.Parse()
 	require.NoError(t, err)
 
-	ti := &testInfra{}
+	ti := &testInfra{flags: flags}
 
 	// Storage
 	templateSpec, err := cfg.TemplateStorage()
 	require.NoError(t, err)
 	persistenceTemplate, err := storage.NewProvider(ctx, templateSpec)
 	require.NoError(t, err)
+
+	ti.persistence = persistenceTemplate
 
 	buildCacheSpec, err := cfg.BuildCacheStorage()
 	require.NoError(t, err)
@@ -453,10 +460,10 @@ func setupEnvVars(t *testing.T, dataDir, envdPath string) {
 
 // --- binary downloads -------------------------------------------------------
 
-func downloadKernel(t *testing.T, dataDir string) {
+func downloadKernel(t *testing.T, dataDir, version string) {
 	t.Helper()
-	dst := filepath.Join(dataDir, "kernels", featureflags.DefaultKernelVersion, artifact.KernelFileName)
-	url := fmt.Sprintf("https://storage.googleapis.com/e2b-artifact-binaries/kernels/%s/%s", featureflags.DefaultKernelVersion, artifact.KernelFileName)
+	dst := filepath.Join(dataDir, "kernels", version, artifact.KernelFileName)
+	url := fmt.Sprintf("https://storage.googleapis.com/e2b-artifact-binaries/kernels/%s/%s", version, artifact.KernelFileName)
 	downloadFile(t, url, dst, 0o644)
 }
 
@@ -507,21 +514,69 @@ func downloadFile(t *testing.T, url, dst string, perm os.FileMode) {
 	t.Logf("downloading %s", url)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
+	require.NoError(t, download(ctx, url, dst, perm))
+}
 
+// download makes dst only once it has all of it: a file that exists is not
+// fetched again.
+func download(ctx context.Context, url, dst string, perm os.FileMode) (err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	require.NoError(t, err)
-
+	if err != nil {
+		return err
+	}
 	resp, err := http.DefaultClient.Do(req)
-	require.NoError(t, err, "download %s", url)
+	if err != nil {
+		return fmt.Errorf("download %s: %w", url, err)
+	}
 	defer resp.Body.Close()
-	require.Equal(t, http.StatusOK, resp.StatusCode, "download %s returned HTTP %d", url, resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download %s returned HTTP %d", url, resp.StatusCode)
+	}
 
-	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
-	require.NoError(t, err)
-	defer f.Close()
-
+	f, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".*.part")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(f.Name())
+		}
+	}()
 	_, err = io.Copy(f, resp.Body)
+	if err = errors.Join(err, f.Chmod(perm), f.Close()); err != nil {
+		return fmt.Errorf("download %s: %w", url, err)
+	}
+
+	return os.Rename(f.Name(), dst)
+}
+
+// A download that breaks off leaves nothing a later run would take for the file.
+func TestDownloadLeavesNoPart(t *testing.T) {
+	t.Parallel()
+	var whole atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "8")
+		_, _ = io.WriteString(w, "1234")
+		if whole.Load() {
+			_, _ = io.WriteString(w, "5678")
+		}
+	}))
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "file")
+	require.ErrorIs(t, download(t.Context(), srv.URL, dst, 0o755), io.ErrUnexpectedEOF)
+	left, err := os.ReadDir(dir)
 	require.NoError(t, err)
+	require.Empty(t, left)
+
+	whole.Store(true)
+	require.NoError(t, download(t.Context(), srv.URL, dst, 0o755))
+	content, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, "12345678", string(content))
+	info, err := os.Stat(dst)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o755), info.Mode().Perm())
 }
 
 // --- fsfreeze ---------------------------------------------------------------
