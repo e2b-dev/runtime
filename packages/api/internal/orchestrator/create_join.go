@@ -13,6 +13,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
+	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	teamtypes "github.com/e2b-dev/infra/packages/auth/pkg/types"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -108,16 +109,21 @@ func joinersMayRestart(apiErr *api.APIError, opts createOptions) bool {
 	return false
 }
 
+// errStartFoundPausing is a start that joined a sandbox still being paused.
+var errStartFoundPausing = errors.New("the sandbox is still pausing")
+
 // StartErrorKeepsRetryHint reports whether a start's error carries its own retry
 // hint that a handler must pass through: the refusals of a requested memoryMB
-// or cpuCount, which no retry changes, and a joined start that named one and
-// failed, which a retry may pass.
+// or cpuCount, which no retry changes, a joined start that named one and
+// failed, and a start that found the sandbox still pausing, which a retry may
+// pass.
 func StartErrorKeepsRetryHint(apiErr *api.APIError) bool {
 	if apiErr == nil {
 		return false
 	}
 
-	return isMemoryRefusal(apiErr.ErrorCode) || isCPUCountRefusal(apiErr.ErrorCode) || apiErr.ErrorCode == errCodeSizedStartFailed || apiErr.ErrorCode == errCodeConcurrencyParked
+	return isMemoryRefusal(apiErr.ErrorCode) || isCPUCountRefusal(apiErr.ErrorCode) || apiErr.ErrorCode == errCodeSizedStartFailed || apiErr.ErrorCode == errCodeConcurrencyParked ||
+		errors.Is(apiErr.Err, errStartFoundPausing)
 }
 
 // publishedStartError is what a failed start hands the requests that joined
@@ -294,6 +300,23 @@ func (o *Orchestrator) joinStart(
 	}
 
 	joined.Mark(ctx)
+
+	// The sandbox found can be a record that is no start: one being paused or killed.
+	switch sbx.State {
+	case sandbox.StatePausing:
+		return sandbox.Sandbox{}, &api.APIError{
+			Code:      http.StatusServiceUnavailable,
+			ClientMsg: utils.SandboxStillPausingMsg(sandboxID),
+			Err:       fmt.Errorf("start of %q: %w", sandboxID, errStartFoundPausing),
+			Retryable: apierrors.CanRetry,
+		}, false
+	case sandbox.StateKilling:
+		return sandbox.Sandbox{}, &api.APIError{
+			Code:      http.StatusNotFound,
+			ClientMsg: utils.SandboxNotFoundMsg(sandboxID),
+			Err:       fmt.Errorf("start of %q refused: %w", sandboxID, sandbox.ErrSandboxKilled),
+		}, false
+	}
 
 	if opts.connect {
 		// A connect gets the sandbox for its own timeout, as it would if it had

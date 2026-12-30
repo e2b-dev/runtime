@@ -144,10 +144,8 @@ func (a *APIStore) resumeSandbox(ctx context.Context, team *typesteam.Team, sand
 		case sandbox.StatePausing:
 			logger.L().Debug(ctx, "Waiting for sandbox to pause", logger.WithSandboxID(sandboxID))
 			err = backend.WaitForStateChange(ctx, teamID, sandboxID)
-			if errors.Is(err, sandbox.ErrTransitionRestored) {
-				return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox %s is already running", sandboxID), Err: fmt.Errorf("%w: %w", sandboxes.ErrAlreadyRunning, err)}
-			}
-			if err != nil {
+			restored := errors.Is(err, sandbox.ErrTransitionRestored)
+			if err != nil && !restored {
 				telemetry.ReportCriticalError(ctx, "error waiting for sandbox to pause", err,
 					telemetry.WithSandboxID(sandboxID),
 					telemetry.WithTeamID(teamID.String()),
@@ -157,7 +155,14 @@ func (a *APIStore) resumeSandbox(ctx context.Context, team *typesteam.Team, sand
 			}
 			// The transition can complete before the wait looks: re-read, a
 			// refused-and-restored pause leaves the sandbox running.
-			if current, getErr := backend.GetSandbox(ctx, teamID, sandboxID); getErr == nil && current.State == sandbox.StateRunning {
+			current, getErr := backend.GetSandbox(ctx, teamID, sandboxID)
+			if getErr == nil && current.State == sandbox.StatePausing {
+				return nil, &api.APIError{Code: http.StatusServiceUnavailable, ClientMsg: utils.SandboxStillPausingMsg(sandboxID), Err: fmt.Errorf("resume of '%s' refused: still pausing", sandboxID), Retryable: apierrors.CanRetry}
+			}
+			if restored && !errors.Is(getErr, sandbox.ErrNotFound) {
+				return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox %s is already running", sandboxID), Err: fmt.Errorf("%w: %w", sandboxes.ErrAlreadyRunning, err)}
+			}
+			if getErr == nil && current.State == sandbox.StateRunning {
 				return nil, &api.APIError{Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox %s is already running", sandboxID), Err: fmt.Errorf("resume of '%s' refused after its pause was restored: %w", sandboxID, sandboxes.ErrAlreadyRunning)}
 			}
 		case sandbox.StateKilling:

@@ -108,7 +108,7 @@ func TestResumeCore_AlreadyRunningConflicts(t *testing.T) {
 	}{
 		{name: "a running sandbox", stub: func() *resumeWaitStub { return &resumeWaitStub{reads: []sandbox.Sandbox{running}} }},
 		{name: "a pause the node restored", stub: func() *resumeWaitStub {
-			return &resumeWaitStub{reads: []sandbox.Sandbox{pausing}, waitErr: sandbox.ErrTransitionRestored}
+			return &resumeWaitStub{reads: []sandbox.Sandbox{pausing, running}, waitErr: sandbox.ErrTransitionRestored}
 		}},
 		{name: "a pause restored before the wait", stub: func() *resumeWaitStub { return &resumeWaitStub{reads: []sandbox.Sandbox{pausing, running}} }},
 	} {
