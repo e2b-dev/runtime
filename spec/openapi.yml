@@ -1739,7 +1739,16 @@ components:
           default: false
           description: >-
             Permit a grow that restarts the sandbox when its disk cannot grow
-            while it runs. Such a restart is not available yet.
+            while it runs. The sandbox is paused without its memory and resumed
+            from its disk. It keeps its ID, its files and the timeout it had
+            left. Running processes, open connections, memory contents and the
+            environment variables given when it was created are lost. If the
+            restart fails after the pause, the sandbox may be left paused with
+            its files. A paused sandbox does not count against the concurrent
+            sandbox limit, so another start can take its place during the
+            restart, and resuming it then needs a free place first. A restart
+            goes on if the request ends first; get the sandbox to see its disk
+            size and state.
 
     SandboxDiskResize:
       type: object
@@ -4324,8 +4333,10 @@ components:
             resume it with memory: false),
             disk_size_not_larger, disk_size_above_limit,
             disk_resize_restart_required (repeat the resize with
-            allowRestart: true), disk_resize_restart_failed (a restart is not
-            available yet and the sandbox runs on unchanged),
+            allowRestart: true), disk_resize_restart_failed (the message says
+            that the sandbox runs with the disk it had, is paused or is no
+            longer available, or that its state or disk size could not be
+            confirmed),
             sandbox_not_running.
         message:
           type: string
@@ -6535,9 +6546,7 @@ paths:
         returns once the sandbox can use the larger disk. Repeating it with the
         size the disk already has changes nothing. A disk that cannot grow while
         the sandbox runs is refused with 409 and error_code
-        disk_resize_restart_required. With allowRestart it is refused with 503 and
-        error_code disk_resize_restart_failed, because a restart is not available
-        yet. The sandbox runs on unchanged.
+        disk_resize_restart_required unless allowRestart is true.
       security:
         - ApiKeyAuth: []
         - AuthProviderBearerAuth: []

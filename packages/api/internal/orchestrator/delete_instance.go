@@ -236,8 +236,11 @@ func (o *Orchestrator) removeSandbox(ctx context.Context, teamID uuid.UUID, sand
 		case sandbox.StateActionPause:
 			if errors.Is(err, sandbox.ErrNotFound) {
 				logger.L().Info(ctx, "Sandbox not found for pause", logger.WithSandboxID(sandboxID))
+				if restart != nil {
+					return ErrSandboxNotFound
+				}
 
-				return ErrSandboxNotFound
+				return o.answerNotOnRecord(ctx, teamID, sandboxID, "")
 			}
 
 			if transErr, ok := errors.AsType[*sandbox.InvalidStateTransitionError](err); ok {
@@ -299,8 +302,11 @@ func (o *Orchestrator) removeSandbox(ctx context.Context, teamID uuid.UUID, sand
 		}
 
 		if opts.Action == sandbox.StateActionPause && !opts.Eviction && transition.InFlightID == "" {
-			if answer := o.answerLeftPausing(cleanupCtx, sbx); restart == nil || !errors.Is(answer, ErrSandboxNotFound) {
+			if answer := o.answerLeftPausing(cleanupCtx, sbx); !errors.Is(answer, ErrSandboxNotFound) {
 				return answer
+			}
+			if restart == nil {
+				return o.answerNotOnRecord(cleanupCtx, teamID, sandboxID, sbx.ExecutionID)
 			}
 		}
 		if restart != nil {

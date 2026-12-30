@@ -82,6 +82,10 @@ const (
 	diskRestartListTimeout = 8 * time.Second
 
 	snapshotHoldRetryInterval = 100 * time.Millisecond
+
+	// startsAgainTimeout is far less than a mark is kept, or the marks it compares
+	// could both have expired.
+	startsAgainTimeout = 10 * time.Second
 )
 
 // ErrDiskRestartTooLate is a restart with too little time left to pause the
@@ -153,6 +157,71 @@ func (o *Orchestrator) invalidateSnapshot(ctx context.Context, sandboxID string)
 		return
 	}
 	o.snapshotCache.Invalidate(ctx, sandboxID)
+}
+
+// BeginDiskRestart keeps other pauses from taking the sandbox for paused while the
+// restart has it off the record, until end is called. It waits until ctx ends for
+// another restart of the sandbox. If this process dies, the mark expires.
+func (o *Orchestrator) BeginDiskRestart(ctx context.Context, teamID uuid.UUID, sandboxID string, until time.Time) (end func(context.Context), err error) {
+	restartID := uuid.New()
+	end = func(ctx context.Context) {
+		if err := o.snapshotCache.EndRestart(ctx, teamID, sandboxID, restartID); err != nil {
+			logger.L().Warn(ctx, "Restart mark of a sandbox not removed, it expires", zap.Error(err), logger.WithSandboxID(sandboxID))
+		}
+	}
+	for {
+		// The end of the last start may come after until.
+		err := o.snapshotCache.BeginRestart(ctx, teamID, sandboxID, restartID, time.Until(until)+DiskRestartCompletionTimeout)
+		if err == nil {
+			return end, nil
+		}
+		select {
+		case <-ctx.Done():
+			// The mark can be this restart's, set by a call whose answer was lost.
+			end(ctx)
+
+			return nil, err
+		case <-time.After(snapshotHoldRetryInterval):
+		}
+	}
+}
+
+// answerNotOnRecord answers a pause of a sandbox that is not on record: it is paused or
+// gone, unless a restart has it off the record for a moment. The record of endedRun, a
+// run that ended with its snapshot, can have stayed and does not count.
+func (o *Orchestrator) answerNotOnRecord(ctx context.Context, teamID uuid.UUID, sandboxID, endedRun string) error {
+	again, err := o.startsAgain(ctx, teamID, sandboxID, endedRun)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: %w", ErrRestartUnknown, err)
+	case again:
+		return SandboxRestartingError{}
+	default:
+		return ErrSandboxNotFound
+	}
+}
+
+// startsAgain reports whether a sandbox that was not on record is being restarted or
+// is back. It is false only if the record was missing at a moment without a restart:
+// a restart changes its mark before it removes the record, and again once the new run
+// is on record, so two equal marks that are not under way have none between them,
+// however many came before. A record of the run endedRun counts as missing.
+func (o *Orchestrator) startsAgain(ctx context.Context, teamID uuid.UUID, sandboxID, endedRun string) (bool, error) {
+	ctx, cancel := context.WithTimeout(factories.WithRedisDeadline(ctx), startsAgainTimeout)
+	defer cancel()
+
+	before, err := o.snapshotCache.LastRestart(ctx, teamID, sandboxID)
+	if err != nil || before.UnderWay() {
+		return before.UnderWay(), err
+	}
+	current, err := o.sandboxStore.Get(ctx, teamID, sandboxID)
+	left := err == nil && endedRun != "" && current.ExecutionID == endedRun
+	if !left && !errors.Is(err, sandbox.ErrNotFound) {
+		return err == nil, err
+	}
+	after, err := o.snapshotCache.LastRestart(ctx, teamID, sandboxID)
+
+	return after != before, err
 }
 
 // holdSnapshot empties the sandbox's cached snapshot and keeps every writer out

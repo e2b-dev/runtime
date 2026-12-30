@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -17,9 +18,16 @@ import (
 type transportSpy struct {
 	*httptest.ResponseRecorder
 
-	closed  chan bool
-	hijacks int
-	pushes  int
+	closed   chan bool
+	deadline time.Time
+	hijacks  int
+	pushes   int
+}
+
+func (w *transportSpy) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+
+	return nil
 }
 
 func (w *transportSpy) CloseNotify() <-chan bool { return w.closed }
@@ -34,6 +42,18 @@ func (w *transportSpy) Push(string, *http.PushOptions) error {
 	w.pushes++
 
 	return nil
+}
+
+func TestResponseCaptureLetsAHandlerMoveTheWriteDeadline(t *testing.T) {
+	t.Parallel()
+
+	transport := &transportSpy{ResponseRecorder: httptest.NewRecorder(), closed: make(chan bool)}
+	c, _ := gin.CreateTestContext(transport)
+	capture := newResponseCapture(c.Writer)
+	defer capture.release()
+	until := time.Now().Add(time.Minute)
+	require.NoError(t, http.NewResponseController(capture).SetWriteDeadline(until))
+	assert.Equal(t, until, transport.deadline)
 }
 
 func TestResponseCaptureInterceptsGinWrites(t *testing.T) {

@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	snapshotcache "github.com/e2b-dev/infra/packages/api/internal/cache/snapshots"
+	"github.com/e2b-dev/infra/packages/api/internal/cfg"
 	"github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
@@ -49,9 +51,14 @@ func (a *APIStore) PutSandboxesSandboxIDDisk(c *gin.Context, sandboxID api.Sandb
 		return
 	}
 
+	// A restart begins within the request's time and then runs on past it.
+	if err := http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(cfg.RequestTimeout + diskRestartBudget + diskRestartAnswerMargin)); err != nil {
+		logger.L().Warn(ctx, "The answer to a disk resize keeps the server's write timeout", zap.Error(err), logger.WithSandboxID(sandboxID))
+	}
 	result, apiErr := a.resizeSandboxDisk(ctx, team, sandboxID, body)
 	if apiErr != nil {
 		orchestrator.ReportDiskResizeError(ctx, "error resizing sandbox disk", apiErr)
+		setRetryAfter(c, apiErr.Err)
 		apierrors.SendAPIError(c, apiErr)
 
 		return
@@ -62,13 +69,10 @@ func (a *APIStore) PutSandboxesSandboxIDDisk(c *gin.Context, sandboxID api.Sandb
 
 func (a *APIStore) resizeSandboxDisk(ctx context.Context, team *authtypes.Team, sandboxID string, body api.SandboxDiskResizeRequest) (api.SandboxDiskResize, *api.APIError) {
 	sizeMB, apiErr := a.orchestrator.ResizeSandboxDisk(ctx, team.ID, team.Limits, sandboxID, body.DiskSizeMB)
-	if apiErr != nil && apiErr.ErrorCode == orchestrator.ErrCodeDiskResizeRestartRequired && body.AllowRestart != nil && *body.AllowRestart {
-		apiErr = &api.APIError{
-			Code:      http.StatusServiceUnavailable,
-			ErrorCode: "disk_resize_restart_failed",
-			ClientMsg: fmt.Sprintf("The disk of sandbox '%s' did not grow: growing it with a restart is not available yet", sandboxID),
-			Err:       apiErr.Err,
-			Retryable: apierrors.NoRetry,
+	resized := api.SandboxDiskResize{DiskSizeMB: sizeMB}
+	if apiErr != nil && body.AllowRestart != nil && *body.AllowRestart {
+		if required, ok := errors.AsType[*orchestrator.DiskResizeRestartRequiredError](apiErr.Err); ok {
+			resized, apiErr = a.growDiskWithRestart(ctx, team, sandboxID, required.ExecutionID, body.DiskSizeMB)
 		}
 	}
 	if apiErr != nil && errors.Is(apiErr.Err, sandbox.ErrNotFound) {
@@ -78,7 +82,7 @@ func (a *APIStore) resizeSandboxDisk(ctx context.Context, team *authtypes.Team, 
 		return api.SandboxDiskResize{}, apiErr
 	}
 
-	return api.SandboxDiskResize{DiskSizeMB: sizeMB}, nil
+	return resized, nil
 }
 
 // diskResizeOfPaused answers for a sandbox with no running record: a paused one

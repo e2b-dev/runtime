@@ -40,6 +40,18 @@ func (noopSnapshotCache) Hold(context.Context, string, time.Duration) (*snapshot
 	return nil, errors.ErrUnsupported
 }
 
+func (noopSnapshotCache) BeginRestart(context.Context, uuid.UUID, string, uuid.UUID, time.Duration) error {
+	return errors.ErrUnsupported
+}
+
+func (noopSnapshotCache) EndRestart(context.Context, uuid.UUID, string, uuid.UUID) error {
+	return nil
+}
+
+func (noopSnapshotCache) LastRestart(context.Context, uuid.UUID, string) (snapshotcache.RestartMark, error) {
+	return "", nil
+}
+
 // seedFilesystemOnlyBuild leaves the sandbox with one ready filesystem-only build, as
 // a completed memory:false pause or snapshot would.
 func seedFilesystemOnlyBuild(t *testing.T, o *Orchestrator, node *nodemanager.Node, sbx sandbox.Sandbox) {

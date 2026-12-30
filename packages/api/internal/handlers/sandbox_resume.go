@@ -154,7 +154,8 @@ func (a *APIStore) resumeSandbox(ctx context.Context, team *typesteam.Team, sand
 				return nil, &api.APIError{Code: http.StatusInternalServerError, ClientMsg: "Error waiting for sandbox to pause", Err: err}
 			}
 			// The transition can complete before the wait looks: re-read, a
-			// refused-and-restored pause leaves the sandbox running.
+			// refused-and-restored pause leaves the sandbox running. The pause of
+			// a restart also ends as restored, and leaves no record.
 			current, getErr := backend.GetSandbox(ctx, teamID, sandboxID)
 			if getErr == nil && current.State == sandbox.StatePausing {
 				return nil, &api.APIError{Code: http.StatusServiceUnavailable, ClientMsg: utils.SandboxStillPausingMsg(sandboxID), Err: fmt.Errorf("resume of '%s' refused: still pausing", sandboxID), Retryable: apierrors.CanRetry}
@@ -428,8 +429,12 @@ func resumeLoggerMetadata(sandboxID string, teamID uuid.UUID, snap queries.Snaps
 }
 
 func (a *APIStore) buildResumeSandboxData(sandboxID string, autoPauseOverride, memory *bool) orchestrator.SandboxDataFetcher {
+	return a.resumeSandboxDataFrom(a.snapshotCache.Get, sandboxID, autoPauseOverride, memory)
+}
+
+func (a *APIStore) resumeSandboxDataFrom(lastSnapshotOf func(ctx context.Context, sandboxID string) (*snapshotcache.SnapshotInfo, error), sandboxID string, autoPauseOverride, memory *bool) orchestrator.SandboxDataFetcher {
 	return func(ctx context.Context) (orchestrator.SandboxMetadata, *api.APIError) {
-		lastSnapshot, err := a.snapshotCache.Get(ctx, sandboxID)
+		lastSnapshot, err := lastSnapshotOf(ctx, sandboxID)
 		if err != nil {
 			return orchestrator.SandboxMetadata{}, &api.APIError{
 				Code:      http.StatusInternalServerError,

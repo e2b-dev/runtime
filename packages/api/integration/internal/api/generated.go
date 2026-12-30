@@ -1401,7 +1401,7 @@ type Error struct {
 	// Code Error code
 	Code int32 `json:"code"`
 
-	// ErrorCode Machine-readable semantic error code. Not a closed set; initial values: sandbox_capacity_unavailable, sandbox_placement_timeout, sandbox_no_compatible_node, sandbox_create_failed (a node could not create the sandbox this time; retry), sandbox_create_refused (a node refused the sandbox for a reason no retry changes, such as a vcpu count out of bounds in the stored build; a server error, since no request field reaches that check), internal_server_error, secret_limit_reached, idempotency_request_mismatch, idempotency_in_progress, idempotency_outcome_unknown, sandbox_snapshot_guest_agent_unresponsive (a plain resume of a snapshot taken while the sandbox guest agent was not responding; resume it with memory: false), disk_size_not_larger, disk_size_above_limit, disk_resize_restart_required (repeat the resize with allowRestart: true), disk_resize_restart_failed (a restart is not available yet and the sandbox runs on unchanged), sandbox_not_running.
+	// ErrorCode Machine-readable semantic error code. Not a closed set; initial values: sandbox_capacity_unavailable, sandbox_placement_timeout, sandbox_no_compatible_node, sandbox_create_failed (a node could not create the sandbox this time; retry), sandbox_create_refused (a node refused the sandbox for a reason no retry changes, such as a vcpu count out of bounds in the stored build; a server error, since no request field reaches that check), internal_server_error, secret_limit_reached, idempotency_request_mismatch, idempotency_in_progress, idempotency_outcome_unknown, sandbox_snapshot_guest_agent_unresponsive (a plain resume of a snapshot taken while the sandbox guest agent was not responding; resume it with memory: false), disk_size_not_larger, disk_size_above_limit, disk_resize_restart_required (repeat the resize with allowRestart: true), disk_resize_restart_failed (the message says that the sandbox runs with the disk it had, is paused or is no longer available, or that its state or disk size could not be confirmed), sandbox_not_running.
 	ErrorCode *string `json:"error_code,omitempty"`
 
 	// Message Error
@@ -2282,7 +2282,7 @@ type SandboxDiskResize struct {
 
 // SandboxDiskResizeRequest defines model for SandboxDiskResizeRequest.
 type SandboxDiskResizeRequest struct {
-	// AllowRestart Permit a grow that restarts the sandbox when its disk cannot grow while it runs. Such a restart is not available yet.
+	// AllowRestart Permit a grow that restarts the sandbox when its disk cannot grow while it runs. The sandbox is paused without its memory and resumed from its disk. It keeps its ID, its files and the timeout it had left. Running processes, open connections, memory contents and the environment variables given when it was created are lost. If the restart fails after the pause, the sandbox may be left paused with its files. A paused sandbox does not count against the concurrent sandbox limit, so another start can take its place during the restart, and resuming it then needs a free place first. A restart goes on if the request ends first; get the sandbox to see its disk size and state.
 	AllowRestart *bool `json:"allowRestart,omitempty"`
 
 	// DiskSizeMB New total size of the sandbox's root disk in MiB. A disk only grows. A size above 16777215, the largest disk a sandbox can have, is refused with 400 and error_code disk_size_above_limit, as is one above what the team is allowed.
@@ -5319,7 +5319,7 @@ type ClientInterface interface {
 
 	// PutSandboxesSandboxIDDiskWithBody Resize sandbox disk
 	//
-	// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+	// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required unless allowRestart is true.
 	//
 	// Takes any type of body and a specified content type.
 	//
@@ -5328,7 +5328,7 @@ type ClientInterface interface {
 
 	// PutSandboxesSandboxIDDisk Resize sandbox disk
 	//
-	// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+	// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required unless allowRestart is true.
 	//
 	// Takes a body of the `application/json` content type.
 	//
@@ -7260,7 +7260,7 @@ func (c *Client) PostSandboxesSandboxIDConnect(ctx context.Context, sandboxID Sa
 
 // PutSandboxesSandboxIDDiskWithBody Resize sandbox disk
 //
-// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required unless allowRestart is true.
 //
 // Takes any type of body and a specified content type.
 //
@@ -7279,7 +7279,7 @@ func (c *Client) PutSandboxesSandboxIDDiskWithBody(ctx context.Context, sandboxI
 
 // PutSandboxesSandboxIDDisk Resize sandbox disk
 //
-// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required unless allowRestart is true.
 //
 // Takes a body of the `application/json` content type.
 //
@@ -16852,7 +16852,7 @@ type ClientWithResponsesInterface interface {
 
 	// PutSandboxesSandboxIDDiskWithBodyWithResponse Resize sandbox disk
 	//
-	// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+	// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required unless allowRestart is true.
 	//
 	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -16861,7 +16861,7 @@ type ClientWithResponsesInterface interface {
 
 	// PutSandboxesSandboxIDDiskWithResponse Resize sandbox disk
 	//
-	// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+	// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required unless allowRestart is true.
 	//
 	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -29801,7 +29801,7 @@ func (c *ClientWithResponses) PostSandboxesSandboxIDConnectWithResponse(ctx cont
 
 // PutSandboxesSandboxIDDiskWithBodyWithResponse Resize sandbox disk
 //
-// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required unless allowRestart is true.
 //
 // Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 //
@@ -29816,7 +29816,7 @@ func (c *ClientWithResponses) PutSandboxesSandboxIDDiskWithBodyWithResponse(ctx 
 
 // PutSandboxesSandboxIDDiskWithResponse Resize sandbox disk
 //
-// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required. With allowRestart it is refused with 503 and error_code disk_resize_restart_failed, because a restart is not available yet. The sandbox runs on unchanged.
+// Grow the root disk of a running sandbox to a new total size. The call returns once the sandbox can use the larger disk. Repeating it with the size the disk already has changes nothing. A disk that cannot grow while the sandbox runs is refused with 409 and error_code disk_resize_restart_required unless allowRestart is true.
 //
 // Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 //

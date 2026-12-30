@@ -1418,3 +1418,30 @@ func TestReadRestored_OfARecordInAPause(t *testing.T) {
 		assert.Equal(t, before, f.record(t))
 	})
 }
+
+// A restart took its snapshot and could not remove the record. A pause by another
+// request removes it, and must not take the sandbox for paused: it starts in a moment.
+func TestRemoveSandbox_RecordLeftPausingByARestart(t *testing.T) {
+	t.Parallel()
+
+	f := newDiskRunFixture(t)
+	outage := &removalOutage{}
+	f.refusalFixture.client.AddHook(outage)
+	end, err := f.o.BeginDiskRestart(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	outage.down.Store(true)
+	_, err = f.pauseForRestart(t.Context(), time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, sandbox.StatePausing, f.record(t).State)
+
+	outage.down.Store(false)
+	pause := func() error {
+		return f.o.RemoveSandbox(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
+	}
+	require.ErrorIs(t, pause(), SandboxRestartingError{})
+	_, err = f.o.sandboxStore.Get(t.Context(), f.sbx.TeamID, f.sbx.SandboxID)
+	require.ErrorIs(t, err, sandbox.ErrNotFound)
+
+	end(t.Context())
+	require.ErrorIs(t, pause(), ErrSandboxNotFound)
+}

@@ -85,9 +85,7 @@ func (a *APIStore) PostSandboxesSandboxIDPause(c *gin.Context, sandboxID api.San
 	setPauseMode(c, opts.filesystemOnly, opts.requireEnvdHealthy)
 
 	if apiErr := a.pauseSandbox(ctx, teamID, sandboxID, opts); apiErr != nil {
-		if limitErr, ok := errors.AsType[pauseRateLimitedError](apiErr.Err); ok {
-			c.Header("Retry-After", strconv.Itoa(limitErr.retryAfterSeconds()))
-		}
+		setRetryAfter(c, apiErr.Err)
 		a.sendAPIStoreError(c, apiErr.Code, apiErr.ClientMsg)
 
 		return
@@ -96,9 +94,20 @@ func (a *APIStore) PostSandboxesSandboxIDPause(c *gin.Context, sandboxID api.San
 	c.Status(http.StatusNoContent)
 }
 
+// setRetryAfter sends the delay err asks for, if any.
+func setRetryAfter(c *gin.Context, err error) {
+	var delayed interface{ RetryAfter() time.Duration }
+	if errors.As(err, &delayed) {
+		c.Header("Retry-After", strconv.Itoa(int(delayed.RetryAfter().Seconds())))
+	}
+}
+
 type pauseOptions struct {
 	filesystemOnly     bool
 	requireEnvdHealthy bool
+	// restart, when set, makes this the pause of a disk restart: of its run alone,
+	// and never one that another request began.
+	restart *orchestrator.DiskRestart
 }
 
 func (a *APIStore) pauseSandbox(ctx context.Context, teamID uuid.UUID, sandboxID string, opts pauseOptions) *api.APIError {
@@ -119,6 +128,9 @@ func (a *APIStore) pauseSandbox(ctx context.Context, teamID uuid.UUID, sandboxID
 	// re-resolution — so for records carrying the orchestrator-resolved
 	// version it cannot disagree with the orchestrator's own gate;
 	backend := a.pauseBackend()
+	if opts.restart != nil {
+		backend = diskRestartPause{pauseOrchestrator: backend, orchestrator: a.orchestrator, restart: opts.restart}
+	}
 
 	pause.LogInitiated(ctx, sandboxID, teamID.String(), pause.ReasonRequest, filesystemOnly)
 
@@ -160,6 +172,24 @@ func (a *APIStore) pauseSandbox(ctx context.Context, teamID uuid.UUID, sandboxID
 		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonNotFound, filesystemOnly)
 
 		return &api.APIError{Err: err, Code: http.StatusNotFound, ClientMsg: utils.SandboxDeletedMsg(sandboxID)}
+	case errors.Is(err, orchestrator.ErrDiskAlreadyGrown):
+		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonStateChanged, filesystemOnly)
+
+		return &api.APIError{Err: err, Code: http.StatusConflict, ClientMsg: fmt.Sprintf("The disk of sandbox '%s' has already grown", sandboxID)}
+	case errors.Is(err, orchestrator.ErrPauseJoined):
+		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonAlreadyPaused, filesystemOnly)
+
+		return &api.APIError{Err: err, Code: http.StatusConflict, ClientMsg: fmt.Sprintf("Sandbox '%s' was paused by another request", sandboxID)}
+	case errors.Is(err, orchestrator.SandboxRestartingError{}):
+		pause.LogSkipped(ctx, sandboxID, teamID.String(), pause.ReasonRequest, pause.SkipReasonStateChanged, filesystemOnly)
+
+		// Released SDKs read a pause 409 as already paused.
+		return &api.APIError{Err: err, Code: http.StatusServiceUnavailable, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be paused right now because it is starting again, please retry", sandboxID)}
+	case errors.Is(err, orchestrator.ErrRestartUnknown):
+		pause.LogFailure(ctx, sandboxID, teamID.String(), pause.ReasonRequest, filesystemOnly, err)
+		telemetry.ReportError(ctx, "error reading whether a sandbox is being restarted", err)
+
+		return &api.APIError{Err: err, Code: http.StatusServiceUnavailable, ClientMsg: fmt.Sprintf("Sandbox '%s' cannot be paused right now because its state could not be read, please retry", sandboxID)}
 	case errors.Is(err, orchestrator.ErrSandboxNotFound):
 		apiErr := pauseHandleNotRunningSandbox(ctx, a.snapshotCache, sandboxID, teamID)
 		switch apiErr.Code {
@@ -269,9 +299,11 @@ func (e pauseRateLimitedError) RetryAfter() time.Duration {
 // record the limiter looked at: a request cannot count against, or join, one
 // execution and then pause the next one a resume created. A changed execution
 // goes through the limiter again. opts carries what the pause asks of the
-// node; its pin is set here.
+// node; its pin is set here. The pause of a disk restart keeps its own: it is for
+// that execution or none.
 func (a *APIStore) pauseWithinRateLimit(ctx context.Context, backend pauseOrchestrator, teamID uuid.UUID, sandboxID string, opts sandbox.RemoveOpts) error {
 	var err error
+	_, pinned := backend.(diskRestartPause)
 	for range pauseAttempts {
 		check := a.checkPauseRateLimit(ctx, backend, teamID, sandboxID)
 		if check.limited {
@@ -280,7 +312,7 @@ func (a *APIStore) pauseWithinRateLimit(ctx context.Context, backend pauseOrches
 
 		opts.ExpectExecutionID = check.executionID
 		err = backend.RemoveSandbox(ctx, teamID, sandboxID, opts)
-		if !errors.Is(err, orchestrator.ErrExecutionChanged) {
+		if pinned || !errors.Is(err, orchestrator.ErrExecutionChanged) {
 			return err
 		}
 	}

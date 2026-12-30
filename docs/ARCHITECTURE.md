@@ -1468,12 +1468,126 @@ sequenceDiagram
   sending the same request again reaches the node and finishes the guest's part. The open entries
   are stored with the build (`env_builds.disk_resizes_mb`), so a resume, a template and a fork of the
   sandbox start with them.
-- **Restart.** Some nodes or templates cannot grow a disk while the guest runs. The node says so and
-  changes nothing. The API cannot restart a sandbox for this yet, and the sandbox runs on as it was:
-  without `allowRestart`, or with false, the answer is 409 `disk_resize_restart_required`; with true
-  it is 503 `disk_resize_restart_failed`, saying that a restart is not available yet. A node that
-  cannot grow disks at all gets the caller 503 `sandbox_feature_unsupported`. Pausing and resuming the
-  sandbox by hand does not grow its disk.
+- **Restart.** When the node cannot grow the disk while the guest runs and the caller allows a
+  restart, the API pauses the sandbox filesystem-only and resumes it with `grow_disk_to_mb` in the
+  start request. The node grows the disk before the guest boots, or refuses the start, and returns
+  the size. The sandbox keeps its ID, metadata, network settings and the timeout it had when the
+  pause began. It gets a new execution and loses memory, processes, connections and the environment
+  variables given at create. If the start fails, the API resumes the sandbox without the grow.
+- **What a restart owns.** One run, the one whose node asked for it, and one snapshot, the one its
+  own pause took. When the disk grew in the meantime, the record goes back to running and nothing
+  restarts. If the record cannot be put back and is seen to be still in the pause, the restart goes
+  on from it as it is then, and the sandbox loses its memory and processes, although its disk needs
+  no more growth. The record then gets a new `transitionID`, so an earlier call to put it back that
+  is still on its way no longer applies. If the record cannot be read either, nothing is paused. A
+  restart never joins another request's pause or start, and leaves a snapshot another request took
+  alone. A pause that joins the restart's own is refused like one during a checkpoint. A retry
+  can pause the new run once that is on record.
+- **A pause between the restart's pause and its start.** The sandbox has no record then, but the 409
+  of a paused sandbox would be wrong: the SDKs read it as already paused, and the sandbox still
+  starts. The restart therefore writes a mark to Redis before its pause and changes it when its last
+  start ended. A pause that finds no record reads the mark, the record and the mark again. It gets a
+  503 with `Retry-After` if a restart is under way, the record is back or the mark changed. Each
+  beginning and each end of a restart gives the mark a new value, so any number of restarts between
+  the two reads is seen. That assumes one Redis that does not lose the mark, and two reads closer
+  together than the five minutes the mark is kept after a restart ends: the three reads get 10
+  seconds. If one of them fails or takes longer, the pause gets a 503 too. This check is only for a
+  pause that finds no record. One that finds the run replaced twice while it counts against the
+  pause rate limit still gets 409. The end of a restart
+  writes the mark once, with two seconds to do so. If that fails, or the API dies, the mark stays
+  for about 90 seconds from when it was written, and a pause of the sandbox gets the 503 while it
+  has no record. A second restart waits up to 10 seconds for the mark of another and then gets a 503.
+  An ordinary resume has no mark: a pause gets 409 if the new run was not on record when the pause
+  looked, even if it is by the time the caller has the answer. That is also so once a restart gave
+  way to such a resume and ended its mark.
+- **The cached snapshot.** The running record keeps other requests from starting the sandbox. When
+  it goes, the cache must not give them the snapshot from before the restart. So the restart takes
+  the cache entry's lock and empties the entry before the pause begins, and holds the lock until the
+  record is gone. A reader without the lock stores nothing, and nobody who asks later shares its
+  read. If the entry cannot be emptied within the 10 seconds below, nothing has begun: the sandbox
+  runs on and the caller gets a 503 to retry on. The rule covers a pause that stored its snapshot.
+  If the pause fails or is cut off before that, the snapshot from before the restart is the newest
+  there is, and the answer says that a resume goes back to it. This relies on every API sharing the
+  cache having this change. An older one can hand a read it began before the pause to a later
+  request. So switch `sandbox-disk-resize` off for every team on that cache, let admitted work
+  drain, deploy every API replica, and switch it on again.
+- **Another pause while the restart holds the entry.** A pause under way is waited for before the
+  lock is taken. One that begins between the lock and the restart's own pause needs the entry to
+  end. The restart gives up within its 10 seconds and then releases the lock, which can take 2 more.
+  If that release fails, or the API dies, the lock stays until it expires. Each time the other pause
+  clears the entry it then tries for 39 seconds to take the lock, and clears the entry without it.
+  A Redis call under way at the end of the 39 seconds, and the clearing itself, come on top.
+- **What that costs the shared cache.** The rule about later readers holds for every value cached with
+  `RedisCache`. While Redis works, hits and background refreshes do not change. While another writer
+  holds a lock, callers still share the 5-second wait for it, but later groups can then read the
+  source side by side. During a Redis outage nobody can hold a lock. The reads of one entry then
+  take turns in each process, and nobody shares a read that began before they asked. So a caller can
+  wait for two reads, one after the other. A caller that gives up does not end its wait, as before,
+  the number of callers that wait is not limited, and a source that ignores its own time limit
+  keeps the entry's later readers waiting.
+- **How long a restart takes.** At most 90 seconds from its beginning, which the drain waits for.
+  The live attempt before it is not part of that, and the request can end earlier. So the route
+  moves the server's write deadline to 170 seconds from its beginning, and a proxy in front of the
+  API needs as much for the answer to arrive. Up to 10 seconds go to other work on the sandbox and
+  to the cache entry. The pause has until 36 seconds before the end, and does not begin with less
+  than 10 seconds of that left: the sandbox runs on and the caller gets a 503. The start with the
+  larger disk gets up to 30 seconds, and is skipped under 5. The plain resume gets up to 30.
+  Putting the record back to running before the pause gets up to 10, and after a pause that failed
+  as long as is left, less 12. What has to be tried once a step's time is over is inside the 90
+  seconds too, also when Redis stops answering: 10 seconds to remove a sandbox from its node, and 2
+  for each release of a lock and for the end of a start. These limits are on what the API waits
+  for. The scheduling API, where the store runs behind it, does not know them, and its own cleanup
+  after a call can go on for longer.
+- **What each expiry leaves.** During the wait for other work: the VM and its data, untouched.
+  During the pause: the sandbox runs on if its node had not begun, as below; a node that had begun
+  to capture it leaves perhaps neither a running sandbox nor a new snapshot. During the start with
+  the larger disk: the plain resume follows. During the plain resume: a paused sandbox with its
+  files, unless another request took it over. During the removal of the record: a record left
+  pausing, as below. During the end of a start: a reservation that blocks other starts for up to 90
+  seconds.
+- **A record left pausing.** A pause whose API dies or cannot remove the record leaves it, for a
+  restart as for any pause. No request takes it for a running sandbox. A resume or a connect answers
+  503 and says when to retry, unless its own checks refuse it first; a resume that was already
+  waiting when the pause failed can get 500. A resize, a new timeout, a network change, a fork and a
+  snapshot get 409. A pause gets 500 and changes nothing, unless the earlier pause took its snapshot
+  of that run: then it removes the record and answers as for any paused sandbox, or with the 503
+  above while a restart is under way. The detail shows the sandbox as paused, and so does a list
+  that asks for paused ones. A kill removes the record and the snapshot if the node and the stores
+  answer.
+- **When such a record goes.** Once its end time is 10 minutes past, at the evictor's next sweep. A
+  pause sets the end time to its own beginning. If the sandbox's timeout had passed already, the
+  older time stays, so less than 10 minutes are left. The evictor does not take the record while the
+  pause's marker is there, which lasts up to 95 seconds after an API died, or while the store does
+  not answer. For a sandbox without auto-pause it uses a kill, which the node sees. Nothing resumes
+  the sandbox by itself.
+- **A pause that fails.** Another request's pause that fails takes the record away, unless the node
+  refused it for a reason that keeps the sandbox. A restart keeps the sandbox after any failure it
+  can: its caller asked for a larger disk. The record goes only if the node has taken the snapshot,
+  or says that the run ended: with `PAUSE_SANDBOX_ENDED` in its answer to the pause, or in its list,
+  or if the save was refused into a deleted record or project, which ends the sandbox with a 404.
+  The answer has that only when the pause took the run and the node has seen its VM process exit.
+  Only the pause of a restart waits for that, for up to 12 seconds and no longer than its
+  `confirm_end_within_ms` allows. Any other pause that fails once it has taken the run and begun to
+  stop it is answered at once with a plain error, and the stop goes on behind the answer. Before
+  that, a pause can wait for its turn or for a reboot, and a refusal can say why and keep the VM. A
+  run that the node does not find, or that something else took first, gets a plain error too. In
+  every other case the record goes back to running. A run
+  that is only missing from the list has perhaps not ended: a guest that reboots in place is not
+  listed until it is up again. So unless the node refused the pause, was not asked, or answered and
+  still lists the run, the answer says that the state could not be confirmed. When the run did end,
+  its record then stays until the node lists the end, its timeout, a pause or a kill. That is usual
+  after a failed capture on a node without this detail. If the store does not take the record back
+  for as long as the restart has time, nothing is removed and the record is left pausing, as below.
+- **The pause rate limit.** The pause of a restart counts against the sandbox's limit. Over it the
+  caller gets 503 `disk_resize_restart_failed` with `Retry-After`, and the sandbox runs on.
+- **What a failed restart says.** That the sandbox runs on unchanged, if its record is back and the
+  node refused the pause, was not asked, or answered and still lists the run. "Paused" only if every
+  start ended without a sandbox on a node, none was pending, no record existed and the snapshot was
+  still the restart's, looked at in that order. A start whose answer was lost may have left one.
+  Else that the state could not be confirmed. An API that dies between the pause and the start
+  leaves the sandbox paused; nothing resumes it by itself, and a resize is refused until it runs.
+  The pause gives up the team's place under its concurrency limit, so another start can keep both
+  starts out.
 - **Ceiling.** A disk may grow to the content of the template it was started from plus the team's
   maximum free disk size, and never above 16777215 MiB, the most a node can address (2^32-1 blocks of
   4 KiB). The API refuses a larger request with 400 `disk_size_above_limit` and calls no node. The

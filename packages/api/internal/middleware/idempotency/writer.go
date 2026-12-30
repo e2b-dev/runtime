@@ -84,6 +84,10 @@ func (w *responseCapture) Size() int {
 func (w *responseCapture) WriteHeaderNow()     { w.written = true }
 func (w *responseCapture) Pusher() http.Pusher { return nil }
 
+// Unwrap lets http.ResponseController set the connection's deadlines. The response
+// itself is still captured.
+func (w *responseCapture) Unwrap() http.ResponseWriter { return w.interceptedWriter }
+
 func (w *responseCapture) release() {
 	// Cached bodies can contain credentials; erase them before reusing the allocation.
 	clear(w.body.Bytes())

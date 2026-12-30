@@ -60,6 +60,9 @@ type SnapshotCacheInvalidator interface {
 	// writer that holds the entry's lock.
 	Drop(ctx context.Context, sandboxID string)
 	Hold(ctx context.Context, sandboxID string, ttl time.Duration) (*snapshotcache.Held, error)
+	BeginRestart(ctx context.Context, teamID uuid.UUID, sandboxID string, restartID uuid.UUID, ttl time.Duration) error
+	EndRestart(ctx context.Context, teamID uuid.UUID, sandboxID string, restartID uuid.UUID) error
+	LastRestart(ctx context.Context, teamID uuid.UUID, sandboxID string) (snapshotcache.RestartMark, error)
 }
 
 type Orchestrator struct {

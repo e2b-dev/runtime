@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 )
@@ -17,6 +18,9 @@ var (
 	// ErrPauseJoined: the pause of a disk restart found the sandbox paused by
 	// another request.
 	ErrPauseJoined = errors.New("sandbox was paused by another request")
+	// ErrRestartUnknown: the sandbox has no record, and whether a restart is about to
+	// start it again could not be read.
+	ErrRestartUnknown = errors.New("could not read whether the sandbox is being restarted")
 	// ErrDiskAlreadyGrown: the disk of the run to restart grew since. The run
 	// goes on.
 	ErrDiskAlreadyGrown = errors.New("sandbox disk has already grown")
@@ -33,3 +37,12 @@ var (
 	// saved and the sandbox still runs.
 	ErrSnapshotNameUnsupported = errors.New("snapshot names are not supported on the sandbox's cluster")
 )
+
+// SandboxRestartingError refuses a pause of a sandbox that has no record now but starts
+// again, as between the pause and the start of a disk restart. It is not paused for good.
+type SandboxRestartingError struct{}
+
+func (SandboxRestartingError) Error() string { return "sandbox is starting again" }
+
+// RetryAfter spreads the three retries of the SDKs over 15 seconds of the restart.
+func (SandboxRestartingError) RetryAfter() time.Duration { return 5 * time.Second }

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -71,4 +72,42 @@ func TestSnapshotCacheFormatMark(t *testing.T) {
 		assert.Equal(t, int64(0), redisClient.Exists(t.Context(), key("invalidated")).Val())
 		assert.Equal(t, "snapshot:last:v2", snapshotCacheKeyPrefix, "the key stays shared with older replicas")
 	})
+}
+
+func TestRestartMark(t *testing.T) {
+	t.Parallel()
+
+	c := NewSnapshotCache(nil, redis_utils.SetupInstance(t))
+	teamID, id := uuid.New(), "restarted"
+	seen := map[RestartMark]bool{}
+	read := func(underWay bool) {
+		t.Helper()
+
+		mark, err := c.LastRestart(t.Context(), teamID, id)
+		require.NoError(t, err)
+		assert.Equal(t, underWay, mark.UnderWay())
+		assert.False(t, seen[mark], "every beginning and every end changes the mark")
+		seen[mark] = true
+	}
+
+	read(false)
+	for range 2 {
+		restart, other := uuid.New(), uuid.New()
+		require.NoError(t, c.BeginRestart(t.Context(), teamID, id, restart, time.Minute))
+		require.NoError(t, c.BeginRestart(t.Context(), teamID, id, restart, time.Minute), "it has the mark already")
+		read(true)
+		require.ErrorIs(t, c.BeginRestart(t.Context(), teamID, id, other, time.Minute), errRestartUnderWay)
+		require.NoError(t, c.EndRestart(t.Context(), teamID, id, other))
+		require.ErrorIs(t, c.BeginRestart(t.Context(), teamID, id, other, time.Minute), errRestartUnderWay)
+		require.NoError(t, c.EndRestart(t.Context(), teamID, id, restart))
+		read(false)
+	}
+
+	expired, later := uuid.New(), uuid.New()
+	require.NoError(t, c.BeginRestart(t.Context(), teamID, id, expired, time.Millisecond))
+	require.Eventually(t, func() bool {
+		return c.BeginRestart(t.Context(), teamID, id, later, time.Minute) == nil
+	}, 5*time.Second, 5*time.Millisecond)
+	require.NoError(t, c.EndRestart(t.Context(), teamID, id, expired))
+	read(true)
 }

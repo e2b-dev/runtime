@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel"
 	"go.uber.org/zap"
@@ -15,6 +17,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/cache"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/postgres/dberrors"
+	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 )
 
 const (
@@ -24,6 +27,16 @@ const (
 	// v2 carries the build's envd_unresponsive mark; a replica without it
 	// must not refill an entry a replica with it reads.
 	snapshotCacheKeyPrefix = "snapshot:last:v2"
+
+	restartKeyPrefix  = "sandbox:restarting"
+	restartEndTimeout = 2 * time.Second
+
+	// endedRestartTTL is how long the mark of a restart that ended still tells it from
+	// the one before. It outlasts any two reads that are compared.
+	endedRestartTTL = 5 * time.Minute
+
+	underWayPrefix = "underway:"
+	endedPrefix    = "ended:"
 
 	// SnapshotInfoFormat marks an entry written with the build's max_ram_mb,
 	// start_memory_mb and disk_resizes_mb and the paused config's workload. The
@@ -51,6 +64,7 @@ var ErrSnapshotNotFound = errors.New("snapshot not found")
 type SnapshotCache struct {
 	cache *cache.RedisCache[*SnapshotInfo]
 	db    *sqlcdb.Client
+	redis redis.UniversalClient
 }
 
 func NewSnapshotCache(db *sqlcdb.Client, redisClient redis.UniversalClient) *SnapshotCache {
@@ -64,6 +78,7 @@ func NewSnapshotCache(db *sqlcdb.Client, redisClient redis.UniversalClient) *Sna
 	return &SnapshotCache{
 		cache: rc,
 		db:    db,
+		redis: redisClient,
 	}
 }
 
@@ -165,6 +180,72 @@ func (h *Held) Drop(ctx context.Context) error {
 
 func (h *Held) Release(ctx context.Context) {
 	h.entry.Release(ctx)
+}
+
+var (
+	beginRestartScript = redis.NewScript(`
+local mark = redis.call('GET', KEYS[1])
+if mark and mark ~= ARGV[1] and string.find(mark, ARGV[2], 1, true) == 1 then
+    return 0
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3])
+return 1
+`)
+
+	endRestartScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+end
+return 0
+`)
+)
+
+var errRestartUnderWay = errors.New("another restart of the sandbox is under way")
+
+// RestartMark tells the restarts of a sandbox apart: every beginning and every end
+// changes it. It is empty when there was none lately.
+type RestartMark string
+
+func (m RestartMark) UnderWay() bool {
+	return strings.HasPrefix(string(m), underWayPrefix)
+}
+
+// BeginRestart marks the sandbox's newest snapshot as one its restart is about to
+// start, until EndRestart or for ttl. It fails while another restart has the mark. The
+// mark can be set even so when it fails for any other reason: the same restartID begins
+// again, or ends it.
+func (c *SnapshotCache) BeginRestart(ctx context.Context, teamID uuid.UUID, sandboxID string, restartID uuid.UUID, ttl time.Duration) error {
+	keys := []string{restartKey(teamID, sandboxID)}
+	began, err := beginRestartScript.Run(ctx, c.redis, keys, underWayPrefix+restartID.String(), underWayPrefix, ttl.Milliseconds()).Int()
+	if err != nil {
+		return fmt.Errorf("mark the restart of a sandbox: %w", err)
+	}
+	if began == 0 {
+		return errRestartUnderWay
+	}
+
+	return nil
+}
+
+// EndRestart changes nothing unless restartID has the mark.
+func (c *SnapshotCache) EndRestart(ctx context.Context, teamID uuid.UUID, sandboxID string, restartID uuid.UUID) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartEndTimeout)
+	defer cancel()
+
+	return endRestartScript.Run(ctx, c.redis, []string{restartKey(teamID, sandboxID)}, underWayPrefix+restartID.String(), endedPrefix+restartID.String(), endedRestartTTL.Milliseconds()).Err()
+}
+
+func (c *SnapshotCache) LastRestart(ctx context.Context, teamID uuid.UUID, sandboxID string) (RestartMark, error) {
+	mark, err := c.redis.Get(ctx, restartKey(teamID, sandboxID)).Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return "", fmt.Errorf("read the restart mark of a sandbox: %w", err)
+	}
+
+	return RestartMark(mark), nil
+}
+
+func restartKey(teamID uuid.UUID, sandboxID string) string {
+	return redis_utils.CreateKey(restartKeyPrefix, teamID.String(), sandboxID)
 }
 
 func (c *SnapshotCache) Close(ctx context.Context) error {

@@ -22,6 +22,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/authservice"
@@ -55,9 +58,27 @@ import (
 type holdRefusalStorage struct {
 	sandbox.Storage
 
-	refused  func()
+	refused func()
+	// joined runs once a removal has found another one under way.
+	joined   func()
 	removing chan context.Context
 	adds     atomic.Int32
+	failGet  atomic.Bool
+	// got runs after each read of a record.
+	got func(ctx context.Context)
+}
+
+func (s *holdRefusalStorage) Get(ctx context.Context, teamID uuid.UUID, sandboxID string) (sandbox.Sandbox, error) {
+	if s.failGet.CompareAndSwap(true, false) {
+		return sandbox.Sandbox{}, errors.New("connection reset")
+	}
+
+	sbx, err := s.Storage.Get(ctx, teamID, sandboxID)
+	if s.got != nil {
+		s.got(ctx)
+	}
+
+	return sbx, err
 }
 
 func (s *holdRefusalStorage) Add(ctx context.Context, sbx sandbox.Sandbox) error {
@@ -77,8 +98,22 @@ func (s *holdRefusalStorage) BeginRemoving(ctx context.Context, teamID uuid.UUID
 	if errors.Is(err, sandbox.ErrLifecycleHeld) && s.refused != nil {
 		s.refused()
 	}
+	if err == nil && transition.InFlightID != "" && s.joined != nil {
+		s.joined()
+	}
 
 	return transition, alreadyDone, err
+}
+
+// unsupportedPause is a node's refusal to pause a sandbox whose guest cannot be
+// paused without its memory.
+func unsupportedPause(t *testing.T) error {
+	t.Helper()
+
+	refusal, err := status.New(codes.FailedPrecondition, "no freeze").WithDetails(&errdetails.ErrorInfo{Domain: sandboxtypes.PauseRefusalDomain, Reason: sandboxtypes.PauseRefusedUnsupportedReason})
+	require.NoError(t, err)
+
+	return refusal.Err()
 }
 
 type killFixture struct {
@@ -119,11 +154,18 @@ func (h scanCountHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis
 func newKillFixture(t *testing.T, hooks ...redis.Hook) killFixture {
 	t.Helper()
 
-	db := testutils.SetupDatabase(t)
 	redisClient := redis_utils.SetupInstance(t)
 	for _, h := range hooks {
 		redisClient.AddHook(h)
 	}
+
+	return newKillFixtureOn(t, redisClient)
+}
+
+func newKillFixtureOn(t *testing.T, redisClient redis.UniversalClient) killFixture {
+	t.Helper()
+
+	db := testutils.SetupDatabase(t)
 	redisStorage, err := sandboxredis.NewStorage(redisClient, noop.NewMeterProvider())
 	require.NoError(t, err)
 	go redisStorage.Start(t.Context())
@@ -146,6 +188,8 @@ func newKillFixture(t *testing.T, hooks ...redis.Hook) killFixture {
 	// Tests change the team after the fixture; the service must read it again.
 	require.NoError(t, authService.InvalidateTeamCache(t.Context(), teamID))
 
+	snapshots := snapshotcache.NewSnapshotCache(db.SqlcClient, redisClient)
+
 	return killFixture{
 		expiryFixture: expiryFixture{
 			db:    db,
@@ -154,9 +198,9 @@ func newKillFixture(t *testing.T, hooks ...redis.Hook) killFixture {
 				redisClient:          redisClient,
 				authService:          authService,
 				sqlcDB:               db.SqlcClient,
-				orchestrator:         orchestrator.NewTestOrchestratorWithStore(store),
+				orchestrator:         orchestrator.NewTestOrchestratorWithDB(store, db.SqlcClient, snapshots),
 				templateCache:        templatecache.NewTemplateCache(db.SqlcClient, redisClient),
-				snapshotCache:        snapshotcache.NewSnapshotCache(db.SqlcClient, redisClient),
+				snapshotCache:        snapshots,
 				snapshotDeleteSem:    sem,
 				accessTokenGenerator: tokens,
 			},
