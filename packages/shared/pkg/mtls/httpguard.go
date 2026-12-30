@@ -31,6 +31,9 @@ type GuardOption func(*HTTPGuard)
 // it every TLS request on a connection the package terminated is treated as
 // unverified, plaintext in effect. It is also how a server behind a
 // multiplexer that hides the connection type learns what the listener saw.
+// The guard asks by remote address alone, so serve its handler on that
+// listener only: a request that arrives on another listener of the same
+// server is judged by this listener's record of the same remote address.
 func WithGuardConnStateLookup(lookup ConnStateLookup) GuardOption {
 	return func(g *HTTPGuard) { g.lookup = lookup }
 }

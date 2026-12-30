@@ -22,6 +22,8 @@ type connEntry struct {
 	// underRequired marks a plaintext connection whose handshake read
 	// required, which admits plaintext only for its health checks.
 	underRequired bool
+	// arrival is where the connection arrived; see arrival.
+	arrival string
 	// conflicted marks a connection whose verdict a lookup must not give,
 	// because it has shared its address with one of another verdict or has
 	// no address. It lasts until the connection closes: a request of the
@@ -80,7 +82,7 @@ type sharing struct {
 // answer: all of them must be verified as the same peer. Otherwise, or with an
 // empty key, every one is conflicted and none is treated as verified.
 func (r *connRegistry) add(key string, conn net.Conn, state ConnState, underRequired bool) sharing {
-	entry := &connEntry{conn: conn, state: state, underRequired: underRequired}
+	entry := &connEntry{conn: conn, state: state, arrival: arrival(conn), underRequired: underRequired}
 	if state.TLS && len(state.State.PeerCertificates) > 0 {
 		if id, err := PeerID(state.State.PeerCertificates[0]); err == nil {
 			entry.peer = id
@@ -153,6 +155,20 @@ func (r *connRegistry) lookup(key string) (ConnState, bool) {
 	}
 
 	return newest.state, true
+}
+
+// arrivals returns where the open connections under key arrived. It is
+// never nil: no connection under key is an empty answer.
+func (r *connRegistry) arrivals(key string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	arrivals := make([]string, 0, len(r.conns[key]))
+	for _, e := range r.conns[key] {
+		arrivals = append(arrivals, e.arrival)
+	}
+
+	return arrivals
 }
 
 // closeUnverified closes every connection required would not admit now:

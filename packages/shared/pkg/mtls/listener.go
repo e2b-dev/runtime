@@ -28,6 +28,35 @@ type ConnState struct {
 	// Conflicted reports that the connection shares its remote address with
 	// one of another verdict, so the other fields are zero until it closes.
 	Conflicted bool
+
+	// arrivedAt holds where the Listener's open connections from the remote
+	// address arrived, and is nil for a state from any other lookup.
+	arrivedAt []string
+}
+
+// recordedFor reports whether s can be the record of conn. A lookup has only
+// the remote address, and a connection to another port of the same server
+// can have the same one. A Listener's state is for a connection that arrived
+// where one of the Listener's own did; a state from any other lookup is
+// taken as given.
+func (s ConnState) recordedFor(conn net.Conn) bool {
+	if s.arrivedAt == nil {
+		return true
+	}
+	at := arrival(conn)
+
+	return at != "" && slices.Contains(s.arrivedAt, at)
+}
+
+// arrival names where conn arrived: its network and local address, or ""
+// when it has none.
+func arrival(conn net.Conn) string {
+	local := conn.LocalAddr()
+	if local == nil || local.String() == "" {
+		return ""
+	}
+
+	return local.Network() + " " + local.String()
 }
 
 // ConnStateLookup answers whether the connection from remoteAddr completed
@@ -153,7 +182,14 @@ func (l *Listener) Addr() net.Addr {
 // the address, it reports them as verified only if all of them are and they
 // carry the same name. Otherwise they stay unverified until they close.
 func (l *Listener) ConnState(remoteAddr string) (ConnState, bool) {
-	return l.conns.lookup(remoteAddr)
+	state, known := l.conns.lookup(remoteAddr)
+	if known {
+		// A second read: whatever is recorded between the two, it names
+		// only places where this listener accepted a connection.
+		state.arrivedAt = l.conns.arrivals(remoteAddr)
+	}
+
+	return state, known
 }
 
 // CloseUnverified closes every open connection required would not admit

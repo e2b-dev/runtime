@@ -379,19 +379,10 @@ type hiddenConn struct {
 	net.Conn
 }
 
-func TestListenerCarriesGRPCThroughAMultiplexer(t *testing.T) {
-	t.Parallel()
-
-	fx := newFixture(t, serverDNS)
-	cfg := newServerConfig(t, fx, StaticMode(ModeRequired), clientID)
-	var lc net.ListenConfig
-	inner, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	l := NewListener(inner, cfg, WithNextProtos(protoH2, protoHTTP11))
-	t.Cleanup(func() { _ = l.Close() })
-
-	// The multiplexer: accept from the listener, hide the type, hand on.
-	mux := &chanListener{conns: make(chan net.Conn), addr: inner.Addr(), done: make(chan struct{})}
+// throughMultiplexer hands on the connections l accepts as a multiplexer
+// does: accept from the listener, hide the type, hand on.
+func throughMultiplexer(l *Listener) *chanListener {
+	mux := &chanListener{conns: make(chan net.Conn), addr: l.Addr(), done: make(chan struct{})}
 	go func() {
 		for {
 			conn, err := l.Accept()
@@ -410,13 +401,27 @@ func TestListenerCarriesGRPCThroughAMultiplexer(t *testing.T) {
 		}
 	}()
 
+	return mux
+}
+
+func TestListenerCarriesGRPCThroughAMultiplexer(t *testing.T) {
+	t.Parallel()
+
+	fx := newFixture(t, serverDNS)
+	cfg := newServerConfig(t, fx, StaticMode(ModeRequired), clientID)
+	var lc net.ListenConfig
+	inner, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	l := NewListener(inner, cfg, WithNextProtos(protoH2, protoHTTP11))
+	t.Cleanup(func() { _ = l.Close() })
+
 	service := &recordingService{}
 	server := e2bgrpc.NewGRPCServer(noopTelemetry(),
 		e2bgrpc.WithTransportCredentials(NewServerCredentials(cfg, WithConnStateLookup(l.ConnState))),
 		e2bgrpc.WithUnaryInterceptors(UnaryServerInterceptor(cfg)),
 	)
 	proxygrpc.RegisterSandboxServiceServer(server, service)
-	go func() { _ = server.Serve(mux) }()
+	go func() { _ = server.Serve(throughMultiplexer(l)) }()
 	t.Cleanup(server.Stop)
 
 	st := &stack{grpcAddr: inner.Addr().String()}
@@ -426,4 +431,80 @@ func TestListenerCarriesGRPCThroughAMultiplexer(t *testing.T) {
 
 	stranger := NewClientCredentials(newClientConfig(t, fx.peerFiles(t, strangerID), fx.log, StaticClientMode(ClientOn), serverDNS, serverID))
 	require.Equal(t, codes.Unavailable, status.Code(rpcCall(t, st.dial(t, stranger))), "refused at the listener's handshake")
+}
+
+// sameRemoteListener hands on its connections under a fixed remote address:
+// what a server sees when a peer's address and port also hold a connection
+// to another of its ports.
+type sameRemoteListener struct {
+	net.Listener
+
+	remote net.Addr
+}
+
+func (l sameRemoteListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+
+	return sameRemoteConn{Conn: conn, remote: l.remote}, nil
+}
+
+type sameRemoteConn struct {
+	net.Conn
+
+	remote net.Addr
+}
+
+func (c sameRemoteConn) RemoteAddr() net.Addr {
+	return c.remote
+}
+
+// A listener's record counts only for a connection that arrived at the
+// listener's own address. One gRPC server takes the listener's connections
+// through a multiplexer and serves a second port as well, with one set of
+// credentials: a plaintext connection on the second port gets no verdict
+// from a verified connection that has the same remote address.
+func TestServerCredentialsTakeNoVerdictFromTheLookupForAnotherPort(t *testing.T) {
+	t.Parallel()
+
+	fx := newFixture(t, serverDNS)
+	cfg := newServerConfig(t, fx, StaticMode(ModeRequired), clientID)
+	var lc net.ListenConfig
+	inner, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	l := NewListener(inner, cfg, WithNextProtos(protoH2, protoHTTP11))
+	t.Cleanup(func() { _ = l.Close() })
+
+	server := e2bgrpc.NewGRPCServer(noopTelemetry(),
+		e2bgrpc.WithTransportCredentials(NewServerCredentials(cfg, WithConnStateLookup(l.ConnState))),
+		e2bgrpc.WithUnaryInterceptors(UnaryServerInterceptor(cfg)),
+	)
+	proxygrpc.RegisterSandboxServiceServer(server, &recordingService{})
+	go func() { _ = server.Serve(throughMultiplexer(l)) }()
+	t.Cleanup(server.Stop)
+
+	var caller atomic.Pointer[net.Addr]
+	on := NewClientCredentials(newClientConfig(t, fx.peerFiles(t, clientID), fx.log, StaticClientMode(ClientOn), serverDNS, serverID))
+	verified, err := grpc.NewClient(inner.Addr().String(), grpc.WithTransportCredentials(on),
+		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+			if err == nil {
+				local := conn.LocalAddr()
+				caller.Store(&local)
+			}
+
+			return conn, err
+		}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = verified.Close() })
+	require.NoError(t, rpcCall(t, verified), "the allowed caller holds a verified connection on the listener's port")
+
+	second, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = server.Serve(sameRemoteListener{Listener: second, remote: *caller.Load()}) }()
+
+	plaintext := (&stack{grpcAddr: second.Addr().String()}).dial(t, insecure.NewCredentials())
+	require.Equal(t, codes.Unauthenticated, status.Code(rpcCall(t, plaintext)), "a plaintext connection on the second port is judged as plaintext")
 }

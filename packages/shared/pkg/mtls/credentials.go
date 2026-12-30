@@ -85,7 +85,12 @@ type CredentialsOption func(*ServerCredentials)
 
 // WithConnStateLookup consults lookup before peeking, for a server that
 // receives connections a Listener already classified, through a multiplexer
-// that hides their type.
+// that hides their type. A Listener's answer counts only for a connection
+// that arrived where one of the Listener's own did, so the multiplexer must
+// pass on each connection's local address unchanged. Any other connection,
+// such as one on a second port of the same server, is classified here; a
+// second listener that reports the same local addresses needs credentials
+// of its own, without the lookup.
 func WithConnStateLookup(lookup ConnStateLookup) CredentialsOption {
 	return func(c *ServerCredentials) { c.lookup = lookup }
 }
@@ -208,7 +213,7 @@ func (c *ServerCredentials) CloseByPeer(id string) int {
 // or from a connection whose type already tells.
 func (c *ServerCredentials) known(raw net.Conn) (net.Conn, credentials.AuthInfo, bool) {
 	if c.lookup != nil && raw.RemoteAddr() != nil {
-		if state, ok := c.lookup(raw.RemoteAddr().String()); ok {
+		if state, ok := c.lookup(raw.RemoteAddr().String()); ok && state.recordedFor(raw) {
 			if state.TLS {
 				return raw, tlsAuthInfo(state.State, state.ChainVerified), true
 			}
