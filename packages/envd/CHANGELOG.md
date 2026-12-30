@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.15.0 (2026-12-30)
+
+
+### Features
+
+* **envd:** add an operation that grows the mounted root filesystem (d517648)
+
+
+### Bug Fixes
+
+* **deps:** update golang.org/x (e2cf001)
+* **deps:** update module cloud.google.com/go/artifactregistry to v1.29.0 (959949c)
+
 ## 0.14.0 (2026-12-09)
 
 
