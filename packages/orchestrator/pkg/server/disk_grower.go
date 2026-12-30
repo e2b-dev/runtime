@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -81,8 +80,9 @@ func startGrowRefusal(ctx context.Context, err error) error {
 
 		return status.Error(codes.FailedPrecondition, "this node starts no sandbox with a larger disk: tools of earlier starts did not end")
 	case errors.Is(err, sandbox.ErrNoDiskSpace):
-		// Another node may have room. Not ResourceExhausted, which placement
-		// tries again on this node for as long as the start may take.
+		// Another node may have room. Not ResourceExhausted: placement keeps this
+		// node a candidate then, and may try it for as long as the start may take.
+		// The price is one of placement's few attempts for every full node.
 		telemetry.ReportError(ctx, "create refused: no space for the larger disk", err)
 
 		return status.Error(codes.FailedPrecondition, "this node cannot hold the larger disk of the sandbox")
@@ -101,29 +101,17 @@ func startGrowRefusal(ctx context.Context, err error) error {
 	return nil
 }
 
-// endedDiskSizeMB is the final size of the disk of an execution that ended, nil
-// when it is not known. found is false when the node does not know the
-// execution any more.
-//
-// The sandbox map's record is the better one, because a grow that outlived its
-// sandbox still settles it. It has only the sandboxes that are listed as ended;
-// for one that was stopped on request there is the size kept at its end.
-func (s *Server) endedDiskSizeMB(executionID string) (sizeMB *int64, found bool) {
-	now := time.Now()
-	for _, e := range s.sandboxFactory.Sandboxes.EndedItems(now) {
-		if e.ExecutionID == executionID {
-			return knownDiskSizeMB(e), true
-		}
-	}
-	sizeMB = s.endedDiskSizes.get(executionID, now)
-
-	return sizeMB, sizeMB != nil
-}
-
-func knownDiskSizeMB(e sandbox.EndedSandbox) *int64 {
-	if e.DiskSizeMB <= 0 {
+// knownSizeMB is a disk's size as the replies carry it: nil when unknown.
+func knownSizeMB(sizeMB int64) *int64 {
+	if sizeMB <= 0 {
 		return nil
 	}
 
-	return &e.DiskSizeMB
+	return &sizeMB
+}
+
+// diskSizeMB is the size of the captured disk as the replies carry it, nil when
+// unknown. Not the sandbox's: after a checkpoint that one runs, and grows, on.
+func (r *snapshotResult) diskSizeMB() *int64 {
+	return knownSizeMB(r.diskSizeBytes >> 20)
 }

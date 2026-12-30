@@ -1026,7 +1026,7 @@ func (s *Server) List(ctx context.Context, _ *emptypb.Empty) (*orchestrator.Sand
 			MemoryMb:    new(e.MemoryMB),
 			Ended:       true,
 			GuestEvent:  guestEventProto(e.GuestEvent),
-			DiskSizeMb:  knownDiskSizeMB(e),
+			DiskSizeMb:  knownSizeMB(e.DiskSizeMB),
 		})
 	}
 
@@ -2252,7 +2252,7 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 		// captured disk-only, which carries no memory and no mark.
 		EnvdUnresponsive: envdUnresponsive && !filesystemOnly,
 		FilesystemOnly:   filesystemOnly,
-		DiskSizeMb:       s.diskSizeMB(sbx),
+		DiskSizeMb:       res.diskSizeMB(),
 	}, nil
 }
 
@@ -2781,7 +2781,7 @@ func (s *Server) checkpointInPlaceWith(ctx context.Context, steps inPlaceSteps, 
 	return &orchestrator.SandboxCheckpointResponse{
 		SchedulingMetadata: res.schedulingMetadata,
 		Network:            &orchestrator.SandboxCheckpointNetwork{Placement: sbx.NetworkPlacement},
-		DiskSizeMb:         s.diskSizeMB(sbx),
+		DiskSizeMb:         res.diskSizeMB(),
 	}, deferred, nil
 }
 
@@ -3072,7 +3072,7 @@ func (s *Server) checkpointResumeFreshWith(callerCtx context.Context, steps resu
 	return &orchestrator.SandboxCheckpointResponse{
 		SchedulingMetadata: res.schedulingMetadata,
 		Network:            &orchestrator.SandboxCheckpointNetwork{Placement: resumedSbx.NetworkPlacement},
-		DiskSizeMb:         s.diskSizeMB(sbx),
+		DiskSizeMb:         res.diskSizeMB(),
 	}, nil
 }
 
@@ -3177,6 +3177,8 @@ type snapshotResult struct {
 	// filesystemOnly records whether this was a filesystem-only (memoryless)
 	// pause, so the async upload can label its failure counter with fs_only.
 	filesystemOnly bool
+	// diskSizeBytes is sandbox.Snapshot's DiskSizeBytes.
+	diskSizeBytes int64
 	// memoryExportDeferred records that the memfile diff is promise-backed
 	// (CoW window) and can still fail after Pause returned — see
 	// runCheckpointUpload, which must not answer async success before
@@ -3313,6 +3315,7 @@ func (s *Server) snapshotAndCacheSandbox(
 		abandonUpload:        abandonUpload,
 		objectMetadata:       objectMetadata,
 		filesystemOnly:       filesystemOnly || snapshot.FilesystemSnapshot,
+		diskSizeBytes:        snapshot.DiskSizeBytes,
 		rootfsDiff:           snapshot.RootfsDiff,
 		memoryDiff:           snapshot.MemorySnapshot.Diff,
 		memoryExportDeferred: snapshot.MemoryExportDeferred,
@@ -3564,7 +3567,6 @@ func (s *Server) setupSandboxLifecycle(ctx context.Context, sbx *sandbox.Sandbox
 
 		stoppedAt := time.Now()
 		sbx.SetStoppedAt(stoppedAt)
-		s.keepEndedDiskSize(sbx, stoppedAt)
 
 		// A guest that dies cleanly leaves no wait error, so the log above
 		// misses it.

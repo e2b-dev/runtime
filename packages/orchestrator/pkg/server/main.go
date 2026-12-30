@@ -104,9 +104,8 @@ type Server struct {
 	// *utils.SetOnce[struct{}] by lifecycle ID.
 	diskShortChecks sync.Map
 
-	diskGrower     DiskGrower
-	diskResizes    diskResizes
-	endedDiskSizes endedDiskSizes
+	diskGrower  DiskGrower
+	diskResizes diskResizes
 
 	// hugePages is nil when the node's host metrics are not wired in.
 	hugePages *hugePageAdmission

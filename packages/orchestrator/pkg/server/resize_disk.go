@@ -141,75 +141,18 @@ func (s *Server) settledDiskSizeMB(sbx *sandbox.Sandbox) *int64 {
 	return s.diskSizeMB(sbx)
 }
 
-// endedDiskSizeLifetime outlasts the listing of an ended sandbox, which starts
-// only once its lifecycle has closed.
-const endedDiskSizeLifetime = 2 * sandbox.EndedLifetime
-
-// endedDiskSizes keeps the size each disk had when its sandbox ended, for the
-// sandboxes that are not listed as ended.
-type endedDiskSizes struct {
-	mu    sync.Mutex
-	sizes map[string]endedDiskSize
-}
-
-type endedDiskSize struct {
-	sizeMB  int64
-	endedAt time.Time
-}
-
-func (e *endedDiskSizes) add(executionID string, sizeMB int64, now time.Time) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.sizes == nil {
-		e.sizes = make(map[string]endedDiskSize)
-	}
-	for id, size := range e.sizes {
-		if now.Sub(size.endedAt) > endedDiskSizeLifetime {
-			delete(e.sizes, id)
-		}
-	}
-	e.sizes[executionID] = endedDiskSize{sizeMB: sizeMB, endedAt: now}
-}
-
-func (e *endedDiskSizes) remove(executionID string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	delete(e.sizes, executionID)
-}
-
-func (e *endedDiskSizes) get(executionID string, now time.Time) *int64 {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if size, ok := e.sizes[executionID]; ok && now.Sub(size.endedAt) <= endedDiskSizeLifetime {
-		return &size.sizeMB
-	}
-
-	return nil
-}
-
-// keepEndedDiskSize keeps the final size of sbx. A checkpoint resumes a sandbox
-// under the execution ID it had, so a size kept when the paused one ended is
-// dropped if the final one is not known.
-func (s *Server) keepEndedDiskSize(sbx *sandbox.Sandbox, now time.Time) {
-	if sizeMB := s.settledDiskSizeMB(sbx); sizeMB != nil {
-		s.endedDiskSizes.add(sbx.Runtime.ExecutionID, *sizeMB, now)
-	} else {
-		s.endedDiskSizes.remove(sbx.Runtime.ExecutionID)
-	}
-}
-
 // DiskSize answers for one execution of a sandbox: a caller that lost a resize's
 // answer asks about that disk alone.
 func (s *Server) DiskSize(_ context.Context, req *orchestrator.SandboxDiskSizeRequest) (*orchestrator.SandboxDiskSizeResponse, error) {
 	if req.GetExecutionId() == "" {
 		return nil, status.Error(codes.NotFound, "sandbox not found")
 	}
-	sbx, ok := s.sandboxFactory.Sandboxes.Get(req.GetSandboxId())
-	if ok && sbx.Runtime.ExecutionID == req.GetExecutionId() {
-		return &orchestrator.SandboxDiskSizeResponse{DiskSizeMb: s.settledDiskSizeMB(sbx)}, nil
-	}
-	if sizeMB, found := s.endedDiskSizeMB(req.GetExecutionId()); found {
-		return &orchestrator.SandboxDiskSizeResponse{DiskSizeMb: sizeMB}, nil
+	live, finalMB, found := s.sandboxFactory.Sandboxes.DiskOfExecution(req.GetSandboxId(), req.GetExecutionId(), time.Now())
+	switch {
+	case live != nil:
+		return &orchestrator.SandboxDiskSizeResponse{DiskSizeMb: s.settledDiskSizeMB(live)}, nil
+	case found:
+		return &orchestrator.SandboxDiskSizeResponse{DiskSizeMb: knownSizeMB(finalMB)}, nil
 	}
 
 	return nil, status.Error(codes.NotFound, "sandbox not found")

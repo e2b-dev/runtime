@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -65,6 +67,9 @@ type HoldSubscriber interface {
 //   - ended: keyed by sandboxID, the sandboxes that ended without being asked
 //     to, kept for EndedLifetime after their lifecycle closed so List reports
 //     the end to the API. They hold no resources.
+//   - finalDisks: keyed by execution ID, the size the disk of every sandbox
+//     that left live had in the end, kept for FinalDiskLifetime after its
+//     lifecycle closed.
 type Map struct {
 	live       *smap.Map[*Sandbox]
 	lifecycles *smap.Map[*Sandbox]
@@ -74,6 +79,7 @@ type Map struct {
 	reservations map[string]*Reservation
 	boots        map[string]*boot
 	ended        map[string]EndedSandbox
+	finalDisks   map[string]*finalDisk
 
 	lifecycleMu      sync.Mutex
 	lifecycleChanged chan struct{}
@@ -90,6 +96,7 @@ func NewSandboxesMap() *Map {
 		reservations:     map[string]*Reservation{},
 		boots:            map[string]*boot{},
 		ended:            map[string]EndedSandbox{},
+		finalDisks:       map[string]*finalDisk{},
 		lifecycleChanged: make(chan struct{}),
 	}
 }
@@ -411,6 +418,9 @@ func (m *Map) markRunning(ctx context.Context, sbx *Sandbox, reservation *Reserv
 	m.TrackLifecycle(ctx, sbx)
 	sbx.updateAdmission.reopen()
 	m.live.Insert(sbx.Runtime.SandboxID, sbx)
+	// The disk of the lifecycle before it is no answer for the execution any more,
+	// also not once this one has left without a record of its own.
+	delete(m.finalDisks, sbx.Runtime.ExecutionID)
 	sbx.wentLive.Store(true)
 	if reservation != nil && reservation.held == sbx {
 		reservation.held = nil
@@ -449,11 +459,33 @@ func (m *Map) EndMigrationStopping(ctx context.Context, sandboxID, lifecycleID s
 	return m.markStoppingAs(ctx, sandboxID, lifecycleID, false, true)
 }
 
+// EndFailedMigrationStopping is EndMigrationStopping for a migration that came
+// to nothing and whose source ends all the same: the execution ends here, and
+// this node goes on telling the final size of its disk.
+func (m *Map) EndFailedMigrationStopping(ctx context.Context, sandboxID, lifecycleID string) bool {
+	_, err := m.markStopping(ctx, sandboxID, lifecycleID, false, nil, false, migrationFailed)
+
+	return err == nil
+}
+
+// migrationEnd is what a mark as stopping does to the lifecycle's migration.
+type migrationEnd int
+
+const (
+	migrationKept   migrationEnd = iota // it does not end one
+	migrationMoved                      // the execution goes on on another node
+	migrationFailed                     // the execution ends here
+)
+
 // markStoppingAs is MarkStopping, on behalf of the lifecycle's own teardown
 // when ownTeardown, which a migration in flight does not refuse, or ending
 // the migration with the mark when endMigration.
 func (m *Map) markStoppingAs(ctx context.Context, sandboxID, lifecycleID string, ownTeardown, endMigration bool) bool {
-	_, err := m.markStopping(ctx, sandboxID, lifecycleID, false, nil, ownTeardown, endMigration)
+	migration := migrationKept
+	if endMigration {
+		migration = migrationMoved
+	}
+	_, err := m.markStopping(ctx, sandboxID, lifecycleID, false, nil, ownTeardown, migration)
 
 	return err == nil
 }
@@ -551,7 +583,7 @@ func (m *Map) reclaimLiveEntryOnCleanup(ctx context.Context, cleanup *Cleanup, r
 // MarkStoppingReserved exchanges the matching live entry for a checkpoint hold before notifying subscribers.
 // The caller puts the sandbox back with MarkRunning or calls Reservation.End once it no longer can.
 func (m *Map) MarkStoppingReserved(ctx context.Context, sandboxID, lifecycleID string) (*Reservation, error) {
-	return m.markStopping(ctx, sandboxID, lifecycleID, true, nil, false, false)
+	return m.markStopping(ctx, sandboxID, lifecycleID, true, nil, false, migrationKept)
 }
 
 // boot is a reboot in place in progress.
@@ -620,7 +652,7 @@ func (b *boot) claimKill(killReason string) bool {
 func (m *Map) beginBoot(ctx context.Context, from *Sandbox, cancel context.CancelCauseFunc) (*Reservation, *boot, error) {
 	b := &boot{from: from, cancel: cancel, done: make(chan struct{})}
 
-	reservation, err := m.markStopping(ctx, from.Runtime.SandboxID, from.LifecycleID, true, b, false, false)
+	reservation, err := m.markStopping(ctx, from.Runtime.SandboxID, from.LifecycleID, true, b, false, migrationKept)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -753,7 +785,7 @@ func (m *Map) CancelBoot(ctx context.Context, sandboxID, killReason string) (fro
 
 // markStopping refuses a lifecycle being migrated unless ownTeardown, decided
 // under the registry lock with the removal.
-func (m *Map) markStopping(ctx context.Context, sandboxID, lifecycleID string, reserve bool, b *boot, ownTeardown, endMigration bool) (*Reservation, error) {
+func (m *Map) markStopping(ctx context.Context, sandboxID, lifecycleID string, reserve bool, b *boot, ownTeardown bool, migration migrationEnd) (*Reservation, error) {
 	var (
 		stopped          *Sandbox
 		reservation      *Reservation
@@ -770,7 +802,7 @@ func (m *Map) markStopping(ctx context.Context, sandboxID, lifecycleID string, r
 		if sbx.LifecycleID != lifecycleID {
 			return false
 		}
-		if endMigration {
+		if migration != migrationKept {
 			sbx.EndMigration()
 		}
 		if !ownTeardown && sbx.MigrationInFlight() {
@@ -805,6 +837,14 @@ func (m *Map) markStopping(ctx context.Context, sandboxID, lifecycleID string, r
 		} else {
 			reservation.held = stopped
 		}
+	}
+	switch {
+	case migration == migrationMoved:
+		// The execution, and its disk, goes on on another node. The lifecycle may
+		// have left the live ones before, by its own end.
+		maps.DeleteFunc(m.finalDisks, func(_ string, d *finalDisk) bool { return d.lifecycleID == lifecycleID })
+	case stopped != nil:
+		m.finalDisks[stopped.Runtime.ExecutionID] = &finalDisk{lifecycleID: lifecycleID}
 	}
 	m.registryMu.Unlock()
 
@@ -847,6 +887,8 @@ func (m *Map) markStopping(ctx context.Context, sandboxID, lifecycleID string, r
 	if activeUpdateDone != nil {
 		<-activeUpdateDone
 	}
+	// No grow can begin any more, and one that has not returned settles it later.
+	m.settleEndedDisk(stopped)
 
 	held := reservation != nil && b == nil
 	m.trigger(ctx, func(ctx context.Context, s MapSubscriber) {
@@ -862,6 +904,7 @@ func (m *Map) markStopping(ctx context.Context, sandboxID, lifecycleID string, r
 }
 
 func (m *Map) MarkStopped(ctx context.Context, sbx *Sandbox) {
+	m.closeFinalDisk(sbx, time.Now())
 	m.lifecycleMu.Lock()
 	m.lifecycles.Remove(sandboxLifecycleKey(sbx.Runtime.SandboxID, sbx.LifecycleID))
 	m.notifyLifecycleChangeLocked()

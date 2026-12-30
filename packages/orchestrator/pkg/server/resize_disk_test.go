@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	internalevents "github.com/e2b-dev/infra/packages/orchestrator/pkg/events"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
@@ -374,65 +376,88 @@ func TestDiskSize(t *testing.T) {
 		assert.Nil(t, size)
 	})
 
-	t.Run("of a sandbox that is listed as ended, from its record", func(t *testing.T) {
+	t.Run("of a sandbox that has not closed yet", func(t *testing.T) {
 		t.Parallel()
 
 		f := newResizeFixture(t, NewDiskGrower())
-		executionID, sandboxes := f.sbx.Runtime.ExecutionID, f.s.sandboxFactory.Sandboxes
-		f.sbx.SetDiskSizeForTest(1024<<20, false)
-		f.s.keepEndedDiskSize(f.sbx, time.Now())
-		require.True(t, sandboxes.MarkStopping(t.Context(), f.sbx.Runtime.SandboxID, f.sbx.LifecycleID))
-
 		f.sbx.SetDiskSizeForTest(1024<<20, true)
-		sandboxes.AddEnded(f.sbx, "", time.Now())
-		size, err := f.diskSize(t, executionID)
-		require.NoError(t, err)
-		assert.Nil(t, size, "a grow may still change it, so the size kept before does not count")
-		assert.Nil(t, f.listed(t).DiskSizeMb)
-
-		f.sbx.SetDiskSizeForTest(4096<<20, false)
-		sandboxes.AddEnded(f.sbx, "", time.Now())
-		size, err = f.diskSize(t, executionID)
-		require.NoError(t, err)
-		assert.Equal(t, new(int64(4096)), size)
-		listed := f.listed(t)
-		assert.True(t, listed.GetEnded())
-		assert.Equal(t, int64(4096), listed.GetDiskSizeMb())
-	})
-
-	t.Run("of a sandbox that was stopped on request", func(t *testing.T) {
-		t.Parallel()
-
-		f := newResizeFixture(t, NewDiskGrower())
-		executionID, now := f.sbx.Runtime.ExecutionID, time.Now()
-		f.sbx.SetDiskSizeForTest(4096<<20, false)
 		require.True(t, f.s.sandboxFactory.Sandboxes.MarkStopping(t.Context(), f.sbx.Runtime.SandboxID, f.sbx.LifecycleID))
-		f.s.keepEndedDiskSize(f.sbx, now)
-		size, err := f.diskSize(t, executionID)
-		require.NoError(t, err)
-		assert.Equal(t, new(int64(4096)), size)
-
-		f.s.endedDiskSizes.add("a later one", 1, now.Add(endedDiskSizeLifetime+time.Second))
-		_, err = f.diskSize(t, executionID)
-		assert.Equal(t, codes.NotFound, status.Code(err), "forgotten after its lifetime")
-
-		f.s.endedDiskSizes.add(executionID, 4096, now.Add(-endedDiskSizeLifetime-time.Second))
-		_, err = f.diskSize(t, executionID)
-		assert.Equal(t, codes.NotFound, status.Code(err), "also when no other sandbox ended since")
+		size, err := f.diskSize(t, f.sbx.Runtime.ExecutionID)
+		require.NoError(t, err, "the node knows the execution")
+		assert.Nil(t, size, "and that a grow may still change the size")
 	})
+}
 
-	t.Run("not the one a checkpoint's paused sandbox left, when the resumed one ends growing", func(t *testing.T) {
-		t.Parallel()
+type heldGrower struct {
+	DiskGrower
 
-		grower := &fakeDiskGrower{sizeMB: 1024}
-		f := newResizeFixture(t, grower)
-		executionID := f.sbx.Runtime.ExecutionID
-		f.s.keepEndedDiskSize(f.sbx, time.Now())
-		grower.inLive = func() { f.s.keepEndedDiskSize(f.sbx, time.Now()) }
-		_, err := f.resize(t, 4096)
-		require.NoError(t, err)
-		assert.Nil(t, f.s.endedDiskSizes.get(executionID, time.Now()))
+	grown, answer chan struct{}
+}
+
+func (g heldGrower) GrowLive(_ context.Context, sbx *sandbox.Sandbox, sizeBytes int64) error {
+	err := sbx.RunUpdate(func() error {
+		sbx.SetDiskSizeForTest(sizeBytes, false)
+
+		return nil
 	})
+	close(g.grown)
+	<-g.answer
+
+	return err
+}
+
+// The disk of a killed sandbox has its final size once the sandbox is closed,
+// also while the resize that made it has not answered. The node tells it for the
+// whole time it promises, listed as ended or not.
+func TestDiskSize_OfAnEndedSandboxWhileItsResizeRuns(t *testing.T) {
+	t.Parallel()
+
+	for name, listed := range map[string]bool{"stopped on request": false, "listed as ended": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				grower := heldGrower{DiskGrower: NewDiskGrower(), grown: make(chan struct{}), answer: make(chan struct{})}
+				f := newResizeFixture(t, grower)
+				executionID, sandboxes := f.sbx.Runtime.ExecutionID, f.s.sandboxFactory.Sandboxes
+				f.sbx.SetDiskSizeForTest(1024<<20, false)
+				done := make(chan error, 1)
+				go func() {
+					_, err := f.resize(t, 4096)
+					done <- err
+				}()
+				<-grower.grown
+				size, err := f.diskSize(t, executionID)
+				require.NoError(t, err)
+				assert.Nil(t, size, "a running sandbox's resize is not over")
+
+				require.True(t, sandboxes.MarkStopping(t.Context(), f.sbx.Runtime.SandboxID, f.sbx.LifecycleID))
+				require.NoError(t, f.sbx.Close(t.Context()))
+				sandboxes.MarkStopped(t.Context(), f.sbx)
+				if listed {
+					sandboxes.AddEnded(f.sbx, "", time.Now())
+				}
+				requireFinal := func() {
+					size, err = f.diskSize(t, executionID)
+					require.NoError(t, err)
+					require.Equal(t, new(int64(4096)), size)
+				}
+				requireFinal()
+				close(grower.answer)
+				require.NoError(t, <-done)
+				requireFinal()
+
+				time.Sleep(sandbox.EndedLifetime + time.Minute)
+				resp, err := f.s.List(t.Context(), &emptypb.Empty{})
+				require.NoError(t, err)
+				require.Empty(t, resp.GetSandboxes())
+				requireFinal()
+				time.Sleep(time.Minute)
+				_, err = f.diskSize(t, executionID)
+				require.Equal(t, codes.NotFound, status.Code(err))
+			})
+		})
+	}
 }
 
 func TestCreate_RefusesAGrowItCannotDo(t *testing.T) {
@@ -461,22 +486,27 @@ func TestPause_ReportsTheCapturedDisksSize(t *testing.T) {
 	t.Parallel()
 
 	for name, tt := range map[string]struct {
-		grower DiskGrower
-		want   *int64
+		captured   int64
+		poweredOff bool
+		want       *int64
 	}{
-		"grown":                      {grower: &fakeDiskGrower{sizeMB: 4096}, want: new(int64(4096))},
-		"node without the mechanism": {},
+		"known, whatever size the sandbox has since": {captured: 4096 << 20, want: new(int64(4096))},
+		"of a guest that powered off":                {captured: 4096 << 20, poweredOff: true, want: new(int64(4096))},
+		"unknown":                                    {},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			s, _ := envdProbePauseServer(t, new(envdFailingProbeMs))
-			s.diskGrower = tt.grower
+			s.diskGrower = &fakeDiskGrower{sizeMB: 8192}
 			sbx := envdProbeSandbox(t, "sbx-"+id.Generate(), 95)
 			registerEnvd(t, sbx, &envdAnswer{unreachable: true})
 			require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+			if tt.poweredOff {
+				sbx.HoldPoweredOff()
+			}
 
-			resp, err := s.pauseWith(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: sbx.Runtime.SandboxID, BuildId: "build", AllowEnvdUnresponsive: true}, &fakePauseSteps{})
+			resp, err := s.pauseWith(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: sbx.Runtime.SandboxID, BuildId: "build", AllowEnvdUnresponsive: true}, &fakePauseSteps{diskSizeBytes: tt.captured})
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, resp.DiskSizeMb)
 		})

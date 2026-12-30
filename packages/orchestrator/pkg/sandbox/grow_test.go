@@ -516,6 +516,8 @@ func TestStuckHostGrowKeepsOnlyTheDisk(t *testing.T) {
 				stuck := make(chan error)
 				disk.grow = func(context.Context) error { return <-stuck }
 				s := newGrowSandbox(t, "", disk)
+				s.sandboxes, s.Slot = NewSandboxesMap(), testMapSandbox(t, "slot").Slot
+				require.NoError(t, s.sandboxes.MarkRunning(t.Context(), s))
 
 				start := time.Now()
 				_, err := s.growHost(t.Context(), disk, syncDrive(), 8*growMiB)
@@ -529,8 +531,9 @@ func TestStuckHostGrowKeepsOnlyTheDisk(t *testing.T) {
 				mb, settled := s.DiskSizeMB()
 				require.False(t, settled, "the grow may still land")
 				require.EqualValues(t, 4, mb)
+				require.True(t, s.sandboxes.MarkStopping(t.Context(), s.Runtime.SandboxID, s.LifecycleID))
 				require.NoError(t, s.Close(t.Context()))
-				s.sandboxes = NewSandboxesMap()
+				requireFinalDisk(t, s.sandboxes, s, time.Now(), 0)
 				_, err = s.takeForReboot(t.Context())
 				require.ErrorIs(t, err, errGrowUnresolved, "no guest on a disk whose size may change")
 				s.sandboxes.AddEnded(s, fc.GuestEvent(""), time.Now())
@@ -542,6 +545,7 @@ func TestStuckHostGrowKeepsOnlyTheDisk(t *testing.T) {
 				require.True(t, settled)
 				require.Equal(t, tc.want, mb, "the size it had in the end")
 				require.Equal(t, tc.want, s.sandboxes.EndedItems(time.Now())[0].DiskSizeMB)
+				requireFinalDisk(t, s.sandboxes, s, time.Now(), tc.want)
 				require.Equal(t, tc.want, s.Config.TotalDiskSizeMB)
 				require.Equal(t, tc.want, s.APIStoredConfig.GetTotalDiskSizeMb())
 				require.Equal(t, tc.err == nil, len(s.diskBudget.promises) == 1)

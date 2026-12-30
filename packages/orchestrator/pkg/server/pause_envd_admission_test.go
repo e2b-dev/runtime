@@ -171,7 +171,8 @@ type fakePauseSteps struct {
 	diskErr    error
 	diskChecks atomic.Int32
 	// snapshotErr, when set, is what the snapshot fails with.
-	snapshotErr error
+	snapshotErr   error
+	diskSizeBytes int64
 }
 
 func (f *fakePauseSteps) checkDisk(context.Context, *sandbox.Sandbox) error {
@@ -194,6 +195,7 @@ func (f *fakePauseSteps) snapshot(_ context.Context, _ *sandbox.Sandbox, in *orc
 	}
 
 	return &snapshotResult{
+		diskSizeBytes: f.diskSizeBytes,
 		// Stamped as the real snapshot stamps it, so the harvest reads the mark.
 		meta:               metadata.Template{}.MarkEnvdUnresponsive(envdUnresponsive),
 		schedulingMetadata: &orchestrator.SchedulingMetadata{BuildId: in.GetBuildId()},
