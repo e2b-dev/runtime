@@ -154,6 +154,11 @@ func (o *Orchestrator) ReleaseKillClaim(ctx context.Context, teamID uuid.UUID, s
 }
 
 func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sandboxID string, opts sandbox.RemoveOpts) error {
+	return o.removeSandbox(ctx, teamID, sandboxID, opts, nil)
+}
+
+// removeSandbox is RemoveSandbox, or with restart set the pause of that restart.
+func (o *Orchestrator) removeSandbox(ctx context.Context, teamID uuid.UUID, sandboxID string, opts sandbox.RemoveOpts, restart *DiskRestart) error {
 	ctx, span := tracer.Start(ctx, "remove-sandbox")
 	defer span.End()
 
@@ -270,8 +275,17 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 			return ErrSandboxOperationFailed
 		}
 	}
+	// What has to happen once the transition began, whatever became of the caller.
+	cleanupCtx := context.WithoutCancel(ctx)
+	if restart != nil {
+		var cancel context.CancelFunc
+		cleanupCtx, cancel = context.WithDeadline(cleanupCtx, restart.Until)
+		defer cancel()
+	}
 	defer func() {
-		finishCtx, cancel := transitionContext(context.WithoutCancel(ctx), transition, redisbackend.TransitionKeyTTL)
+		endCtx, cancelEnd := restart.recordContext(cleanupCtx)
+		defer cancelEnd()
+		finishCtx, cancel := transitionContext(endCtx, transition, redisbackend.TransitionKeyTTL)
 		defer cancel()
 		finish(finishCtx, err)
 	}()
@@ -285,16 +299,33 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 		}
 
 		if opts.Action == sandbox.StateActionPause && !opts.Eviction && transition.InFlightID == "" {
-			return o.answerLeftPausing(context.WithoutCancel(ctx), sbx)
+			if answer := o.answerLeftPausing(cleanupCtx, sbx); restart == nil || !errors.Is(answer, ErrSandboxNotFound) {
+				return answer
+			}
+		}
+		if restart != nil {
+			return ErrPauseJoined
 		}
 
 		return nil
 	}
 
+	if restart != nil {
+		var answer error
+		if answer, err = o.beginDiskRestart(cleanupCtx, &transition, restart); err != nil {
+			return answer
+		}
+		sbx = transition.Sandbox
+	}
+
 	if opts.Action == sandbox.StateActionPause {
 		// Once the transition commits, caller cancellation must not abandon its snapshot.
+		deadline := time.Now().Add(pauseTimeout)
+		if restart != nil {
+			deadline = restart.pauseDeadline(deadline)
+		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), pauseTimeout)
+		ctx, cancel = context.WithDeadline(context.WithoutCancel(ctx), deadline)
 		defer cancel()
 	}
 
@@ -313,12 +344,21 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 		// to stamp, and the stamp's cache clear would wait for a cache writer
 		// and hold the refusal back.
 		if !errors.Is(err, ErrSandboxDeleted) {
-			o.stampPausedExpiry(context.WithoutCancel(ctx), sbx)
+			o.stampPausedExpiry(cleanupCtx, sbx)
 		}
-		o.sandboxStore.Remove(context.WithoutCancel(ctx), teamID, sandboxID, sbx.ExecutionID)
+		removeCtx, cancel := restart.recordContext(cleanupCtx)
+		defer cancel()
+		o.sandboxStore.Remove(removeCtx, teamID, sandboxID, sbx.ExecutionID)
 		o.reportSandboxRemoved(context.WithoutCancel(ctx), sbx, opts.Action)
 	}()
-	ran, err := o.removeSandboxFromNode(ctx, &sbx, opts)
+	snapshotBuildID, ran, err := o.removeSandboxFromNode(ctx, &sbx, opts)
+	if err != nil && restart != nil {
+		if kept, answer, ended := o.keepAfterFailedPause(cleanupCtx, transition, sbx, err, restart); kept {
+			preserveRecord, err = true, ended
+
+			return answer
+		}
+	}
 	refusal := pauseRefusalOf(err)
 	// A node lists a sandbox that ended by itself for minutes only, so that
 	// answers for the run up to now as well.
@@ -341,7 +381,7 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 					zap.Duration("past_expiry", time.Since(*transition.OriginalEndTime)),
 				)
 			} else if restoreOnRefusal || keepsSandbox(refusal) || keepsRecord(sbx, refusal, opts.Action) {
-				outcome := o.restoreRefusedPause(context.WithoutCancel(ctx), transition, refusal, opts)
+				outcome := o.restoreRefusedPause(cleanupCtx, transition, refusal, opts)
 				if opts.Action == sandbox.StateActionPause {
 					o.recordRefusalRestore(ctx, sbx.TeamID.String(), outcome, opts.Eviction)
 				}
@@ -409,6 +449,13 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 		logger.L().Error(ctx, "Error removing sandbox", fields...)
 
 		return ErrSandboxOperationFailed
+	}
+
+	if restart != nil {
+		restart.BuildID = snapshotBuildID
+		// The sandbox runs on in a moment, so a pause that joined this one gets a
+		// refusal to retry on, not a success.
+		err = &sandbox.RestoredTransitionError{Refusal: PauseRefusedCheckpointInProgressError{}}
 	}
 
 	return nil
@@ -550,7 +597,7 @@ func (o *Orchestrator) clearRefusedPause(ctx context.Context, transition sandbox
 		defer close(cleared)
 		o.snapshotCache.Drop(ctx, sandboxID)
 		close(dropped)
-		o.snapshotCache.Invalidate(ctx, sandboxID)
+		o.invalidateSnapshot(ctx, sandboxID)
 	})
 
 	dropCtx, cancelDrop := context.WithDeadline(ctx, later(transition.BegunAt.Add(refusalWriteBound), time.Now().Add(snapshotDropWait)))
@@ -575,6 +622,23 @@ func (o *Orchestrator) clearRefusedPause(ctx context.Context, transition sandbox
 // For a record to keep (see keepsRecord) it retries a failed write, and never
 // answers restoreOutcomeRestoreFailed, the outcome that removes the record.
 func (o *Orchestrator) restoreRefusedPause(ctx context.Context, transition sandbox.StateTransition, refusal error, opts sandbox.RemoveOpts) restoreOutcome {
+	return o.restoreNotPaused(ctx, ranUntil(transition, refusal, time.Now()), refusal, opts)
+}
+
+// ranUntil is transition with the run known to have lasted until at, when its node
+// answered, if its record keeps that (see Sandbox.RanUntil).
+func ranUntil(transition sandbox.StateTransition, refusal error, at time.Time) sandbox.StateTransition {
+	if sbx := transition.Sandbox; sbx.DiskLossUnresolved() || !sbx.RanUntil.IsZero() || errors.Is(refusal, PauseRefusedDiskWritesLostError{}) {
+		transition.Sandbox.RanUntil = later(sbx.RanUntil, at)
+	}
+
+	return transition
+}
+
+// restoreNotPaused is restoreRefusedPause for a pause that its node did not answer:
+// refusal is what the pauses that joined it are told, and the run is not known to
+// have lasted until now (see Sandbox.RanUntil).
+func (o *Orchestrator) restoreNotPaused(ctx context.Context, transition sandbox.StateTransition, refusal error, opts sandbox.RemoveOpts) restoreOutcome {
 	sbx := transition.Sandbox
 	keepRecord := keepsRecord(sbx, refusal, opts.Action)
 	boundedCtx, cancel := transitionContext(ctx, transition, refusalWriteBound)
@@ -594,9 +658,6 @@ func (o *Orchestrator) restoreRefusedPause(ctx context.Context, transition sandb
 			retryAfter = diskRefusalRetryAfter(now.Sub(transition.Sandbox.DiskRefusedSince))
 		}
 		transition.Sandbox.DiskRefusedUntil = now.Add(retryAfter)
-	}
-	if transition.Sandbox.DiskLossUnresolved() || !sbx.RanUntil.IsZero() {
-		transition.Sandbox.RanUntil = later(sbx.RanUntil, time.Now())
 	}
 	restoreOpts := sandbox.RestoreOpts{
 		RetryAfter: retryAfter,
@@ -695,10 +756,10 @@ func (o *Orchestrator) restoreRunningWithRetries(ctx context.Context, transition
 	}
 }
 
-// removeSandboxFromNode also reports whether the node ended the sandbox itself,
-// so that it ran until now. It leaves the disk's final size in sbx when a resize
-// had put the record's in doubt.
-func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx *sandbox.Sandbox, opts sandbox.RemoveOpts) (ran bool, err error) {
+// removeSandboxFromNode returns the build of the snapshot a pause took, and whether
+// the node ended the sandbox itself, so that it ran until now. It leaves the disk's
+// final size in sbx when a resize had put the record's in doubt.
+func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx *sandbox.Sandbox, opts sandbox.RemoveOpts) (snapshotBuildID uuid.UUID, ran bool, err error) {
 	ctx, span := tracer.Start(ctx, "remove-sandbox-from-node")
 	defer span.End()
 
@@ -715,7 +776,7 @@ func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx *sandbox.S
 
 		logger.L().Error(ctx, "failed to get node", fields...)
 
-		return false, fmt.Errorf("node '%s' not found", sbx.NodeID)
+		return uuid.Nil, false, fmt.Errorf("node '%s' not found", sbx.NodeID)
 	}
 
 	o.confirmDiskSize(ctx, node, sbx)
@@ -727,9 +788,9 @@ func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx *sandbox.S
 
 	switch stateAction {
 	case sandbox.StateActionPause:
-		err := o.pauseSandbox(ctx, node, sbx, opts)
+		buildID, err := o.pauseSandbox(ctx, node, sbx, opts)
 		if err != nil {
-			if dberrors.IsForeignKeyViolation(err) {
+			if dberrors.IsForeignKeyViolation(err) && ctx.Value(diskRestartKey{}) == nil {
 				ran, killErr := o.deleteSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), sandbox.KillReasonBaseTemplateMissing)
 				logger.L().Error(ctx, "Pause failed due to missing base template, killed sandbox as fallback",
 					logger.WithSandboxID(sbx.SandboxID),
@@ -739,7 +800,7 @@ func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx *sandbox.S
 					zap.NamedError("kill_error", killErr),
 				)
 
-				return ran, fmt.Errorf("failed to pause sandbox '%s': base template no longer exists: %w", sbx.SandboxID, err)
+				return uuid.Nil, ran, fmt.Errorf("failed to pause sandbox '%s': base template no longer exists: %w", sbx.SandboxID, err)
 			}
 
 			// Nothing was saved and the record is about to leave the store,
@@ -757,18 +818,20 @@ func (o *Orchestrator) removeSandboxFromNode(ctx context.Context, sbx *sandbox.S
 					zap.NamedError("kill_error", killErr),
 				)
 
-				return ran, err
+				return uuid.Nil, ran, err
 			}
 
-			return false, fmt.Errorf("failed to auto pause sandbox '%s': %w", sbx.SandboxID, err)
+			return uuid.Nil, false, fmt.Errorf("failed to auto pause sandbox '%s': %w", sbx.SandboxID, err)
 		}
 
-		return true, nil
+		return buildID, true, nil
 	case sandbox.StateActionKill:
-		return o.deleteSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), reason)
+		ran, err := o.deleteSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), reason)
+
+		return uuid.Nil, ran, err
 	}
 
-	return false, nil
+	return uuid.Nil, false, nil
 }
 
 // endPoweredOffSandbox ends a sandbox whose guest powered off with its

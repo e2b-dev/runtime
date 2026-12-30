@@ -1702,8 +1702,15 @@ type SandboxPauseRequest struct {
 	// a miss, whatever this says: its capture needs the agent to quiesce the
 	// rootfs.
 	AllowEnvdUnresponsive bool `protobuf:"varint,6,opt,name=allow_envd_unresponsive,json=allowEnvdUnresponsive,proto3" json:"allow_envd_unresponsive,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// How long after the start of this call a pause that fails and stops the
+	// sandbox may still wait for its VM process to exit, in milliseconds. If the
+	// process exits in that time, the error says so with PAUSE_SANDBOX_ENDED. The
+	// caller keeps time for the answer out of it. Absent or 0 answers at once,
+	// without that detail. An older node ignores the field, and one that predates
+	// the detail never sends it.
+	ConfirmEndWithinMs int64 `protobuf:"varint,7,opt,name=confirm_end_within_ms,json=confirmEndWithinMs,proto3" json:"confirm_end_within_ms,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *SandboxPauseRequest) Reset() {
@@ -1769,6 +1776,13 @@ func (x *SandboxPauseRequest) GetAllowEnvdUnresponsive() bool {
 		return x.AllowEnvdUnresponsive
 	}
 	return false
+}
+
+func (x *SandboxPauseRequest) GetConfirmEndWithinMs() int64 {
+	if x != nil {
+		return x.ConfirmEndWithinMs
+	}
+	return 0
 }
 
 type SchedulingMetadata struct {
@@ -2543,7 +2557,7 @@ const file_orchestrator_proto_rawDesc = "" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12$\n" +
 	"\vkill_reason\x18\x02 \x01(\tH\x00R\n" +
 	"killReason\x88\x01\x01B\x0e\n" +
-	"\f_kill_reason\"\xef\x01\n" +
+	"\f_kill_reason\"\xa2\x02\n" +
 	"\x13SandboxPauseRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1f\n" +
@@ -2551,7 +2565,8 @@ const file_orchestrator_proto_rawDesc = "" +
 	"templateId\x12\x19\n" +
 	"\bbuild_id\x18\x03 \x01(\tR\abuildId\x12'\n" +
 	"\x0ffilesystem_only\x18\x04 \x01(\bR\x0efilesystemOnly\x126\n" +
-	"\x17allow_envd_unresponsive\x18\x06 \x01(\bR\x15allowEnvdUnresponsiveJ\x04\b\x05\x10\x06R\x16skip_envd_health_probe\"\xb1\x03\n" +
+	"\x17allow_envd_unresponsive\x18\x06 \x01(\bR\x15allowEnvdUnresponsive\x121\n" +
+	"\x15confirm_end_within_ms\x18\a \x01(\x03R\x12confirmEndWithinMsJ\x04\b\x05\x10\x06R\x16skip_envd_health_probe\"\xb1\x03\n" +
 	"\x12SchedulingMetadata\x121\n" +
 	"\x15memfile_base_build_id\x18\x01 \x01(\tR\x12memfileBaseBuildId\x12\x19\n" +
 	"\bbuild_id\x18\x02 \x01(\tR\abuildId\x12*\n" +

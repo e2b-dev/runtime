@@ -14,3 +14,8 @@ const PauseRefusedUnsupportedReason = "PAUSE_REFUSED_UNSUPPORTED"
 // sandbox's disk. The sandbox keeps running on its node, the only place that
 // still holds what the disk did store.
 const PauseRefusedDiskWritesLostReason = "DISK_WRITES_LOST"
+
+// PauseEndedReason marks a failed pause that stopped the sandbox, once the node has
+// seen its VM process exit. Only a caller that set confirm_end_within_ms gets it. A sandbox that the node does not find, or whose stop it has
+// not seen end, does not get it: such a sandbox can be rebooting in place.
+const PauseEndedReason = "PAUSE_SANDBOX_ENDED"

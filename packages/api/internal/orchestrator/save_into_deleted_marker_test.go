@@ -206,7 +206,7 @@ func TestRefusedPause_JoinedPauseGetsTheRefusalWhileACacheWriterStalls(t *testin
 	refused := make(chan error, 1)
 	sbx := transition.Sandbox
 	go func() {
-		_, err := f.o.removeSandboxFromNode(budget, &sbx, pause)
+		_, _, err := f.o.removeSandboxFromNode(budget, &sbx, pause)
 		if errors.Is(err, ErrSandboxDeleted) {
 			f.o.clearRefusedPause(budget, transition)
 		}
@@ -236,6 +236,8 @@ func TestRefusedPause_JoinedPauseGetsTheRefusalWhileACacheWriterStalls(t *testin
 
 // gatedSnapshotCache answers a drop and a clear when the test lets it.
 type gatedSnapshotCache struct {
+	noopSnapshotCache
+
 	drop, clear         chan struct{}
 	dropOnce, clearOnce sync.Once
 	cleared             atomic.Bool

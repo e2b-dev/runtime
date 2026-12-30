@@ -515,6 +515,15 @@ func storeMethods() []storeMethod {
 			},
 		},
 		{
+			name: "NoStartPending", span: "sandbox-store no-start-pending", team: true, inside: []string{"WaitForStart"},
+			run: func(t *testing.T, ctx context.Context, f *fixture) func(context.Context) {
+				t.Helper()
+				require.NoError(t, f.store.NoStartPending(ctx, f.teamID, f.sandboxID))
+
+				return nil
+			},
+		},
+		{
 			name: "WaitForStart", span: "sandbox-store wait-for-start", team: true, inside: []string{"WaitForStart"},
 			run: func(t *testing.T, ctx context.Context, f *fixture) func(context.Context) {
 				t.Helper()

@@ -25,7 +25,7 @@ func TestPauseSandbox_MarkAndKindChangeLandTogether(t *testing.T) {
 	o.snapshotCache = noopSnapshotCache{}
 	seedFilesystemOnlyBuild(t, o, node, sbx)
 
-	require.NoError(t, o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
+	require.NoError(t, pauseError(o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})))
 	kind, err := o.sqlcDB.GetSnapshotFilesystemOnly(t.Context(), sbx.SandboxID)
 	require.NoError(t, err)
 	assert.False(t, kind, "the row follows the memory pause")
@@ -58,7 +58,7 @@ func TestPauseSandbox_DiskOnlyCaptureCarriesNoMark(t *testing.T) {
 	node.SetSandboxClient(&pauseDiskOnlyMarkedClient{})
 	o.snapshotCache = noopSnapshotCache{}
 
-	require.NoError(t, o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
+	require.NoError(t, pauseError(o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})))
 	assert.True(t, lastSnapshotBuildKind(t, o, sbx.SandboxID), "the build carries the captured kind")
 	assert.Nil(t, snapshotBuildEnvdUnresponsive(t, db, sbx.SandboxID), "a disk-only capture is never marked")
 }

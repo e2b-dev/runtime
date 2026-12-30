@@ -338,6 +338,35 @@ func grownSandbox(sbx sandbox.Sandbox, askedMB int64, reportedMB *int64) (sandbo
 	return sbx.WithoutDiskResizes(func(resize sandbox.DiskResize) bool { return resize.SizeMB <= askedMB }), nil
 }
 
+// DiskGrownTo reports whether the disk has at least sizeMB and no resize up to
+// the disk's size is left to finish.
+func DiskGrownTo(sbx sandbox.Sandbox, sizeMB int64) bool {
+	return sbx.TotalDiskSizeMB >= sizeMB && !slices.ContainsFunc(sbx.DiskResizes, func(resize sandbox.DiskResize) bool { return resize.SizeMB <= sbx.TotalDiskSizeMB })
+}
+
+// startedWithGrownDisk is the record of a sandbox started with a disk to grow to
+// askedMB. A node that predates the field reports no size and grew neither the
+// disk nor the guest's filesystem. An impossible answer leaves the size open.
+func startedWithGrownDisk(ctx context.Context, sbx sandbox.Sandbox, askedMB int64, started *orchestratorgrpc.SandboxCreateResponse) sandbox.Sandbox {
+	stillOpen := openDiskResizes(append(diskResizeSizesMB(sbx), askedMB))
+	if started == nil || started.DiskSizeMb == nil {
+		if askedMB <= sbx.TotalDiskSizeMB {
+			sbx.DiskResizes = stillOpen
+		}
+
+		return sbx
+	}
+	grown, err := grownSandbox(sbx, askedMB, started.DiskSizeMb)
+	if err != nil {
+		logger.L().Error(ctx, "Node reported an impossible disk size for a start", zap.Error(err), logger.WithSandboxID(sbx.SandboxID), logger.WithNodeID(sbx.NodeID))
+		sbx.DiskResizes = stillOpen
+
+		return sbx
+	}
+
+	return grown
+}
+
 // abandonDiskResize keeps the resize named id on record without its ID, so that
 // no later refusal is taken for its outcome. One of each size is enough.
 func abandonDiskResize(sbx sandbox.Sandbox, id string) sandbox.Sandbox {

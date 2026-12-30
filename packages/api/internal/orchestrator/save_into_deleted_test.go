@@ -34,6 +34,7 @@ import (
 // and whether each one's snapshot transition was still held at that moment.
 type saveStubClient struct {
 	orchestrator.SandboxServiceClient
+	noopSnapshotCache
 
 	f refusalFixture
 

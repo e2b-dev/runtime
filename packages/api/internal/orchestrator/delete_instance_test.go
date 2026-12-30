@@ -204,8 +204,13 @@ func isTransitionMarker(key string) bool {
 func newRefusalFixture(t *testing.T, restoreFlag bool, clusterID uuid.UUID, pauseErr error, hooks ...redis.Hook) refusalFixture {
 	t.Helper()
 
+	return newRefusalFixtureOn(t, redis_utils.SetupInstance(t), restoreFlag, clusterID, pauseErr, hooks...)
+}
+
+func newRefusalFixtureOn(t *testing.T, redisClient redis.UniversalClient, restoreFlag bool, clusterID uuid.UUID, pauseErr error, hooks ...redis.Hook) refusalFixture {
+	t.Helper()
+
 	db := testutils.SetupDatabase(t)
-	redisClient := redis_utils.SetupInstance(t)
 	for _, hook := range hooks {
 		redisClient.AddHook(hook)
 	}

@@ -204,6 +204,7 @@ func fullRecord(teamID uuid.UUID, sandboxID string) sandboxtypes.Sandbox {
 			IngressPort:    5000,
 		},
 		State:              sandboxtypes.StateRunning,
+		TransitionID:       "a-transition",
 		LifecycleHold:      "hold",
 		LifecycleHoldUntil: 1,
 		RunAnalytics: &sandboxtypes.RunAnalytics{

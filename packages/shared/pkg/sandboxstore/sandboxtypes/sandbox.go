@@ -190,6 +190,11 @@ type Sandbox struct {
 	NetworkPlacement *orchestrator.SandboxNetworkPlacement `json:"networkPlacement,omitempty"`
 
 	State State `json:"state"`
+	// TransitionID names the transition State comes from, and only a restoration that
+	// names the same one puts the record back to running. The transition's owner can
+	// rename it, and a restoration sent before that no longer applies. Empty while the
+	// sandbox runs, and in a record that a replica without the field wrote.
+	TransitionID string `json:"transitionID,omitempty"`
 
 	// LifecycleHold names the operation outside the API's ordinary lifecycle
 	// that holds this running execution, until LifecycleHoldUntil in Unix

@@ -309,6 +309,14 @@ message SandboxPauseRequest {
   // a miss, whatever this says: its capture needs the agent to quiesce the
   // rootfs.
   bool allow_envd_unresponsive = 6;
+
+  // How long after the start of this call a pause that fails and stops the
+  // sandbox may still wait for its VM process to exit, in milliseconds. If the
+  // process exits in that time, the error says so with PAUSE_SANDBOX_ENDED. The
+  // caller keeps time for the answer out of it. Absent or 0 answers at once,
+  // without that detail. An older node ignores the field, and one that predates
+  // the detail never sends it.
+  int64 confirm_end_within_ms = 7;
 }
 
 message SchedulingMetadata {

@@ -516,6 +516,7 @@ func run(opts Options) int {
 	})
 	defer cleanup()
 
+	// The restart of a sandbox that grows its disk has a time limit.
 	redisClient, closeClients, err := factories.NewRedisClientWithDeadlines(ctx, factories.RedisConfig{
 		RedisURL:         config.RedisURL,
 		RedisClusterURL:  config.RedisClusterURL,

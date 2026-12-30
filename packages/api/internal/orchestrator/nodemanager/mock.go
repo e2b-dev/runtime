@@ -153,6 +153,13 @@ func newMockGRPCClient() *clusters.GRPCClient {
 
 type TestOptions func(node *TestNode)
 
+// WithNodePlaneSource makes the test node one that the node plane listed.
+func WithNodePlaneSource() TestOptions {
+	return func(node *TestNode) {
+		node.source = sourceNodePlane
+	}
+}
+
 func WithLegacySandboxClient() TestOptions {
 	return func(node *TestNode) {
 		node.client.Sandbox = &mockLegacySandboxClient{}

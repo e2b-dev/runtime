@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/credentials"
 
 	analyticscollector "github.com/e2b-dev/infra/packages/api/internal/analytics_collector"
+	snapshotcache "github.com/e2b-dev/infra/packages/api/internal/cache/snapshots"
 	"github.com/e2b-dev/infra/packages/api/internal/cfg"
 	"github.com/e2b-dev/infra/packages/api/internal/clusters"
 	sqlcdb "github.com/e2b-dev/infra/packages/api/internal/db/client"
@@ -58,6 +59,7 @@ type SnapshotCacheInvalidator interface {
 	// Drop removes the entry at once, where Invalidate first waits for a
 	// writer that holds the entry's lock.
 	Drop(ctx context.Context, sandboxID string)
+	Hold(ctx context.Context, sandboxID string, ttl time.Duration) (*snapshotcache.Held, error)
 }
 
 type Orchestrator struct {

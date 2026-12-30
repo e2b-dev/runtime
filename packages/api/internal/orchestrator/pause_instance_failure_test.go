@@ -122,7 +122,7 @@ func TestPauseSandbox_FailsBuildWhenPauseRPCFails(t *testing.T) {
 
 	o, db, node, sbx := newPauseFixture(t, errors.New("node exploded"))
 
-	err := o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
+	_, err := o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
 	require.Error(t, err)
 
 	buildStatus, hasFinishedAt := snapshotBuildStatus(t, db, sbx.SandboxID)
@@ -141,7 +141,7 @@ func TestPauseSandbox_FailsBuildWhenCheckpointInProgress(t *testing.T) {
 	require.NoError(t, err)
 	o, db, node, sbx := newPauseFixture(t, refusal.Err())
 
-	err = o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
+	_, err = o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
 	require.ErrorIs(t, err, PauseRefusedCheckpointInProgressError{})
 	require.ErrorIs(t, err, PauseQueueExhaustedError{}, "a checkpoint in flight is one of the retryable refusals")
 
@@ -162,7 +162,7 @@ func TestPauseSandbox_FailsBuildWhenEnvdUnresponsive(t *testing.T) {
 	require.NoError(t, err)
 	o, db, node, sbx := newPauseFixture(t, refusal.Err())
 
-	err = o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
+	_, err = o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
 	require.ErrorIs(t, err, PauseRefusedEnvdUnresponsiveError{})
 	require.ErrorIs(t, err, PauseQueueExhaustedError{}, "an unresponsive guest agent is one of the retryable refusals")
 	require.NotErrorIs(t, err, PauseRefusedCheckpointInProgressError{})
@@ -178,7 +178,7 @@ func TestPauseSandbox_FailsBuildWhenPauseQueueExhausted(t *testing.T) {
 
 	o, db, node, sbx := newPauseFixture(t, status.Error(codes.ResourceExhausted, "queue full"))
 
-	err := o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
+	_, err := o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
 	require.ErrorIs(t, err, PauseQueueExhaustedError{})
 
 	buildStatus, hasFinishedAt := snapshotBuildStatus(t, db, sbx.SandboxID)
@@ -199,16 +199,16 @@ func TestPauseSandbox_AllowEnvdUnresponsiveReachesTheNode(t *testing.T) {
 	node.SetSandboxClient(client)
 	o.snapshotCache = noopSnapshotCache{}
 
-	require.NoError(t, o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
+	require.NoError(t, pauseError(o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})))
 	require.NotNil(t, client.last)
 	assert.True(t, client.last.GetAllowEnvdUnresponsive(), "a plain memory pause lets the node proceed")
 	assert.False(t, client.last.GetFilesystemOnly())
 	assert.Equal(t, sbx.SandboxID, client.last.GetSandboxId())
 
-	require.NoError(t, o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause, RequireEnvdHealthy: true}))
+	require.NoError(t, pauseError(o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause, RequireEnvdHealthy: true})))
 	assert.False(t, client.last.GetAllowEnvdUnresponsive(), "a pause that requires a healthy guest leaves the node strict")
 
-	require.NoError(t, o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause, FilesystemOnly: true}))
+	require.NoError(t, pauseError(o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause, FilesystemOnly: true})))
 	assert.True(t, client.last.GetFilesystemOnly())
 	assert.False(t, client.last.GetAllowEnvdUnresponsive(), "a filesystem-only pause never allows it")
 }
@@ -251,7 +251,7 @@ func TestPauseSandbox_EnvdUnresponsiveReachesTheBuildRow(t *testing.T) {
 	node.SetSandboxClient(client)
 	o.snapshotCache = noopSnapshotCache{}
 
-	require.NoError(t, o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
+	require.NoError(t, pauseError(o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})))
 	buildStatus, hasFinishedAt := snapshotBuildStatus(t, db, sbx.SandboxID)
 	assert.Equal(t, types.BuildStatusGroupReady, buildStatus)
 	assert.True(t, hasFinishedAt)
@@ -260,6 +260,6 @@ func TestPauseSandbox_EnvdUnresponsiveReachesTheBuildRow(t *testing.T) {
 	assert.True(t, *mark)
 
 	client.envdUnresponsive = false
-	require.NoError(t, o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
+	require.NoError(t, pauseError(o.pauseSandbox(t.Context(), node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})))
 	assert.Nil(t, snapshotBuildEnvdUnresponsive(t, db, sbx.SandboxID), "the next pause's build, whose agent answered, carries no mark")
 }

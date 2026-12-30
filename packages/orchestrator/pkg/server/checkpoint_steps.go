@@ -21,7 +21,7 @@ type resumeFreshSteps interface {
 	template(ctx context.Context, sbx *sandbox.Sandbox, buildID string) (sbxtemplate.Template, func(), error)
 	resume(ctx context.Context, template sbxtemplate.Template, sbx *sandbox.Sandbox) (*sandbox.Sandbox, error)
 	stopAndClose(ctx context.Context, sbx *sandbox.Sandbox) error
-	stopAsync(ctx context.Context, sbx *sandbox.Sandbox)
+	stopAsync(ctx context.Context, sbx *sandbox.Sandbox) <-chan error
 }
 
 type serverResumeFreshSteps struct {
@@ -80,8 +80,8 @@ func (r serverResumeFreshSteps) stopAndClose(ctx context.Context, sbx *sandbox.S
 	return stopAndCloseSandbox(ctx, sbx)
 }
 
-func (r serverResumeFreshSteps) stopAsync(ctx context.Context, sbx *sandbox.Sandbox) {
-	r.s.stopSandboxAsync(ctx, sbx)
+func (r serverResumeFreshSteps) stopAsync(ctx context.Context, sbx *sandbox.Sandbox) <-chan error {
+	return r.s.stopSandboxAsync(ctx, sbx)
 }
 
 // inPlaceSteps are the steps of an in-place checkpoint that act on a real

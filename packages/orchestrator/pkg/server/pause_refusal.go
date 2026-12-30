@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -59,6 +60,44 @@ func refuseLostDiskWrites(ctx context.Context, sbx *sandbox.Sandbox, checkErr er
 // misses writes and left the guest running.
 func runsOnAfterLostWrites(err error) bool {
 	return errors.Is(err, sandbox.ErrDiskWritesLost) && !errors.Is(err, sandbox.ErrSandboxLost)
+}
+
+// pauseStopWait is longer than a stop needs to end a VM process that ignores SIGTERM.
+const pauseStopWait = 12 * time.Second
+
+// pauseStopped is the failure of a pause that took the sandbox and is stopping it. For a
+// caller that gave time for it, it says that the sandbox ended once stopped tells that the
+// VM process has exited: nothing brings back an execution whose live entry this pause took.
+// A stop that fails or that takes too long proves nothing, and the API then keeps the record.
+//
+// Any other caller is answered at once. The deadline of its call says nothing about how
+// long it can wait: the API lets a pause run on for longer than the request behind it.
+func (s *Server) pauseStopped(ctx context.Context, in *orchestrator.SandboxPauseRequest, begun time.Time, stopped <-chan error, format string, args ...any) error {
+	st := status.Newf(codes.Internal, format, args...)
+	if in.GetConfirmEndWithinMs() <= 0 {
+		return st.Err()
+	}
+	waitCtx, cancelReply := s.pauseWaitCtx(ctx)
+	defer cancelReply()
+	// The least is taken in milliseconds: the caller's number can be too large for a duration.
+	left := min(in.GetConfirmEndWithinMs()-time.Since(begun).Milliseconds(), pauseStopWait.Milliseconds())
+	waitCtx, cancel := context.WithTimeout(waitCtx, time.Duration(left)*time.Millisecond)
+	defer cancel()
+
+	select {
+	case err := <-stopped:
+		if err != nil {
+			return st.Err()
+		}
+	case <-waitCtx.Done():
+		return st.Err()
+	}
+	detailed, err := st.WithDetails(&errdetails.ErrorInfo{Reason: sandboxtypes.PauseEndedReason, Domain: sandboxtypes.PauseRefusalDomain})
+	if err != nil {
+		return st.Err()
+	}
+
+	return detailed.Err()
 }
 
 // autoPauseRefusal refuses a sandbox whose timeout auto-pause is to persist

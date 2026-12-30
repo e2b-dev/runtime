@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
@@ -28,6 +29,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	orchestratorgrpc "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
+	redis_utils "github.com/e2b-dev/infra/packages/shared/pkg/redis"
 	redisreservations "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/reservations/redis"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/sandboxtypes"
 	sandboxredis "github.com/e2b-dev/infra/packages/shared/pkg/sandboxstore/storage/redis"
@@ -52,6 +54,11 @@ type growingNode struct {
 	// silent leaves the size out of List and DiskSize, as a node still growing the
 	// disk does.
 	silent bool
+	// gone leaves the run out of List, as a node does while it captures or reboots
+	// it, ended lists it as ended, and listErr fails List.
+	gone, ended bool
+	listErr     error
+	paused      *orchestratorgrpc.SandboxPauseRequest
 	// grown, when set, runs once the disk is grown and before the answer.
 	grown func()
 	// listed, when set, runs once, after a List read the size and before its
@@ -132,11 +139,15 @@ func (n *growingNode) List(context.Context, *emptypb.Empty, ...grpc.CallOption) 
 	if n.silent {
 		entry.DiskSizeMb = nil
 	}
-	listed := n.listed
+	entry.Ended = n.ended
+	listed, gone, listErr := n.listed, n.gone, n.listErr
 	n.listed = nil
 	n.mu.Unlock()
 	if listed != nil {
 		listed()
+	}
+	if gone || listErr != nil {
+		return &orchestratorgrpc.SandboxListResponse{}, listErr
 	}
 
 	return &orchestratorgrpc.SandboxListResponse{Sandboxes: []*orchestratorgrpc.RunningSandbox{entry}}, nil
@@ -160,8 +171,15 @@ func (n *growingNode) DiskSize(_ context.Context, req *orchestratorgrpc.SandboxD
 	return &orchestratorgrpc.SandboxDiskSizeResponse{DiskSizeMb: size}, nil
 }
 
-func (n *growingNode) Pause(context.Context, *orchestratorgrpc.SandboxPauseRequest, ...grpc.CallOption) (*orchestratorgrpc.SandboxPauseResponse, error) {
+func (n *growingNode) Update(context.Context, *orchestratorgrpc.SandboxUpdateRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
+	n.called("update")
+
+	return &emptypb.Empty{}, nil
+}
+
+func (n *growingNode) Pause(_ context.Context, req *orchestratorgrpc.SandboxPauseRequest, _ ...grpc.CallOption) (*orchestratorgrpc.SandboxPauseResponse, error) {
 	n.called("pause")
+	n.set(func(n *growingNode) { n.paused = req })
 	if err := n.refused(); err != nil {
 		return nil, err
 	}
@@ -201,7 +219,19 @@ type diskRunFixture struct {
 func newDiskRunFixture(t *testing.T) diskRunFixture {
 	t.Helper()
 
-	f := newRefusalFixture(t, true, consts.LocalClusterID, nil)
+	return newDiskRunFixtureOn(t, redis_utils.SetupInstance(t))
+}
+
+func newDiskRunFixtureOn(t *testing.T, redisClient redis.UniversalClient) diskRunFixture {
+	t.Helper()
+
+	return newDiskRunFixtureWith(t, redisClient, true)
+}
+
+func newDiskRunFixtureWith(t *testing.T, redisClient redis.UniversalClient, restoreFlag bool) diskRunFixture {
+	t.Helper()
+
+	f := newRefusalFixtureOn(t, redisClient, restoreFlag, consts.LocalClusterID, nil)
 	_, err := f.o.sandboxStore.Update(t.Context(), f.sbx.TeamID, f.sbx.SandboxID, func(sbx sandbox.Sandbox) (sandbox.Sandbox, error) {
 		sbx.TotalDiskSizeMB, sbx.DiskContentMB = resizeOldMB, resizeOldMB
 

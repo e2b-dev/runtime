@@ -474,7 +474,7 @@ func TestResizeSandboxDisk_NewSizeReachesThePauseAndTheStoppedEvent(t *testing.T
 	assert.Equal(t, sbx.ExecutionID, stored.ExecutionID)
 	assert.WithinDuration(t, sbx.EndTime, stored.EndTime, time.Millisecond)
 
-	require.NoError(t, o.pauseSandbox(t.Context(), node, &stored, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
+	require.NoError(t, pauseError(o.pauseSandbox(t.Context(), node, &stored, sandbox.RemoveOpts{Action: sandbox.StateActionPause})))
 	var buildRowMB *int64
 	require.NoError(t, o.sqlcDB.TestsRawSQLQuery(t.Context(),
 		`SELECT b.total_disk_size_mb FROM public.snapshots s

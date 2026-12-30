@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
@@ -85,8 +86,8 @@ func isCPUCountRefusal(code string) bool {
 }
 
 // joinersMayRestart reports whether the requests that joined a failed start may
-// start the sandbox again themselves. Only a start that named a memoryMB or a
-// cpuCount qualifies, and only for a failure before any sandbox was created
+// start the sandbox again themselves. Only a start that named a memoryMB, a
+// cpuCount or a disk size qualifies, and only for a failure before any sandbox was created
 // whose cause may be that request's own: the refusal of a field it named, or a
 // placement that found no node for it (the three placement codes are answered
 // only when no create ran). Any other failure, one after the sandbox was
@@ -94,10 +95,12 @@ func isCPUCountRefusal(code string) bool {
 // that may still be being removed.
 func joinersMayRestart(apiErr *api.APIError, opts createOptions) bool {
 	switch {
-	case opts.memoryMB != nil && isMemoryRefusal(apiErr.ErrorCode),
+	case opts.diskSizeMB > 0 && (apiErr.ErrorCode == errCodeSandboxCreateRefused || apiErr.ErrorCode == ErrCodeSandboxNotRunning),
+		opts.onlyBuildID != uuid.Nil && apiErr.ErrorCode == ErrCodeSandboxNotRunning,
+		opts.memoryMB != nil && isMemoryRefusal(apiErr.ErrorCode),
 		opts.cpuCount != nil && isCPUCountRefusal(apiErr.ErrorCode):
 		return true
-	case opts.memoryMB == nil && opts.cpuCount == nil:
+	case opts.memoryMB == nil && opts.cpuCount == nil && opts.diskSizeMB == 0:
 		return false
 	}
 
@@ -138,8 +141,8 @@ func publishedStartError(apiErr *api.APIError, opts createOptions) error {
 	return &api.APIError{
 		Code:      http.StatusServiceUnavailable,
 		ErrorCode: errCodeSizedStartFailed,
-		ClientMsg: "The sandbox's start with a requested cpuCount or memoryMB failed; retry",
-		Err:       fmt.Errorf("a start of the sandbox with a requested cpuCount or memoryMB failed: %w", apiErr.Err),
+		ClientMsg: "The sandbox's start with a requested size failed; retry",
+		Err:       fmt.Errorf("a start of the sandbox with a requested size failed: %w", apiErr.Err),
 		Retryable: apierrors.CanRetry,
 	}
 }
@@ -257,6 +260,16 @@ func (o *Orchestrator) joinStart(
 			ErrorCode: ErrCodeStartInFlight,
 			ClientMsg: "Sandbox is already starting; memoryMB cannot be applied to a start already in flight",
 			Err:       fmt.Errorf("memory override for sandbox %q cannot join an in-flight start", sandboxID),
+			Retryable: apierrors.NoRetry,
+		}, false
+	}
+
+	if opts.diskSizeMB > 0 || opts.onlyBuildID != uuid.Nil {
+		return sandbox.Sandbox{}, &api.APIError{
+			Code:      http.StatusConflict,
+			ErrorCode: ErrCodeStartInFlight,
+			ClientMsg: "Sandbox is already starting; its disk cannot grow in a start already in flight",
+			Err:       fmt.Errorf("disk restart of sandbox %q cannot join an in-flight start", sandboxID),
 			Retryable: apierrors.NoRetry,
 		}, false
 	}

@@ -1453,6 +1453,96 @@ func TestRestoreCheckpointed(t *testing.T) {
 	assert.Equal(t, resumed.NetworkPlacement.GetExecutionId(), stored.NetworkPlacement.GetExecutionId(), "the successor is untouched")
 }
 
+// A call that puts a record back can outlast its caller. Run after the transition was
+// renamed, or in a later transition of the same run, it changes nothing.
+func TestRestoreRunning_OnlyInTheTransitionItNames(t *testing.T) {
+	t.Parallel()
+
+	storage, _ := setupTestStorage(t)
+	pause := func(t *testing.T, sbx sandboxtypes.Sandbox) sandboxtypes.StateTransition {
+		t.Helper()
+		transition, _, finish, err := storage.startRemovingWithFinish(t.Context(), sbx.TeamID, sbx.SandboxID, sandboxtypes.RemoveOpts{Action: sandboxtypes.StateActionPause})
+		require.NoError(t, err)
+		t.Cleanup(func() { finish(context.WithoutCancel(t.Context()), errors.New("given up")) })
+
+		return transition
+	}
+
+	t.Run("renamed while it waited for the record", func(t *testing.T) {
+		t.Parallel()
+
+		sbx := createTestSandbox("restore-renamed")
+		require.NoError(t, storage.Add(t.Context(), sbx))
+		transition := pause(t, sbx)
+		record, token, err := storage.BeginUpdate(t.Context(), sbx.TeamID, sbx.SandboxID)
+		require.NoError(t, err)
+		late := make(chan error, 1)
+		go func() {
+			_, err := storage.RestoreRunning(t.Context(), transition, sandboxtypes.RestoreOpts{})
+			late <- err
+		}()
+		record.TransitionID = transition.ID + "/renamed"
+		renamed, err := storage.CommitUpdate(t.Context(), sbx.TeamID, sbx.SandboxID, token, record)
+		require.NoError(t, err)
+
+		require.ErrorIs(t, <-late, sandboxtypes.ErrRestoreConflict)
+		stored, err := storage.Get(t.Context(), sbx.TeamID, sbx.SandboxID)
+		require.NoError(t, err)
+		assert.Equal(t, sandboxtypes.StatePausing, stored.State)
+		assert.Equal(t, renamed.TransitionID, stored.TransitionID)
+
+		transition.Sandbox = renamed
+		restored, err := storage.RestoreRunning(t.Context(), transition, sandboxtypes.RestoreOpts{})
+		require.NoError(t, err, "the owner of the new name puts it back")
+		assert.Empty(t, restored.TransitionID)
+	})
+
+	t.Run("in a later transition of an overdue run", func(t *testing.T) {
+		t.Parallel()
+
+		// Its expiry is not moved, so nothing else tells the two transitions apart.
+		sbx := createTestSandbox("restore-later")
+		sbx.EndTime = time.Now().Add(-time.Minute)
+		require.NoError(t, storage.Add(t.Context(), sbx))
+		first, _, finish, err := storage.startRemovingWithFinish(t.Context(), sbx.TeamID, sbx.SandboxID, sandboxtypes.RemoveOpts{Action: sandboxtypes.StateActionPause})
+		require.NoError(t, err)
+		_, err = storage.RestoreRunning(t.Context(), first, sandboxtypes.RestoreOpts{})
+		require.NoError(t, err)
+		finish(t.Context(), sandboxtypes.ErrTransitionRestored)
+		pause(t, sbx)
+
+		_, err = storage.RestoreRunning(t.Context(), first, sandboxtypes.RestoreOpts{})
+		require.ErrorIs(t, err, sandboxtypes.ErrRestoreConflict)
+	})
+
+	t.Run("sent by a replica without the field", func(t *testing.T) {
+		t.Parallel()
+
+		sbx := createTestSandbox("restore-old-client")
+		require.NoError(t, storage.Add(t.Context(), sbx))
+		transition := pause(t, sbx)
+		transition.Sandbox.TransitionID = ""
+		_, err := storage.RestoreRunning(t.Context(), transition, sandboxtypes.RestoreOpts{})
+		require.NoError(t, err)
+	})
+
+	t.Run("in a record that such a replica wrote", func(t *testing.T) {
+		t.Parallel()
+
+		sbx := createTestSandbox("restore-old-record")
+		require.NoError(t, storage.Add(t.Context(), sbx))
+		transition := pause(t, sbx)
+		_, err := sandboxtypes.UpdateRecord(t.Context(), storage, sbx.TeamID, sbx.SandboxID, func(s sandboxtypes.Sandbox) (sandboxtypes.Sandbox, error) {
+			s.TransitionID = ""
+
+			return s, nil
+		})
+		require.NoError(t, err)
+		_, err = storage.RestoreRunning(t.Context(), transition, sandboxtypes.RestoreOpts{})
+		require.NoError(t, err)
+	})
+}
+
 func TestRestoreRunning_RefusesOtherStates(t *testing.T) {
 	t.Parallel()
 

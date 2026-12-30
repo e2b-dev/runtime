@@ -17,7 +17,7 @@ type pauseSteps interface {
 	checkDisk(ctx context.Context, sbx *sandbox.Sandbox) error
 	snapshot(ctx context.Context, sbx *sandbox.Sandbox, in *orchestrator.SandboxPauseRequest, filesystemOnly, deferRootfsExport, envdUnresponsive bool) (*snapshotResult, error)
 	upload(ctx context.Context, sbx *sandbox.Sandbox, res *snapshotResult)
-	stopAsync(ctx context.Context, sbx *sandbox.Sandbox)
+	stopAsync(ctx context.Context, sbx *sandbox.Sandbox) <-chan error
 }
 
 type serverPauseSteps struct {
@@ -36,6 +36,6 @@ func (p serverPauseSteps) upload(ctx context.Context, sbx *sandbox.Sandbox, res 
 	p.s.uploadSnapshotAsync(ctx, sbx, res)
 }
 
-func (p serverPauseSteps) stopAsync(ctx context.Context, sbx *sandbox.Sandbox) {
-	p.s.stopSandboxAsync(ctx, sbx)
+func (p serverPauseSteps) stopAsync(ctx context.Context, sbx *sandbox.Sandbox) <-chan error {
+	return p.s.stopSandboxAsync(ctx, sbx)
 }

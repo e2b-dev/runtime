@@ -93,3 +93,5 @@ var (
 
 // NewSandbox constructs a Sandbox. Re-exported from sandboxtypes.
 var NewSandbox = sandboxtypes.NewSandbox
+
+var Detach = sandboxtypes.Detach

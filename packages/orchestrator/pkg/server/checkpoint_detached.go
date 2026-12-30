@@ -284,7 +284,7 @@ func (s *Server) endCheckpointForDelete(ctx context.Context, sandboxID, killReas
 }
 
 type sandboxStopper interface {
-	stopAsync(ctx context.Context, sbx *sandbox.Sandbox)
+	stopAsync(ctx context.Context, sbx *sandbox.Sandbox) <-chan error
 }
 
 // killForAcknowledgedDelete kills a sandbox of the checkpoint's that is live

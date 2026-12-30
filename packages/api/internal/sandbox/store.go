@@ -530,6 +530,20 @@ func (s *Store) ReleaseKillClaim(ctx context.Context, teamID uuid.UUID, sandboxI
 	return b.reservations.ReleaseKillClaim(bctx, teamID, sandboxID, claimID)
 }
 
+// NoStartPending returns nil once it has seen that no start of the sandbox is
+// pending. With an error, one may be.
+func (s *Store) NoStartPending(ctx context.Context, teamID uuid.UUID, sandboxID string) error {
+	bctx, b, span := s.begin(ctx, "no-start-pending", teamID, sandboxID)
+	defer span.End()
+
+	_, err := b.reservations.WaitForStart(bctx, teamID, sandboxID)
+	if _, ok := errors.AsType[*sandboxtypes.StartResultMissingError](err); ok {
+		return nil
+	}
+
+	return err
+}
+
 // WaitForStart returns once no start of the sandbox is pending. How that start
 // ended is the starter's to report, so only a ctx error is returned.
 func (s *Store) WaitForStart(ctx context.Context, teamID uuid.UUID, sandboxID string) error {

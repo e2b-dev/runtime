@@ -2105,7 +2105,7 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 		telemetry.ReportCriticalError(ctx, "sandbox cannot be persisted, killing it", persistErr, telemetry.WithSandboxID(in.GetSandboxId()))
 		sbx.SetStopReason(sandbox.StopReasonKilled)
 		reservation.End(context.WithoutCancel(ctx))
-		s.stopSandboxAsync(context.WithoutCancel(ctx), sbx)
+		stopped := steps.stopAsync(context.WithoutCancel(ctx), sbx)
 
 		// This kill replaces a Delete-RPC death, so it must produce the same
 		// terminal surfaces Delete does: the killed lifecycle event and the
@@ -2116,7 +2116,7 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 		s.emitSandboxKilled(ctx, sbx, killReason)
 		settled = true
 
-		return nil, status.Errorf(codes.Internal, "sandbox '%s' cannot be persisted, killing it: %s", in.GetSandboxId(), persistErr)
+		return nil, s.pauseStopped(ctx, in, pauseStart, stopped, "sandbox '%s' cannot be persisted, killing it: %s", in.GetSandboxId(), persistErr)
 	}
 
 	// Set before the snapshot, not after it succeeds: snapshotting suspends the
@@ -2125,10 +2125,15 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 
 	// Stop the old sandbox in background after we're done
 	restored := false
+	stopCtx := context.WithoutCancel(ctx)
+	stop := sync.OnceValue(func() <-chan error {
+		reservation.End(stopCtx)
+
+		return steps.stopAsync(stopCtx, sbx)
+	})
 	defer func() {
 		if !restored {
-			reservation.End(context.WithoutCancel(ctx))
-			steps.stopAsync(context.WithoutCancel(ctx), sbx)
+			stop()
 		}
 	}()
 
@@ -2163,7 +2168,7 @@ func (s *Server) pauseWith(ctx context.Context, in *orchestrator.SandboxPauseReq
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error snapshotting sandbox", err, telemetry.WithSandboxID(in.GetSandboxId()))
 
-		return nil, status.Errorf(codes.Internal, "error snapshotting sandbox '%s': %s", in.GetSandboxId(), err)
+		return nil, s.pauseStopped(ctx, in, pauseStart, stop(), "error snapshotting sandbox '%s': %s", in.GetSandboxId(), err)
 	}
 	op.endedByPause()
 	// A guest that powered off after the read above was captured disk-only.
@@ -3626,8 +3631,10 @@ func (s *Server) listsAsEnded(ctx context.Context, sbx *sandbox.Sandbox) bool {
 	return sbx.GuestPoweredOff() || s.featureFlags.BoolFlag(ctx, featureflags.SandboxEndedOnNodeFlag)
 }
 
-// stopSandboxAsync stops the sandbox in a background goroutine.
-func (s *Server) stopSandboxAsync(ctx context.Context, sbx *sandbox.Sandbox) {
+// stopSandboxAsync stops the sandbox in a background goroutine. The channel gets the
+// result; nil means that the VM process has exited.
+func (s *Server) stopSandboxAsync(ctx context.Context, sbx *sandbox.Sandbox) <-chan error {
+	stopped := make(chan error, 1)
 	releaseWork := s.info.TrackWork()
 	go func() {
 		defer releaseWork()
@@ -3639,7 +3646,10 @@ func (s *Server) stopSandboxAsync(ctx context.Context, sbx *sandbox.Sandbox) {
 		if err != nil {
 			sbxlogger.I(sbx).Error(ctx, "error stopping sandbox", zap.Error(err))
 		}
+		stopped <- err
 	}()
+
+	return stopped
 }
 
 // publishSandboxEvent publishes a sandbox event in the background.
@@ -4532,10 +4542,11 @@ func (s *Server) pauseWaitCtx(ctx context.Context) (context.Context, context.Can
 
 // pauseHeldElsewhere is the retryable refusal of a pause whose sandbox a
 // reboot in place or a checkpoint holds out of the live map, or made live
-// again since the pause read it; nil means the sandbox is gone. Every answer
-// carries the checkpoint-in-progress detail: a bare ResourceExhausted is a
-// busy node to the API, which kills the sandbox unless its restore flag is
-// on, while the detail restores the record whatever the flag says.
+// again since the pause read it. nil does not mean that the sandbox is gone:
+// another reboot can take it between the reads below. Every answer carries the
+// checkpoint-in-progress detail: a bare ResourceExhausted is a busy node to
+// the API, which kills the sandbox unless its restore flag is on, while the
+// detail restores the record whatever the flag says.
 func (s *Server) pauseHeldElsewhere(sandboxID string) error {
 	switch {
 	case s.sandboxFactory.Sandboxes.Rebooting(sandboxID):

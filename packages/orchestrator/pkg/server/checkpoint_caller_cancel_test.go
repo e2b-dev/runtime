@@ -193,11 +193,13 @@ func (f *slowResumeSteps) stopAndClose(context.Context, *sandbox.Sandbox) error 
 	return nil
 }
 
-func (f *slowResumeSteps) stopAsync(context.Context, *sandbox.Sandbox) {
+func (f *slowResumeSteps) stopAsync(context.Context, *sandbox.Sandbox) <-chan error {
 	if f.onStopAsync != nil {
 		f.onStopAsync()
 	}
 	f.asyncStops.Add(1)
+
+	return nil
 }
 
 // killRecorder collects the kill reasons of the killed events the server

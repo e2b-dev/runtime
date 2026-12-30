@@ -110,7 +110,7 @@ func (o *Orchestrator) finishSnapshotBuild(ctx context.Context, build pendingSna
 	params := build.params
 	// The database may have committed even if the reply and the follow-up
 	// status check both failed. A cached miss would then hide the capture.
-	defer o.snapshotCache.Invalidate(context.WithoutCancel(ctx), params.SandboxID)
+	defer o.invalidateSnapshot(context.WithoutCancel(ctx), params.SandboxID)
 
 	config := *params.Config
 	config.FilesystemOnly = filesystemOnly

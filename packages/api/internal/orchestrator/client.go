@@ -181,7 +181,7 @@ func (o *Orchestrator) getOrConnectNode(ctx context.Context, clusterID uuid.UUID
 
 	scopedKey := o.scopedNodeID(clusterID, nodeID)
 
-	o.discoveryGroup.Do(scopedKey, func() (any, error) { //nolint:errcheck
+	discovered := o.discoveryGroup.DoChan(scopedKey, func() (any, error) {
 		// Re-check inside the singleflight
 		if node := o.GetNode(clusterID, nodeID); node != nil {
 			return nil, nil
@@ -203,6 +203,11 @@ func (o *Orchestrator) getOrConnectNode(ctx context.Context, clusterID uuid.UUID
 
 		return nil, nil
 	})
+	// The discovery is shared and runs on for the others who wait for it.
+	select {
+	case <-discovered:
+	case <-ctx.Done():
+	}
 
 	return o.GetNode(clusterID, nodeID)
 }

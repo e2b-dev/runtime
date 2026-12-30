@@ -321,6 +321,8 @@ type createOptions struct {
 	completeStartedCreate bool
 	cpuCount              *int32
 	memoryMB              *int32
+	diskSizeMB            int64
+	onlyBuildID           uuid.UUID
 	connect               bool
 }
 
@@ -330,6 +332,41 @@ func WithCPUCount(cpuCount *int32) CreateOption {
 
 func WithMemoryMB(memoryMB *int32) CreateOption {
 	return func(o *createOptions) { o.memoryMB = memoryMB }
+}
+
+// StartedSandboxRemoveTimeout bounds the removal of a sandbox that started on its
+// node but cannot be used, when the request waits for it.
+const StartedSandboxRemoveTimeout = 10 * time.Second
+
+// startedSandboxNodeTimeout is what finding its node again may take of that time.
+const startedSandboxNodeTimeout = StartedSandboxRemoveTimeout / 2
+
+// removeStartedSandbox waits for that removal, past the end of ctx. placedOn is the
+// node that started the sandbox.
+func (o *Orchestrator) removeStartedSandbox(ctx context.Context, placedOn *nodemanager.Node, sbx sandbox.Sandbox) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), StartedSandboxRemoveTimeout)
+	defer cancel()
+
+	// A node that left the cache or reconnected since has a closed client, unless its
+	// client belongs to its cluster.
+	node := o.GetNode(sbx.ClusterID, sbx.NodeID)
+	if node == nil && placedOn.DiscoveredByNodePlane() {
+		findCtx, stopFinding := context.WithTimeout(ctx, startedSandboxNodeTimeout)
+		node = o.getOrConnectNode(findCtx, sbx.ClusterID, sbx.NodeID)
+		stopFinding()
+	}
+	if node == nil {
+		node = placedOn
+	}
+
+	return o.killSandboxOnNode(ctx, node, sbx.ToNodeSandbox(), sandbox.KillReasonUnknown)
+}
+
+// WithDiskSizeMB grows the disk to sizeMB in total before the guest boots, for a
+// start from a filesystem-only snapshot. A node that predates the field starts
+// the sandbox with the disk it had, so the caller checks the size it returns.
+func WithDiskSizeMB(sizeMB int64) CreateOption {
+	return func(o *createOptions) { o.diskSizeMB = sizeMB }
 }
 
 // Connect marks a start asked for by connect. Its memoryMB and cpuCount, like
@@ -463,6 +500,9 @@ func (o *Orchestrator) CreateSandbox(
 	if fetchErr != nil {
 		return sandbox.Sandbox{}, fetchErr
 	}
+	if apiErr := checkOnlyBuild(sandboxID, opts, sbxData.Build.ID); apiErr != nil {
+		return sandbox.Sandbox{}, apiErr
+	}
 
 	vcpu, cpuErr := o.resolveSandboxVcpu(ctx, o.featureFlagsClient, team, sandboxID, sbxData.TemplateID, sbxData.Build, opts.cpuCount)
 	if cpuErr != nil {
@@ -594,6 +634,25 @@ func (o *Orchestrator) CreateSandbox(
 			logger.WithTemplateID(sbxData.TemplateID),
 			logger.WithBuildID(sbxData.Build.ID.String()),
 		)
+	}
+
+	growDiskToMB := opts.diskSizeMB
+	if growDiskToMB > 0 && len(sbxData.Build.DiskResizesMb) > 0 {
+		// The disk may have grown without the guest's filesystem.
+		growDiskToMB = max(growDiskToMB, ut.FromPtr(sbxData.Build.TotalDiskSizeMb))
+	}
+	if growDiskToMB >= ut.FromPtr(sbxData.Build.TotalDiskSizeMb) && growDiskToMB > 0 {
+		// A guest resumed with its memory has the filesystem mounted already.
+		if !sbxData.FilesystemOnlySnapshot {
+			return sandbox.Sandbox{}, &api.APIError{
+				Code:      http.StatusConflict,
+				ErrorCode: ErrCodeSandboxNotRunning,
+				ClientMsg: fmt.Sprintf("Sandbox '%s' is paused with its memory; resume it to resize its disk", sandboxID),
+				Err:       fmt.Errorf("disk size for sandbox %q, whose snapshot has memory", sandboxID),
+				Retryable: apierrors.NoRetry,
+			}
+		}
+		sbxRequest.GrowDiskToMb = &growDiskToMB
 	}
 
 	cpuRequirement := o.resolveCPURequirement(ctx, sandboxID, team, sbxData)
@@ -785,6 +844,9 @@ func (o *Orchestrator) CreateSandbox(
 	sbx.PausedTTLStored = sbxData.PausedTTLStored
 	sbx.DiskContentMB = diskContentMB(*sbxData.Build.TotalDiskSizeMb, sbxData.Build.FreeDiskSizeMb)
 	sbx.DiskResizes = openDiskResizes(sbxData.Build.DiskResizesMb)
+	if sbxRequest.GrowDiskToMb != nil {
+		sbx = startedWithGrownDisk(ctx, sbx, growDiskToMB, placed.Response)
+	}
 	sbx.MaxVCpu = ut.FromPtr(sbxData.Build.MaxVcpu)
 	sbx.MaxMemoryMB = ut.FromPtr(sbxData.Build.MaxRamMb)
 	if sbxData.Build.MaxRamMb != nil && memoryKnown {
@@ -814,11 +876,7 @@ func (o *Orchestrator) CreateSandbox(
 	if demandFilesystemBoot && !placed.Response.GetFilesystemBootApplied() {
 		// Torn down synchronously: the 503 invites a retry, and an async kill
 		// would race it with the sandbox ID still live on the node.
-		_, killErr := o.removeSandboxFromNode(
-			context.WithoutCancel(ctx),
-			&sbx,
-			sandbox.RemoveOpts{Action: sandbox.StateActionKill, Reason: sandbox.KillReasonUnknown},
-		)
+		killErr := o.removeStartedSandbox(ctx, node, sbx)
 		if killErr != nil {
 			logger.L().Error(ctx, "Error removing memory-restored sandbox after unhonored filesystem-boot demand",
 				zap.Error(killErr),
@@ -841,11 +899,7 @@ func (o *Orchestrator) CreateSandbox(
 		if err := o.boundPausedExpiry(ctx, sbx); err != nil {
 			// Torn down synchronously: the 503 invites a retry, and an async
 			// kill would race it with the sandbox ID still live on the node.
-			_, killErr := o.removeSandboxFromNode(
-				context.WithoutCancel(ctx),
-				&sbx,
-				sandbox.RemoveOpts{Action: sandbox.StateActionKill, Reason: sandbox.KillReasonUnknown},
-			)
+			killErr := o.removeStartedSandbox(ctx, node, sbx)
 			if killErr != nil {
 				logger.L().Error(ctx, "Error removing resumed sandbox after its expiry bound failed",
 					zap.Error(killErr),
@@ -880,12 +934,7 @@ func (o *Orchestrator) CreateSandbox(
 		// Clean up the sandbox from the node
 		// Copy to a new variable to avoid race conditions
 		sbxToRemove := sbx
-		go func() {
-			_, killErr := o.removeSandboxFromNode(
-				context.WithoutCancel(ctx),
-				&sbxToRemove,
-				sandbox.RemoveOpts{Action: sandbox.StateActionKill, Reason: sandbox.KillReasonUnknown},
-			)
+		report := func(killErr error) {
 			if killErr != nil {
 				logger.L().Error(ctx, "Error removing sandbox",
 					zap.Error(killErr),
@@ -893,7 +942,21 @@ func (o *Orchestrator) CreateSandbox(
 					zap.String("kill_reason", sandbox.KillReasonUnknown.String()),
 				)
 			}
-		}()
+		}
+		// The caller of a start with a larger disk starts the sandbox again
+		// without it, and the node's delete does not tell the two runs apart.
+		if opts.diskSizeMB > 0 {
+			report(o.removeStartedSandbox(ctx, node, sbxToRemove))
+		} else {
+			go func() {
+				_, _, killErr := o.removeSandboxFromNode(
+					context.WithoutCancel(ctx),
+					&sbxToRemove,
+					sandbox.RemoveOpts{Action: sandbox.StateActionKill, Reason: sandbox.KillReasonUnknown},
+				)
+				report(killErr)
+			}()
+		}
 
 		return sandbox.Sandbox{}, &api.APIError{
 			Code:      http.StatusInternalServerError,
@@ -928,7 +991,9 @@ func (o *Orchestrator) maybeRemapResumeOriginNode(ctx context.Context, sandboxID
 	// timed out), so detach it for everything below: the feature-flag read, the
 	// DB write, cache invalidation, the counter, and logging would all otherwise
 	// observe a cancelled context.
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	detached, done := sandbox.Detach(ctx)
+	defer done()
+	wctx, cancel := context.WithTimeout(detached, 5*time.Second)
 	defer cancel()
 
 	if !o.featureFlagsClient.BoolFlag(wctx, featureflags.ResumeOriginNodeRemapFlag, featureflags.TeamContext(team.ID.String()), featureflags.SandboxContext(sandboxID)) {

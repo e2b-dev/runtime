@@ -107,9 +107,9 @@ func waitedForSandboxDeleted(err error) bool {
 }
 
 // pauseSandbox takes the snapshot opts asks for: its kind, and whether the
-// node must refuse it when the guest agent does not answer. It leaves the
-// size of the captured disk in sbx.
-func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node, sbx *sandbox.Sandbox, opts sandbox.RemoveOpts) error {
+// node must refuse it when the guest agent does not answer. It returns the
+// snapshot's build and leaves the size of the captured disk in sbx.
+func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node, sbx *sandbox.Sandbox, opts sandbox.RemoveOpts) (uuid.UUID, error) {
 	ctx, span := tracer.Start(ctx, "pause-sandbox")
 	defer span.End()
 
@@ -121,7 +121,7 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node,
 			telemetry.ReportCriticalError(ctx, "error inserting snapshot for env", err)
 		}
 
-		return err
+		return uuid.Nil, fmt.Errorf("%w: %w", errPauseNotSent, err)
 	}
 
 	// The snapshot's CPU info is pinned to the source build (see
@@ -149,12 +149,12 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node,
 		if refusal := pauseRefusalOf(err); refusal != nil {
 			telemetry.ReportEvent(ctx, "pause refused by the node", telemetry.WithSandboxID(sbx.SandboxID))
 
-			return refusal
+			return uuid.Nil, refusal
 		}
 
 		telemetry.ReportCriticalError(ctx, "error pausing sandbox", err)
 
-		return fmt.Errorf("error pausing sandbox: %w", err)
+		return uuid.Nil, fmt.Errorf("error pausing sandbox: %w", err)
 	}
 
 	if takeReportedDiskSize(ctx, sbx, capturedDiskSizeMB) {
@@ -178,10 +178,10 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node,
 	if err := o.finishSnapshotBuild(ctx, result, captured, marked); err != nil {
 		telemetry.ReportCriticalError(ctx, "error pausing sandbox", err)
 
-		return fmt.Errorf("error pausing sandbox: %w", err)
+		return uuid.Nil, fmt.Errorf("error pausing sandbox: %w: %w", errCaptured, err)
 	}
 
-	return nil
+	return result.BuildID, nil
 }
 
 // snapshotInstance pauses the sandbox on its node and reports whether the
@@ -201,6 +201,7 @@ func snapshotInstance(ctx context.Context, node *nodemanager.Node, sbx sandbox.S
 			BuildId:               buildID,
 			FilesystemOnly:        filesystemOnly,
 			AllowEnvdUnresponsive: allowEnvdUnresponsive,
+			ConfirmEndWithinMs:    confirmPauseEndWithin(childCtx).Milliseconds(),
 		},
 	)
 

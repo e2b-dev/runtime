@@ -77,7 +77,7 @@ func TestPauseSandboxLostCommitReply(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, publisher.Close()) })
 			o.sqlcDB = publisher
-			err = o.pauseSandbox(ctx, node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
+			_, err = o.pauseSandbox(ctx, node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})
 			require.Equal(t, int32(1), replies.Load(), "a committed capture must not be published twice")
 			if tc.offline {
 				require.Error(t, err)
@@ -116,7 +116,7 @@ func TestPauseSandboxRetriesAbortedCommit(t *testing.T) {
 	`)
 	require.NoError(t, err)
 
-	require.NoError(t, o.pauseSandbox(ctx, node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause}))
+	require.NoError(t, pauseError(o.pauseSandbox(ctx, node, &sbx, sandbox.RemoveOpts{Action: sandbox.StateActionPause})))
 	_, err = db.SqlcClient.GetLastSnapshot(ctx, sbx.SandboxID)
 	require.NoError(t, err)
 	var attempts int64

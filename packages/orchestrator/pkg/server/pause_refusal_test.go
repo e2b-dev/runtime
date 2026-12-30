@@ -3,21 +3,31 @@
 package server
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
 	"net/http"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric/noop"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 
+	internalevents "github.com/e2b-dev/infra/packages/orchestrator/pkg/events"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/guest"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
+	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -99,6 +109,249 @@ func TestPause_UnsupportedGuestRefusesFilesystemOnlyBeforeMarkStopping(t *testin
 	assert.Equal(t, sandbox.StopReasonCrashed, sbx.GetStopReason(), "no stop reason may be set by a refusal")
 	assert.True(t, s.sandboxFactory.Sandboxes.MarkStopping(t.Context(), "sbx-unquiesced-fs-pause", "lifecycle-1"),
 		"a refused pause must leave the sandbox unmarked")
+}
+
+// The API takes a sandbox off the record on this detail, so only a sandbox whose VM is
+// seen to have exited gets it.
+func TestPause_SaysWhetherTheSandboxEnded(t *testing.T) {
+	t.Parallel()
+
+	const sandboxID = "sbx-pause-ended"
+	run := func(t *testing.T, s *Server, sbx *sandbox.Sandbox, _ *fakePauseSteps) {
+		t.Helper()
+		require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+	}
+	for name, tt := range map[string]struct {
+		prepare   func(t *testing.T, s *Server, sbx *sandbox.Sandbox, steps *fakePauseSteps)
+		confirm   time.Duration
+		wait      time.Duration
+		code      codes.Code
+		wantEnded bool
+	}{
+		"the node does not find it": {
+			prepare: func(*testing.T, *Server, *sandbox.Sandbox, *fakePauseSteps) {},
+			code:    codes.NotFound,
+		},
+		"the snapshot fails and the VM exits later": {
+			prepare: func(t *testing.T, s *Server, sbx *sandbox.Sandbox, steps *fakePauseSteps) {
+				t.Helper()
+				run(t, s, sbx, steps)
+				time.AfterFunc(50*time.Millisecond, func() { steps.stopped <- nil })
+			},
+			confirm: 20 * time.Second, wait: 20 * time.Second, code: codes.Internal, wantEnded: true,
+		},
+		"the snapshot fails and the stop fails": {
+			prepare: func(t *testing.T, s *Server, sbx *sandbox.Sandbox, steps *fakePauseSteps) {
+				t.Helper()
+				run(t, s, sbx, steps)
+				steps.stopped <- errors.New("the process still exists")
+			},
+			confirm: 20 * time.Second, wait: 20 * time.Second, code: codes.Internal,
+		},
+		"the snapshot fails and the stop does not end in time": {
+			prepare: run,
+			confirm: 20 * time.Second, wait: 100 * time.Millisecond, code: codes.Internal,
+		},
+		"the snapshot fails and the VM has exited, which the caller did not ask": {
+			prepare: func(t *testing.T, s *Server, sbx *sandbox.Sandbox, steps *fakePauseSteps) {
+				t.Helper()
+				run(t, s, sbx, steps)
+				steps.stopped <- nil
+			},
+			wait: 20 * time.Second, code: codes.Internal,
+		},
+		"it reboots in place": {
+			prepare: func(t *testing.T, s *Server, sbx *sandbox.Sandbox, steps *fakePauseSteps) {
+				t.Helper()
+				run(t, s, sbx, steps)
+				end, err := s.sandboxFactory.Sandboxes.BeginBootForTest(t.Context(), sbx)
+				require.NoError(t, err)
+				t.Cleanup(func() { _, _ = end(nil) })
+				listed, err := s.List(t.Context(), &emptypb.Empty{})
+				require.NoError(t, err)
+				require.Empty(t, listed.GetSandboxes(), "the list does not have it meanwhile")
+			},
+			wait: 100 * time.Millisecond, code: codes.ResourceExhausted,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			s, _ := envdProbePauseServer(t, nil)
+			s.pauseReplyMargin = 30*time.Second - tt.wait
+			sbx := envdProbeSandbox(t, sandboxID, 96)
+			steps := &fakePauseSteps{snapshotErr: errors.New("no space"), stopped: make(chan error, 1)}
+			tt.prepare(t, s, sbx, steps)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			_, err := s.pauseWith(ctx, &orchestrator.SandboxPauseRequest{SandboxId: sandboxID, BuildId: "build", ConfirmEndWithinMs: tt.confirm.Milliseconds()}, steps)
+			require.Equal(t, tt.code, status.Code(err), "%v", err)
+			require.NoError(t, ctx.Err(), "answered before the caller's deadline")
+			assert.Equal(t, tt.wantEnded, pauseRefusalInfo(status.Convert(err)).GetReason() == sandboxtypes.PauseEndedReason)
+		})
+	}
+}
+
+// The API gives a pause 80 seconds on the node, and the request behind it can be answered
+// for 75. In these cases the capture fails 64 seconds into the request, with 18 seconds of
+// the call left and 11 for the answer.
+func TestPause_ThatFailsAnswersInTheTimeOfItsCaller(t *testing.T) {
+	t.Parallel()
+
+	const callLeft, answerLeft = 18 * time.Second, 11 * time.Second
+	for name, tt := range map[string]struct {
+		confirm, atLeast time.Duration
+		less             time.Duration
+	}{
+		"at once for a pause that did not ask for more": {less: answerLeft / 2},
+		"in the time that a restart gave":               {confirm: time.Second, atLeast: time.Second, less: answerLeft / 2},
+	} {
+		for kind, persistable := range map[string]bool{"the snapshot fails": true, "the sandbox cannot be persisted": false} {
+			t.Run(name+", "+kind, func(t *testing.T) {
+				t.Parallel()
+
+				s, _ := envdProbePauseServer(t, nil)
+				s.sandboxKilledCounter = utils.Must(telemetry.GetCounter(noop.NewMeterProvider().Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/server"), telemetry.OrchestratorSandboxKilledCounterName))
+				sbx := envdProbeSandbox(t, "sbx-slow-stop", 97)
+				if !persistable {
+					durable := utils.NewSetOnce[*header.Header]()
+					require.NoError(t, durable.SetError(errors.New("dedup failed for good")))
+					sbx = admissionTestSandbox(t, "sbx-slow-stop", 97, durable)
+				}
+				require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+				steps := &fakePauseSteps{snapshotErr: errors.New("no space"), stopped: make(chan error)}
+				ctx, cancel := context.WithTimeout(t.Context(), callLeft)
+				defer cancel()
+
+				begun := time.Now()
+				_, err := s.pauseWith(ctx, &orchestrator.SandboxPauseRequest{SandboxId: "sbx-slow-stop", BuildId: "build", ConfirmEndWithinMs: tt.confirm.Milliseconds()}, steps)
+				took := time.Since(begun)
+				require.Equal(t, codes.Internal, status.Code(err), "%v", err)
+				assert.Nil(t, pauseRefusalInfo(status.Convert(err)))
+				assert.GreaterOrEqual(t, took, tt.atLeast)
+				assert.Less(t, took, tt.less)
+				assert.Equal(t, int32(1), steps.stops.Load(), "the sandbox is stopped all the same")
+			})
+		}
+	}
+}
+
+func TestPauseStopped_WaitsForWhatIsLeftOfTheCallersTime(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		capture   time.Duration
+		confirmMs int64
+		wantEnded bool
+	}{
+		"after a capture longer than the wait": {capture: 30 * time.Second, confirmMs: 40_000, wantEnded: true},
+		"none is left":                         {capture: 30 * time.Second, confirmMs: 20_000},
+		"more than a duration holds":           {confirmMs: math.MaxInt64, wantEnded: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			s, _ := envdProbePauseServer(t, nil)
+			stopped := make(chan error, 1)
+			time.AfterFunc(50*time.Millisecond, func() { stopped <- nil })
+			err := s.pauseStopped(t.Context(), &orchestrator.SandboxPauseRequest{ConfirmEndWithinMs: tt.confirmMs}, time.Now().Add(-tt.capture), stopped, "error snapshotting sandbox")
+			require.Equal(t, codes.Internal, status.Code(err), "%v", err)
+			assert.Equal(t, tt.wantEnded, pauseRefusalInfo(status.Convert(err)) != nil)
+		})
+	}
+}
+
+func TestPause_OfAnUnpersistableSandboxSaysThatItEnded(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		stopErr   error
+		wantEnded bool
+	}{
+		"the VM exits":   {wantEnded: true},
+		"the stop fails": {stopErr: errors.New("the process still exists")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			durable := utils.NewSetOnce[*header.Header]()
+			require.NoError(t, durable.SetError(errors.New("dedup failed for good")))
+			s := admissionTestServer(t, new(0))
+			s.sbxEventsService = internalevents.NewEventsService(nil)
+			s.sandboxKilledCounter = utils.Must(telemetry.GetCounter(noop.NewMeterProvider().Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/server"), telemetry.OrchestratorSandboxKilledCounterName))
+			sbx := admissionTestSandbox(t, "sbx-unpersistable", 95, durable)
+			require.NoError(t, s.sandboxFactory.Sandboxes.MarkRunning(t.Context(), sbx))
+			steps := &fakePauseSteps{stopped: make(chan error, 1)}
+			steps.stopped <- tt.stopErr
+
+			_, err := s.pauseWith(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: "sbx-unpersistable", BuildId: "build", ConfirmEndWithinMs: time.Minute.Milliseconds()}, steps)
+			require.Equal(t, codes.Internal, status.Code(err), "%v", err)
+			require.ErrorContains(t, err, "cannot be persisted")
+			assert.Equal(t, tt.wantEnded, pauseRefusalInfo(status.Convert(err)).GetReason() == sandboxtypes.PauseEndedReason)
+		})
+	}
+}
+
+// A reboot takes the sandbox while the pause waits, and a second one holds it when the
+// pause reads the map. The pause must not say that the sandbox ended: the API would drop
+// the record of a sandbox that comes back.
+func TestPause_BetweenTwoRebootsDoesNotSayThatTheSandboxEnded(t *testing.T) {
+	t.Parallel()
+
+	const sandboxID = "sbx-two-reboots"
+	durable := utils.NewSetOnce[*header.Header]()
+	s := admissionTestServer(t, new(int(time.Minute/time.Millisecond)))
+	sandboxes := s.sandboxFactory.Sandboxes
+	lifecycles := make([]*sandbox.Sandbox, 3)
+	for i := range lifecycles {
+		lifecycles[i] = admissionTestSandbox(t, sandboxID, 92+i, durable)
+		lifecycles[i].LifecycleID = fmt.Sprintf("lifecycle-%d", i+1)
+	}
+	require.NoError(t, sandboxes.MarkRunning(t.Context(), lifecycles[0]))
+
+	paused := make(chan error, 1)
+	go func() {
+		_, err := s.Pause(t.Context(), &orchestrator.SandboxPauseRequest{SandboxId: sandboxID})
+		paused <- err
+	}()
+	<-admissionWaitBegun(lifecycles[0])
+	end, err := sandboxes.BeginBootForTest(t.Context(), lifecycles[0])
+	require.NoError(t, err)
+	_, err = end(lifecycles[1])
+	require.NoError(t, err)
+
+	// Nothing signals that the pause is past its wait. Its stack shows it waiting for
+	// this lock, which it takes to claim the sandbox before it reads the map.
+	s.detachedCheckpointsMu.Lock()
+	hdr, err := header.NewHeader(&header.Metadata{Version: 3, BlockSize: 4096, Size: 4096}, nil)
+	require.NoError(t, err)
+	require.NoError(t, durable.SetValue(hdr))
+	claiming := fmt.Sprintf("(*Server).registerDetachedCheckpoint(%p", s)
+	stacks := make([]byte, 16<<20)
+	waiting := assert.Eventually(t, func() bool {
+		for stack := range strings.SplitSeq(string(stacks[:runtime.Stack(stacks, true)]), "\n\n") {
+			if strings.Contains(stack, claiming) && strings.Contains(stack, "[sync.Mutex.Lock") {
+				return true
+			}
+		}
+
+		return false
+	}, 10*time.Second, 5*time.Millisecond)
+	end, bootErr := sandboxes.BeginBootForTest(t.Context(), lifecycles[1])
+	s.detachedCheckpointsMu.Unlock()
+	require.True(t, waiting, "the pause claims the sandbox")
+	require.NoError(t, bootErr)
+
+	err = <-paused
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+	require.ErrorContains(t, err, "is rebooting")
+	assert.Nil(t, pauseRefusalInfo(status.Convert(err)), "a second reboot holds the sandbox")
+	_, err = end(lifecycles[2])
+	require.NoError(t, err)
+	live, ok := sandboxes.Get(sandboxID)
+	require.True(t, ok)
+	assert.Same(t, lifecycles[2], live)
 }
 
 // The same refusal on a filesystem-only checkpoint, before admission and the

@@ -225,6 +225,36 @@ func TestGetOrConnectNode_ConcurrentCacheMiss_SharesDiscovery(t *testing.T) {
 		"singleflight should deduplicate concurrent discovery attempts")
 }
 
+// A caller waits for a discovery no longer than its context allows, whether it began
+// the discovery or joined one. The discovery itself runs on.
+func TestGetOrConnectNode_WaitEndsWithTheCaller(t *testing.T) { //nolint:tparallel // the second caller joins the first one's discovery
+	t.Parallel()
+
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	finished := make(chan error, 1)
+	nomadClient := newNomadMock(t, func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-release
+		finished <- r.Context().Err()
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, json.NewEncoder(w).Encode([]*nomadapi.ServiceRegistration{}))
+	})
+	o := newTestOrchestrator(t, nomadClient)
+
+	for _, name := range []string{"began it", "joined it"} { //nolint:paralleltest // as above
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			defer cancel()
+			begun := time.Now()
+			assert.Nil(t, o.getOrConnectNode(ctx, consts.LocalClusterID, "missing-node"))
+			assert.Less(t, time.Since(begun), 3*time.Second)
+		})
+	}
+	<-entered
+	close(release)
+	require.NoError(t, <-finished, "the discovery was cut off")
+}
+
 // TestConnectToNode_SingleflightDedup verifies that concurrent connectToNode
 // calls for the same WorkloadID share a single connection attempt
 func TestConnectToNode_SingleflightDedup(t *testing.T) {

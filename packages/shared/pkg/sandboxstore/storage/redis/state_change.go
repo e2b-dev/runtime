@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -178,8 +179,9 @@ func (s *Storage) BeginRemoving(ctx context.Context, teamID uuid.UUID, sandboxID
 
 	// Build the updated sandbox for Redis without mutating the original.
 	// This ensures that on failure the caller sees the pre-mutation state,
+	transitionID := uuid.New().String()
 	updated := sbx
-	updated.State = newState
+	updated.State, updated.TransitionID = newState, transitionID
 	if opts.Action.Effect == sandboxtypes.TransitionExpires {
 		now := time.Now()
 		if !updated.IsExpired(now) {
@@ -192,8 +194,6 @@ func (s *Storage) BeginRemoving(ctx context.Context, teamID uuid.UUID, sandboxID
 		return transition, false, fmt.Errorf("failed to marshal sandbox: %w", err)
 	}
 
-	// Generate transition ID
-	transitionID := uuid.New().String()
 	resultKey := transitionResultKeyFor(sandboxID, transitionID)
 
 	// Use atomic Lua script to update sandbox and set transition key with UUID
@@ -300,7 +300,7 @@ func (s *Storage) restoreToRunning(ctx context.Context, teamID uuid.UUID, sandbo
 			return sbx, nil
 		}
 
-		sbx.State = sandboxtypes.StateRunning
+		sbx.State, sbx.TransitionID = sandboxtypes.StateRunning, ""
 
 		return sbx, nil
 	})
@@ -373,8 +373,8 @@ func (s *Storage) RestoreCheckpointed(ctx context.Context, transition sandboxtyp
 
 // restoreRunning puts the transition's record back to Running with its
 // pre-clamp expiry and change applied, if the record is still the
-// transition's execution in the transition's state, under the sandbox's
-// lock. A record of another team is not found, as in Get, before the lock
+// transition's execution in the transition's state and names this
+// transition, under the sandbox's lock. A record of another team is not found, as in Get, before the lock
 // is taken. The write compares the whole record read under the lock, so a
 // record replaced past an expired lock is left alone. A record rewritten
 // under the compare is read again once, so a successor that landed
@@ -424,7 +424,12 @@ func (s *Storage) compareAndRestore(ctx context.Context, key string, transition 
 		return sandboxtypes.Sandbox{}, sandboxtypes.ErrRestoreConflict
 	}
 
-	restored.State = sandboxtypes.StateRunning
+	// A client without the record's field still names its transition.
+	if named := cmp.Or(sbx.TransitionID, transition.ID); restored.TransitionID != "" && restored.TransitionID != named {
+		return sandboxtypes.Sandbox{}, sandboxtypes.ErrRestoreConflict
+	}
+
+	restored.State, restored.TransitionID = sandboxtypes.StateRunning, ""
 	restored.EndTime = *transition.OriginalEndTime
 	diskLossEnded := restored.DiskLossUnresolved() && !sbx.DiskLossUnresolved()
 	if diskLossEnded {

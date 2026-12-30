@@ -121,5 +121,5 @@ func (o *Orchestrator) stampPausedExpiry(ctx context.Context, sbx sandbox.Sandbo
 	// Not bounded by the stamp's timeout: the delete waits out a cache writer
 	// holding the entry's lock, which can take longer, and deletes without it
 	// once its context ends, letting that writer restore the old config.
-	o.snapshotCache.Invalidate(ctx, sbx.SandboxID)
+	o.invalidateSnapshot(ctx, sbx.SandboxID)
 }

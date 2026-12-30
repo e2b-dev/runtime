@@ -157,6 +157,8 @@ func awaitPauseCrossedMarkStopping(t *testing.T, s *Server, sbx *sandbox.Sandbox
 // what it was asked and answers a minimal result, the upload and the stop
 // are counted.
 type fakePauseSteps struct {
+	// stopped gets the result of the stop. Without it the stop does not end.
+	stopped          chan error
 	snapshots        atomic.Int32
 	uploads          atomic.Int32
 	stops            atomic.Int32
@@ -204,7 +206,11 @@ func (f *fakePauseSteps) snapshot(_ context.Context, _ *sandbox.Sandbox, in *orc
 
 func (f *fakePauseSteps) upload(context.Context, *sandbox.Sandbox, *snapshotResult) { f.uploads.Add(1) }
 
-func (f *fakePauseSteps) stopAsync(context.Context, *sandbox.Sandbox) { f.stops.Add(1) }
+func (f *fakePauseSteps) stopAsync(context.Context, *sandbox.Sandbox) <-chan error {
+	f.stops.Add(1)
+
+	return f.stopped
+}
 
 // envdProbePauseServer is the admission metrics server with the event
 // service a pause that runs to its response publishes through.
