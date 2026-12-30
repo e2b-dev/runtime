@@ -7,5 +7,7 @@ ENV LAST_FORCED_UPDATE=2026-10-21
 RUN apk upgrade --no-cache
 WORKDIR /app
 COPY scripts/node/package.json scripts/node/package-lock.json ./
-RUN npm ci --omit=dev --no-audit --no-fund
+# Nothing after the install runs npm, so the image does not ship it.
+RUN npm ci --omit=dev --no-audit --no-fund && \
+    rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 COPY scripts/node/build-base-template.mjs scripts/node/smoke.mjs ./
