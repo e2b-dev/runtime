@@ -777,7 +777,9 @@ anything (for a migration's capture, from the capture's start, which can be late
 of the migration's own call), until that call has returned and every writer of the snapshot's files
 has ended: the upload with its retries, and the metadata rewrite that a prefetch harvest that
 persists makes after it. The list is the process's own memory, sent whole or not at all: a new
-process lists nothing that an earlier one took, and a template build's uploads are never listed.
+process lists nothing that an earlier one took, except the uploads it runs again from the upload
+journal (see the pause flow), which it lists before it serves its first call; a template build's
+uploads are never listed.
 Every role serves the call in every node status and reports the capability
 `sandbox-storage-list-snapshot-writes`; a node that predates it answers gRPC `Unimplemented`. A
 process that stops closes its gRPC server before its last uploads end, and the startup lock keeps a
@@ -1450,6 +1452,29 @@ sequenceDiagram
     and the upload's whole retry budget, so it cuts nothing that stays within those limits. An
     upload cut there ends like one that used up its retry budget. The window is a constant of
     the node, not a flag.
+  - **Journal of unfinished uploads** (gated by the `snapshot-upload-journal` flag, whose fallback
+    reads `SNAPSHOT_UPLOAD_JOURNAL`): the node answers a pause before the snapshot's upload ends,
+    and until it ends the node's local files are the only copy. With the flag on, a detached upload
+    is journaled while it runs, in `upload-journal` inside the build cache directory
+    (`DEFAULT_CACHE_DIR`), which the startup wipe of that directory leaves alone: hard links to the
+    two diff files, copies of the snapfile and the metadata file, the two headers as they are in
+    memory, and the layout the upload writes. The entry is written once the local files are
+    complete, the point from which the upload itself reads them, and removed when the upload ends,
+    before the snapshot leaves the `ListSnapshotWrites` list. An upload that fails while the node is
+    stopping keeps its entry; in a node that goes on running, no upload that has ended keeps one. A
+    snapshot whose entry stays, or could not be removed, stays listed for as long as the process
+    answers. A new process of the node runs the entries it finds, whatever the flag reads then, each
+    as one more attempt of the same upload within the snapshot's own deadline, and lists them as
+    snapshot writes before its gRPC server starts. It does not put the snapshot back in its template
+    cache, so until the upload lands a resume is answered as for files that are still uploading.
+    Nothing in the journal is synced: a process removes the entries written under another boot, and
+    also one whose deadline has passed, one of another layout, one whose files are not as it
+    recorded them, and one that three processes have already run again, which bounds what an upload
+    that brings the process down can cost. A binary without the journal empties it at startup with
+    the rest of the build cache directory, so its entries do not outlive a rollback. Where an entry
+    cannot be written, the snapshot has none and the pause is not affected.
+    `orchestrator.snapshot.upload.journal` counts the entries by event. Not covered: a process that
+    dies before the snapshot's local files are complete, a reboot, and a lost disk.
   - **Guest-agent probe before every snapshot** (gated by the `pause-envd-health-timeout-milliseconds`
     flag): before anything destructive, the node asks the sandbox's guest agent (envd) for its
     health. A memory pause whose agent does not answer proceeds by default and the snapshot is

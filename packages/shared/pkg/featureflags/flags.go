@@ -938,6 +938,13 @@ var (
 	// proven the sandbox alive and the refusal ends with the checkpoint. The fallback reads
 	// PAUSE_REFUSAL_RESTORE so a deployment without LaunchDarkly can turn it on.
 	PauseRefusalRestoreFlag = NewBoolFlag("pause-refusal-restore", envBoolOr("PAUSE_REFUSAL_RESTORE", false))
+	// SnapshotUploadJournalFlag makes the orchestrator journal each detached
+	// snapshot upload while it runs, so the next process of the node runs
+	// again the ones a restart cut short instead of losing the snapshot. It
+	// gates the writing of entries; a process always runs the entries it
+	// finds. The fallback reads SNAPSHOT_UPLOAD_JOURNAL so a deployment
+	// without LaunchDarkly can turn it on.
+	SnapshotUploadJournalFlag = NewBoolFlag("snapshot-upload-journal", envBoolOr("SNAPSHOT_UPLOAD_JOURNAL", false))
 	// CreateMemoryRefusalFlag changes what a create answers when the hugepage
 	// pool cannot back its guest memory. On, while a sandbox on the node is
 	// still tearing down, the create is refused with ResourceExhausted, so

@@ -99,6 +99,17 @@ func validateBaseImageRegistryProxy(c *BuilderConfig) error {
 	return nil
 }
 
+// UploadJournalDirName is the directory of the journal of unfinished snapshot
+// uploads, inside DefaultCacheDir. There it is on the filesystem of the diff
+// files it links, and a binary without the journal empties it at startup with
+// the rest of that directory.
+const UploadJournalDirName = "upload-journal"
+
+// UploadJournalDir is where the journal of unfinished snapshot uploads lives.
+func (c BuilderConfig) UploadJournalDir() string {
+	return filepath.Join(c.DefaultCacheDir, UploadJournalDirName)
+}
+
 func makePathsAbsolute(c *BuilderConfig) error {
 	for _, item := range []*string{
 		&c.DefaultCacheDir,

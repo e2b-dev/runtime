@@ -3194,16 +3194,7 @@ func (s *Server) advertiseSnapshot(ctx context.Context, upload *sandbox.Upload, 
 			return
 		}
 
-		// Only advertise the build as fully uploaded when it actually landed.
-		// On abandon/failure the bytes are not in storage, so marking it would
-		// make chunk-serving falsely report "already uploaded".
-		if landed {
-			s.uploadedBuilds.Set(buildID, struct{}{}, ttlcache.DefaultTTL)
-		}
-
-		if err := s.peerRegistry.Unregister(ctx, buildID); err != nil {
-			logger.L().Warn(ctx, "failed to unregister peer address from routing", logger.WithBuildID(buildID), zap.Error(err))
-		}
+		s.endPeerOffer(ctx, buildID, landed)
 	}
 
 	complete = func(ctx context.Context, uploadErr error) {
@@ -3228,6 +3219,20 @@ func (s *Server) advertiseSnapshot(ctx context.Context, upload *sandbox.Upload, 
 	}
 
 	return complete, abandon, advertised
+}
+
+// endPeerOffer withdraws the offer of buildID's snapshot to peers.
+func (s *Server) endPeerOffer(ctx context.Context, buildID string, landed bool) {
+	// Only advertise the build as fully uploaded when it actually landed.
+	// On abandon/failure the bytes are not in storage, so marking it would
+	// make chunk-serving falsely report "already uploaded".
+	if landed {
+		s.uploadedBuilds.Set(buildID, struct{}{}, ttlcache.DefaultTTL)
+	}
+
+	if err := s.peerRegistry.Unregister(ctx, buildID); err != nil {
+		logger.L().Warn(ctx, "failed to unregister peer address from routing", logger.WithBuildID(buildID), zap.Error(err))
+	}
 }
 
 // snapshotLineage describes the snapshot of a sandbox running on predecessor.
@@ -3269,6 +3274,11 @@ func (s *Server) uploadSnapshotAsync(ctx context.Context, sbx *sandbox.Sandbox, 
 		retryCtx, cancelRetry := beforeSnapshotDeadline(spanCtx)
 		defer cancelRetry()
 
+		// Journaled while it runs, so that the next process of this node can
+		// run it again. The entry goes before the snapshot leaves the list
+		// above: a snapshot that is not listed has no entry either.
+		uploadEnded := s.journalUpload(retryCtx, sbx, res)
+
 		err := retry.Do(
 			retryCtx,
 			defaultUploadRetryPolicy(),
@@ -3282,6 +3292,7 @@ func (s *Server) uploadSnapshotAsync(ctx context.Context, sbx *sandbox.Sandbox, 
 				)
 			},
 		)
+		uploadEnded(err)
 		if err != nil {
 			sbxlogger.I(sbx).Error(spanCtx, "snapshot upload did not durably land", zap.Error(err))
 			s.uploadFailedCounter.Add(spanCtx, 1, metric.WithAttributes(

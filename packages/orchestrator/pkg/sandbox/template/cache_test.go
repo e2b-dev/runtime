@@ -4,6 +4,7 @@ package template
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -316,4 +317,30 @@ func TestAddSnapshot_CountsMisorderedUpload(t *testing.T) {
 		"upload_provisional_header/misordered": 1,
 		"template_provisional_header/none":     1,
 	}, outcomes)
+}
+
+// The journal of unfinished snapshot uploads lives in the build cache
+// directory and has to outlive the startup wipe. A binary without the journal
+// wipes it with the rest, so its entries do not outlive that binary.
+func TestCleanDirKeepsTheNamedEntries(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "kept", "entry"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "other", "entry"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "file"), nil, 0o600))
+
+	require.NoError(t, cleanDir(dir, "kept"))
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "kept", entries[0].Name())
+	assert.DirExists(t, filepath.Join(dir, "kept", "entry"))
+
+	require.NoError(t, cleanDir(dir))
+
+	entries, err = os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
 }
