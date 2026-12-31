@@ -449,25 +449,33 @@ func getProcType(req *rpc.StartRequest) cgroups.ProcessType {
 	return cgroups.ProcessTypeUser
 }
 
-func (p *Handler) SendSignal(signal syscall.Signal) error {
+func (p *Handler) SendSignal(signal syscall.Signal, descendants bool) error {
+	pid := int(p.Pid())
+	if pid == 0 {
+		return errors.New("process not started")
+	}
+
+	var err error
+	switch {
+	case descendants:
+		err = signalProcessGroup(pid, signal)
+	case p.cmd == nil:
+		// Re-adopted handler (post live-upgrade): no cmd, signal by stored pid.
+		err = signalPid(pid, signal)
+	default:
+		err = p.sysSignal(signal)
+	}
+	if err != nil {
+		return err
+	}
+
+	// Keep delivering output when signal validation or delivery fails. Once a terminal signal has
+	// actually been sent, stop the pumps promptly instead of waiting for every inherited pipe to close.
 	if signal == syscall.SIGKILL || signal == syscall.SIGTERM {
 		p.outCancel()
 	}
 
-	// Re-adopted handler (post live-upgrade): no cmd, signal by stored pid.
-	if p.cmd == nil {
-		if p.pid == 0 {
-			return errors.New("process not started")
-		}
-
-		return signalPid(int(p.pid), signal)
-	}
-
-	if p.cmd.Process == nil {
-		return errors.New("process not started")
-	}
-
-	return p.sysSignal(signal)
+	return nil
 }
 
 func (p *Handler) ResizeTty(cols, rows uint16) error {
