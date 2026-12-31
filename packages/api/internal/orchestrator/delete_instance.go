@@ -55,7 +55,10 @@ const (
 	refusalWriteBound     = pauseTimeout + restoreAttemptTimeout
 )
 
-const pauseTimeout = 80 * time.Second
+const (
+	pauseTimeout = 80 * time.Second
+	killTimeout  = 30 * time.Second
+)
 
 // lateWriteTimeout is what a write of a transition still gets when the time it
 // belongs to is over.
@@ -291,10 +294,17 @@ func (o *Orchestrator) RemoveSandbox(ctx context.Context, teamID uuid.UUID, sand
 		return nil
 	}
 
-	if opts.Action == sandbox.StateActionPause {
+	switch opts.Action {
+	case sandbox.StateActionPause:
 		// Once the transition commits, caller cancellation must not abandon its snapshot.
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), pauseTimeout)
+		defer cancel()
+	case sandbox.StateActionKill:
+		// Once the transition commits, the deferred cleanup removes the live record,
+		// so caller cancellation must not abort the node Delete RPC and orphan the VM.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), killTimeout)
 		defer cancel()
 	}
 
