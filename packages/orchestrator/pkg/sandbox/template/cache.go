@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -225,7 +226,7 @@ func NewCache(
 	})
 
 	// Delete the old build cache directory content.
-	err := cleanDir(config.DefaultCacheDir)
+	err := cleanDir(config.DefaultCacheDir, cfg.UploadJournalDirName)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("failed to remove old build cache directory: %w", err)
 	}
@@ -1282,13 +1283,18 @@ func (c *Cache) useNFSCache(ctx context.Context, isBuilding bool, isSnapshot boo
 	return c.rootCachePath, useNFSCache
 }
 
-func cleanDir(path string) error {
+// cleanDir empties path, except for the entries named in keep.
+func cleanDir(path string, keep ...string) error {
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		return fmt.Errorf("reading directory contents: %w", err)
 	}
 
 	for _, entry := range entries {
+		if slices.Contains(keep, entry.Name()) {
+			continue
+		}
+
 		entryPath := filepath.Join(path, entry.Name())
 		if err := os.RemoveAll(entryPath); err != nil {
 			return fmt.Errorf("removing %q: %w", entryPath, err)

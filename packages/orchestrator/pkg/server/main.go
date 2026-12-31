@@ -118,6 +118,7 @@ type Server struct {
 	sandboxCheckpointCounter  metric.Int64Counter
 	sandboxCheckpointDuration metric.Int64Histogram
 	uploadFailedCounter       metric.Int64Counter
+	uploadJournalCounter      metric.Int64Counter
 	envdUpgradeAttempts       metric.Int64Counter
 	envdUpgradeGated          metric.Int64Counter
 	envdUpgradeHandover       metric.Int64Counter
@@ -135,6 +136,10 @@ type Server struct {
 	// snapshotWrites lists the snapshots this process may still write to
 	// storage (ListSnapshotWrites).
 	snapshotWrites snapshotWrites
+	// uploadJournal keeps the detached snapshot uploads that have not ended,
+	// for the next process of this node to run again. Nil when the node keeps
+	// none.
+	uploadJournal *sandbox.UploadJournal
 
 	// detachedCheckpoints are the resume-fresh checkpoints past their
 	// reservation, by sandbox ID; Delete and Checkpoint consult them while
@@ -170,6 +175,9 @@ type ServiceConfig struct {
 	SbxEventsService *events.EventsService
 	PeerRegistry     peerclient.Registry
 	Uploads          *sandbox.Uploads
+	// UploadJournal keeps unfinished snapshot uploads across a restart of the
+	// node's process, nil for none.
+	UploadJournal *sandbox.UploadJournal
 	// TemplateStorage says where snapshots are uploaded; a directory on the
 	// build filesystem means an upload writes a second copy there.
 	TemplateStorage storage.Spec
@@ -206,6 +214,7 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 		peerRegistry:      cfg.PeerRegistry,
 		uploadedBuilds:    uploadedBuilds,
 		uploads:           cfg.Uploads,
+		uploadJournal:     cfg.UploadJournal,
 
 		detachedCheckpoints: map[string]*detachedCheckpoint{},
 
@@ -322,6 +331,12 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 		return nil, fmt.Errorf("failed to register snapshot upload failed counter: %w", err)
 	}
 	server.uploadFailedCounter = uploadFailedCounter
+
+	uploadJournalCounter, err := telemetry.GetCounter(meter, telemetry.OrchestratorSnapshotUploadJournalCounterName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to register snapshot upload journal counter: %w", err)
+	}
+	server.uploadJournalCounter = uploadJournalCounter
 
 	envdUpgradeAttempts, err := telemetry.GetCounter(meter, telemetry.OrchestratorEnvdUpgradeAttempts)
 	if err != nil {

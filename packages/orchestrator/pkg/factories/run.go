@@ -1167,6 +1167,12 @@ func run(config cfg.Config, opts Options) (success bool) {
 		return nil
 	}})
 
+	// A node that cannot keep the journal runs without it, as before it had one.
+	uploadJournal, err := sandbox.NewUploadJournal(config.UploadJournalDir())
+	if err != nil {
+		logger.L().Error(ctx, "failed to open the upload journal; a restart loses the snapshots still uploading", zap.Error(err))
+	}
+
 	orchestratorService, err := server.New(ctx, server.ServiceConfig{
 		Config:           config,
 		SandboxFactory:   sandboxFactory,
@@ -1181,6 +1187,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		SbxEventsService: eventsService,
 		PeerRegistry:     peerRegistry,
 		Uploads:          uploads,
+		UploadJournal:    uploadJournal,
 		HostMetrics:      hostMetrics,
 		CheckpointPeers:  checkpointPeers,
 	})
@@ -1190,6 +1197,10 @@ func run(config cfg.Config, opts Options) (success bool) {
 	closers = append(closers, closer{"orchestrator server", func(ctx context.Context) error {
 		return orchestratorService.Close(ctx)
 	}})
+
+	// Before the gRPC server starts, so its first list of snapshot writes
+	// holds the uploads this process took over.
+	orchestratorService.ResumeJournaledUploads(ctx)
 
 	// template manager sandbox logger
 	tmplSbxLoggerExternal, drainTemplateLogs := sbxlogger.NewLoggerWithDrain(

@@ -30,6 +30,20 @@ func withSnapshotDeadline(ctx context.Context) context.Context {
 	return context.WithValue(ctx, snapshotDeadlineKey{}, time.Now().Add(snapshotWriteWindow))
 }
 
+// snapshotDeadline returns the deadline withSnapshotDeadline set.
+func snapshotDeadline(ctx context.Context) (time.Time, bool) {
+	deadline, ok := ctx.Value(snapshotDeadlineKey{}).(time.Time)
+
+	return deadline, ok
+}
+
+// withSnapshotDeadlineAt carries the deadline of a snapshot that an earlier
+// process of this node took. The window counts from that process's receipt of
+// the call, so it is carried over and never started again.
+func withSnapshotDeadlineAt(ctx context.Context, deadline time.Time) context.Context {
+	return context.WithValue(ctx, snapshotDeadlineKey{}, deadline)
+}
+
 // beforeSnapshotDeadline returns ctx ended at the deadline
 // withSnapshotDeadline set, and ctx as it is when none was set.
 func beforeSnapshotDeadline(ctx context.Context) (context.Context, context.CancelFunc) {

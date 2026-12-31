@@ -128,18 +128,48 @@ func NewUpload(
 		headerVersion = headers.MetadataVersionV5
 	}
 
+	layout := uploadLayout{
+		Mem:           mem,
+		Root:          root,
+		UseV4:         memV4 || rootV4 || headerVersion == headers.MetadataVersionV5,
+		HeaderVersion: headerVersion,
+	}
+
+	return newUpload(uploads, snap, store, layout, useCase, objectMetadata, finishTemplate)
+}
+
+// uploadLayout is what NewUpload resolves from the flags: the objects the
+// upload writes. An upload from the journal brings the one its first attempt
+// used.
+type uploadLayout struct {
+	Mem           storage.CompressConfig `json:"mem"`
+	Root          storage.CompressConfig `json:"root"`
+	UseV4         bool                   `json:"use_v4"`
+	HeaderVersion uint64                 `json:"header_version"`
+}
+
+// newUpload registers the upload of snap with uploads.
+func newUpload(
+	uploads *Uploads,
+	snap *Snapshot,
+	store storage.StorageProvider,
+	layout uploadLayout,
+	useCase string,
+	objectMetadata storage.ObjectMetadata,
+	finishTemplate func(template.UploadOutcome),
+) (*Upload, error) {
 	u := &Upload{
 		buildID:        snap.BuildID,
 		snap:           snap,
 		paths:          storage.Paths{BuildID: snap.BuildID.String()},
 		uploads:        uploads,
 		store:          store,
-		mem:            mem,
-		root:           root,
+		mem:            layout.Mem,
+		root:           layout.Root,
 		useCase:        useCase,
 		objectMetadata: objectMetadata,
-		useV4:          memV4 || rootV4 || headerVersion == headers.MetadataVersionV5,
-		headerVersion:  headerVersion,
+		useV4:          layout.UseV4,
+		headerVersion:  layout.HeaderVersion,
 
 		finishTemplate: finishTemplate,
 	}
@@ -153,6 +183,11 @@ func NewUpload(
 	}
 
 	return u, nil
+}
+
+// layout returns what newUpload was given.
+func (u *Upload) layout() uploadLayout {
+	return uploadLayout{Mem: u.mem, Root: u.root, UseV4: u.useV4, HeaderVersion: u.headerVersion}
 }
 
 // layerSizeMetadata adds the layer's logical, mapped, and diff sizes (all
@@ -194,6 +229,11 @@ func (u *Upload) checkNoNodeLocalParent(fileType build.DiffType, h *headers.Head
 	}
 
 	return nil
+}
+
+// BuildID is the build the upload writes.
+func (u *Upload) BuildID() uuid.UUID {
+	return u.buildID
 }
 
 func (u *Upload) Run(ctx context.Context) error {
