@@ -53,7 +53,11 @@ func mapCreateParams(req sandboxes.CreateSandboxRequest) createSandboxParams {
 	if len(req.VolumeMounts) > 0 {
 		mounts := make([]api.SandboxVolumeMount, 0, len(req.VolumeMounts))
 		for _, mount := range req.VolumeMounts {
-			mounts = append(mounts, api.SandboxVolumeMount{Name: mount.Name, Path: mount.Path})
+			m := api.SandboxVolumeMount{Name: mount.Name, Path: mount.Path}
+			if len(mount.Deny) > 0 {
+				m.Deny = &mount.Deny
+			}
+			mounts = append(mounts, m)
 		}
 		params.VolumeMounts = &mounts
 	}

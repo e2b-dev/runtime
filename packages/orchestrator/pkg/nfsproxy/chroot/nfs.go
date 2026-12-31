@@ -186,18 +186,28 @@ func (h *NFSHandler) Mount(
 		return nfs.MountStatusErrAcces, mountFailedFS{}, nil
 	}
 
-	fs, volumeID, err := h.getChroot(ctx, sbx, owner, admission, volumeName)
+	fs, volumeMount, err := h.getChroot(ctx, sbx, owner, admission, volumeName)
 	if err != nil {
 		h.logMountError(ctx, remoteAddr, request, err)
 
 		return nfs.MountStatusErrAcces, mountFailedFS{}, nil
 	}
 
+	// A deny list that does not parse fails the mount rather than exposing
+	// the whole volume. The chroot stays registered to the lifecycle and is
+	// closed with it.
+	deny, err := newDenyFilter(fs, volumeMount.Deny)
+	if err != nil {
+		h.logMountError(ctx, remoteAddr, request, fmt.Errorf("failed to mount %q: %w", volumeName, err))
+
+		return nfs.MountStatusErrAcces, mountFailedFS{}, nil
+	}
+
 	transferred = true
 
-	return nfs.MountStatusOk, wrapChrooted(fs, mountcache.MountKey{
+	return nfs.MountStatusOk, wrapChrooted(fs, deny, mountcache.MountKey{
 		Owner:    owner,
-		VolumeID: volumeID,
+		VolumeID: volumeMount.ID,
 	}, admission), nil
 }
 
@@ -215,7 +225,7 @@ func (h *NFSHandler) getChroot(
 	owner mountcache.Owner,
 	admission *mountcache.MountAdmission,
 	volumeName string,
-) (*chrooted.Chrooted, uuid.UUID, error) {
+) (*chrooted.Chrooted, *sandbox.VolumeMountConfig, error) {
 	// find the local volume mount
 	var volumeMount *sandbox.VolumeMountConfig
 	for _, sbxVolumeMount := range sbx.Config.VolumeMounts {
@@ -226,16 +236,16 @@ func (h *NFSHandler) getChroot(
 		}
 	}
 	if volumeMount == nil {
-		return nil, uuid.Nil, fmt.Errorf("failed to mount %q: %w", volumeName, ErrVolumeNotFound)
+		return nil, nil, fmt.Errorf("failed to mount %q: %w", volumeName, ErrVolumeNotFound)
 	}
 
 	teamID, ok := pkg.TryParseUUID(sbx.Metadata.Runtime.TeamID)
 	if !ok {
-		return nil, uuid.Nil, ErrInvalidTeamID
+		return nil, nil, ErrInvalidTeamID
 	}
 
 	if volumeMount.ID == uuid.Nil {
-		return nil, uuid.Nil, ErrVolumeID
+		return nil, nil, ErrVolumeID
 	}
 
 	var existing *chrooted.Chrooted
@@ -244,19 +254,19 @@ func (h *NFSHandler) getChroot(
 		existing = h.chrootsByOwner[owner][volumeMount.ID]
 		h.mu.Unlock()
 	}) {
-		return nil, uuid.Nil, ErrLifecycleClosed
+		return nil, nil, ErrLifecycleClosed
 	}
 	if existing != nil {
 		if err := rootUsable(existing); err != nil {
-			return nil, uuid.Nil, fmt.Errorf("failed to mount %q: %w: %w", volumeName, ErrVolumeBroken, err)
+			return nil, nil, fmt.Errorf("failed to mount %q: %w: %w", volumeName, ErrVolumeBroken, err)
 		}
 
-		return existing, volumeMount.ID, nil
+		return existing, volumeMount, nil
 	}
 
 	fs, err := h.builder.Chroot(volumeMount.Type, teamID, volumeMount.ID)
 	if err != nil {
-		return nil, uuid.Nil, fmt.Errorf("failed to mount %q: %w", volumeName, err)
+		return nil, nil, fmt.Errorf("failed to mount %q: %w", volumeName, err)
 	}
 
 	canonical := fs
@@ -274,7 +284,7 @@ func (h *NFSHandler) getChroot(
 		h.chrootsByOwner[owner][volumeMount.ID] = fs
 	})
 	if !registered {
-		return nil, uuid.Nil, errors.Join(ErrLifecycleClosed, fs.Close())
+		return nil, nil, errors.Join(ErrLifecycleClosed, fs.Close())
 	}
 
 	if canonical != fs {
@@ -283,14 +293,14 @@ func (h *NFSHandler) getChroot(
 		}
 
 		if err := rootUsable(canonical); err != nil {
-			return nil, uuid.Nil, fmt.Errorf("failed to mount %q: %w: %w", volumeName, ErrVolumeBroken, err)
+			return nil, nil, fmt.Errorf("failed to mount %q: %w: %w", volumeName, ErrVolumeBroken, err)
 		}
 
-		return canonical, volumeMount.ID, nil
+		return canonical, volumeMount, nil
 	}
 	h.chrootMountsCounter.Add(ctx, 1)
 
-	return fs, volumeMount.ID, nil
+	return fs, volumeMount, nil
 }
 
 func rootUsable(root *chrooted.Chrooted) error {
@@ -309,7 +319,7 @@ func (h *NFSHandler) Change(_ context.Context, filesystem billy.Filesystem) bill
 	for {
 		isolated, ok := filesystem.(*wrappedFS)
 		if ok {
-			return wrapChange(isolated.chroot)
+			return wrapChange(isolated.chroot, isolated.deny)
 		}
 
 		unwrappable, ok := filesystem.(interface{ Unwrap() billy.Filesystem })
