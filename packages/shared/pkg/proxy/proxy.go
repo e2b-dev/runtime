@@ -66,6 +66,7 @@ func New(
 		idleTimeout,
 		disableKeepAlives,
 		pool.WithTransportWrap(o.transportWrap),
+		pool.WithOutcomeRecorder(o.onOutcome),
 	)
 
 	proxy := &Proxy{
