@@ -17,6 +17,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	blockmetrics "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block/metrics"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -68,6 +69,7 @@ func newDedupTestCache(t *testing.T) *Cache {
 			StorageConfig: storage.Config{TemplateCacheDir: t.TempDir()},
 		}},
 		cache: ttlcache.New(ttlcache.WithTTL[string, Template](time.Hour)),
+		flags: &featureflags.Client{},
 	}
 }
 
