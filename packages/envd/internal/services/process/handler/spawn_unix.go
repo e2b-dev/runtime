@@ -53,6 +53,7 @@ func newCommand(ctx context.Context, user *user.User, req *rpc.StartRequest, log
 			Groups: groups,
 		},
 	}
+	configureProcessGroup(cmd.SysProcAttr, req.GetPty() != nil)
 	applyCgroupFD(cmd.SysProcAttr, cgroupFD, ok)
 
 	return cmd, &sysState{}, nil
@@ -69,8 +70,30 @@ func currentNice() int {
 	return 20 - prio
 }
 
+func configureProcessGroup(attr *syscall.SysProcAttr, hasPTY bool) {
+	// PTY startup creates a new session (and therefore a new process group).
+	// Non-PTY commands need an explicit process group so callers can opt into
+	// signalling the command and its descendants without affecting envd.
+	if !hasPTY {
+		attr.Setpgid = true
+	}
+}
+
 // signalPid delivers a signal to a process that is not this envd's child (a
 // re-adopted one after a live upgrade).
 func signalPid(pid int, signal syscall.Signal) error {
 	return syscall.Kill(pid, signal)
+}
+
+// signalProcessGroup delivers a signal to the process group owned by pid.
+func signalProcessGroup(pid int, signal syscall.Signal) error {
+	pgid, err := syscall.Getpgid(pid)
+	if err != nil {
+		return fmt.Errorf("get process group for pid %d: %w", pid, err)
+	}
+	if pgid != pid {
+		return fmt.Errorf("process %d does not own a process group", pid)
+	}
+
+	return syscall.Kill(-pgid, signal)
 }
