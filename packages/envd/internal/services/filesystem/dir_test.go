@@ -403,3 +403,44 @@ func TestWalkDir_Error(t *testing.T) {
 	require.ErrorAs(t, err, &cerr)
 	require.Equal(t, connect.CodeInternal, cerr.Code())
 }
+
+func TestWalkDir_SubdirectoryRemovedWhileListing(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "keep.txt"), nil, 0o644))
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+
+			dir := filepath.Join(root, fmt.Sprintf("dir-%d", i%8))
+			_ = os.MkdirAll(filepath.Join(dir, "nested"), 0o755)
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+
+	for _, depth := range []int{1, 2} {
+		for range 500 {
+			entries, err := walkDir(root, root, depth)
+			require.NoError(t, err)
+
+			names := make([]string, 0, len(entries))
+			for _, e := range entries {
+				names = append(names, e.GetName())
+			}
+			require.Contains(t, names, "keep.txt")
+		}
+	}
+}
