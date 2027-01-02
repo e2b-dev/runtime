@@ -331,6 +331,30 @@ Both reach the instance's `.env` at first boot only, so changing either later
 takes the replacement under Upgrading; the reference's
 [Observability](../../docs/REFERENCE.md#observability) has the rest.
 
+### Persistent volumes (Azure Files)
+
+Set `enable_azure_files_volumes = true` to provision a Premium **Azure Files**
+NFS 4.1 share (`e2b-volumes`, default `100` GiB via `azure_files_quota_gb`)
+restricted to the module's dedicated subnet:
+
+```hcl
+module "e2b" {
+  source                     = "github.com/e2b-dev/runtime//embed/terraform/azure?ref=<commit>"
+  client_cidrs               = ["203.0.113.0/24"]
+  usage_report               = false
+  enable_azure_files_volumes = true
+  azure_files_quota_gb       = 100
+}
+```
+
+At first boot, the instance installs `nfs-common`, mounts the share over
+private-VNet NFS 4.1 (`vers=4.1,nconnect=4,noatime,actimeo=30`) at
+`/mnt/azurefiles-e2b` with a persistent `/etc/fstab` entry, and writes
+`/opt/e2b/compose.override.yaml` to configure `PERSISTENT_VOLUME_MOUNTS` on the
+orchestrator and volume token signing on the API. Volumes created through
+`POST /volumes` and attached via `volumeMounts` persist across sandbox
+teardown, concurrent sandboxes, and scale-set instance replacements.
+
 ### Usage report
 
 `usage_report = true` lets the install send E2B one small usage report a day:
@@ -360,8 +384,10 @@ after a failed health check. For an off that lasts set
 
 ### Limitations
 
-- No persistent data volume. Every replacement starts from a fresh disk,
-  rebuilds the `base` template and loses the templates you built.
+- Templates live on the OS disk. Every replacement starts from a fresh OS disk,
+  rebuilds the `base` template, and loses custom templates you built. Sandbox
+  persistent volumes survive replacement when `enable_azure_files_volumes = true`
+  is enabled.
 - Stopping the stack gets the instance replaced. The health extension reports
   it unhealthy about two minutes after `/health` stops answering, and the
   scale set then replaces it from a fresh disk. So `docker compose down` on
@@ -414,6 +440,8 @@ after a failed health check. For an off that lasts set
 | `compose_base_url` | the shipped files | a directory URL to fetch the two files from at first boot |
 | `otel_collector_grpc_endpoint` | empty | host:port of an OTLP/gRPC collector the services export metrics, traces and logs to, with no scheme; empty disables export unless `otel_collector` is on |
 | `otel_collector` | `false` | run the built-in collector on the instance, writing sandbox and team metrics into its own ClickHouse; implies `127.0.0.1:4317` when the endpoint is empty |
+| `enable_azure_files_volumes` | `false` | provision a subnet-restricted Premium Azure Files NFS 4.1 share, mount it at `/mnt/azurefiles-e2b`, and wire `PERSISTENT_VOLUME_MOUNTS` into E2B Embed |
+| `azure_files_quota_gb` | `100` | provisioned size in GiB (`100`–`102400`) of the Azure Files Premium NFS 4.1 share when `enable_azure_files_volumes` is true |
 | `tags` | `{}` | tags for every resource in the module's resource group |
 
 | Output | What it is |
