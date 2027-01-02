@@ -40,10 +40,22 @@ func refusingClient(creates *atomic.Int64, times int64) *nodemanager.MockSandbox
 // node whose status admits nothing new (negative: every create), counting them
 // all. The detail is what tells it from a capacity refusal.
 func statusRefusingClient(creates *atomic.Int64, times int64) *nodemanager.MockSandboxClientCustom {
+	return notAcceptingClient(creates, times, "node is not accepting new sandboxes (status Standby), please retry")
+}
+
+// limitRefusingClient answers the first `times` creates with the refusal a
+// node gives at max-sandboxes-per-node (negative: every create), counting them
+// all. It carries the same detail as a status refusal, with a different
+// message, so placement must key off the detail rather than the text.
+func limitRefusingClient(creates *atomic.Int64, times int64) *nodemanager.MockSandboxClientCustom {
+	return notAcceptingClient(creates, times, "max number of running sandboxes on node reached (200), please retry")
+}
+
+func notAcceptingClient(creates *atomic.Int64, times int64, message string) *nodemanager.MockSandboxClientCustom {
 	return &nodemanager.MockSandboxClientCustom{
 		CreateFunc: func() error {
 			if n := creates.Add(1); times < 0 || n <= times {
-				st, err := status.New(codes.ResourceExhausted, "node is not accepting new sandboxes (status Standby), please retry").
+				st, err := status.New(codes.ResourceExhausted, message).
 					WithDetails(&orchestrator.UserError{Code: orchestrator.UserErrorCode_NODE_NOT_ACCEPTING_SANDBOXES})
 				if err != nil {
 					return err
@@ -187,6 +199,103 @@ func TestPlaceSandbox_StatusRefusedNodeIsSkippedNextSampleWhenOthersExist(t *tes
 	assert.Zero(t, other.PlacementMetrics.FailsCount())
 }
 
+// A node at max-sandboxes-per-node refuses with the detail that tells it from
+// a start-slot refusal, so placement skips it and the create reaches the node
+// with room even when the full node still scores best.
+func TestPlaceSandbox_SandboxLimitRefusedNodeIsSkippedForAnotherNode(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	var fullCreates, roomCreates atomic.Int64
+	full := nodemanager.NewTestNode("full", api.NodeStatusReady, 0, 8, emptyHugePool())
+	full.SetSandboxClient(limitRefusingClient(&fullCreates, -1))
+	room := nodemanager.NewTestNode("room", api.NodeStatusReady, 20, 8, emptyHugePool())
+	room.SetSandboxClient(refusingClient(&roomCreates, 0))
+	nodes := []*nodemanager.Node{full, room}
+
+	result, err := placeSandbox(ctx, NewBestOfK(DefaultBestOfKConfig()), nodes, nil, testSbxRequest("sbx-limit"),
+		Requirements{}, false, nil, refusalBackoff{}, time.Time{})
+
+	require.NoError(t, err)
+	assert.Equal(t, room.ID, result.Node.ID)
+	assert.EqualValues(t, 1, fullCreates.Load())
+	assert.EqualValues(t, 1, roomCreates.Load())
+}
+
+// A limit refusal keeps the node out for the rest of the placement, not just
+// one sample: with two full nodes that alternate, the create used to keep
+// going back and forth instead of reaching the node with room.
+func TestPlaceSandbox_LimitRefusedNodesDoNotAlternate(t *testing.T) {
+	t.Parallel()
+
+	var fullACreates, fullBCreates, roomCreates atomic.Int64
+	fullA := nodemanager.NewTestNode("full-a", api.NodeStatusReady, 0, 8)
+	fullA.SetSandboxClient(limitRefusingClient(&fullACreates, -1))
+	fullB := nodemanager.NewTestNode("full-b", api.NodeStatusReady, 0, 8)
+	fullB.SetSandboxClient(limitRefusingClient(&fullBCreates, -1))
+	room := nodemanager.NewTestNode("room", api.NodeStatusReady, 0, 8)
+	room.SetSandboxClient(refusingClient(&roomCreates, 0))
+	nodes := []*nodemanager.Node{fullA, fullB, room}
+
+	// Cap the picks so an alternating placement ends instead of waiting for a
+	// response deadline and appending picks without bound.
+	var picks []string
+	capped := stubAlgorithm{choose: func(excluded map[string]struct{}) (*nodemanager.Node, error) {
+		for _, n := range nodes {
+			if _, ok := excluded[n.ID]; ok {
+				continue
+			}
+			if len(picks) >= 4 {
+				return nil, FailedToPlaceSandboxError{}
+			}
+			picks = append(picks, n.ID)
+
+			return n, nil
+		}
+
+		return nil, FailedToPlaceSandboxError{}
+	}}
+
+	result, err := placeSandbox(t.Context(), capped, nodes, nil, testSbxRequest("sbx-no-alternate"),
+		Requirements{}, false, nil, refusalBackoff{}, time.Time{})
+
+	require.NoError(t, err)
+	assert.Equal(t, room.ID, result.Node.ID)
+	assert.Equal(t, []string{fullA.ID, fullB.ID, room.ID}, picks)
+	assert.EqualValues(t, 1, fullACreates.Load())
+	assert.EqualValues(t, 1, fullBCreates.Load())
+	assert.EqualValues(t, 1, roomCreates.Load())
+}
+
+// A node at max-sandboxes stays out while a node out of start slots is still
+// retried next sample; the two refusal causes do not alternate the create
+// between them.
+func TestPlaceSandbox_LimitRefusedNodeStaysSkippedWhileStartSlotNodeIsRetried(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	var limitCreates, slotsCreates atomic.Int64
+	limit := nodemanager.NewTestNode("limit", api.NodeStatusReady, 0, 8)
+	limit.SetSandboxClient(limitRefusingClient(&limitCreates, -1))
+	slots := nodemanager.NewTestNode("slots", api.NodeStatusReady, 0, 8)
+	slots.SetSandboxClient(refusingClient(&slotsCreates, 1))
+	nodes := []*nodemanager.Node{limit, slots}
+
+	var picks []string
+	result, err := placeSandbox(ctx, firstNotExcluded(nodes, &picks), nodes, nil, testSbxRequest("sbx-mixed"),
+		Requirements{}, false, nil, refusalBackoff{}, time.Time{})
+
+	require.NoError(t, err)
+	assert.Equal(t, slots.ID, result.Node.ID)
+	assert.Equal(t, []string{limit.ID, slots.ID, slots.ID}, picks)
+	assert.EqualValues(t, 1, limitCreates.Load())
+	assert.EqualValues(t, 2, slotsCreates.Load())
+}
+
 // A capacity refusal skips nothing: the node that refused stays the first
 // candidate and the paced retry lands on it, as it did before the skip.
 func TestPlaceSandbox_CapacityRefusedNodeIsRetriedNextSample(t *testing.T) {
@@ -227,14 +336,16 @@ func TestPlaceSandbox_CountsRefusalsByCause(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	// Two refusals of one cause and one of the other: with equal counts, swapped
-	// labels would pass.
-	var parkedCreates, fullCreates atomic.Int64
+	// Two not-accepting refusals (a parked status and max-sandboxes) and one
+	// start-slot capacity refusal: with equal counts, swapped labels would pass.
+	var parkedCreates, limitedCreates, fullCreates atomic.Int64
 	parked := nodemanager.NewTestNode("parked", api.NodeStatusReady, 0, 8)
-	parked.SetSandboxClient(statusRefusingClient(&parkedCreates, 2))
+	parked.SetSandboxClient(statusRefusingClient(&parkedCreates, 1))
+	limited := nodemanager.NewTestNode("limited", api.NodeStatusReady, 0, 8)
+	limited.SetSandboxClient(limitRefusingClient(&limitedCreates, 1))
 	full := nodemanager.NewTestNode("full", api.NodeStatusReady, 0, 8)
 	full.SetSandboxClient(refusingClient(&fullCreates, 1))
-	nodes := []*nodemanager.Node{parked, full}
+	nodes := []*nodemanager.Node{parked, limited, full}
 
 	var picks []string
 	_, err = placeSandbox(ctx, firstNotExcluded(nodes, &picks), nodes, nil, testSbxRequest("sbx-count"),

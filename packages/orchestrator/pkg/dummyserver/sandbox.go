@@ -81,17 +81,7 @@ func (s *SandboxServer) Create(_ context.Context, req *orchestrator.SandboxCreat
 	// The same refusal as the real orchestrator's, detail included: the api
 	// retries elsewhere and leaves this node out of its next sample.
 	if snap := s.machine.Snapshot(); snap.Status != orchestratorinfo.ServiceInfoStatus_Healthy {
-		st := status.Newf(codes.ResourceExhausted, "node is not accepting new sandboxes (status %s), please retry", snap.Status)
-		withDetails, err := st.WithDetails(&orchestrator.UserError{
-			Code:       orchestrator.UserErrorCode_NODE_NOT_ACCEPTING_SANDBOXES,
-			Message:    st.Message(),
-			HttpStatus: http.StatusServiceUnavailable,
-		})
-		if err != nil {
-			return nil, st.Err()
-		}
-
-		return nil, withDetails.Err()
+		return nil, nodeNotAcceptingError(status.Newf(codes.ResourceExhausted, "node is not accepting new sandboxes (status %s), please retry", snap.Status))
 	}
 
 	startTime := req.GetStartTime()
@@ -113,11 +103,26 @@ func (s *SandboxServer) Create(_ context.Context, req *orchestrator.SandboxCreat
 	defer s.mu.Unlock()
 
 	if int64(len(s.sandboxes)) >= s.maxSandboxes {
-		return nil, status.Error(codes.ResourceExhausted, "too many sandboxes on this node, please retry")
+		return nil, nodeNotAcceptingError(status.Newf(codes.ResourceExhausted, "max number of running sandboxes on node reached (%d), please retry", s.maxSandboxes))
 	}
 	s.sandboxes[sbxID] = running
 
 	return &orchestrator.SandboxCreateResponse{ClientId: s.clientID}, nil
+}
+
+// nodeNotAcceptingError marks a refusal the api leaves the node out of the
+// placement on, whether its status is not Healthy or it is at max-sandboxes.
+func nodeNotAcceptingError(st *status.Status) error {
+	withDetails, err := st.WithDetails(&orchestrator.UserError{
+		Code:       orchestrator.UserErrorCode_NODE_NOT_ACCEPTING_SANDBOXES,
+		Message:    st.Message(),
+		HttpStatus: http.StatusServiceUnavailable,
+	})
+	if err != nil {
+		return st.Err()
+	}
+
+	return withDetails.Err()
 }
 
 // Update accepts end time and egress updates but ignores them: nothing here
