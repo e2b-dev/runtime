@@ -47,9 +47,9 @@ const (
 	// from the stored config until the next update replaces both.
 	ApiOrchestratorNetworkUpdateUnstored CounterType = "api.orchestrator.network_update_unstored"
 	// ApiOrchestratorCreateRefusals counts creates a node refused before
-	// starting them, by cause: status (the node's status admits nothing new) |
-	// capacity (the node is full, or its start slots are taken). Placement
-	// retries each one.
+	// starting them, by cause: status (the node is not accepting sandboxes:
+	// its status admits nothing new or it reached max-sandboxes-per-node) |
+	// capacity (the node is out of start slots). Placement retries each one.
 	ApiOrchestratorCreateRefusals CounterType = "api.orchestrator.create_refusals"
 	// ApiOrchestratorPlacementFailures counts sandbox placements that ended
 	// without a node, by reason: hugepages (a node's hugepage pool was full) |

@@ -188,11 +188,14 @@ func placeSandbox(
 	defer span.End()
 
 	nodesExcluded := make(map[string]struct{})
-	// A node whose status refused a create is left out of the next sample:
-	// that refusal lasts until the node is set Healthy. It is not excluded:
-	// the sample after that may pick it again, and when nothing else fits the
-	// sample is retried without the skip. A capacity refusal skips nothing;
-	// the backoff below paces its retry on the same node.
+	// A node that refused because it is not accepting sandboxes (its status
+	// admits nothing new, or it reached max-sandboxes-per-node) stays skipped
+	// for the rest of this placement while another candidate exists: neither
+	// clears on a retry, and clearing the skip after each sample lets a
+	// create with several full nodes alternate between them until the
+	// deadline. It is not hard-excluded: when nothing else fits, the sample
+	// is retried without the skip. A start-slot capacity refusal skips
+	// nothing; the backoff below paces its retry on the same node.
 	skipped := make(map[string]struct{})
 	var err error
 
@@ -314,7 +317,6 @@ func placeSandbox(
 				// The others cannot take it after all: the refusing node is the candidate.
 				node, err = algorithm.chooseNode(ctx, clusterNodes, nodesExcluded, resources, requirements, labelFilteringEnabled, requiredLabels)
 			}
-			clear(skipped)
 			if err != nil {
 				// A create was already attempted: its error explains the failure
 				// better than the empty candidate set it caused.
@@ -437,7 +439,7 @@ func placeSandbox(
 			}
 			failedNode.PlacementMetrics.Skip(sbxRequest.GetSandbox().GetSandboxId())
 			cause := "capacity"
-			if ok && createRefusedByStatus(st) {
+			if ok && createRefusedByNotAccepting(st) {
 				cause = "status"
 				skipped[failedNode.ID] = struct{}{}
 			}
@@ -502,10 +504,12 @@ func createRefusedForGood(st *status.Status) bool {
 	return false
 }
 
-// createRefusedByStatus reports a refusal the node's status caused. It lasts
-// until the node is set Healthy, so the next sample leaves the node out; a
-// capacity refusal carries no such detail and is retried on the same node.
-func createRefusedByStatus(st *status.Status) bool {
+// createRefusedByNotAccepting reports a refusal caused by the node not
+// accepting new sandboxes: its status is not Healthy, or it reached
+// max-sandboxes-per-node. Neither clears on a retry, so the node stays out of
+// the samples while another candidate exists; a start-slot capacity refusal
+// carries no such detail and is retried on the same node.
+func createRefusedByNotAccepting(st *status.Status) bool {
 	for _, detail := range st.Details() {
 		if userErr, ok := detail.(*orchestrator.UserError); ok && userErr.GetCode() == orchestrator.UserErrorCode_NODE_NOT_ACCEPTING_SANDBOXES {
 			return true

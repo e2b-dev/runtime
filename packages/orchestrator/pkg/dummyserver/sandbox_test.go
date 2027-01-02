@@ -43,7 +43,11 @@ func TestDummySandbox_RefusesWhileStandbyAndAtCapacity(t *testing.T) {
 	full, ok := status.FromError(create("sbx-2"))
 	require.True(t, ok)
 	assert.Equal(t, codes.ResourceExhausted, full.Code())
-	assert.Empty(t, full.Details(), "a capacity refusal carries no detail: the api retries the node")
+	assert.Equal(t, "max number of running sandboxes on node reached (1), please retry", full.Message())
+	require.Len(t, full.Details(), 1, "the sandbox limit detail the api skips the full node on")
+	detail, ok = full.Details()[0].(*orchestrator.UserError)
+	require.True(t, ok)
+	assert.Equal(t, orchestrator.UserErrorCode_NODE_NOT_ACCEPTING_SANDBOXES, detail.GetCode())
 	assert.Equal(t, uint32(1), s.Count())
 
 	closed := NewSandbox(machine, 0)

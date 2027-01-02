@@ -128,6 +128,46 @@ func TestCreate_CountsStartsInFlightAgainstTheNodeLimit(t *testing.T) {
 	r.Release()
 }
 
+// A node at max-sandboxes-per-node refuses with the detail placement skips
+// the node on, while a start-slot refusal stays a plain capacity refusal that
+// placement retries on the same node.
+func TestCreate_RefusesAtSandboxLimitWithNotAcceptingDetail(t *testing.T) {
+	t.Parallel()
+
+	s := duplicateCreateTestServer()
+	s.info.MaxSandboxes.Store(1)
+
+	inFlight, err := s.sandboxFactory.Sandboxes.Reserve("sandbox-in-flight")
+	require.NoError(t, err)
+	t.Cleanup(inFlight.Release)
+
+	_, err = s.Create(t.Context(), &orchestrator.SandboxCreateRequest{
+		Sandbox: &orchestrator.SandboxConfig{SandboxId: "sandbox-over-limit", Vcpu: 1},
+	})
+	st, ok := status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, codes.ResourceExhausted, st.Code())
+	assert.Equal(t, "max number of running sandboxes on node reached (1), please retry", st.Message())
+	require.Len(t, st.Details(), 1)
+	detail, ok := st.Details()[0].(*orchestrator.UserError)
+	require.True(t, ok)
+	assert.Equal(t, orchestrator.UserErrorCode_NODE_NOT_ACCEPTING_SANDBOXES, detail.GetCode())
+
+	slots := duplicateCreateTestServer()
+	slots.info.MaxSandboxes.Store(10)
+	require.True(t, slots.startingSandboxes.TryAcquire(1))
+	t.Cleanup(func() { slots.startingSandboxes.Release(1) })
+
+	_, err = slots.Create(t.Context(), &orchestrator.SandboxCreateRequest{
+		Sandbox: &orchestrator.SandboxConfig{SandboxId: "sandbox-out-of-slots", Vcpu: 1},
+	})
+	st, ok = status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, codes.ResourceExhausted, st.Code())
+	assert.Equal(t, "too many sandboxes starting on this node, please retry", st.Message())
+	assert.Empty(t, st.Details(), "a start-slot refusal carries no detail and is retried on the same node")
+}
+
 func TestFailedStartReturnsBeforeCleanupAndRetainsReservation(t *testing.T) {
 	t.Parallel()
 

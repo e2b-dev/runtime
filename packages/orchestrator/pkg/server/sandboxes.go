@@ -339,7 +339,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	if errors.Is(err, sandbox.ErrNodeAtCapacity) {
 		telemetry.ReportEvent(ctx, "max number of running sandboxes reached")
 
-		return nil, status.Errorf(codes.ResourceExhausted, "max number of running sandboxes on node reached (%d), please retry", maxRunningSandboxesPerNode)
+		return nil, nodeAtSandboxLimitStatus(maxRunningSandboxesPerNode).Err()
 	}
 	if err != nil {
 		return nil, s.sandboxAlreadyRunning(ctx, req.GetSandbox().GetSandboxId(), req.GetSandbox().GetExecutionId(), err)
@@ -4434,7 +4434,21 @@ func checkpointInProgressStatus(code codes.Code, format string, sandboxID string
 // nodeNotAcceptingStatus is the refusal of a create on a node whose status
 // admits nothing new, with the detail the API skips the node on.
 func nodeNotAcceptingStatus(nodeStatus orchestratorinfo.ServiceInfoStatus) *status.Status {
-	st := status.Newf(codes.ResourceExhausted, "node is not accepting new sandboxes (status %s), please retry", nodeStatus)
+	return withNodeNotAcceptingDetail(status.Newf(codes.ResourceExhausted, "node is not accepting new sandboxes (status %s), please retry", nodeStatus))
+}
+
+// nodeAtSandboxLimitStatus is the refusal of a create on a node at
+// max-sandboxes-per-node. Like a status refusal it does not clear on a retry,
+// so it carries the same detail: the API leaves the node out while another
+// candidate can take the sandbox. Its message stays the capacity message
+// callers already see.
+func nodeAtSandboxLimitStatus(maxRunningSandboxes int64) *status.Status {
+	return withNodeNotAcceptingDetail(status.Newf(codes.ResourceExhausted, "max number of running sandboxes on node reached (%d), please retry", maxRunningSandboxes))
+}
+
+// withNodeNotAcceptingDetail marks a refusal the API tells from a start-slot
+// capacity refusal by its typed detail, never by the message.
+func withNodeNotAcceptingDetail(st *status.Status) *status.Status {
 	withDetails, err := st.WithDetails(&orchestrator.UserError{
 		Code:       orchestrator.UserErrorCode_NODE_NOT_ACCEPTING_SANDBOXES,
 		Message:    st.Message(),

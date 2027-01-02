@@ -276,11 +276,15 @@ image, which E2B Embed runs on port 3001 against the API alone.
   static list). Chooses a node per sandbox with a **best-of-K** algorithm
   (`internal/orchestrator/placement/`): sample K ready nodes, score by the
   higher of CPU load and hugepage-pool load, pick the lowest; retry on
-  exhausted nodes. A node that refuses a create (`ResourceExhausted`) stays
-  eligible, and each refusal waits a full-jitter backoff that doubles up to a
-  cap, so a placement that finds every node busy does not re-send creates as
-  fast as they are refused. The hugepage-pool load is measured against the node's
-  base pool (`nr_hugepages`, allocated at boot), so a node that has borrowed surplus
+  exhausted nodes. A node that refuses a create because its status is not
+  Healthy or it reached `max-sandboxes-per-node` answers `ResourceExhausted`
+  with a `NODE_NOT_ACCEPTING_SANDBOXES` detail; placement leaves that node out
+  for the rest of the attempt while another candidate exists, so a full node
+  that scores best cannot keep taking retries from a node with room. A
+  start-slot capacity refusal carries no detail, stays eligible, and waits a
+  full-jitter backoff that doubles up to a cap, so a placement that finds
+  every node busy does not re-send creates as fast as they are refused.
+  The hugepage-pool load is measured against the node's base pool (`nr_hugepages`, allocated at boot), so a node that has borrowed surplus
   pages scores above 1 instead of reading as just full; a pool that is all overcommit
   is measured against its ceiling, and an orchestrator that does not report the base
   pool against `HugePages_Total` as before. A node that reports no pool scores 0.5. Hugepage scoring

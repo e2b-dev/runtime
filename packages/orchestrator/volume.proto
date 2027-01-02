@@ -53,10 +53,11 @@ enum UserErrorCode {
   // answer its health probe; a snapshot taken now would record a hung agent
   // and never resume. The sandbox keeps running and the pause can be retried.
   ENVD_UNRESPONSIVE = 11;
-  // A sandbox create refused because the node's status admits nothing new
-  // (Standby, Draining, Unhealthy). It clears when the node is set Healthy
-  // again, not on a retry, so the API leaves the node out of its next sample.
-  // A capacity refusal carries no detail and is retried as before.
+  // A sandbox create refused because the node admits nothing new: its status
+  // is not Healthy (Standby, Draining, Unhealthy), or it reached
+  // max-sandboxes-per-node. It does not clear on a retry, so the API leaves
+  // the node out while another candidate can take the sandbox. A start-slot
+  // capacity refusal carries no detail and is retried on the same node.
   NODE_NOT_ACCEPTING_SANDBOXES = 12;
   // Sent beside ENVD_UNRESPONSIVE when the guest powered off while the probe
   // waited. The node keeps its disk and captures it on the next pause without
